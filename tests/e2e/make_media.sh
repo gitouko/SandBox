@@ -1,0 +1,20 @@
+#!/bin/sh
+# Generates the synthetic test media used by the end-to-end checks (requires ffmpeg).
+set -e
+cd "$(dirname "$0")" && mkdir -p media && cd media
+ffmpeg -v error -y -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i "sine=frequency=440:sample_rate=48000" -f lavfi -i "sine=frequency=550:sample_rate=48000" -filter_complex "[1][2]amerge=inputs=2[a]" -map 0:v -map "[a]" -t 8 -c:v libx264 -profile:v high -pix_fmt yuv420p -g 60 -c:a aac -b:a 160k -ac 2 clipA.mp4
+ffmpeg -v error -y -f lavfi -i "mandelbrot=size=640x480:rate=25" -f lavfi -i "sine=frequency=660:sample_rate=48000" -t 6 -c:v libvpx-vp9 -b:v 800k -deadline realtime -cpu-used 8 -c:a libopus -ac 2 clipB.webm
+# Frame index written as 8 black/white blocks (LSB at the left), robust to compression.
+ffmpeg -v error -y -f lavfi -i "color=black:s=320x240:r=30,format=gray,geq=lum='255*mod(floor(N/pow(2\,floor(X/40)))\,2)'" -t 4 -c:v libx264 -pix_fmt yuv420p -g 30 -crf 10 index.mp4
+ffmpeg -v error -y -f lavfi -i "sine=frequency=330:sample_rate=44100" -t 5 -c:a libmp3lame -b:a 192k tone.mp3
+ffmpeg -v error -y -f lavfi -i "sine=frequency=220:sample_rate=48000" -t 3 -ac 2 tone.wav
+ffmpeg -v error -y -f lavfi -i "testsrc=size=800x600" -frames:v 1 -vf "format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(hypot(X-400,Y-300),250),255,0)'" still.png
+# A white flash on frame 30 and a 1 kHz click at 1.000 s, for A/V sync.
+ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=30" -f lavfi -i "aevalsrc='if(between(t,1.0,1.03),0.8*sin(2*PI*1000*t),0)':s=48000" -filter_complex "[0]drawbox=enable='eq(n,30)':x=0:y=0:w=640:h=360:color=white:t=fill[v]" -map "[v]" -map 1:a -t 3 -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 192k -ac 2 sync.mp4
+# Display-rotation metadata (ffmpeg's display_rotation is counter-clockwise).
+ffmpeg -v error -y -f lavfi -i "testsrc=size=640x360:rate=30" -t 3 -c:v libx264 -pix_fmt yuv420p plain.mp4
+ffmpeg -v error -y -display_rotation 90 -i plain.mp4 -c copy rotated.mp4
+ffmpeg -v error -y -display_rotation -90 -i plain.mp4 -c copy rot_m90.mp4
+ffmpeg -v error -y -display_rotation 180 -i plain.mp4 -c copy rot_180.mp4
+rm plain.mp4
+echo "Test media written to $(pwd)"

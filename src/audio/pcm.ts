@@ -1,0 +1,125 @@
+/**
+ * Decoded audio in bounded chunks at each file's native sample rate.
+ * Playback and export request the ranges they need ahead of time; the mixer
+ * reads only chunks already resident (missing chunks play as silence and are
+ * requested). Least recently used chunks are evicted beyond the budget.
+ */
+
+import { AudioSampleSink } from 'mediabunny';
+import type { Id } from '../core/model.ts';
+import type { MediaLibrary } from '../media/library.ts';
+
+const CHUNK_SECONDS = 4;
+/** About 3 minutes of stereo 48 kHz audio. */
+const BUDGET_SAMPLES = 48000 * 180;
+
+interface Chunk {
+  l: Float32Array;
+  r: Float32Array;
+  lastUsed: number;
+}
+
+export class PcmCache {
+  private chunks = new Map<string, Chunk>();
+  private loading = new Map<string, Promise<void>>();
+  private sinks = new Map<Id, AudioSampleSink>();
+  private resident = 0;
+  private readonly library: MediaLibrary;
+
+  constructor(library: MediaLibrary) {
+    this.library = library;
+  }
+
+  rateOf(assetId: Id): number {
+    return this.library.get(assetId)?.audio?.sampleRate ?? 0;
+  }
+
+  private chunkLength(rate: number): number {
+    return rate * CHUNK_SECONDS;
+  }
+
+  /** Ensures chunks covering native sample frames [i0, i1) are loaded. */
+  load(assetId: Id, i0: number, i1: number): Promise<void> {
+    const rate = this.rateOf(assetId);
+    if (!rate) return Promise.resolve();
+    const len = this.chunkLength(rate);
+    const jobs: Promise<void>[] = [];
+    for (let c = Math.max(0, Math.floor(i0 / len)); c * len < i1; c++) jobs.push(this.loadChunk(assetId, c, rate));
+    return Promise.all(jobs).then(() => {});
+  }
+
+  private loadChunk(assetId: Id, index: number, rate: number): Promise<void> {
+    const key = `${assetId}:${index}`;
+    const have = this.chunks.get(key);
+    if (have) { have.lastUsed = performance.now(); return Promise.resolve(); }
+    let p = this.loading.get(key);
+    if (!p) {
+      p = this.decode(assetId, index, rate)
+        .catch((e) => console.warn('Audio decode failed', e))
+        .finally(() => this.loading.delete(key));
+      this.loading.set(key, p);
+    }
+    return p;
+  }
+
+  private async decode(assetId: Id, index: number, rate: number): Promise<void> {
+    const track = this.library.get(assetId)?.audio;
+    if (!track) return;
+    let sink = this.sinks.get(assetId);
+    if (!sink) { sink = new AudioSampleSink(track); this.sinks.set(assetId, sink); }
+    const len = this.chunkLength(rate);
+    const start = index * len;
+    const l = new Float32Array(len);
+    const r = new Float32Array(len);
+    let scratch = new Float32Array(0);
+    for await (const s of sink.samples(start / rate, (start + len) / rate)) {
+      const n = s.numberOfFrames;
+      if (scratch.length < n) scratch = new Float32Array(n);
+      // Native rates come from the container; positions are whole samples.
+      const at = Math.round(s.timestamp * rate) - start;
+      const channels = s.numberOfChannels;
+      for (let ch = 0; ch < Math.min(2, channels); ch++) {
+        s.copyTo(scratch, { planeIndex: ch, format: 'f32-planar' });
+        const dst = ch === 0 ? l : r;
+        for (let i = Math.max(0, -at); i < n && at + i < len; i++) dst[at + i] = scratch[i];
+      }
+      if (channels === 1) r.set(l.subarray(Math.max(0, at), Math.min(len, at + n)), Math.max(0, at));
+      s.close();
+    }
+    if (!this.library.has(assetId)) return;
+    this.chunks.set(`${assetId}:${index}`, { l, r, lastUsed: performance.now() });
+    this.resident += len;
+    this.evict();
+  }
+
+  private evict(): void {
+    if (this.resident <= BUDGET_SAMPLES) return;
+    const sorted = [...this.chunks.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    for (const [key, c] of sorted) {
+      if (this.resident <= BUDGET_SAMPLES) break;
+      this.chunks.delete(key);
+      this.resident -= c.l.length;
+    }
+  }
+
+  /** Stereo sample at native frame i, or null when its chunk is not resident. */
+  chunkAt(assetId: Id, i: number, rate: number): { chunk: Chunk; base: number } | null {
+    const len = this.chunkLength(rate);
+    const index = Math.floor(i / len);
+    const c = this.chunks.get(`${assetId}:${index}`);
+    if (!c) return null;
+    c.lastUsed = performance.now();
+    return { chunk: c, base: index * len };
+  }
+
+  clear(): void {
+    this.chunks.clear();
+    this.sinks.clear();
+    this.resident = 0;
+  }
+
+  forget(assetId: Id): void {
+    for (const [key, c] of this.chunks) if (key.startsWith(`${assetId}:`)) { this.chunks.delete(key); this.resident -= c.l.length; }
+    this.sinks.delete(assetId);
+  }
+}

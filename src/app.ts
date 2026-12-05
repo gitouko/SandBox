@@ -1,0 +1,469 @@
+/**
+ * Application controller: owns the project history, selection, media,
+ * playback and persistence, and notifies the workspace of changes. Every
+ * edit goes through `edit` (one undo step) or a `begin`/`update`/`end`
+ * transaction (one undo step per drag).
+ */
+
+import { History } from './core/history.ts';
+import type { Asset, Id, Project, TimelineEvent, Track } from './core/model.ts';
+import { createProject, DEFAULT_SETTINGS, findEvent, projectEnd } from './core/model.ts';
+import { addAsset, copyEvents, deleteEvents, duplicateEvents, expandGroups, groupEvents, insertMedia, pasteEvents, splitEvents, ungroupEvents, type Clipboard } from './core/edit.ts';
+import { parseProject, serializeProject } from './core/projectFile.ts';
+import { frameTicks, type Ticks } from './core/time.ts';
+import { PcmCache } from './audio/pcm.ts';
+import { FrameProvider } from './media/frames.ts';
+import { MediaLibrary, probeFile, ImportError } from './media/library.ts';
+import { Compositor } from './render/compositor.ts';
+import { Player } from './engine/player.ts';
+import { store, requestPersistence } from './persist/store.ts';
+
+export const APP_VERSION = '0.1.0';
+
+export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
+
+export interface Prefs {
+  snapping: boolean;
+  previewQuality: PreviewQuality;
+  lockAspect: boolean;
+}
+
+export interface Notice {
+  id: number;
+  text: string;
+  kind: 'info' | 'warn' | 'error';
+  actions?: { label: string; run: () => void }[];
+  sticky?: boolean;
+}
+
+export class App {
+  readonly history = new History<Project>(createProject());
+  readonly library = new MediaLibrary();
+  readonly frames = new FrameProvider(this.library);
+  readonly pcm = new PcmCache(this.library);
+  readonly compositor: Compositor;
+  readonly player: Player;
+  selection = new Set<Id>();
+  /** Track that receives pastes and inserts. */
+  activeTrack: Id | null = null;
+  clipboard: Clipboard | null = null;
+  prefs: Prefs = { snapping: true, previewQuality: 'auto', lockAspect: true };
+  fileName = 'Untitled.sbx';
+  fileHandle: FileSystemFileHandle | null = null;
+  dirty = false;
+  notices: Notice[] = [];
+  /** The "media not connected" notice, dismissed once everything is linked. */
+  missingNotice: number | null = null;
+  /** Display size of the preview canvas in device pixels, for 'auto' quality. */
+  previewPixels: [number, number] = [960, 540];
+  private listeners = new Set<() => void>();
+  private pending = false;
+  private autosaveTimer = 0;
+  private noticeId = 0;
+  private offeredMatch = false;
+
+  constructor(previewCanvas: HTMLCanvasElement) {
+    this.compositor = new Compositor(previewCanvas);
+    this.compositor.onLost = () => this.notify('The graphics context was lost; waiting for the browser to restore it.', 'warn');
+    this.compositor.onRestored = () => { this.notify('Graphics restored.'); this.player.requestRender(); };
+    this.player = new Player({
+      project: () => this.project,
+      library: this.library,
+      frames: this.frames,
+      pcm: this.pcm,
+      compositor: this.compositor,
+      scale: () => this.previewScale(),
+    });
+    this.player.onTime = () => this.changed();
+    this.player.onState = () => this.changed();
+    this.library.onPeaks = () => this.changed();
+    void store.loadPref<Prefs>('prefs').then((p) => { if (p) { this.prefs = { ...this.prefs, ...p }; this.changed(); } }).catch(() => {});
+  }
+
+  get project(): Project {
+    return this.history.present;
+  }
+
+  get time(): Ticks {
+    return this.player.time();
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  /** Schedules one workspace refresh for the next animation frame. */
+  changed(): void {
+    if (this.pending) return;
+    this.pending = true;
+    requestAnimationFrame(() => {
+      this.pending = false;
+      for (const fn of this.listeners) fn();
+    });
+  }
+
+  previewScale(): number {
+    const { width, height } = this.project.settings;
+    const q = this.prefs.previewQuality;
+    if (q === 'full') return 1;
+    if (q === 'half') return 0.5;
+    if (q === 'quarter') return 0.25;
+    const fit = Math.min(this.previewPixels[0] / width, this.previewPixels[1] / height);
+    return Math.min(1, Math.max(0.25, fit));
+  }
+
+  setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
+    this.prefs = { ...this.prefs, [key]: value };
+    void store.savePref('prefs', this.prefs).catch(() => {});
+    if (key === 'previewQuality') this.player.requestRender();
+    this.changed();
+  }
+
+  notify(text: string, kind: Notice['kind'] = 'info', actions?: Notice['actions'], sticky = false): number {
+    const id = ++this.noticeId;
+    this.notices = [...this.notices.slice(-4), { id, text, kind, actions, sticky: sticky || !!actions }];
+    if (!sticky && !actions) setTimeout(() => this.dismiss(id), kind === 'error' ? 9000 : 5000);
+    this.changed();
+    return id;
+  }
+
+  dismiss(id: number): void {
+    this.notices = this.notices.filter((n) => n.id !== id);
+    this.changed();
+  }
+
+  // Editing
+
+  private afterEdit(): void {
+    this.dirty = true;
+    // Selection may reference deleted events.
+    for (const id of [...this.selection]) if (!findEvent(this.project, id)) this.selection.delete(id);
+    if (this.activeTrack && !this.project.tracks.some((t) => t.id === this.activeTrack)) this.activeTrack = null;
+    this.scheduleAutosave();
+    this.player.requestRender();
+    this.changed();
+  }
+
+  edit(label: string, fn: (p: Project) => Project): boolean {
+    if (this.history.inTransaction) return false;
+    const changed = this.history.commit(fn(this.project), label);
+    if (changed) this.afterEdit();
+    return changed;
+  }
+
+  begin(): void {
+    if (!this.history.inTransaction) this.history.begin();
+  }
+
+  update(next: Project): void {
+    if (!this.history.inTransaction) return;
+    this.history.update(next);
+    this.player.requestRender();
+    this.changed();
+  }
+
+  end(label: string): void {
+    if (!this.history.inTransaction) return;
+    if (this.history.end(label)) this.afterEdit();
+    else this.changed();
+  }
+
+  cancel(): void {
+    this.history.cancel();
+    this.player.requestRender();
+    this.changed();
+  }
+
+  undo(): void {
+    if (this.history.undo()) this.afterEdit();
+  }
+
+  redo(): void {
+    if (this.history.redo()) this.afterEdit();
+  }
+
+  // Selection
+
+  select(ids: Iterable<Id>, additive = false): void {
+    const set = expandGroups(this.project, ids);
+    if (!additive) this.selection = set;
+    else for (const id of set) this.selection.add(id);
+    this.changed();
+  }
+
+  toggleSelect(id: Id): void {
+    const set = expandGroups(this.project, [id]);
+    const on = !this.selection.has(id);
+    for (const x of set) if (on) this.selection.add(x); else this.selection.delete(x);
+    this.changed();
+  }
+
+  clearSelection(): void {
+    if (!this.selection.size) return;
+    this.selection = new Set();
+    this.changed();
+  }
+
+  selectedEvents(): TimelineEvent[] {
+    const out: TimelineEvent[] = [];
+    for (const t of this.project.tracks) for (const e of t.events) if (this.selection.has(e.id)) out.push(e);
+    return out;
+  }
+
+  /** The video event the inspector and preview handles edit: the first selected video event. */
+  focusEvent(): { event: TimelineEvent; track: Track } | null {
+    for (const t of this.project.tracks) for (const e of t.events) if (this.selection.has(e.id) && e.type === 'video') return { event: e, track: t };
+    return null;
+  }
+
+  // Transport
+
+  seek(t: Ticks): void {
+    this.player.seek(Math.max(0, Math.round(t)));
+    this.changed();
+  }
+
+  step(frames: number): void {
+    if (this.player.playing) this.player.pause();
+    const f = frameTicks(this.project.settings.rate);
+    this.seek((Math.floor(this.player.position / f) + frames) * f);
+  }
+
+  // Commands
+
+  split(): void {
+    const ids = this.selection.size ? [...this.selection] : null;
+    let right: Id[] = [];
+    this.edit('Split', (p) => {
+      const r = splitEvents(p, ids, this.time);
+      right = r.rightIds;
+      return r.project;
+    });
+    if (right.length && ids) this.select(right);
+  }
+
+  deleteSelection(): void {
+    if (!this.selection.size) return;
+    this.edit('Delete', (p) => deleteEvents(p, this.selection));
+  }
+
+  copy(): void {
+    this.clipboard = copyEvents(this.project, this.selection);
+    this.changed();
+  }
+
+  cut(): void {
+    this.copy();
+    this.edit('Cut', (p) => deleteEvents(p, this.selection));
+  }
+
+  paste(): void {
+    const clip = this.clipboard;
+    if (!clip) return;
+    let ids: Id[] = [];
+    this.edit('Paste', (p) => {
+      const r = pasteEvents(p, clip, this.time);
+      ids = r.ids;
+      return r.project;
+    });
+    this.select(ids);
+  }
+
+  duplicate(): void {
+    if (!this.selection.size) return;
+    let ids: Id[] = [];
+    this.edit('Duplicate', (p) => {
+      const r = duplicateEvents(p, this.selection);
+      ids = r.ids;
+      return r.project;
+    });
+    this.select(ids);
+  }
+
+  group(): void {
+    this.edit('Group', (p) => groupEvents(p, this.selection));
+  }
+
+  ungroup(): void {
+    this.edit('Ungroup', (p) => ungroupEvents(p, this.selection));
+  }
+
+  selectAll(): void {
+    this.select(this.project.tracks.flatMap((t) => t.events.map((e) => e.id)));
+  }
+
+  // Media
+
+  /** Imports files; returns the new asset ids. Unsupported files are reported, not fatal. */
+  async importFiles(files: File[], handles: (FileSystemFileHandle | null)[] = []): Promise<Id[]> {
+    const ids: Id[] = [];
+    const assets: Asset[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      try {
+        const { asset, media, warnings } = await probeFile(file);
+        // Reuse an existing asset with the same content.
+        const same = Object.values(this.project.assets).find((a) => a.fingerprint === asset.fingerprint && a.size === asset.size);
+        if (same) {
+          if (!this.library.has(same.id)) this.library.attach(same.id, media);
+          else { media.input?.dispose(); media.image?.close(); }
+          ids.push(same.id);
+          continue;
+        }
+        this.library.attach(asset.id, media);
+        if (handles[i]) void store.saveHandle(asset.id, handles[i]!).catch(() => {});
+        assets.push(asset);
+        ids.push(asset.id);
+        for (const w of warnings) this.notify(w, 'warn');
+      } catch (e) {
+        this.notify(e instanceof ImportError ? e.message : `${file.name}: could not be imported (${(e as Error).message}).`, 'error');
+      }
+    }
+    if (assets.length) {
+      this.edit(assets.length === 1 ? `Import ${assets[0].name}` : `Import ${assets.length} files`, (p) => assets.reduce(addAsset, p));
+      this.offerMatchSettings(assets);
+      this.player.requestRender();
+    }
+    return ids;
+  }
+
+  /** Suggests matching the project to the first imported video while the timeline is still empty. */
+  private offerMatchSettings(assets: Asset[]): void {
+    if (this.offeredMatch || projectEnd(this.project) > 0) return;
+    const v = assets.find((a) => a.kind === 'video' && a.video && a.video.fps > 0)?.video;
+    if (!v) return;
+    this.offeredMatch = true;
+    const s = this.project.settings;
+    const rate = closestRate(v.fps);
+    if (v.width === s.width && v.height === s.height && rate.num === s.rate.num && rate.den === s.rate.den) return;
+    const label = `${v.width}×${v.height}, ${(rate.num / rate.den).toFixed(rate.den === 1 ? 0 : 3)} fps`;
+    const id = this.notify(`Match the project to this video (${label})?`, 'info', [
+      { label: 'Match', run: () => { this.dismiss(id); this.edit('Match project settings', (p) => ({ ...p, settings: { ...p.settings, width: even(v.width), height: even(v.height), rate } })); } },
+      { label: 'Keep', run: () => this.dismiss(id) },
+    ]);
+  }
+
+  insertAsset(assetId: Id, at: Ticks, videoTrack?: Id | null, audioTrack?: Id | null): void {
+    let ids: Id[] = [];
+    this.edit('Add to timeline', (p) => {
+      const r = insertMedia(p, assetId, at, videoTrack, audioTrack);
+      ids = r.ids;
+      return r.project;
+    });
+    this.select(ids);
+  }
+
+  missingAssets(): Asset[] {
+    return Object.values(this.project.assets).filter((a) => !this.library.has(a.id));
+  }
+
+  /** Attaches a file to an existing asset after checking it is the same media. */
+  async relink(asset: Asset, file: File, handle?: FileSystemFileHandle | null): Promise<boolean> {
+    try {
+      const { asset: probed, media } = await probeFile(file, asset.id);
+      const same = probed.fingerprint === asset.fingerprint || (probed.size === asset.size && probed.name === asset.name);
+      const compatible = probed.kind === asset.kind && Math.abs(probed.duration - asset.duration) <= frameTicks(this.project.settings.rate);
+      if (!same && !compatible) {
+        media.input?.dispose(); media.image?.close();
+        this.notify(`${file.name} does not match ${asset.name}.`, 'error');
+        return false;
+      }
+      this.frames.forget(asset.id);
+      this.pcm.forget(asset.id);
+      this.library.attach(asset.id, media);
+      if (handle) void store.saveHandle(asset.id, handle).catch(() => {});
+      if (!same) this.notify(`${file.name} was linked to ${asset.name}; its content differs but its type and length match.`, 'warn');
+      if (this.missingNotice !== null && !this.missingAssets().length) { this.dismiss(this.missingNotice); this.missingNotice = null; }
+      this.player.requestRender();
+      this.changed();
+      return true;
+    } catch (e) {
+      this.notify(e instanceof ImportError ? e.message : `${file.name}: ${(e as Error).message}`, 'error');
+      return false;
+    }
+  }
+
+  /** Reconnects media through stored file handles; permission prompts need a user gesture. */
+  async reconnectStoredHandles(prompt: boolean): Promise<number> {
+    let n = 0;
+    for (const asset of this.missingAssets()) {
+      try {
+        const h = await store.loadHandle(asset.id);
+        if (!h) continue;
+        const opts = { mode: 'read' } as const;
+        type Perm = { queryPermission(o: object): Promise<PermissionState>; requestPermission(o: object): Promise<PermissionState> };
+        let state = await (h as unknown as Perm).queryPermission(opts);
+        if (state !== 'granted' && prompt) state = await (h as unknown as Perm).requestPermission(opts);
+        if (state !== 'granted') continue;
+        if (await this.relink(asset, await h.getFile(), h)) n++;
+      } catch { /* handle no longer valid */ }
+    }
+    return n;
+  }
+
+  // Projects
+
+  newProject(): void {
+    this.player.pause();
+    this.frames.dispose();
+    this.pcm.clear();
+    this.library.clear();
+    this.selection = new Set();
+    this.history.reset(createProject(DEFAULT_SETTINGS));
+    this.fileName = 'Untitled.sbx';
+    this.fileHandle = null;
+    this.dirty = false;
+    this.offeredMatch = false;
+    this.player.seek(0);
+    void store.clearAutosave().catch(() => {});
+    this.changed();
+  }
+
+  serialize(): string {
+    return serializeProject(this.project, APP_VERSION);
+  }
+
+  /** Loads project text; media must then be relinked or reconnected. */
+  load(text: string, name: string): void {
+    const project = parseProject(text);
+    this.player.pause();
+    this.frames.dispose();
+    this.pcm.clear();
+    this.library.clear();
+    this.selection = new Set();
+    this.history.reset(project);
+    this.fileName = name;
+    this.dirty = false;
+    this.offeredMatch = true;
+    this.player.seek(0);
+    this.changed();
+  }
+
+  private scheduleAutosave(): void {
+    clearTimeout(this.autosaveTimer);
+    this.autosaveTimer = window.setTimeout(() => void this.autosave(), 1500);
+  }
+
+  async autosave(): Promise<void> {
+    try {
+      await store.saveAutosave({ json: this.serialize(), savedAt: Date.now(), name: this.fileName });
+      void requestPersistence();
+    } catch (e) {
+      this.notify(`Autosave failed: ${(e as Error).message}. Save the project to a file to keep your work.`, 'warn');
+    }
+  }
+}
+
+function even(n: number): number {
+  return Math.max(16, n - (n % 2));
+}
+
+/** Nearest exact project frame rate for a measured source rate. */
+export function closestRate(fps: number): { num: number; den: number } {
+  const rates = [[24000, 1001], [24, 1], [25, 1], [30000, 1001], [30, 1], [48, 1], [50, 1], [60000, 1001], [60, 1]];
+  let best = rates[4];
+  for (const r of rates) if (Math.abs(r[0] / r[1] - fps) < Math.abs(best[0] / best[1] - fps)) best = r;
+  return { num: best[0], den: best[1] };
+}
+

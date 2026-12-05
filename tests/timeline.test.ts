@@ -1,0 +1,109 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { insertMedia, moveEvents, setTrack, splitEvents, trimEvents } from '../src/core/edit.ts';
+import type { Project } from '../src/core/model.ts';
+import { activeEvents, audioParts, crossfadeGain, eventFades, eventsInRange, videoLayers } from '../src/core/timeline.ts';
+import { S, events, sampleProject } from './helpers.ts';
+
+function twoClips(gap: number): Project {
+  let { project } = insertMedia(sampleProject(), 'av', 0);
+  ({ project } = insertMedia(project, 'av', 10 * S + gap));
+  return project;
+}
+
+test('partial overlap creates a crossfade equal to the overlap', () => {
+  const p = twoClips(-2 * S);
+  const track = p.tracks[0];
+  const [a, b] = track.events;
+  assert.deepEqual(eventFades(track, a.id, true), { fadeIn: 0, fadeOut: 2 * S });
+  assert.deepEqual(eventFades(track, b.id, true), { fadeIn: 2 * S, fadeOut: 0 });
+  const layers = videoLayers(p, 9 * S)[0].layers;
+  assert.deepEqual(layers.map((l) => [l.event.id, l.mode, l.weight]), [[a.id, 'over', 1], [b.id, 'dissolve', 0.5]]);
+});
+
+test('removing the overlap removes the crossfade', () => {
+  const p = twoClips(-2 * S);
+  const b = p.tracks[0].events[1];
+  const moved = moveEvents(p, [b.id], 2 * S);
+  for (const e of moved.tracks[0].events) assert.deepEqual(eventFades(moved.tracks[0], e.id, true), { fadeIn: 0, fadeOut: 0 });
+});
+
+test('trimming changes the crossfade length with the overlap', () => {
+  const p = twoClips(-2 * S);
+  const [a, b] = p.tracks[0].events;
+  const t = trimEvents(p, [a.id], 'end', -1 * S);
+  assert.equal(eventFades(t.tracks[0], b.id, true).fadeIn, 1 * S);
+});
+
+test('equal-power audio gains keep constant power through the crossfade', () => {
+  const p = twoClips(-2 * S);
+  const parts = audioParts(p, 8 * S, 10 * S);
+  assert.equal(parts.length, 2);
+  for (const t of [8 * S, 8.5 * S, 9 * S, 9.9 * S]) {
+    const [ga, gb] = parts.map((x) => crossfadeGain(x.event, x.fades, t));
+    assert.ok(Math.abs(ga * ga + gb * gb - 1) < 1e-12);
+  }
+  const [ga, gb] = parts.map((x) => crossfadeGain(x.event, x.fades, 9 * S));
+  assert.ok(Math.abs(ga - Math.SQRT1_2) < 1e-12 && Math.abs(gb - Math.SQRT1_2) < 1e-12);
+});
+
+test('contained and same-start events stack instead of crossfading', () => {
+  let { project } = insertMedia(sampleProject(), 'av', 0);
+  ({ project } = insertMedia(project, 'img', 2 * S));
+  ({ project } = insertMedia(project, 'av', 0));
+  const track = project.tracks[0];
+  for (const e of track.events) assert.deepEqual(eventFades(track, e.id, true), { fadeIn: 0, fadeOut: 0 });
+  const layers = videoLayers(project, 3 * S)[0].layers;
+  assert.ok(layers.every((l) => l.mode === 'over'));
+  assert.equal(layers.length, 3);
+  assert.equal(layers.at(-1)!.event.start, 2 * S, 'the later start draws on top');
+});
+
+test('with crossfades disabled overlaps stack deterministically', () => {
+  const p = twoClips(-2 * S);
+  const off = { ...p, settings: { ...p.settings, autoCrossfade: false } };
+  const layers = videoLayers(off, 9 * S)[0].layers;
+  assert.deepEqual(layers.map((l) => [l.mode, l.weight]), [['over', 1], ['over', 1]]);
+  assert.ok(audioParts(off, 9 * S, 9 * S + 1).every((x) => crossfadeGain(x.event, x.fades, 9 * S) === 1));
+});
+
+test('triple overlaps nest dissolves in start order', () => {
+  let { project } = insertMedia(sampleProject(), 'av', 0);
+  ({ project } = insertMedia(project, 'av', 6 * S));
+  ({ project } = insertMedia(project, 'av', 8 * S));
+  const layers = videoLayers(project, 9 * S)[0].layers;
+  assert.deepEqual(layers.map((l) => l.mode), ['over', 'dissolve', 'dissolve']);
+});
+
+test('upper tracks draw over lower ones; mute and solo decide visibility', () => {
+  let p = sampleProject();
+  p = { ...p, tracks: [{ ...p.tracks[0], id: 'top' }, { ...p.tracks[0], id: 'bottom' }, p.tracks[1]] };
+  ({ project: p } = insertMedia(p, 'img', 0, 'top'));
+  ({ project: p } = insertMedia(p, 'img', 0, 'bottom'));
+  assert.deepEqual(videoLayers(p, S).map((x) => x.track.id), ['bottom', 'top']);
+  assert.deepEqual(videoLayers(setTrack(p, 'top', { mute: true }), S).map((x) => x.track.id), ['bottom']);
+  assert.deepEqual(videoLayers(setTrack(p, 'bottom', { solo: true }), S).map((x) => x.track.id), ['bottom']);
+});
+
+test('active-event lookup matches a linear scan on a large track', () => {
+  let { project } = insertMedia(sampleProject(), 'av', 0);
+  for (let i = 0; i < 200; i++) project = splitEvents(project, null, (i + 1) * (S / 25)).project;
+  ({ project } = insertMedia(project, 'img', S / 3));
+  const track = project.tracks[0];
+  for (const t of [0, S / 7, S / 3, 2 * S, 9.99 * S, 10 * S]) {
+    const expected = track.events.filter((e) => e.start <= t && t < e.start + e.length).map((e) => e.id);
+    assert.deepEqual(activeEvents(track, t).map((e) => e.id), expected);
+  }
+  assert.ok(events(project).length > 400);
+});
+
+test('range lookup matches a linear scan', () => {
+  let { project } = insertMedia(sampleProject(), 'av', 0);
+  for (let i = 0; i < 50; i++) project = splitEvents(project, null, (i + 1) * (S / 7)).project;
+  ({ project } = insertMedia(project, 'img', S / 2));
+  const track = project.tracks[0];
+  for (const [a, b] of [[0, S / 10], [S / 3, 2 * S], [9 * S, 20 * S], [11 * S, 12 * S]]) {
+    const expected = track.events.filter((e) => e.start < b && e.start + e.length > a).map((e) => e.id);
+    assert.deepEqual(eventsInRange(track, a, b).map((e) => e.id), expected);
+  }
+});

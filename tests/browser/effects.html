@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>SandBox GPU effect check</title>
+    <style>
+      body { background: #191b1e; color: #e5e7ea; font: 13px system-ui, sans-serif; margin: 24px; }
+      table { border-collapse: collapse; }
+      td, th { padding: 4px 10px; border-bottom: 1px solid #383d44; text-align: left; }
+      .pass { color: #8fd18f; } .fail { color: #e08080; }
+    </style>
+  </head>
+  <body>
+    <h1>GPU effect check</h1>
+    <p>Renders a synthetic image through the WebGL compositor and compares every pixel with the CPU reference math in <code>src/core/effects.ts</code>.</p>
+    <div id="out">Running…</div>
+    <script type="module" src="./effects.ts"></script>
+  </body>
+</html>

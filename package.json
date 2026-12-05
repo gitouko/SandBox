@@ -1,0 +1,26 @@
+{
+  "name": "sandbox-editor",
+  "version": "0.1.0",
+  "description": "Free, open-source, browser-based nonlinear video editor for YTP, YTPMV and general creative editing.",
+  "license": "GPL-3.0-or-later",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "npm run check && vite build",
+    "preview": "vite preview",
+    "check": "tsc -p . && tsc -p tests",
+    "test": "node --test \"tests/**/*.test.ts\""
+  },
+  "dependencies": {
+    "mediabunny": "1.66.5"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "7.0.2",
+    "vite": "8.4.1"
+  }
+}

@@ -1,0 +1,225 @@
+/**
+ * The authoritative project model.
+ *
+ * Projects are immutable trees of plain JSON-compatible objects: an edit
+ * returns a new project and shares every unchanged track, event and asset with
+ * the previous one. That makes undo snapshots cheap and lets renderers cache
+ * per-object derived data by identity.
+ */
+
+import type { Rate, Ticks } from './time.ts';
+import { frameTicks } from './time.ts';
+import type { Effect } from './effects.ts';
+
+export type Id = string;
+
+export function newId(): Id {
+  return crypto.randomUUID().replaceAll('-', '').slice(0, 12);
+}
+
+export interface ProjectSettings {
+  width: number;
+  height: number;
+  rate: Rate;
+  sampleRate: number;
+  /** Overlapping events on a track crossfade; otherwise the later event covers the earlier one. */
+  autoCrossfade: boolean;
+}
+
+export const DEFAULT_SETTINGS: ProjectSettings = {
+  width: 1920,
+  height: 1080,
+  rate: { num: 30, den: 1 },
+  sampleRate: 48000,
+  autoCrossfade: true,
+};
+
+export type AssetKind = 'video' | 'audio' | 'image';
+
+export interface VideoInfo {
+  /** Display size: after container rotation and pixel aspect correction. */
+  width: number;
+  height: number;
+  codec: string;
+  fps: number;
+  /** Clockwise rotation the container asks for; already reflected in width and height. */
+  rotation: 0 | 90 | 180 | 270;
+}
+
+export interface AudioInfo {
+  sampleRate: number;
+  channels: number;
+  codec: string;
+}
+
+/** A source file referenced by events. Never modified by SandBox. */
+export interface Asset {
+  id: Id;
+  kind: AssetKind;
+  name: string;
+  /** File identity used for relinking: byte size, modification time and a content fingerprint. */
+  size: number;
+  lastModified: number;
+  fingerprint: string;
+  /** Media duration; 0 for still images, whose events may be any length. */
+  duration: Ticks;
+  video?: VideoInfo;
+  audio?: AudioInfo;
+}
+
+export type Interp = 'linear' | 'hold';
+
+/** Crop as fractions of the source size: left, top, right, bottom. */
+export type Crop = [number, number, number, number];
+
+/** The Pan/Crop box at one keyframe. Box coordinates are source pixels, y down. */
+export interface PanKey {
+  /** Animation time; see `animTime`. */
+  time: Ticks;
+  /** How values travel to the next keyframe. */
+  interp: Interp;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  /** Box rotation in degrees, clockwise in source space. */
+  rotation: number;
+  /** Discrete: never interpolated. */
+  flipH: boolean;
+  flipV: boolean;
+  crop: Crop;
+}
+
+export interface PanCrop {
+  /** Maintain aspect ratio: the box is fitted inside the frame instead of stretched to it. */
+  keepAspect: boolean;
+  /** Sorted by time; always at least one. A single key is a static transform. */
+  keys: PanKey[];
+}
+
+export interface TextStyle {
+  text: string;
+  font: string;
+  /** Pixels at project resolution. */
+  size: number;
+  color: string;
+  bold: boolean;
+  italic: boolean;
+  align: 'left' | 'center' | 'right';
+}
+
+export type VideoSource = { kind: 'media'; assetId: Id } | ({ kind: 'text' } & TextStyle);
+
+interface EventBase {
+  id: Id;
+  start: Ticks;
+  length: Ticks;
+  /**
+   * Source time at the event's start. Media events read the source from here;
+   * generated and still events use it only as the base of animation time.
+   */
+  offset: Ticks;
+  /** Events sharing a group id are selected and edited together (linked A/V). */
+  groupId: Id | null;
+}
+
+export interface VideoEvent extends EventBase {
+  type: 'video';
+  source: VideoSource;
+  panCrop: PanCrop;
+  effects: Effect[];
+  opacity: number;
+}
+
+export interface AudioEvent extends EventBase {
+  type: 'audio';
+  source: { kind: 'media'; assetId: Id };
+  /** Linear event gain. */
+  gain: number;
+}
+
+export type TimelineEvent = VideoEvent | AudioEvent;
+export type TrackType = 'video' | 'audio';
+
+export interface Track {
+  id: Id;
+  type: TrackType;
+  name: string;
+  mute: boolean;
+  solo: boolean;
+  /** Linear gain for audio tracks; opacity for video tracks. */
+  volume: number;
+  /** Sorted by start (stable). For equal starts, later entries draw on top. */
+  events: TimelineEvent[];
+}
+
+/** Tracks are listed top to bottom; upper video tracks draw in front of lower ones. */
+export interface Project {
+  settings: ProjectSettings;
+  assets: Readonly<Record<Id, Asset>>;
+  tracks: Track[];
+}
+
+export function createProject(settings: ProjectSettings = DEFAULT_SETTINGS): Project {
+  return {
+    settings: { ...settings, rate: { ...settings.rate } },
+    assets: {},
+    tracks: [createTrack('video', 'Video 1'), createTrack('audio', 'Audio 1')],
+  };
+}
+
+export function createTrack(type: TrackType, name: string): Track {
+  return { id: newId(), type, name, mute: false, solo: false, volume: 1, events: [] };
+}
+
+export const eventEnd = (e: TimelineEvent): Ticks => e.start + e.length;
+
+/** Animation time at timeline time `t`: keyframes stay attached to the content through splits and trims. */
+export const animTime = (e: TimelineEvent, t: Ticks): Ticks => e.offset + (t - e.start);
+
+export function minEventLength(project: Project): Ticks {
+  return frameTicks(project.settings.rate);
+}
+
+/** Longest the event may extend from its offset; Infinity for stills and text. */
+export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
+  if (e.source.kind !== 'media') return Infinity;
+  const asset = project.assets[e.source.assetId];
+  if (!asset || asset.kind === 'image') return Infinity;
+  return asset.duration;
+}
+
+/** Displayed source size in pixels for Pan/Crop; text uses the frame size. */
+export function sourceSize(project: Project, e: VideoEvent): [number, number] {
+  if (e.source.kind === 'media') {
+    const v = project.assets[e.source.assetId]?.video;
+    if (v) return [v.width, v.height];
+  }
+  return [project.settings.width, project.settings.height];
+}
+
+export function sortEvents(events: TimelineEvent[]): TimelineEvent[] {
+  // Array.prototype.sort is stable, so equal starts keep their stacking order.
+  return events.slice().sort((a, b) => a.start - b.start);
+}
+
+export interface EventRef {
+  track: Track;
+  trackIndex: number;
+  event: TimelineEvent;
+}
+
+export function findEvent(project: Project, id: Id): EventRef | null {
+  for (let trackIndex = 0; trackIndex < project.tracks.length; trackIndex++) {
+    const track = project.tracks[trackIndex];
+    const event = track.events.find((e) => e.id === id);
+    if (event) return { track, trackIndex, event };
+  }
+  return null;
+}
+
+export function projectEnd(project: Project): Ticks {
+  let end = 0;
+  for (const t of project.tracks) for (const e of t.events) end = Math.max(end, eventEnd(e));
+  return end;
+}
