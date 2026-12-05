@@ -24,4 +24,6 @@ ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine=frequency=440:sample_rate=48000" -filter_complex "[0]trim=0:1[v]" -map "[v]" -map 1:a -t 2 -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 2 shortvideo.mp4
 # Variable frame rate: 3 of every 10 frames dropped, timestamps kept (gaps of up to 4 frame durations).
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -t 2 -vf "select='lt(mod(n\,10)\,7)'" -fps_mode vfr -c:v libx264 -pix_fmt yuv420p vfr.mp4
+# A one-second clip for Replace Media with looping (shorter than the source times the owner's project reads).
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine=frequency=330:sample_rate=44100" -t 1 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac -ac 2 onesec.mp4
 echo "Test media written to $(pwd)"

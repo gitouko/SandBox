@@ -1,9 +1,8 @@
 /** Project Media and Video FX panels. */
 
 import type { App } from '../app.ts';
-import type { Asset, Id, VideoEvent } from '../core/model.ts';
-import { updateEvent } from '../core/edit.ts';
-import { EFFECT_INFO, createEffect, type EffectKind } from '../core/effects.ts';
+import type { Asset, Id } from '../core/model.ts';
+import { EFFECT_INFO, type EffectKind } from '../core/effects.ts';
 import { TICKS_PER_SECOND } from '../core/time.ts';
 import { formatBytes, formatSeconds, h, icon, iconButton } from './dom.ts';
 import { showMenu } from './menu.ts';
@@ -36,6 +35,7 @@ export class MediaPanel {
   private lastMedia = '';
   private readonly app: App;
   onRelink: ((asset: Asset) => void) | null = null;
+  onReplace: ((asset: Asset) => void) | null = null;
 
   constructor(app: App) {
     this.app = app;
@@ -93,7 +93,7 @@ export class MediaPanel {
       a.kind === 'audio' || missing ? h('div', { class: 'thumb icon-thumb' }, icon(a.kind === 'audio' ? 'wave' : a.kind === 'image' ? 'eye' : 'film', 22)) : thumb,
       h('div', { class: 'media-meta' },
         h('div', { class: 'media-name' }, a.name),
-        h('div', { class: 'media-info' }, missing ? 'Offline: locate the file to reconnect' : `${a.kind === 'image' ? 'Image' : formatSeconds(a.duration / TICKS_PER_SECOND)} · ${parts.join(' · ')}`),
+        h('div', { class: 'media-info' }, missing ? 'Offline: locate the file to reconnect' : `${a.kind === 'image' ? 'Image' : formatSeconds(a.duration / TICKS_PER_SECOND)}${a.loop ? ' · looping' : ''} · ${parts.join(' · ')}`),
       ),
       missing ? h('button', { type: 'button', class: 'relink', onclick: () => this.onRelink?.(a) }, icon('link', 14), 'Locate') : null,
     );
@@ -106,7 +106,11 @@ export class MediaPanel {
       const used = app.project.tracks.some((t) => t.events.some((ev) => ev.source.kind === 'media' && ev.source.assetId === a.id));
       showMenu(e.clientX, e.clientY, [
         { label: 'Add at Cursor', key: 'Enter', run: add, disabled: missing },
+        null,
+        { label: 'Replace Media…', run: () => this.onReplace?.(a) },
         { label: 'Locate File…', run: () => this.onRelink?.(a) },
+        { label: 'Loop Media', checked: !!a.loop, disabled: a.kind === 'image', run: () => app.setLoop(a.id, !a.loop) },
+        null,
         { label: used ? 'Remove from Project (in use)' : 'Remove from Project', disabled: used, run: () => app.removeAsset(a.id, `Remove ${a.name}`) },
       ]);
     });
@@ -123,7 +127,7 @@ const FX_TEXT: Record<EffectKind, string> = {
 export class FxPanel {
   readonly el: HTMLElement;
   private readonly app: App;
-  onOpenEvent: ((id: Id) => void) | null = null;
+  onOpenEvent: ((id: Id, tab?: string) => void) | null = null;
 
   constructor(app: App) {
     this.app = app;
@@ -138,15 +142,12 @@ export class FxPanel {
         item.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.apply(k); });
         return item;
       }),
-      h('p', { class: 'hint pad' }, 'Drag an effect onto a video event, or select events and press +.'),
+      h('p', { class: 'hint pad' }, 'Select video events and press +, or drag an effect onto an event: onto a selected event it goes to every selected video event, onto another event to that event alone.'),
     );
   }
 
   private apply(kind: EffectKind): void {
-    const app = this.app;
-    const targets = app.selectedEvents().filter((e): e is VideoEvent => e.type === 'video');
-    if (!targets.length) { app.notify('Select one or more video events first.', 'warn'); return; }
-    app.edit(`Add ${EFFECT_INFO[kind].name}`, (p) => targets.reduce((acc, ev) => updateEvent<VideoEvent>(acc, ev.id, (x) => ({ ...x, effects: [...x.effects, createEffect(kind)] })), p));
-    this.onOpenEvent?.(targets[0].id);
+    const added = this.app.addEffect(kind);
+    if (added) this.onOpenEvent?.(added.eventId, added.fxId);
   }
 }

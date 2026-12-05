@@ -13,6 +13,8 @@
  */
 
 import { newId } from './model.ts';
+import { evaluate, insertKey, type KeyBase } from './anim.ts';
+import type { Ticks } from './time.ts';
 
 export interface HslParams { hue: number; saturation: number; lightness: number }
 export interface InvertParams { amount: number }
@@ -31,12 +33,21 @@ export interface VignetteParams {
   invert: boolean;
 }
 
-export type Effect =
-  | { id: string; kind: 'hsl'; bypass: boolean; params: HslParams }
-  | { id: string; kind: 'invert'; bypass: boolean; params: InvertParams }
-  | { id: string; kind: 'vignette'; bypass: boolean; params: VignetteParams };
+/** One keyframe of an animated effect: every parameter at once. */
+export type EffectKey<P> = KeyBase & { params: P };
+
+/**
+ * An effect instance. Without `keys` its parameters are the static `params`.
+ * With `keys` (at least one) the effect is animated: the parameters come from
+ * the keys at the event's animation time and `params` is not used until
+ * animation is turned off again (which stores the values at the cursor).
+ */
+type Instance<K extends string, P> = { id: string; kind: K; bypass: boolean; params: P; keys?: EffectKey<P>[] };
+
+export type Effect = Instance<'hsl', HslParams> | Instance<'invert', InvertParams> | Instance<'vignette', VignetteParams>;
 
 export type EffectKind = Effect['kind'];
+export type EffectParams = Effect['params'];
 
 export interface ParamSpec {
   key: string;
@@ -89,20 +100,74 @@ export function createEffect(kind: EffectKind): Effect {
   return { id: newId(), kind, bypass: false, params: defaultParams(kind) } as Effect;
 }
 
-/** Clamps every numeric parameter to its documented range (used when loading projects). */
-export function sanitizeEffect(e: Effect): Effect {
-  const params: Record<string, unknown> = { ...defaultParams(e.kind), ...e.params };
-  for (const spec of EFFECT_INFO[e.kind].params) {
-    const v = Number(params[spec.key]);
-    params[spec.key] = Number.isFinite(v) ? Math.min(spec.max, Math.max(spec.min, v)) : (DEFAULTS[e.kind] as unknown as Record<string, number>)[spec.key];
+/** Every parameter in its documented range; anything missing or invalid becomes the default. */
+export function sanitizeParams(kind: EffectKind, input: unknown): EffectParams {
+  const given = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const params: Record<string, unknown> = { ...defaultParams(kind) };
+  for (const spec of EFFECT_INFO[kind].params) {
+    const v = Number(given[spec.key]);
+    if (given[spec.key] !== undefined && given[spec.key] !== null && Number.isFinite(v)) params[spec.key] = Math.min(spec.max, Math.max(spec.min, v));
   }
-  if (e.kind === 'vignette') {
-    const c = Array.isArray(params.color) ? params.color.slice(0, 4).map(Number) : [];
-    params.color = c.length === 4 && c.every(Number.isFinite) ? c.map(clamp01) : [0, 0, 0, 1];
-    params.invert = params.invert === true;
+  if (kind === 'vignette') {
+    const c = Array.isArray(given.color) ? given.color.slice(0, 4).map(Number) : [];
+    if (c.length === 4 && c.every(Number.isFinite)) params.color = c.map(clamp01);
+    params.invert = given.invert === true;
   }
-  return { id: String(e.id || newId()), kind: e.kind, bypass: e.bypass === true, params } as unknown as Effect;
+  return params as unknown as EffectParams;
 }
+
+/**
+ * Clamps every numeric parameter to its documented range (used when loading
+ * projects). Keys must already be validated for time, order and
+ * interpolation; their parameters are sanitized here.
+ */
+export function sanitizeEffect(e: Effect): Effect {
+  const out = { id: String(e.id || newId()), kind: e.kind, bypass: e.bypass === true, params: sanitizeParams(e.kind, e.params) } as Effect;
+  if (e.keys?.length) out.keys = e.keys.map((k) => ({ ...k, params: sanitizeParams(e.kind, k.params) })) as never;
+  return out;
+}
+
+export const isAnimated = (fx: Effect): boolean => !!fx.keys?.length;
+
+/** The effect's parameters at animation time `t`. */
+export function effectParams<E extends Effect>(fx: E, t: Ticks): E['params'] {
+  const keys = fx.keys as EffectKey<E['params']>[] | undefined;
+  return keys?.length ? evaluate(keys, t, (k) => k.params) : fx.params;
+}
+
+/** The effect as it renders at animation time `t`: static parameters, no keys. */
+export function effectAt(fx: Effect, t: Ticks): Effect {
+  if (!fx.keys?.length) return fx;
+  return { id: fx.id, kind: fx.kind, bypass: fx.bypass, params: effectParams(fx, t) } as Effect;
+}
+
+/**
+ * Writes parameters at animation time `t`: static effects change everywhere;
+ * animated ones change the key at `t` or get a new key there (splitting its
+ * segment exactly, see `anim.ts`), even when they have only one key so far.
+ */
+export function setEffectParamsAt(fx: Effect, t: Ticks, params: EffectParams): Effect {
+  const keys = fx.keys as EffectKey<EffectParams>[] | undefined;
+  if (!keys?.length) return { ...fx, params } as Effect;
+  // Unlike Pan/Crop, a single key is already animation: editing elsewhere adds a key.
+  const make = (base: EffectKey<EffectParams>, p: EffectParams) => ({ ...base, params: p });
+  const next = keys.some((k) => k.time === t) ? keys : insertKey(keys, t, (k) => k.params, make);
+  return { ...fx, keys: next.map((k) => (k.time === t ? { ...k, params } : k)) } as Effect;
+}
+
+/** Turns animation on with one key at `t` holding the static values. */
+export function animateEffect(fx: Effect, t: Ticks): Effect {
+  if (fx.keys?.length) return fx;
+  return { ...fx, keys: [{ time: t, interp: 'linear', params: structuredClone(fx.params) }] } as Effect;
+}
+
+/** Turns animation off, keeping the values at `t` as the static parameters. */
+export function stopAnimation(fx: Effect, t: Ticks): Effect {
+  if (!fx.keys?.length) return fx;
+  const { keys: _keys, ...rest } = fx;
+  return { ...rest, params: effectParams(fx, t) } as Effect;
+}
+
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 

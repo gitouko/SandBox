@@ -5,9 +5,11 @@
  * aligned.
  */
 
-import type { Asset, AudioEvent, Id, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
+import type { Asset, AudioEvent, Id, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
 import { createTrack, eventEnd, minEventLength, newId, sortEvents, sourceLimit, sourceSize } from './model.ts';
-import { defaultPanCrop } from './pancrop.ts';
+import { addKey, defaultPanCrop } from './pancrop.ts';
+import { createEffect, effectParams, isAnimated, setEffectParamsAt, type Effect, type EffectKind } from './effects.ts';
+import { eventsInRange } from './timeline.ts';
 import type { Ticks } from './time.ts';
 import { TICKS_PER_SECOND } from './time.ts';
 
@@ -17,17 +19,24 @@ function withTracks(p: Project, tracks: Track[]): Project {
   return { ...p, tracks };
 }
 
-/** Applies `fn` to every event in `ids`; returning null deletes the event. */
+/**
+ * Applies `fn` to every event in `ids`; returning null deletes the event.
+ * Tracks whose events all come back unchanged keep their identity, and so
+ * does the project when nothing changed.
+ */
 function mapEvents(p: Project, ids: ReadonlySet<Id>, fn: (e: TimelineEvent, track: Track) => TimelineEvent | null): Project {
   let changed = false;
   const tracks = p.tracks.map((track) => {
     if (!track.events.some((e) => ids.has(e.id))) return track;
-    changed = true;
+    let differs = false;
     const events: TimelineEvent[] = [];
     for (const e of track.events) {
       const next = ids.has(e.id) ? fn(e, track) : e;
+      if (next !== e) differs = true;
       if (next) events.push(next);
     }
+    if (!differs) return track;
+    changed = true;
     return { ...track, events: sortEvents(events) };
   });
   return changed ? withTracks(p, tracks) : p;
@@ -100,9 +109,11 @@ function trackOfType(p: Project, type: TrackType, preferred?: Id | null): { proj
   return addTrack(p, type, type === 'video' ? 0 : p.tracks.length);
 }
 
+const crossfades = (p: Project) => ({ crossfadeIn: p.settings.autoCrossfade, crossfadeOut: p.settings.autoCrossfade });
+
 export function newVideoEvent(p: Project, source: VideoEvent['source'], start: Ticks, length: Ticks, offset = 0): VideoEvent {
   const e: VideoEvent = {
-    id: newId(), type: 'video', start, length, offset, groupId: null, source,
+    id: newId(), type: 'video', start, length, offset, groupId: null, ...crossfades(p), source,
     panCrop: { keepAspect: true, keys: [] }, effects: [], opacity: 1,
   };
   e.panCrop = defaultPanCrop(sourceSize(p, e), [p.settings.width, p.settings.height]);
@@ -128,11 +139,11 @@ export function insertMedia(p: Project, assetId: Id, at: Ticks, videoTrack?: Id 
   }
   if (asset.audio) {
     const r = trackOfType(project, 'audio', audioTrack);
-    const e: AudioEvent = { id: newId(), type: 'audio', start: at, length, offset: 0, groupId, source: { kind: 'media', assetId }, gain: 1 };
+    const e: AudioEvent = { id: newId(), type: 'audio', start: at, length, offset: 0, groupId, ...crossfades(project), source: { kind: 'media', assetId }, gain: 1, pitch: 0 };
     project = insertInto(r.project, r.trackId, [e]);
     ids.push(e.id);
   }
-  return { project, ids };
+  return { project: stampCrossfades(p, project, ids), ids };
 }
 
 export const DEFAULT_TEXT: TextStyle = {
@@ -142,7 +153,7 @@ export const DEFAULT_TEXT: TextStyle = {
 export function insertText(p: Project, at: Ticks, trackId?: Id | null, style: TextStyle = DEFAULT_TEXT): { project: Project; id: Id } {
   const r = trackOfType(p, 'video', trackId);
   const e = newVideoEvent(r.project, { kind: 'text', ...style }, at, DEFAULT_STILL_LENGTH);
-  return { project: insertInto(r.project, r.trackId, [e]), id: e.id };
+  return { project: stampCrossfades(p, insertInto(r.project, r.trackId, [e]), [e.id]), id: e.id };
 }
 
 // Moving
@@ -164,7 +175,7 @@ export function moveEvents(p: Project, ids: Iterable<Id>, delta: Ticks, trackShi
     if (pos.length) shift = Math.max(-Math.min(...pos), Math.min(trackShift, typed.length - 1 - Math.max(...pos)));
   }
   if (d === 0 && shift === 0) return p;
-  if (shift === 0) return mapEvents(p, set, (e) => ({ ...e, start: e.start + d }));
+  if (shift === 0) return stampCrossfades(p, mapEvents(p, set, (e) => ({ ...e, start: e.start + d })), set);
 
   const typedIds = p.tracks.filter((t) => t.type === shiftType).map((t) => t.id);
   const kept = new Map<Id, TimelineEvent[]>();
@@ -178,10 +189,10 @@ export function moveEvents(p: Project, ids: Iterable<Id>, delta: Ticks, trackShi
       arriving.set(target, [...(arriving.get(target) ?? []), { ...e, start: e.start + d }]);
     }
   }
-  return withTracks(p, p.tracks.map((t) => {
+  return stampCrossfades(p, withTracks(p, p.tracks.map((t) => {
     if (!kept.has(t.id) && !arriving.has(t.id)) return t;
     return { ...t, events: sortEvents([...(kept.get(t.id) ?? t.events), ...(arriving.get(t.id) ?? [])]) };
-  }));
+  })), set);
 }
 
 // Trimming
@@ -212,20 +223,58 @@ export function trimEvents(p: Project, ids: Iterable<Id>, edge: 'start' | 'end',
   if (lo > hi) return p;
   const d = Math.min(hi, Math.max(lo, delta));
   if (d === 0) return p;
-  return mapEvents(p, set, (e) =>
-    edge === 'start' ? { ...e, start: e.start + d, offset: e.offset + d, length: e.length - d } : { ...e, length: e.length + d });
+  return stampCrossfades(p, mapEvents(p, set, (e) =>
+    edge === 'start' ? { ...e, start: e.start + d, offset: e.offset + d, length: e.length - d } : { ...e, length: e.length + d }), set);
+}
+
+/**
+ * Slips events (and their groups): their content moves under them by
+ * `delta` (source offset += delta) while position and length stay, with one
+ * common delta clamped so every event stays inside its source media. Keyframes
+ * stay with the content they were set on. Returns the delta applied.
+ */
+export function slipEvents(p: Project, ids: Iterable<Id>, delta: Ticks): { project: Project; applied: Ticks } {
+  const set = expandGroups(p, ids);
+  const events = allEvents(p, set).filter((e) => e.source.kind === 'media');
+  if (!events.length) return { project: p, applied: 0 };
+  let lo = -Infinity;
+  let hi = Infinity;
+  for (const e of events) {
+    const limit = sourceLimit(p, e);
+    lo = Math.max(lo, -e.offset);
+    if (Number.isFinite(limit)) hi = Math.min(hi, limit - e.offset - e.length);
+  }
+  if (lo > hi) return { project: p, applied: 0 };
+  const d = Math.min(hi, Math.max(lo, delta));
+  if (!d) return { project: p, applied: 0 };
+  const media = new Set(events.map((e) => e.id));
+  return { project: mapEvents(p, media, (e) => ({ ...e, offset: e.offset + d })), applied: d };
 }
 
 // Splitting
 
 function cloneEffects(e: TimelineEvent): TimelineEvent {
-  return e.type === 'video' ? { ...e, effects: e.effects.map((fx) => ({ ...fx, id: newId() })) } : e;
+  return e.type === 'video' ? { ...e, effects: e.effects.map((fx) => ({ ...structuredClone(fx), id: newId() })) } : e;
+}
+
+/**
+ * Gives an event that starts at animation time `t` a keyframe there, holding
+ * exactly the animated value (a no-op for static Pan/Crop and effects, and
+ * where a key already exists). The motion does not change (`anim.ts`), and the
+ * keys before `t` stay as context, so extending the event back to the left
+ * restores the original animation.
+ */
+function startKeys(e: VideoEvent, t: Ticks): VideoEvent {
+  const panCrop: PanCrop = e.panCrop.keys.length > 1 ? addKey(e.panCrop, t) : e.panCrop;
+  const effects = e.effects.map((fx) => (isAnimated(fx) && !fx.keys!.some((k) => k.time === t) ? setEffectParamsAt(fx, t, effectParams(fx, t)) : fx));
+  return { ...e, panCrop, effects };
 }
 
 /**
  * Splits events at `at`. With no ids, every event under `at` is split. The
  * right halves of a group form a new group; both halves keep the source
- * alignment and the animation, which is anchored to source time.
+ * alignment and the animation, which is anchored to source time. Animated
+ * right halves get a keyframe at their first frame (`startKeys`).
  */
 export function splitEvents(p: Project, ids: Iterable<Id> | null, at: Ticks): { project: Project; rightIds: Id[] } {
   const all = new Set<Id>();
@@ -245,7 +294,8 @@ export function splitEvents(p: Project, ids: Iterable<Id> | null, at: Ticks): { 
         groupId = groupMap.get(e.groupId) ?? newId();
         groupMap.set(e.groupId, groupId);
       }
-      const right = cloneEffects({ ...e, id: newId(), start: at, length: e.length - cut, offset: e.offset + cut, groupId });
+      let right = cloneEffects({ ...e, id: newId(), start: at, length: e.length - cut, offset: e.offset + cut, groupId });
+      if (right.type === 'video') right = startKeys(right, right.offset);
       events.push({ ...e, length: cut }, right);
       rightIds.push(right.id);
     }
@@ -301,7 +351,7 @@ export function pasteEvents(p: Project, clip: Clipboard, at: Ticks): { project: 
     ids.push(copy.id);
   }
   for (const [trackId, events] of byTrack) project = insertInto(project, trackId, events);
-  return { project, ids };
+  return { project: stampCrossfades(p, project, ids), ids };
 }
 
 /** Copies the events (and their groups) to just after the end of the selection. */
@@ -329,4 +379,191 @@ export function ungroupEvents(p: Project, ids: Iterable<Id>): Project {
 
 export function updateEvent<T extends TimelineEvent>(p: Project, id: Id, fn: (e: T) => T): Project {
   return mapEvents(p, new Set([id]), (e) => fn(e as T));
+}
+
+// Crossfades
+
+/** Partially overlapping pairs [earlier, later] on `track` that involve an event in `ids`. */
+function overlapsOf(track: Track, ids: ReadonlySet<Id>): [TimelineEvent, TimelineEvent][] {
+  const out: [TimelineEvent, TimelineEvent][] = [];
+  const seen = new Set<string>();
+  for (const e of track.events) {
+    if (!ids.has(e.id)) continue;
+    for (const o of eventsInRange(track, e.start, eventEnd(e))) {
+      if (o === e) continue;
+      const [a, b] = o.start < e.start || (o.start === e.start && track.events.indexOf(o) < track.events.indexOf(e)) ? [o, e] : [e, o];
+      if (!(b.start > a.start && eventEnd(b) > eventEnd(a) && b.start < eventEnd(a))) continue;
+      const key = `${a.id}|${b.id}`;
+      if (!seen.has(key)) { seen.add(key); out.push([a, b]); }
+    }
+  }
+  return out;
+}
+
+/**
+ * After an edit that placed, moved or resized the events `ids`, the partial
+ * overlaps they have in `after` and did not have in `before` (on the same
+ * track) take the automatic crossfade setting: the earlier event's
+ * `crossfadeOut` and the later event's `crossfadeIn` are set to it. Overlaps
+ * that already existed keep their state even when their length changed, so
+ * turning the setting off never removes established crossfades.
+ */
+export function stampCrossfades(before: Project, after: Project, ids: Iterable<Id>): Project {
+  const set = new Set(ids);
+  if (!set.size) return after;
+  const on = after.settings.autoCrossfade;
+  const patch = new Map<Id, Partial<Pick<TimelineEvent, 'crossfadeIn' | 'crossfadeOut'>>>();
+  for (const track of after.tracks) {
+    if (!track.events.some((e) => set.has(e.id))) continue;
+    const old = before.tracks.find((t) => t.id === track.id);
+    const existed = new Set(old ? overlapsOf(old, set).map(([a, b]) => `${a.id}|${b.id}`) : []);
+    for (const [a, b] of overlapsOf(track, set)) {
+      if (existed.has(`${a.id}|${b.id}`)) continue;
+      if (a.crossfadeOut !== on) patch.set(a.id, { ...patch.get(a.id), crossfadeOut: on });
+      if (b.crossfadeIn !== on) patch.set(b.id, { ...patch.get(b.id), crossfadeIn: on });
+    }
+  }
+  return patch.size ? mapEvents(after, new Set(patch.keys()), (e) => ({ ...e, ...patch.get(e.id) })) : after;
+}
+
+// Effects
+
+/**
+ * Adds a new effect of `kind` to the end of the chain of every video event in
+ * `ids` (audio events are skipped). Each event gets its own instance with its
+ * own id, parameters and keys. Returns the new effect id per event.
+ */
+export function addEffect(p: Project, ids: Iterable<Id>, kind: EffectKind): { project: Project; added: Map<Id, Id> } {
+  const added = new Map<Id, Id>();
+  const project = mapEvents(p, new Set(ids), (e) => {
+    if (e.type !== 'video') return e;
+    const fx = createEffect(kind);
+    added.set(e.id, fx.id);
+    return { ...e, effects: [...e.effects, fx] };
+  });
+  return { project, added };
+}
+
+/** Replaces the effect `fxId` of event `id`. */
+export function updateEffect(p: Project, id: Id, fxId: Id, fn: (fx: Effect) => Effect): Project {
+  return updateEvent<VideoEvent>(p, id, (e) => ({ ...e, effects: e.effects.map((fx) => (fx.id === fxId ? fn(fx) : fx)) }));
+}
+
+// Pitch
+
+export const MIN_PITCH = -2400;
+export const MAX_PITCH = 2400;
+
+const clampPitch = (c: number) => Math.min(MAX_PITCH, Math.max(MIN_PITCH, Math.round(c)));
+
+/**
+ * Transposes the audio events in `ids` by `cents`, each from its own current
+ * pitch and clamped on its own to ±2400. Video events (linked or not) are
+ * untouched.
+ */
+export function adjustPitch(p: Project, ids: Iterable<Id>, cents: number): Project {
+  return mapEvents(p, new Set(ids), (e) => {
+    if (e.type !== 'audio') return e;
+    const pitch = clampPitch(e.pitch + cents);
+    return pitch === e.pitch ? e : { ...e, pitch };
+  });
+}
+
+/** Sets the pitch of the audio events in `ids` to `cents`. */
+export function setPitch(p: Project, ids: Iterable<Id>, cents: number): Project {
+  const pitch = clampPitch(cents);
+  return mapEvents(p, new Set(ids), (e) => (e.type !== 'audio' || e.pitch === pitch ? e : { ...e, pitch }));
+}
+
+// Replacing media
+
+export interface ReplacementPlan {
+  /** Events that use the asset. */
+  events: number;
+  /** Reasons the file cannot replace the asset. */
+  errors: string[];
+  /** What changes for the picture or sound. */
+  notes: string[];
+  /** Set when the file is shorter than the source times the events read: it can only replace the asset looping. */
+  tooShort: string | null;
+}
+
+const seconds = (t: Ticks) => `${(t / TICKS_PER_SECOND).toFixed(3)} s`;
+
+/** Whether `found` can replace asset `id`, and what that means for its events. */
+export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPlan {
+  const old = p.assets[id];
+  const using = p.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === id);
+  const videos = using.filter((e) => e.type === 'video').length;
+  const audios = using.length - videos;
+  const errors: string[] = [];
+  const notes: string[] = [];
+  if (videos && !found.video) errors.push(`${videos} video event${videos === 1 ? ' needs' : 's need'} a picture, and ${found.name} has none this browser can decode.`);
+  if (audios && !found.audio) errors.push(`${audios} audio event${audios === 1 ? ' needs' : 's need'} sound, and ${found.name} has none this browser can decode.`);
+  if (old && found.size === old.size && found.fingerprint === old.fingerprint) notes.push(`${found.name} has the same content as ${old.name}.`);
+  const ov = old?.video;
+  const nv = found.video;
+  if (videos && ov && nv && (ov.width !== nv.width || ov.height !== nv.height)) {
+    if (Math.abs(ov.width / ov.height - nv.width / nv.height) < 0.005 * (ov.width / ov.height)) {
+      notes.push(`The picture is ${nv.width}×${nv.height} instead of ${ov.width}×${ov.height}, with the same aspect ratio: Pan/Crop framing stays the same.`);
+    } else {
+      notes.push(`The picture's shape differs (${nv.width}×${nv.height} instead of ${ov.width}×${ov.height}). It is fitted inside the area the old picture covered, without stretching, so it shows with bars on two sides there. Pan/Crop keyframes keep their values; adjust or reset the box to frame it differently.`);
+    }
+  }
+  if (videos && nv?.rotation) notes.push(`${found.name} is turned ${nv.rotation}° by its metadata; Pan/Crop works on the upright picture.`);
+  let tooShort: string | null = null;
+  if (found.kind !== 'image' && using.length) {
+    const needs = Math.max(...using.map((e) => e.offset + e.length));
+    // Container durations may differ from the stream ends by parser rounding; allow a millisecond.
+    if (needs > found.duration + TICKS_PER_SECOND / 1000) {
+      tooShort = `The events read the source up to ${seconds(needs)}, but ${found.name} is ${seconds(found.duration)} long. It can replace this media only by looping: each repeat lasts the file's full length, a stream that ends earlier holds its last frame or is silent until the next repeat.`;
+    }
+  }
+  return { events: using.length, errors, notes, tooShort };
+}
+
+/**
+ * Replaces asset `id` by `found` (a new asset with its own id) in every event
+ * using it, as one edit. Timing, offsets, keyframes, effects, gain, pitch,
+ * groups and crossfades stay. Pan/Crop keys keep the coordinates of the
+ * source they were made for (`PanCrop.ref`), which the renderer maps onto the
+ * new picture; replacing back to that size drops the reference again. The
+ * old asset leaves the project (undo brings it back).
+ */
+export function replaceAsset(p: Project, id: Id, found: Asset, loop: boolean): Project {
+  const old = p.assets[id];
+  if (!old) return p;
+  const asset: Asset = { ...found };
+  if (loop) asset.loop = true;
+  else delete asset.loop;
+  const { [id]: _old, ...rest } = p.assets;
+  const assets = { ...rest, [asset.id]: asset };
+  const oldSize: [number, number] | null = old.video ? [old.video.width, old.video.height] : null;
+  const newSize: [number, number] | null = asset.video ? [asset.video.width, asset.video.height] : null;
+  const ids = new Set(p.tracks.flatMap((t) => t.events.filter((e) => e.source.kind === 'media' && e.source.assetId === id).map((e) => e.id)));
+  const project = mapEvents({ ...p, assets }, ids, (e) => {
+    if (e.type === 'audio') return { ...e, source: { kind: 'media', assetId: asset.id } };
+    let panCrop = e.panCrop;
+    const ref = panCrop.ref ?? oldSize;
+    if (ref && newSize) {
+      const { ref: _r, ...pc } = panCrop;
+      panCrop = ref[0] === newSize[0] && ref[1] === newSize[1] ? pc : { ...pc, ref: [ref[0], ref[1]] };
+    }
+    return { ...e, source: { kind: 'media', assetId: asset.id }, panCrop };
+  });
+  return project;
+}
+
+/** Turns looping on or off; off is refused (null) while events read past the end of the file. */
+export function setAssetLoop(p: Project, id: Id, loop: boolean): Project | null {
+  const a = p.assets[id];
+  if (!a || a.kind === 'image' || !!a.loop === loop) return p;
+  if (!loop) {
+    const needs = Math.max(0, ...p.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === id).map((e) => e.offset + e.length));
+    if (needs > a.duration + TICKS_PER_SECOND / 1000) return null;
+  }
+  const next: Asset = { ...a };
+  if (loop) next.loop = true;
+  else delete next.loop;
+  return { ...p, assets: { ...p.assets, [id]: next } };
 }

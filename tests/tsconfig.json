@@ -1,5 +1,5 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": { "types": ["node"] },
-  "include": ["../tests", "../src/core", "../src/audio/mixer.ts"]
+  "include": ["../tests", "../src/core", "../src/audio/mixer.ts", "../src/audio/pitch.ts", "../src/audio/stretch.ts", "../src/ui/dom.ts"]
 }

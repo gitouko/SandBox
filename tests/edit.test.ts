@@ -166,3 +166,42 @@ test('edits never mutate the previous project', () => {
   duplicateEvents(project, [vid.id]);
   assert.deepEqual(project, frozen);
 });
+
+test('slipping moves the content of a group under it, clamped to the source', async () => {
+  const { slipEvents } = await import('../src/core/edit.ts');
+  const { project, ids } = insertMedia(sampleProject(), 'av', 2 * S);
+  const short = trimEvents(project, ids, 'end', -6 * S);
+  const r = slipEvents(short, [ids[0]], 3 * S);
+  assert.equal(r.applied, 3 * S);
+  for (const e of events(r.project)) assert.deepEqual([e.start, e.length, e.offset], [2 * S, 4 * S, 3 * S]);
+  const clamped = slipEvents(short, [ids[1]], 100 * S);
+  assert.equal(clamped.applied, 6 * S, 'stops at the end of the 10 s source');
+  assert.equal(slipEvents(short, ids, -1).applied, 0, 'cannot read before the source start');
+});
+
+test('replacing media keeps every event property, records the reference size, and needs the streams in use', async () => {
+  const { replaceAsset, replacementPlan, setAssetLoop } = await import('../src/core/edit.ts');
+  const { asset } = await import('./helpers.ts');
+  let { project } = insertMedia(sampleProject(), 'av', 0);
+  project = trimEvents(project, events(project).map((e) => e.id), 'start', 2 * S);
+  const v = asset('new', 'video', 4, { video: { width: 640, height: 480, codec: 'vp9', fps: 25, rotation: 0 } });
+  const plan = replacementPlan(project, 'av', v);
+  assert.deepEqual(plan.errors, []);
+  assert.ok(plan.tooShort, 'events read up to 10 s of a 4 s file');
+  assert.ok(plan.notes.some((n) => n.includes('shape differs')));
+  const r = replaceAsset(project, 'av', v, true);
+  assert.equal(r.assets.av, undefined);
+  assert.equal(r.assets.new.loop, true);
+  for (const [a, b] of events(project).map((e, i) => [e, events(r)[i]] as const)) {
+    assert.deepEqual({ ...b, source: null, panCrop: null }, { ...a, source: null, panCrop: null });
+    assert.equal((b.source as { assetId: string }).assetId, 'new');
+    if (b.type === 'video') { assert.deepEqual(b.panCrop.ref, [1920, 1080]); assert.deepEqual(b.panCrop.keys, (a as VideoEvent).panCrop.keys); }
+  }
+  // Replacing back to the original size drops the reference.
+  const back = replaceAsset(r, 'new', { ...asset('again', 'video', 10), loop: undefined }, false);
+  assert.ok(events(back).every((e) => e.type !== 'video' || !e.panCrop.ref));
+  assert.ok(replacementPlan(project, 'av', asset('mute', 'video', 20, { audio: undefined })).errors.length, 'audio events need sound');
+  assert.ok(replacementPlan(project, 'av', asset('blind', 'audio', 20, { video: undefined })).errors.length, 'video events need a picture');
+  assert.equal(setAssetLoop(r, 'new', false), null, 'cannot stop looping while events read past the end');
+  assert.equal(setAssetLoop(back, 'again', true)!.assets.again.loop, true);
+});

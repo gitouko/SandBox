@@ -1,17 +1,24 @@
-"""The owner's Prototype 0.1.0 project end to end (private media in tests/e2e/media:
-test.sbx, fredcrazy.mp4 and the 0.1.0 render baseline-test.mp4): open without migration,
+"""The owner's regression project end to end (private media in tests/e2e/media:
+`test 0.1.1.sbx` with its render `baseline-test 0.1.1.mp4`, or the 0.1.0 `test.sbx` with
+`baseline-test.mp4`, plus fredcrazy.mp4): open (format 1, migrated to format 2 defaults),
 relink, play and scrub, edit with undo/redo back to the original, save a copy and reopen
 it, then render the unmodified project through the Render dialog into a real file (OPFS)
-and compare the decoded result with the 0.1.0 render."""
+and compare the decoded result with the render the saving version made.
+BASELINE=<file in media/> compares with another render instead; RENDER_NAME names the output."""
 import base64, json, os, subprocess, sys, time
 import numpy as np
 from playwright.sync_api import sync_playwright
-from harness import serve, launch, MEDIA, OUT
+from harness import serve, launch, MEDIA, OUT, migrated
 
+# The newest owner fixture present: (project, render made by the version that saved it, fps, frames).
+FIXTURES = [('test 0.1.1.sbx', 'baseline-test 0.1.1.mp4', 60, 304), ('test.sbx', 'baseline-test.mp4', 30, 152)]
+SBX, BASELINE, FPS, FRAMES = next(f for f in FIXTURES if os.path.exists(os.path.join(MEDIA, f[0])))
+print(f'fixture: {SBX}')
 srv = serve()
 url = f'http://127.0.0.1:{srv.server_address[1]}/'
-sbx = open(os.path.join(MEDIA, 'test.sbx')).read()
-original = json.loads(sbx)['project']
+sbx = open(os.path.join(MEDIA, SBX)).read()
+# A format 1 file is held (and saved) as format 2: the same project plus the defaults that keep its meaning.
+original = migrated(json.loads(sbx)['project'])
 failures = []
 
 def check(name, ok, detail=''):
@@ -28,7 +35,7 @@ with sync_playwright() as p:
     page.goto(url)
     page.wait_for_function('window.sandbox')
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "test.sbx"); }', sbx)
-    check('1. opens without migration or content changes', page.evaluate(PROJECT) == original)
+    check('1. opens with no content changes beyond the format 2 defaults (crossfade flags from the setting, pitch 0)', page.evaluate(PROJECT) == original)
     check('2. the original media relinks (fingerprint 5664a05d…)', page.evaluate(RELINK))
     proj = page.evaluate(PROJECT)
     check('3. 4 tracks and 49 events, timing, groups, transforms, effects, text and keyframes intact', proj == original and len(proj['tracks']) == 4 and sum(len(t['events']) for t in proj['tracks']) == 49)
@@ -40,10 +47,10 @@ with sync_playwright() as p:
     check('5. thumbnails and waveforms regenerate', d)
 
     # Scrub every frame of the project, then play.
-    scrub = page.evaluate("""async () => { const { app } = window.sandbox; const ft = 141120000 / 30; let n = 0; const t0 = performance.now();
-      for (let i = 0; i < 152; i++) { app.seek(i * ft); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); n++; }
-      return { frames: n, ms: (performance.now() - t0) / n }; }""")
-    check('7. scrubbing all 152 frames', scrub['frames'] == 152, f"{scrub['ms']:.1f} ms per frame step (software WebGL)")
+    scrub = page.evaluate("""async () => { const { app } = window.sandbox; const ft = 141120000 / FPS; let n = 0; const t0 = performance.now();
+      for (let i = 0; i < FRAMES; i++) { app.seek(i * ft); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); n++; }
+      return { frames: n, ms: (performance.now() - t0) / n }; }""".replace('FPS', str(FPS)).replace('FRAMES', str(FRAMES)))
+    check(f'7. scrubbing all {FRAMES} frames', scrub['frames'] == FRAMES, f"{scrub['ms']:.1f} ms per frame step (software WebGL)")
     page.evaluate('() => window.sandbox.app.seek(0)')
     page.evaluate('() => window.sandbox.app.player.play()')
     time.sleep(2.5)
@@ -68,7 +75,7 @@ with sync_playwright() as p:
       const h = await root.getFileHandle('test-copy.sbx', { create: true }); window.showSaveFilePicker = async () => h; }""")
     page.evaluate('() => window.sandbox.workspace.save(true)')
     copy = page.evaluate("async () => (await (await (await navigator.storage.getDirectory()).getFileHandle('test-copy.sbx')).getFile()).text()")
-    check('9. saved copy holds the unmodified project', json.loads(copy)['project'] == original and not page.evaluate('() => window.sandbox.app.dirty'))
+    check('9. saved copy (format 2) holds the unmodified project', json.loads(copy)['project'] == original and json.loads(copy)['version'] == 2 and not page.evaluate('() => window.sandbox.app.dirty'))
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "test-copy.sbx"); }', copy)
     page.evaluate(RELINK)
     t0 = time.time()
@@ -88,9 +95,9 @@ with sync_playwright() as p:
     page.wait_for_function("() => !document.querySelector('.dialog')", timeout=600_000)
     secs = time.time() - t0
     note = page.evaluate('() => window.sandbox.app.notices.at(-1)?.text')
-    check('12. render completes', note and note.startswith('Rendered test-render.mp4'), f'{note} ({secs:.1f} s wall, {152 / secs:.1f} fps)')
+    check('12. render completes', note and note.startswith('Rendered test-render.mp4'), f'{note} ({secs:.1f} s wall, {FRAMES / secs:.1f} fps)')
     data = page.evaluate("async () => { const f = await (await (await navigator.storage.getDirectory()).getFileHandle('test-render.mp4')).getFile(); const b = new Uint8Array(await f.arrayBuffer()); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s); }")
-    out = os.path.join(OUT, 'owner_render.mp4')
+    out = os.path.join(OUT, os.environ.get('RENDER_NAME', 'owner_render.mp4'))
     open(out, 'wb').write(base64.b64decode(data))
     errs = [l for l in logs if l.startswith('pageerror') or l.startswith('error')]
     check('no console errors', not errs, '; '.join(errs[:3]))
@@ -100,20 +107,20 @@ with sync_playwright() as p:
 probe = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-count_frames', '-show_entries', 'stream=codec_type,codec_name,profile,width,height,r_frame_rate,nb_read_frames,sample_rate,channels,duration:format=duration', '-of', 'json', out], capture_output=True, text=True).stdout)
 v = next(s for s in probe['streams'] if s['codec_type'] == 'video')
 a = next((s for s in probe['streams'] if s['codec_type'] == 'audio'), None)
-check('13. 1920×1080 H.264 at 30 fps, 152 frames, ~5.0667 s', v['width'] == 1920 and v['height'] == 1080 and v['r_frame_rate'] == '30/1' and int(v['nb_read_frames']) == 152 and abs(float(v['duration']) - 5.066667) < 0.001, json.dumps(v))
+check(f'13. 1920×1080 H.264 at {FPS} fps, {FRAMES} frames, ~5.0667 s', v['width'] == 1920 and v['height'] == 1080 and v['r_frame_rate'] == f'{FPS}/1' and int(v['nb_read_frames']) == FRAMES and abs(float(v['duration']) - 5.066667) < 0.001, json.dumps(v))
 check('13. stereo 48 kHz audio', a and int(a['sample_rate']) == 48000 and a['channels'] == 2, json.dumps(a))
 dec = subprocess.run(['ffmpeg', '-v', 'error', '-i', out, '-f', 'null', '-'], capture_output=True, text=True)
 check('13. decodes without errors (ffmpeg)', dec.returncode == 0 and not dec.stderr.strip(), dec.stderr[:300])
 
-base = os.path.join(MEDIA, 'baseline-test.mp4')
+base = os.path.join(MEDIA, os.environ.get('BASELINE', BASELINE))
 def frames(path):
     raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-vf', 'scale=480:270', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True).stdout
     return np.frombuffer(raw, np.uint8).reshape(-1, 270, 480, 3).astype(np.float32)
 fa, fb = frames(out), frames(base)
 diff = np.abs(fa - fb).mean(axis=(1, 2, 3))
 worst = int(diff.argmax())
-print(f'     per-frame mean abs difference vs 0.1.0 render (480×270): median {np.median(diff):.2f}, max {diff.max():.2f} at frame {worst}')
-check('13. picture matches the 0.1.0 render frame by frame (within encoder differences)', len(fa) == len(fb) and np.median(diff) < 4 and diff.max() < 12)
+print(f'     per-frame mean abs difference vs the baseline render (480×270): median {np.median(diff):.2f}, max {diff.max():.2f} at frame {worst}')
+check('13. picture matches the baseline render frame by frame (within encoder differences)', len(fa) == len(fb) and np.median(diff) < 4 and diff.max() < 12)
 
 def pcm(path):
     raw = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-f', 'f32le', '-ac', '2', '-ar', '48000', '-'], capture_output=True).stdout
@@ -127,6 +134,6 @@ lag = list(lags)[int(np.argmax(corr))]
 aligned_b = pb[2048 + lag:n - 2048 + lag]
 aligned_a = pa[2048:n - 2048]
 snr = 10 * np.log10(np.sum(aligned_b ** 2) / max(1e-12, np.sum((aligned_a - aligned_b) ** 2)))
-print(f'     audio vs 0.1.0 render: best alignment {lag} samples ({lag / 48:.2f} ms), SNR {snr:.1f} dB (the 0.1.0 render used AAC and the Hermite resampler; this one {a["codec_name"] if a else "none"} and the band-limited one)')
-check('13. audio aligns with the 0.1.0 render within one AAC frame and matches in content', abs(lag) <= 1024 and snr > 15)
+print(f'     audio vs the baseline render: best alignment {lag} samples ({lag / 48:.2f} ms), SNR {snr:.1f} dB (baseline {os.environ.get("BASELINE", BASELINE)}; this render {a["codec_name"] if a else "none"})')
+check('13. audio aligns with the baseline render within one AAC frame and matches in content', abs(lag) <= 1024 and snr > 15)
 sys.exit(1 if failures else 0)

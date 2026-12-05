@@ -50,3 +50,18 @@ test('timecode labels count frames', () => {
   const r = { num: 30, den: 1 };
   assert.equal(formatTimecode(frameStart(30 * 61 + 7, r), r), '00:01:01;07');
 });
+
+test('typed times parse as timecode, clock time or seconds and land on frames', async () => {
+  const { parseTimecode, formatTimecode, TICKS_PER_SECOND: TPS, frameTicks: ft } = await import('../src/core/time.ts');
+  const r30 = { num: 30, den: 1 };
+  const ntsc = { num: 30000, den: 1001 };
+  assert.equal(parseTimecode('00:00:01;15', r30), 1.5 * TPS);
+  assert.equal(parseTimecode('1;15', r30), 1.5 * TPS);
+  assert.equal(parseTimecode('1:02;00', r30), 62 * TPS);
+  assert.equal(parseTimecode('1.5', r30), 1.5 * TPS);
+  assert.equal(parseTimecode('0:01.5', r30), 1.5 * TPS);
+  assert.equal(parseTimecode('0.01', r30), 0, 'rounded to the nearest frame');
+  assert.equal(parseTimecode('0;07', ntsc), 7 * ft(ntsc));
+  for (const bad of ['', ' ', 'abc', '1;xx', '1::2', '-1', '1:2:3:4', '1.5;03', '00:00:01;30']) assert.equal(parseTimecode(bad, r30), null, bad);
+  for (const t of [0, 7 * ft(r30), 3661 * TPS + 12 * ft(r30)]) assert.equal(parseTimecode(formatTimecode(t, r30), r30), t);
+});

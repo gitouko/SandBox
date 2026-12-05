@@ -25,7 +25,8 @@ with sync_playwright() as p:
     aev = page.evaluate("window.sandbox.app.project.tracks[0].events[0].id")
     bev = page.evaluate("window.sandbox.app.project.tracks[0].events[1].id")
     def alone(hide):
-        page.evaluate("window.sandbox.app.edit('t', p => ({...p, settings: {...p.settings, autoCrossfade: false}}))")
+        # Crossfades are stored on the events (format 2): clear them so each clip renders alone.
+        page.evaluate("window.sandbox.app.edit('t', p => ({...p, tracks: p.tracks.map(t => ({...t, events: t.events.map(e => ({...e, crossfadeIn: false, crossfadeOut: false}))}))}))")
         page.evaluate(f"window.sandbox.app.edit('t', p => ({{...p, tracks: p.tracks.map((t, i) => i ? t : {{...t, events: t.events.map(e => e.id === '{hide}' ? {{...e, opacity: 0}} : e)}})}}))")
         px = render_at(page, 7*S)
         page.keyboard.press('Control+z'); page.keyboard.press('Control+z')
@@ -34,7 +35,7 @@ with sync_playwright() as p:
     mix = [(a + b) / 2 for a, b in zip(px_a, px_b)]
     R['crossfade_is_average'] = maxdiff(px_x, mix) <= 3
     R['crossfade_detail'] = {'max_vs_average': maxdiff(px_x, mix), 'a_vs_b': maxdiff(px_a, px_b)}
-    R['undo_restored_xfade'] = page.evaluate("window.sandbox.app.project.settings.autoCrossfade")
+    R['undo_restored_xfade'] = page.evaluate("(() => { const e = window.sandbox.app.project.tracks[0].events; return e[0].crossfadeOut && e[1].crossfadeIn; })()")
     # Toolbar toggle turns automatic crossfades off and back on.
     page.get_by_role('button', name='Automatic crossfades').click()
     R['toggle_off'] = page.evaluate("window.sandbox.app.project.settings.autoCrossfade") is False

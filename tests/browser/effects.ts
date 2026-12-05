@@ -5,7 +5,7 @@
  * a GPU precision problem.
  */
 import { Compositor, type LayerInput } from '../../src/render/compositor.ts';
-import { applyChain, createEffect, type Effect } from '../../src/core/effects.ts';
+import { animateEffect, applyChain, createEffect, effectAt, setEffectParamsAt, type Effect } from '../../src/core/effects.ts';
 import { defaultPanState, placement } from '../../src/core/pancrop.ts';
 
 const W = 96;
@@ -61,6 +61,8 @@ const cases: [string, Effect[]][] = [
   ['Invert then HSL', [fx('invert', {}), fx('hsl', { hue: 0.5, saturation: 1.5 })]],
   ['HSL then Invert', [fx('hsl', { hue: 0.5, saturation: 1.5 }), fx('invert', {})]],
   ['Bypassed Invert', [{ ...fx('invert', {}), bypass: true }]],
+  // Animated: what the renderer receives at a time between two keys (effectAt), rendered like any static effect.
+  ['Vignette animated, 30 % between keys', [effectAt(setEffectParamsAt(animateEffect(fx('vignette', {}), 0), 1000, { ...fx('vignette', { outer: 0.4, color: [1, 0, 0, 1] }).params }), 300)]],
 ];
 const rows = cases.map(([name, effects]) => {
   const r = check(effects);

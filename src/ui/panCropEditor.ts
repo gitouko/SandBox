@@ -13,15 +13,16 @@
  */
 
 import type { App } from '../app.ts';
-import type { Id, PanCrop, Project, VideoEvent } from '../core/model.ts';
-import { animTime, eventEnd, findEvent, sourceSize } from '../core/model.ts';
+import type { Id, PanKey, Project, VideoEvent } from '../core/model.ts';
+import { findEvent, mediaTime, sourceSize } from '../core/model.ts';
 import { updateEvent } from '../core/edit.ts';
-import { addKey, defaultPanCrop, evalPan, keyIndexAt, moveKey, removeKey, setKeyInterp, setPanAt, type PanState } from '../core/pancrop.ts';
-import { formatTimecode, snapToFrame, ticksToSeconds } from '../core/time.ts';
+import { addKey, defaultPanCrop, panAt, writePanAt, type PanState } from '../core/pancrop.ts';
+import { ticksToSeconds } from '../core/time.ts';
 import { SUPERSEDED } from '../media/frames.ts';
 import { store } from '../persist/store.ts';
 import { rasterizeText } from '../render/text.ts';
 import { checkControl, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
+import { KeyframeController, type Curve } from './keyframes.ts';
 
 type Handle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 type Pt = [number, number];
@@ -47,7 +48,7 @@ let tools: Tools = { grid: true, snap: true, fromCenter: true, axis: 'free' };
 void store.loadPref<Partial<Tools>>('pancropTools').then((t) => { if (t) tools = { ...tools, ...t }; }).catch(() => {});
 
 type Gesture =
-  | { kind: 'box'; mode: 'move' | 'rotate' | Handle; pointerId: number; at: number; s0: PanState; toSource: (x: number, y: number) => Pt; p0: Pt; lastAngle: number; turned: number }
+  | { kind: 'box'; mode: 'move' | 'rotate' | Handle; pointerId: number; at: number; s0: PanState; src: [number, number]; toSource: (x: number, y: number) => Pt; p0: Pt; lastAngle: number; turned: number }
   | { kind: 'pan'; pointerId: number; cam0: Camera; x0: number; y0: number };
 
 export class PanCropEditor {
@@ -65,9 +66,7 @@ export class PanCropEditor {
   private fields: Record<'x' | 'y' | 'w' | 'h' | 'rotation' | 'opacity' | 'zoom' | 'cropL' | 'cropT' | 'cropR' | 'cropB', NumberControl>;
   private checks: Record<'keepAspect' | 'flipH' | 'flipV' | 'lock' | 'grid' | 'snap' | 'center', { el: HTMLElement; set(v: boolean): void }>;
   private axisButtons: Record<Tools['axis'], HTMLButtonElement>;
-  private keyArea: HTMLElement;
-  private keySig = '';
-  private keyDragging = false;
+  private keys: KeyframeController<PanKey>;
   private sourceInfo: HTMLElement;
   private zoomLabel: HTMLElement;
   private snapGuides: { x: number | null; y: number | null } = { x: null, y: null };
@@ -83,13 +82,32 @@ export class PanCropEditor {
     this.eventId = eventId;
     this.canvas = h('canvas', { class: 'pancrop-canvas', tabindex: '0', 'aria-label': 'Pan/Crop workspace: drag the box to move it, its handles to resize, the round handle to rotate; drag elsewhere or scroll to pan and zoom' });
     this.g = this.canvas.getContext('2d')!;
+    const src = () => { const e = this.event(); return e ? sourceSize(this.app.project, e) : ([1, 1] as [number, number]); };
+    const curve = (label: string, unit: string, digits: number, value: (s: PanState) => number): Curve =>
+      ({ label, unit, digits, at: (e, t) => value(panAt(e.panCrop, t, sourceSize(this.app.project, e))) });
+    this.keys = new KeyframeController<PanKey>(app, {
+      kind: 'pan',
+      keys: (e) => e.panCrop.keys,
+      edit: (label, fn, final) => this.edit(label, (e) => ({ ...e, panCrop: { ...e.panCrop, keys: fn(e.panCrop.keys, e) } }), final),
+      cancel: () => this.cancelEdit(),
+      addAt: (keys, at) => addKey({ keepAspect: true, keys }, at).keys,
+      curves: [
+        curve('X', 'px', 1, (s) => s.x), curve('Y', 'px', 1, (s) => s.y),
+        curve('Width', 'px', 1, (s) => s.w), curve('Height', 'px', 1, (s) => s.h),
+        curve('Angle', '°', 1, (s) => s.rotation),
+        curve('Crop left', '%', 2, (s) => s.crop[0] * 100), curve('Crop top', '%', 2, (s) => s.crop[1] * 100),
+        curve('Crop right', '%', 2, (s) => s.crop[2] * 100), curve('Crop bottom', '%', 2, (s) => s.crop[3] * 100),
+      ],
+      minKeys: 1,
+    }, () => this.event(), 'Pan/Crop');
+    this.keys.onCursor = () => this.update();
     const ev = this.event()!;
     const st = this.state(ev).state;
     // Each field edits the state at the cursor as it was when the edit began.
     const setAt = (label: string, patch: (s: PanState, v: number) => Partial<PanState>) => (v: number, final: boolean) =>
       this.edit(label, (e, at) => {
-        const s0 = evalPan(e.panCrop, at);
-        return { ...e, panCrop: setPanAt(e.panCrop, at, { ...s0, ...patch(s0, v) }) };
+        const s0 = panAt(e.panCrop, at, src());
+        return { ...e, panCrop: writePanAt(e.panCrop, at, { ...s0, ...patch(s0, v) }, src()) };
       }, final);
     const crop = (i: number) => setAt('Crop', (s0, v) => {
       const c = [...s0.crop] as PanState['crop'];
@@ -97,18 +115,19 @@ export class PanCropEditor {
       return { crop: c };
     });
     const lock = () => this.app.prefs.lockAspect;
+    const onCancel = () => this.cancelEdit();
     this.fields = {
-      x: numberControl('X', st.x, { step: 1, digits: 2, unit: 'px', onInput: setAt('Pan/Crop position', (_s, v) => ({ x: v })) }),
-      y: numberControl('Y', st.y, { step: 1, digits: 2, unit: 'px', onInput: setAt('Pan/Crop position', (_s, v) => ({ y: v })) }),
-      w: numberControl('Width', st.w, { step: 1, min: MIN_SIZE, digits: 2, unit: 'px', onInput: setAt('Pan/Crop size', (s0, v) => (lock() ? { w: v, h: Math.max(MIN_SIZE, (v * s0.h) / s0.w) } : { w: v })) }),
-      h: numberControl('Height', st.h, { step: 1, min: MIN_SIZE, digits: 2, unit: 'px', onInput: setAt('Pan/Crop size', (s0, v) => (lock() ? { h: v, w: Math.max(MIN_SIZE, (v * s0.w) / s0.h) } : { h: v })) }),
-      rotation: numberControl('Angle', st.rotation, { step: 0.5, digits: 2, unit: '°', onInput: setAt('Pan/Crop rotation', (_s, v) => ({ rotation: v })) }),
-      opacity: numberControl('Opacity', ev.opacity * 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, f) => this.edit('Event opacity', (e) => ({ ...e, opacity: v / 100 }), f) }),
+      x: numberControl('X', st.x, { step: 1, digits: 2, unit: 'px', onInput: setAt('Pan/Crop position', (_s, v) => ({ x: v })), onCancel }),
+      y: numberControl('Y', st.y, { step: 1, digits: 2, unit: 'px', onInput: setAt('Pan/Crop position', (_s, v) => ({ y: v })), onCancel }),
+      w: numberControl('Width', st.w, { step: 1, min: MIN_SIZE, digits: 2, unit: 'px', onInput: setAt('Pan/Crop size', (s0, v) => (lock() ? { w: v, h: Math.max(MIN_SIZE, (v * s0.h) / s0.w) } : { w: v })), onCancel }),
+      h: numberControl('Height', st.h, { step: 1, min: MIN_SIZE, digits: 2, unit: 'px', onInput: setAt('Pan/Crop size', (s0, v) => (lock() ? { h: v, w: Math.max(MIN_SIZE, (v * s0.w) / s0.h) } : { h: v })), onCancel }),
+      rotation: numberControl('Angle', st.rotation, { step: 0.5, digits: 2, unit: '°', onInput: setAt('Pan/Crop rotation', (_s, v) => ({ rotation: v })), onCancel }),
+      opacity: numberControl('Opacity', ev.opacity * 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, f) => this.edit('Event opacity', (e) => ({ ...e, opacity: v / 100 }), f), onCancel }),
       zoom: numberControl('Zoom', 100, { step: 1, min: 1, max: 6400, digits: 1, unit: '%', onInput: (v) => this.setZoom(v / 100) }),
-      cropL: numberControl('Left', st.crop[0] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(0) }),
-      cropT: numberControl('Top', st.crop[1] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(1) }),
-      cropR: numberControl('Right', st.crop[2] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(2) }),
-      cropB: numberControl('Bottom', st.crop[3] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(3) }),
+      cropL: numberControl('Left', st.crop[0] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(0), onCancel }),
+      cropT: numberControl('Top', st.crop[1] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(1), onCancel }),
+      cropR: numberControl('Right', st.crop[2] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(2), onCancel }),
+      cropB: numberControl('Bottom', st.crop[3] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(3), onCancel }),
     };
     const flip = (key: 'flipH' | 'flipV', label: string) => checkControl(label, st[key], (v) => setAt(label, () => ({ [key]: v }))(0, true));
     const tool = (key: 'grid' | 'snap' | 'fromCenter', label: string, title: string) => checkControl(label, tools[key], (v) => { tools = { ...tools, [key]: v }; this.saveTools(); this.requestDraw(); }, title);
@@ -129,10 +148,9 @@ export class PanCropEditor {
     this.axisButtons = { free: axisBtn('free', 'Free', 'Move in any direction'), x: axisBtn('x', 'X', 'Move horizontally only'), y: axisBtn('y', 'Y', 'Move vertically only') };
     this.zoomLabel = h('span', { class: 'hint' });
     this.sourceInfo = h('span', { class: 'hint' });
-    this.keyArea = h('div', { class: 'keyframes' });
 
     const section = (title: string, ...children: (HTMLElement | null)[]) => h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, title), ...children);
-    const src = sourceSize(app.project, ev);
+    const frame = (): [number, number] => [app.project.settings.width, app.project.settings.height];
     const props = h('div', { class: 'pancrop-props' },
       section('Position', this.fields.x.el, this.fields.y.el, this.fields.w.el, this.fields.h.el, this.checks.lock.el),
       section('Rotation', this.fields.rotation.el),
@@ -140,8 +158,8 @@ export class PanCropEditor {
       section('Source', this.checks.keepAspect.el, this.checks.flipH.el, this.checks.flipV.el, this.fields.opacity.el, this.sourceInfo),
       section('Workspace', this.fields.zoom.el, this.checks.grid.el, this.checks.snap.el, this.checks.center.el),
       h('div', { class: 'button-row wrap' },
-        h('button', { type: 'button', title: 'Reset the box at the cursor to fit the whole source', onclick: () => this.edit('Reset Pan/Crop', (e, at) => ({ ...e, panCrop: setPanAt(e.panCrop, at, defaultPanCrop(src, [app.project.settings.width, app.project.settings.height]).keys[0]) }), true) }, icon('reset', 14), 'Reset'),
-        h('button', { type: 'button', title: 'Reset and remove all keyframes', onclick: () => this.edit('Clear Pan/Crop animation', (e) => ({ ...e, panCrop: defaultPanCrop(src, [app.project.settings.width, app.project.settings.height]) }), true) }, 'Reset all'),
+        h('button', { type: 'button', title: 'Reset the box at the cursor to fit the whole source', onclick: () => this.edit('Reset Pan/Crop', (e, at) => ({ ...e, panCrop: writePanAt(e.panCrop, at, defaultPanCrop(src(), frame()).keys[0], src()) }), true) }, icon('reset', 14), 'Reset'),
+        h('button', { type: 'button', title: 'Reset and remove all keyframes', onclick: () => this.edit('Clear Pan/Crop animation', (e) => ({ ...e, panCrop: defaultPanCrop(src(), frame()) }), true) }, 'Reset all'),
       ),
     );
     const toolbar = h('div', { class: 'pancrop-tools', role: 'toolbar', 'aria-label': 'Pan/Crop workspace' },
@@ -157,7 +175,7 @@ export class PanCropEditor {
     this.el = h('div', { class: 'pancrop' },
       props,
       h('div', { class: 'pancrop-stage' }, toolbar, this.canvas),
-      this.keyArea,
+      this.keys.el,
     );
     this.attachPointer();
     this.resize = new ResizeObserver(() => { if (this.autoFit) this.fit(); else this.requestDraw(); });
@@ -168,7 +186,7 @@ export class PanCropEditor {
 
   /** True while a pointer gesture runs; the window must not switch events or rebuild then. */
   get busy(): boolean {
-    return this.gesture?.kind === 'box' || this.keyDragging;
+    return this.gesture?.kind === 'box' || this.keys.busy;
   }
 
   private event(): VideoEvent | null {
@@ -176,10 +194,17 @@ export class PanCropEditor {
     return ref?.event.type === 'video' ? ref.event : null;
   }
 
-  /** Animation time edited at the cursor (clamped into the event) and the state there. */
+  /** Animation time edited at the keyframe cursor (clamped into the event) and the state there, in source pixels. */
   private state(e: VideoEvent): { at: number; state: PanState } {
-    const at = animTime(e, Math.min(eventEnd(e) - 1, Math.max(e.start, this.app.time)));
-    return { at, state: evalPan(e.panCrop, at) };
+    const at = this.keys.at(e);
+    return { at, state: panAt(e.panCrop, at, sourceSize(this.app.project, e)) };
+  }
+
+  /** Reverts the edit in progress (a scrubbed field or a keyframe drag). */
+  private cancelEdit(): void {
+    if (!this.liveBase) return;
+    this.liveBase = null;
+    this.app.cancel();
   }
 
   /**
@@ -207,6 +232,7 @@ export class PanCropEditor {
 
   /** Ends the gesture in progress; with `commit` false the project returns to its state before it. */
   cancelGesture(commit = false): boolean {
+    if (this.keys.cancelGesture(commit)) return true;
     const g = this.gesture;
     this.gesture = null;
     this.snapGuides = { x: null, y: null };
@@ -226,6 +252,7 @@ export class PanCropEditor {
 
   destroy(): void {
     this.cancelGesture(true);
+    this.keys.destroy();
     this.destroyed = true;
     this.resize.disconnect();
     this.frame?.bmp.close();
@@ -270,11 +297,8 @@ export class PanCropEditor {
     const src = sourceSize(this.app.project, e);
     const { width, height } = this.app.project.settings;
     this.sourceInfo.textContent = `Source ${src[0]}×${src[1]} · frame ${width}×${height}`;
-    const sig = `${e.panCrop.keys.map((k) => `${k.time}${k.interp}`).join()}|${at}|${e.offset}|${e.length}|${e.start}`;
-    if (sig !== this.keySig && !this.keyDragging) {
-      this.keySig = sig;
-      this.keyArea.replaceChildren(...this.keyStrip(e, at).filter((x): x is HTMLElement => x !== null));
-    }
+    this.sourceInfo.textContent += e.panCrop.ref ? ` · keys made for ${e.panCrop.ref[0]}×${e.panCrop.ref[1]}` : '';
+    this.keys.sync();
     this.requestFrame(e, at);
     this.requestDraw();
   }
@@ -344,7 +368,7 @@ export class PanCropEditor {
     const assetId = e.source.assetId;
     const media = this.app.library.get(assetId);
     if (!media?.video) return;
-    const seconds = ticksToSeconds(at);
+    const seconds = ticksToSeconds(mediaTime(this.app.project.assets[assetId], at));
     const key = `${assetId}#${this.app.library.generation(assetId)}@${seconds}`;
     if (key === this.frameRequest) return;
     this.frameRequest = key;
@@ -595,7 +619,7 @@ export class PanCropEditor {
     const toSource = (x: number, y: number): Pt => [cam.cx + (x - rect.width / 2) / cam.zoom, cam.cy + (y - rect.height / 2) / cam.zoom];
     const p0 = toSource(...p);
     const angle = Math.atan2(p0[1] - state.y, p0[0] - state.x);
-    this.gesture = { kind: 'box', mode: target, pointerId: ev.pointerId, at, s0: state, toSource, p0, lastAngle: angle, turned: 0 };
+    this.gesture = { kind: 'box', mode: target, pointerId: ev.pointerId, at, s0: state, src: sourceSize(this.app.project, e), toSource, p0, lastAngle: angle, turned: 0 };
     this.liveBase = this.app.project;
     this.app.begin();
     this.canvas.setPointerCapture(ev.pointerId);
@@ -618,7 +642,8 @@ export class PanCropEditor {
     }
     const q = g.toSource(...p);
     const next = g.mode === 'move' ? this.moved(g, q, ev.shiftKey) : g.mode === 'rotate' ? this.rotated(g, q, ev.shiftKey) : this.resized(g, g.mode, q, ev.shiftKey, ev.altKey);
-    this.edit(this.gestureLabel(g), (e) => ({ ...e, panCrop: setPanAt(e.panCrop, g.at, next) }), false);
+    const src = g.src;
+    this.edit(this.gestureLabel(g), (e) => ({ ...e, panCrop: writePanAt(e.panCrop, g.at, next, src) }), false);
   }
 
   private moved(g: Extract<Gesture, { kind: 'box' }>, q: Pt, shift: boolean): PanState {
@@ -709,77 +734,5 @@ export class PanCropEditor {
     const h = s0.h * fy;
     const cl: Pt = fromCenter ? [0, 0] : [hx ? anchor[0] + (hx * w) / 2 : 0, hy ? anchor[1] + (hy * h) / 2 : 0];
     return { ...s0, w, h, x: s0.x + cl[0] * cos - cl[1] * sin, y: s0.y + cl[0] * sin + cl[1] * cos };
-  }
-
-  // Keyframes
-
-  private keyStrip(e: VideoEvent, at: number): (HTMLElement | null)[] {
-    const app = this.app;
-    const strip = h('div', { class: 'key-strip', title: 'Click to move the cursor; drag a keyframe to retime it' });
-    const toX = (time: number) => ((time - e.offset) / e.length) * 100;
-    const pc: PanCrop = e.panCrop;
-    const animated = pc.keys.length > 1;
-    for (const k of pc.keys) {
-      const x = toX(k.time);
-      if (x < 0 || x > 100) continue;
-      const d = h('span', { class: `key${k.time === at ? ' current' : ''}${k.interp === 'hold' ? ' hold' : ''}`, style: `left:${x}%`, title: `${formatTimecode(e.start + k.time - e.offset, app.project.settings.rate)} ${k.interp}` });
-      d.addEventListener('pointerdown', (ev) => {
-        ev.stopPropagation();
-        if (!animated || ev.button !== 0 || app.history.inTransaction) return;
-        d.setPointerCapture(ev.pointerId);
-        this.keyDragging = true;
-        const r = strip.getBoundingClientRect();
-        const from = k.time;
-        let to = from;
-        const move = (m: PointerEvent) => {
-          const local = Math.min(1, Math.max(0, (m.clientX - r.left) / r.width)) * e.length;
-          to = e.offset + snapToFrame(local, app.project.settings.rate);
-          this.edit('Move keyframe', (x2) => ({ ...x2, panCrop: moveKey(x2.panCrop, from, to) }), false);
-        };
-        const done = () => {
-          d.removeEventListener('pointermove', move);
-          d.removeEventListener('pointerup', done);
-          d.removeEventListener('pointercancel', done);
-          d.removeEventListener('lostpointercapture', done);
-          this.keyDragging = false;
-          if (this.liveBase) { this.liveBase = null; app.end('Move keyframe'); }
-          app.seek(e.start + to - e.offset);
-        };
-        d.addEventListener('pointermove', move);
-        d.addEventListener('pointerup', done);
-        d.addEventListener('pointercancel', done);
-        d.addEventListener('lostpointercapture', done);
-      });
-      strip.append(d);
-    }
-    strip.append(h('span', { class: 'key-cursor', style: `left:${toX(at)}%` }));
-    strip.addEventListener('pointerdown', (ev) => {
-      const r = strip.getBoundingClientRect();
-      const local = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)) * e.length;
-      app.seek(e.start + snapToFrame(local, app.project.settings.rate));
-    });
-    const idx = keyIndexAt(pc, at);
-    const before = [...pc.keys].reverse().find((k) => k.time <= at) ?? pc.keys[0];
-    const interp = h('select', { 'aria-label': 'Interpolation from this keyframe', disabled: !animated }, h('option', { value: 'linear', selected: before.interp === 'linear' }, 'Linear'), h('option', { value: 'hold', selected: before.interp === 'hold' }, 'Hold'));
-    interp.addEventListener('change', () => this.edit('Keyframe interpolation', (x2) => ({ ...x2, panCrop: setKeyInterp(x2.panCrop, before.time, interp.value as 'linear' | 'hold') }), true));
-    const jump = (dir: 1 | -1) => {
-      const times = pc.keys.map((k) => k.time).filter((t) => (dir > 0 ? t > at : t < at));
-      const t = dir > 0 ? Math.min(...times) : Math.max(...times);
-      if (Number.isFinite(t)) app.seek(e.start + t - e.offset);
-    };
-    return [
-      h('div', { class: 'key-tools' },
-        h('span', { class: 'section-label' }, 'Keyframes'),
-        iconButton('prev', 'Previous keyframe', () => jump(-1)),
-        h('button', { type: 'button', title: 'Add a keyframe at the cursor (starts animation)', onclick: () => this.edit('Add keyframe', (x2) => ({ ...x2, panCrop: addKey(x2.panCrop, at) }), true) }, icon('key', 12), 'Add'),
-        h('button', { type: 'button', title: 'Delete the keyframe at the cursor', disabled: idx < 0 || !animated, onclick: () => this.edit('Delete keyframe', (x2) => ({ ...x2, panCrop: removeKey(x2.panCrop, at) }), true) }, 'Delete'),
-        iconButton('next', 'Next keyframe', () => jump(1)),
-        h('span', { class: 'hint' }, formatTimecode(e.start + at - e.offset, app.project.settings.rate)),
-        h('span', { class: 'spacer' }),
-        interp,
-      ),
-      strip,
-      animated ? null : h('p', { class: 'hint' }, 'Static: edits apply to the whole event. Add a keyframe to animate.'),
-    ];
   }
 }

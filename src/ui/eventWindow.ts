@@ -1,21 +1,27 @@
 /**
  * Event FX window for the selected video event: generated text settings,
- * Pan/Crop (see `panCropEditor.ts`) and the ordered effect chain. Every
- * control edits the authoritative event in the project.
+ * Pan/Crop (see `panCropEditor.ts`) and the ordered effect chain
+ * (`effectEditor.ts`). Every control edits the authoritative event in the
+ * project.
  *
  * The window is resizable and maximizable. Its contents are rebuilt only when
  * their structure changes (another event, tab or effect list) and never while
  * an edit is in progress, so a drag or scrub keeps working on the elements it
  * started on; values are refreshed in place.
+ *
+ * Adding an effect here follows the same rule as everywhere else
+ * (`App.addEffect`): with several video events selected, including this one,
+ * each of them gets its own instance; the window keeps editing this event.
  */
 
 import type { App } from '../app.ts';
 import type { Id, Project, TextStyle, VideoEvent } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
 import { updateEvent } from '../core/edit.ts';
-import { EFFECT_INFO, createEffect, defaultParams, type Effect, type EffectKind } from '../core/effects.ts';
+import { EFFECT_INFO, type EffectKind } from '../core/effects.ts';
 import { availableFonts } from '../render/text.ts';
 import { checkbox, h, icon, iconButton, numberField } from './dom.ts';
+import { EffectEditor } from './effectEditor.ts';
 import { FloatingWindow } from './floatingWindow.ts';
 import { showMenu } from './menu.ts';
 import { PanCropEditor } from './panCropEditor.ts';
@@ -35,7 +41,7 @@ export class EventWindow {
   private structure = '';
   /** Event content the text or effect panel shows. */
   private content = '';
-  private editor: PanCropEditor | null = null;
+  private editor: PanCropEditor | EffectEditor | null = null;
   private readonly app: App;
 
   constructor(app: App) {
@@ -121,28 +127,30 @@ export class EventWindow {
       const asset = e.source.kind === 'media' ? this.app.project.assets[e.source.assetId] : null;
       this.titleText.textContent = `Event FX: ${e.source.kind === 'text' ? 'Text' : asset?.name ?? ''}`;
       this.renderChain(e);
-      if (this.tab === 'pancrop') {
-        if (this.editor?.eventId !== e.id) {
-          this.editor?.destroy();
-          this.editor = new PanCropEditor(this.app, e.id);
-        }
-        this.body.className = 'window-body pancrop-body';
-        this.body.replaceChildren(this.editor.el);
-      } else {
+      const fx = this.tab === 'pancrop' || this.tab === 'text' ? null : this.tab;
+      const keep = this.editor?.eventId === e.id && (fx ? this.editor instanceof EffectEditor && this.editor.fxId === fx : this.tab === 'pancrop' && this.editor instanceof PanCropEditor);
+      if (!keep) {
         this.editor?.destroy();
         this.editor = null;
-        this.body.className = 'window-body';
-        this.content = '';
+        if (this.tab === 'pancrop') this.editor = new PanCropEditor(this.app, e.id);
+        else if (fx) {
+          const ed = new EffectEditor(this.app, e.id, fx);
+          ed.onRemoved = () => { this.tab = 'pancrop'; this.structure = ''; this.render(); };
+          this.editor = ed;
+        }
       }
+      this.body.className = this.tab === 'pancrop' ? 'window-body pancrop-body' : this.tab === 'text' ? 'window-body' : 'window-body effect-body';
+      if (this.editor) this.body.replaceChildren(this.editor.el);
+      else this.content = '';
     }
-    if (this.tab === 'pancrop') { this.editor?.update(); return; }
-    // Text and effect panels are small: rebuilt when their values change, unless an edit or typing is in progress.
-    const content = JSON.stringify(this.tab === 'text' ? [e.source, e.opacity] : e.effects.find((fx) => fx.id === this.tab));
+    if (this.editor) { this.editor.update(); return; }
+    // The text panel is small: rebuilt when its values change, unless an edit or typing is in progress.
+    const content = JSON.stringify([e.source, e.opacity]);
     const active = document.activeElement as HTMLElement | null;
     const typing = !!active && this.body.contains(active) && (active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || (active instanceof HTMLInputElement && active.type !== 'range' && active.type !== 'checkbox'));
     if (content === this.content || !idle || typing) return;
     this.content = content;
-    this.body.replaceChildren(this.tab === 'text' ? this.textPanel(e) : this.effectPanel(e, e.effects.find((fx) => fx.id === this.tab)!));
+    this.body.replaceChildren(this.textPanel(e));
   }
 
   // Editing helpers
@@ -175,9 +183,10 @@ export class EventWindow {
     add.addEventListener('click', () => {
       const r = add.getBoundingClientRect();
       showMenu(r.left, r.bottom + 2, (Object.keys(EFFECT_INFO) as EffectKind[]).map((k) => ({ label: EFFECT_INFO[k].name, run: () => {
-        const fx = createEffect(k);
-        this.commit(`Add ${EFFECT_INFO[k].name}`, (ev) => ({ ...ev, effects: [...ev.effects, fx] }));
-        this.tab = fx.id;
+        const added = this.eventId ? this.app.addEffect(k, this.eventId) : null;
+        if (!added) return;
+        this.eventId = added.eventId;
+        this.tab = added.fxId;
         this.structure = '';
         this.render();
       } })), add);
@@ -221,62 +230,5 @@ export class EventWindow {
 
   private opacityField(e: VideoEvent): HTMLElement {
     return numberField('Opacity', e.opacity * 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, final) => this.live('Event opacity', (ev) => ({ ...ev, opacity: v / 100 }), final) });
-  }
-
-  // Effects
-
-  private effectPanel(e: VideoEvent, fx: Effect): HTMLElement {
-    const info = EFFECT_INFO[fx.kind];
-    const index = e.effects.indexOf(fx);
-    const setFx = (label: string, next: (f: Effect) => Effect, final = true) =>
-      this.live(label, (ev) => ({ ...ev, effects: ev.effects.map((f) => (f.id === fx.id ? next(f) : f)) }), final);
-    const params = fx.params as unknown as Record<string, number>;
-    const rows = info.params.map((spec) => {
-      const slider = h('input', { type: 'range', min: String(spec.min), max: String(spec.max), step: String(spec.step), value: String(params[spec.key]), 'aria-label': spec.label });
-      const write = (v: number, final: boolean) => setFx(info.name, (f) => ({ ...f, params: { ...f.params, [spec.key]: v } } as Effect), final);
-      slider.addEventListener('input', () => write(Number(slider.value), false));
-      slider.addEventListener('change', () => write(Number(slider.value), true));
-      slider.addEventListener('dblclick', () => write((defaultParams(fx.kind) as unknown as Record<string, number>)[spec.key], true));
-      return h('div', { class: 'param-row' },
-        numberField(spec.label, params[spec.key], { step: spec.step, min: spec.min, max: spec.max, digits: 3, onInput: write }),
-        slider,
-      );
-    });
-    const extra: HTMLElement[] = [];
-    if (fx.kind === 'vignette') {
-      const [r, g, b, a] = fx.params.color;
-      const hex = '#' + [r, g, b].map((v) => Math.round(v * 255).toString(16).padStart(2, '0')).join('');
-      const color = h('input', { type: 'color', value: hex, 'aria-label': 'Vignette color' });
-      color.addEventListener('change', () => {
-        const v = color.value;
-        const c = [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 16) / 255);
-        setFx('Vignette color', (f) => ({ ...f, params: { ...f.params, color: [c[0], c[1], c[2], (f.params as { color: number[] }).color[3]] } } as Effect));
-      });
-      extra.push(
-        h('div', { class: 'param-row' }, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Color'), color),
-          numberField('Color alpha', a, { step: 0.01, min: 0, max: 1, onInput: (v, final) => setFx('Vignette color', (f) => ({ ...f, params: { ...f.params, color: [...(f.params as { color: number[] }).color.slice(0, 3), v] } } as Effect), final) })),
-        checkbox('Invert (cover the middle)', fx.params.invert, (v) => setFx('Vignette invert', (f) => ({ ...f, params: { ...f.params, invert: v } } as Effect))),
-      );
-    }
-    const move = (dir: -1 | 1) => this.commit('Reorder effects', (ev) => {
-      const list = ev.effects.slice();
-      const j = index + dir;
-      if (j < 0 || j >= list.length) return ev;
-      [list[index], list[j]] = [list[j], list[index]];
-      return { ...ev, effects: list };
-    });
-    return h('div', { class: 'effect-panel' },
-      h('div', { class: 'button-row' },
-        checkbox('Bypass', fx.bypass, (v) => setFx(v ? 'Bypass effect' : 'Enable effect', (f) => ({ ...f, bypass: v }))),
-        h('span', { class: 'spacer' }),
-        iconButton('up', 'Move earlier in the chain', () => move(-1), { disabled: index === 0 }),
-        iconButton('down', 'Move later in the chain', () => move(1), { disabled: index === e.effects.length - 1 }),
-        h('button', { type: 'button', onclick: () => setFx(`Reset ${info.name}`, (f) => ({ ...f, params: defaultParams(f.kind) } as Effect)) }, icon('reset', 14), 'Reset'),
-        h('button', { type: 'button', class: 'danger', onclick: () => { this.commit(`Remove ${info.name}`, (ev) => ({ ...ev, effects: ev.effects.filter((f) => f.id !== fx.id) })); this.tab = 'pancrop'; } }, icon('trash', 14), 'Remove'),
-      ),
-      ...rows,
-      ...extra,
-      h('p', { class: 'hint' }, 'Effects apply in chain order, after Pan/Crop. Double-click a slider to reset it.'),
-    );
   }
 }

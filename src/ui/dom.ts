@@ -54,6 +54,10 @@ const PATHS: Record<string, string> = {
   restore: 'M5.5 3h7.5v7.5M3 5.5h7.5V13H3z',
   fit: 'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
   grid: 'M2.5 2.5h11v11h-11zM6.2 2.5v11M9.8 2.5v11M2.5 6.2h11M2.5 9.8h11',
+  zoomIn: 'M6.5 2a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM9.8 9.8L14 14M4.5 6.5h4M6.5 4.5v4',
+  zoomOut: 'M6.5 2a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM9.8 9.8L14 14M4.5 6.5h4',
+  grip: 'M5.5 4h.01M10.5 4h.01M5.5 8h.01M10.5 8h.01M5.5 12h.01M10.5 12h.01',
+  loop: 'M3 6.5A3.5 3.5 0 016.5 3h5L10 1.5M13 9.5A3.5 3.5 0 019.5 13h-5L6 14.5',
 };
 
 export function icon(name: keyof typeof PATHS | string, size = 16): SVGSVGElement {
@@ -85,75 +89,168 @@ export function iconButton(name: string, label: string, onClick: () => void, ext
 
 export interface NumberControl {
   el: HTMLElement;
+  input: HTMLInputElement;
   /** Shows a new value unless the user is typing in the field or scrubbing it. */
   set(v: number): void;
+  /** Shows no value: by default that a multiple selection has different values (typing sets them all). */
+  setMixed(placeholder?: string): void;
+  setDisabled(disabled: boolean): void;
+}
+
+export interface NumberOptions {
+  step: number;
+  min?: number;
+  max?: number;
+  /** Decimal places shown; the value itself is never rounded to them. */
+  digits?: number;
+  unit?: string;
+  /** Only whole numbers (after `parse`): typed and stepped values round to integers. */
+  integer?: boolean;
+  /** Text shown for a value, and the value typed text means (null: not a valid value). */
+  format?: (v: number) => string;
+  parse?: (text: string) => number | null;
+  /** Each change; `final` ends an edit (Enter, blur, arrow key, end of a scrub). */
+  onInput: (v: number, final: boolean) => void;
+  /** A scrub ended with Esc or a canceled pointer: undo what it did. Without it the start value is restored through `onInput`. */
+  onCancel?: () => void;
+  title?: string;
+}
+
+/** A finite number from typed text ("1,5" is 1.5); empty or malformed text is no value. */
+export function parseNumber(text: string): number | null {
+  const t = text.trim().replace(',', '.');
+  if (!t || !/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(t)) return null;
+  const v = Number(t);
+  return Number.isFinite(v) ? v : null;
 }
 
 /**
- * Numeric field: typing commits on Enter/blur, arrow keys step, dragging the
- * label scrubs. `onInput(v, final)` reports each change; `final` marks the end
- * of an edit (Enter, blur, arrow key, or the end of a scrub, including a lost
- * pointer capture), so callers can make each edit one undo step.
+ * Numeric field: typing commits on Enter or blur (Esc restores the value),
+ * arrow keys step from the exact current value (Shift ×10), and dragging the
+ * label scrubs (Esc or a canceled pointer undoes the scrub; a lost pointer
+ * capture keeps it). Empty or malformed text never becomes a value.
  */
-export function numberControl(label: string, value: number, opts: { step: number; min?: number; max?: number; digits?: number; onInput: (v: number, final: boolean) => void; unit?: string }): NumberControl {
+export function numberControl(label: string, value: number, opts: NumberOptions): NumberControl {
   const digits = opts.digits ?? 3;
+  const show = opts.format ?? ((v: number) => fmt(v, digits));
+  const read = opts.parse ?? parseNumber;
   let current = value;
+  let mixed = false;
   let scrubbing = false;
-  const input = h('input', { type: 'text', inputmode: 'decimal', value: fmt(value, digits), 'aria-label': label, spellcheck: 'false' });
-  const clamp = (v: number) => Math.min(opts.max ?? Infinity, Math.max(opts.min ?? -Infinity, v));
+  const input = h('input', { type: 'text', inputmode: 'decimal', value: show(value), 'aria-label': label, spellcheck: 'false', title: opts.title });
+  const clamp = (v: number) => {
+    const r = Math.min(opts.max ?? Infinity, Math.max(opts.min ?? -Infinity, v));
+    return opts.integer ? Math.round(r) : r;
+  };
+  const restore = () => { input.value = mixed ? '' : show(current); };
   const commit = () => {
-    const v = Number(input.value.replace(',', '.'));
-    if (Number.isFinite(v) && fmt(clamp(v), digits) !== fmt(current, digits)) opts.onInput(clamp(v), true);
-    else input.value = fmt(current, digits);
+    // The shown text of the current value is not a new value: committing it would round the value to the display.
+    if (!mixed && input.value === show(current)) return;
+    const v = read(input.value);
+    if (v === null) { restore(); return; }
+    const c = clamp(v);
+    if (mixed || c !== current) { mixed = false; input.placeholder = ''; current = c; opts.onInput(c, true); }
+    restore();
   };
   input.addEventListener('keydown', (e) => {
     e.stopPropagation();
     if (e.key === 'Enter') { commit(); input.blur(); }
-    else if (e.key === 'Escape') { input.value = fmt(current, digits); input.blur(); }
+    else if (e.key === 'Escape') { restore(); input.blur(); }
     else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
-      const v = clamp(Number(input.value) + (e.key === 'ArrowUp' ? 1 : -1) * opts.step * (e.shiftKey ? 10 : 1));
-      input.value = fmt(v, digits);
+      // Step from the exact value unless the user typed a new one.
+      const typed = input.value === show(current) ? current : read(input.value);
+      const base = typed ?? current;
+      const v = clamp(base + (e.key === 'ArrowUp' ? 1 : -1) * opts.step * (e.shiftKey ? 10 : 1));
+      if (!Number.isFinite(v)) return;
+      mixed = false;
+      input.placeholder = '';
+      current = v;
+      input.value = show(v);
       opts.onInput(v, true);
     }
   });
   input.addEventListener('change', commit);
-  const lab = h('span', { class: 'field-label', title: 'Drag to adjust' }, label);
+  input.addEventListener('blur', restore);
+  const lab = h('span', { class: 'field-label', title: opts.title ?? 'Drag to adjust' }, label);
   lab.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || input.disabled) return;
+    e.preventDefault();
     const startX = e.clientX;
-    const start = Number(input.value) || 0;
+    const start = current;
     lab.setPointerCapture(e.pointerId);
     scrubbing = true;
     let last = start;
+    let moved = false;
     const move = (ev: PointerEvent) => {
-      last = clamp(start + (ev.clientX - startX) * opts.step * (ev.shiftKey ? 10 : 1));
-      input.value = fmt(last, digits);
+      const v = clamp(start + (ev.clientX - startX) * opts.step * (ev.shiftKey ? 10 : 1));
+      if (v === last && !moved) return;
+      moved = true;
+      last = v;
+      input.value = show(last);
       opts.onInput(last, false);
     };
-    const done = () => {
+    const end = (keep: boolean) => {
       lab.removeEventListener('pointermove', move);
-      lab.removeEventListener('pointerup', done);
-      lab.removeEventListener('pointercancel', done);
-      lab.removeEventListener('lostpointercapture', done);
+      lab.removeEventListener('pointerup', up);
+      lab.removeEventListener('pointercancel', cancel);
+      lab.removeEventListener('lostpointercapture', up);
+      window.removeEventListener('keydown', key, true);
+      if (lab.hasPointerCapture(e.pointerId)) lab.releasePointerCapture(e.pointerId);
       scrubbing = false;
-      opts.onInput(last, true);
+      if (!moved) return;
+      if (keep) { current = last; opts.onInput(last, true); }
+      else if (opts.onCancel) { current = start; restore(); opts.onCancel(); }
+      else { current = start; restore(); opts.onInput(start, true); }
     };
+    const up = () => end(true);
+    const cancel = () => end(false);
+    const key = (ev: KeyboardEvent) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); end(false); } };
     lab.addEventListener('pointermove', move);
-    lab.addEventListener('pointerup', done);
-    lab.addEventListener('pointercancel', done);
-    lab.addEventListener('lostpointercapture', done);
+    lab.addEventListener('pointerup', up);
+    lab.addEventListener('pointercancel', cancel);
+    lab.addEventListener('lostpointercapture', up);
+    window.addEventListener('keydown', key, true);
   });
   return {
     el: h('label', { class: 'field' }, lab, input, opts.unit ? h('span', { class: 'unit' }, opts.unit) : null),
+    input,
     set: (v) => {
       current = v;
-      if (!scrubbing && document.activeElement !== input) input.value = fmt(v, digits);
+      mixed = false;
+      input.placeholder = '';
+      if (!scrubbing && document.activeElement !== input) input.value = show(v);
     },
+    setMixed: (placeholder = 'mixed') => {
+      mixed = true;
+      input.placeholder = placeholder;
+      if (!scrubbing && document.activeElement !== input) input.value = '';
+    },
+    setDisabled: (d) => { input.disabled = d; lab.classList.toggle('disabled', d); },
   };
 }
 
-export function numberField(label: string, value: number, opts: Parameters<typeof numberControl>[2]): HTMLElement {
+/** Decibels at and below this read as silence ("-inf"). */
+export const FLOOR_DB = -96;
+export const toDb = (v: number): number => (v <= 0 ? FLOOR_DB : Math.max(FLOOR_DB, 20 * Math.log10(v)));
+export const fromDb = (db: number): number => (db <= FLOOR_DB ? 0 : 10 ** (db / 20));
+
+/**
+ * A gain field shown and typed in decibels ("-inf" for silence) for a linear
+ * value up to `max`; `set` and `onInput` use the linear value.
+ */
+export function dbField(label: string, linear: number, max: number, onInput: (v: number, final: boolean) => void, onCancel?: () => void, title?: string): NumberControl {
+  const c = numberControl(label, toDb(linear), {
+    step: 0.5, min: FLOOR_DB, max: toDb(max), digits: 1, unit: 'dB', title,
+    format: (db) => (db <= FLOOR_DB ? '-inf' : fmt(db, 1)),
+    parse: (t) => (/^\s*-\s*(inf|∞)\s*$/i.test(t) ? FLOOR_DB : parseNumber(t)),
+    onInput: (db, final) => onInput(fromDb(db), final),
+    onCancel,
+  });
+  return { ...c, set: (v) => c.set(toDb(v)) };
+}
+
+export function numberField(label: string, value: number, opts: NumberOptions): HTMLElement {
   return numberControl(label, value, opts).el;
 }
 

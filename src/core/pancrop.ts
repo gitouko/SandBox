@@ -22,8 +22,9 @@
 
 import type { Crop, Interp, PanCrop, PanKey } from './model.ts';
 import type { Ticks } from './time.ts';
+import { insertKey, keyBefore, progress, removeKeys, setInterp, shiftKeys, updateKeyAt } from './anim.ts';
 
-export type PanState = Omit<PanKey, 'time' | 'interp'>;
+export type PanState = Omit<PanKey, 'time' | 'interp' | 'span'>;
 
 export const NO_CROP: Crop = [0, 0, 0, 0];
 
@@ -43,30 +44,28 @@ export function defaultPanCrop(src: [number, number], frame: [number, number]): 
   return { keepAspect: true, keys: [{ time: 0, interp: 'linear', ...defaultPanState(src, frame) }] };
 }
 
-const lerp = (a: number, b: number, u: number) => a + (b - a) * u;
-
 function stateOf(k: PanKey): PanState {
-  const { time: _t, interp: _i, ...s } = k;
-  return { ...s, crop: [...s.crop] as Crop };
+  return { x: k.x, y: k.y, w: k.w, h: k.h, rotation: k.rotation, flipH: k.flipH, flipV: k.flipV, crop: [k.crop[0], k.crop[1], k.crop[2], k.crop[3]] };
 }
 
-/** The Pan/Crop state at animation time `t`. Flips hold the earlier key's value. */
+const withState = (k: PanKey, s: PanState): PanKey => ({ ...k, ...s, crop: [...s.crop] as Crop });
+
+const lerp = (a: number, b: number, u: number) => a + (b - a) * u;
+
+/**
+ * The Pan/Crop state at animation time `t`, in the keys' own coordinates (see
+ * `panAt`). Flips are discrete. Written out rather than through the generic
+ * `evaluate`, because it runs per event per frame.
+ */
 export function evalPan(pc: PanCrop, t: Ticks): PanState {
   const keys = pc.keys;
-  if (t <= keys[0].time) return stateOf(keys[0]);
-  const last = keys[keys.length - 1];
-  if (t >= last.time) return stateOf(last);
-  let lo = 0;
-  let hi = keys.length - 1;
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1;
-    if (keys[mid].time <= t) lo = mid;
-    else hi = mid;
-  }
-  const a = keys[lo];
-  const b = keys[hi];
-  if (a.interp === 'hold') return stateOf(a);
-  const u = (t - a.time) / (b.time - a.time);
+  const i = keyBefore(keys, t);
+  if (i < 0) return stateOf(keys[0]);
+  if (i >= keys.length - 1) return stateOf(keys[keys.length - 1]);
+  const a = keys[i];
+  const b = keys[i + 1];
+  const u = progress(a, (t - a.time) / (b.time - a.time));
+  if (u === 0) return stateOf(a);
   return {
     x: lerp(a.x, b.x, u),
     y: lerp(a.y, b.y, u),
@@ -75,7 +74,7 @@ export function evalPan(pc: PanCrop, t: Ticks): PanState {
     rotation: lerp(a.rotation, b.rotation, u),
     flipH: a.flipH,
     flipV: a.flipV,
-    crop: a.crop.map((v, i) => lerp(v, b.crop[i], u)) as Crop,
+    crop: [lerp(a.crop[0], b.crop[0], u), lerp(a.crop[1], b.crop[1], u), lerp(a.crop[2], b.crop[2], u), lerp(a.crop[3], b.crop[3], u)],
   };
 }
 
@@ -87,54 +86,107 @@ export function keyIndexAt(pc: PanCrop, t: Ticks): number {
 /**
  * Writes `state` at animation time `t`. A single key is a static transform and
  * is edited wherever the cursor is; once animated, the key at `t` is edited or
- * a new one is created there. Animation starts only through `addKey`.
+ * a new one is created there. A new key splits its segment exactly, and
+ * editing a key's values keeps the shape of the curves on either side.
+ * Animation starts only through `addKey`.
  */
 export function setPanAt(pc: PanCrop, t: Ticks, state: PanState): PanCrop {
-  if (pc.keys.length === 1) return { ...pc, keys: [{ ...pc.keys[0], ...state, crop: [...state.crop] as Crop }] };
-  const i = keyIndexAt(pc, t);
-  if (i >= 0) {
-    const keys = pc.keys.slice();
-    keys[i] = { ...keys[i], ...state, crop: [...state.crop] as Crop };
-    return { ...pc, keys };
-  }
-  return insertKey(pc, t, state);
+  const edited = updateKeyAt(pc.keys, t, (k) => withState(k, state));
+  if (edited) return { ...pc, keys: edited };
+  const keys = insertKey(pc.keys, t, stateOf, withState);
+  return { ...pc, keys: keys.map((k) => (k.time === t ? withState(k, state) : k)) };
 }
 
-function insertKey(pc: PanCrop, t: Ticks, state: PanState): PanCrop {
-  const before = [...pc.keys].reverse().find((k) => k.time < t);
-  const interp: Interp = before?.interp ?? 'linear';
-  const keys = [...pc.keys, { time: t, interp, ...state, crop: [...state.crop] as Crop }].sort((a, b) => a.time - b.time);
-  return { ...pc, keys };
-}
-
-/** Adds a keyframe holding the current interpolated value; no-op if one exists at `t`. */
+/** Adds a keyframe holding the current interpolated value, without changing the motion; no-op if one exists at `t`. */
 export function addKey(pc: PanCrop, t: Ticks): PanCrop {
   if (keyIndexAt(pc, t) >= 0) return pc;
-  return insertKey(pc, t, evalPan(pc, t));
+  return { ...pc, keys: insertKey(pc.keys, t, stateOf, withState) };
 }
 
 /** Removes the key at `t`; the last remaining key is never removed. */
 export function removeKey(pc: PanCrop, t: Ticks): PanCrop {
-  if (pc.keys.length <= 1) return pc;
-  const keys = pc.keys.filter((k) => k.time !== t);
+  const keys = removeKeys(pc.keys, new Set([t]));
   return keys.length === pc.keys.length ? pc : { ...pc, keys };
 }
 
 /** Moves the key at `from` to `to`, unless another key already occupies `to`. */
 export function moveKey(pc: PanCrop, from: Ticks, to: Ticks): PanCrop {
-  const i = keyIndexAt(pc, from);
-  if (i < 0 || from === to || keyIndexAt(pc, to) >= 0) return pc;
-  const keys = pc.keys.slice();
-  keys[i] = { ...keys[i], time: to };
-  return { ...pc, keys: keys.sort((a, b) => a.time - b.time) };
+  if (keyIndexAt(pc, from) < 0 || from === to || keyIndexAt(pc, to) >= 0) return pc;
+  return { ...pc, keys: shiftKeys(pc.keys, new Set([from]), to - from) };
 }
 
 export function setKeyInterp(pc: PanCrop, t: Ticks, interp: Interp): PanCrop {
-  const i = keyIndexAt(pc, t);
-  if (i < 0) return pc;
-  const keys = pc.keys.slice();
-  keys[i] = { ...keys[i], interp };
-  return { ...pc, keys };
+  if (keyIndexAt(pc, t) < 0) return pc;
+  return { ...pc, keys: setInterp(pc.keys, new Set([t]), interp) };
+}
+
+/**
+ * Replaced media. Keys stay in the coordinates of the source they were made
+ * for (`PanCrop.ref`); evaluation maps them onto the current source so that
+ * the new picture sits where the old one did, fitted inside the old picture's
+ * area without stretching: with the same aspect ratio the framing is
+ * identical, with another aspect ratio the new picture is centered in it with
+ * bars on two sides. Rotation and flips are unchanged.
+ */
+function refMapping(ref: [number, number], src: [number, number]) {
+  const k = Math.min(ref[0] / src[0], ref[1] / src[1]);
+  return { k, ox: (ref[0] - src[0] * k) / 2, oy: (ref[1] - src[1] * k) / 2 };
+}
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+
+/** A state in reference coordinates `ref` expressed for the source size `src`. */
+export function fromRef(s: PanState, ref: [number, number], src: [number, number]): PanState {
+  if (ref[0] === src[0] && ref[1] === src[1]) return s;
+  const { k, ox, oy } = refMapping(ref, src);
+  const [l, t, r, b] = s.crop;
+  // A zero crop means "no crop" on either side of the mapping.
+  const edge = (v: number, f: number) => (v === 0 ? 0 : clamp01(f));
+  return {
+    ...s,
+    x: (s.x - ox) / k,
+    y: (s.y - oy) / k,
+    w: s.w / k,
+    h: s.h / k,
+    crop: [
+      edge(l, (l * ref[0] - ox) / (k * src[0])),
+      edge(t, (t * ref[1] - oy) / (k * src[1])),
+      edge(r, 1 - ((1 - r) * ref[0] - ox) / (k * src[0])),
+      edge(b, 1 - ((1 - b) * ref[1] - oy) / (k * src[1])),
+    ],
+  };
+}
+
+/** Inverse of `fromRef`. */
+export function toRef(s: PanState, ref: [number, number], src: [number, number]): PanState {
+  if (ref[0] === src[0] && ref[1] === src[1]) return s;
+  const { k, ox, oy } = refMapping(ref, src);
+  const [l, t, r, b] = s.crop;
+  const edge = (v: number, f: number) => (v === 0 ? 0 : clamp01(f));
+  return {
+    ...s,
+    x: s.x * k + ox,
+    y: s.y * k + oy,
+    w: s.w * k,
+    h: s.h * k,
+    crop: [
+      edge(l, (l * k * src[0] + ox) / ref[0]),
+      edge(t, (t * k * src[1] + oy) / ref[1]),
+      edge(r, 1 - ((1 - r) * k * src[0] + ox) / ref[0]),
+      edge(b, 1 - ((1 - b) * k * src[1] + oy) / ref[1]),
+    ],
+  };
+}
+
+/** The state at animation time `t` for the current source size `src`. */
+export function panAt(pc: PanCrop, t: Ticks, src: [number, number]): PanState {
+  const s = evalPan(pc, t);
+  return pc.ref ? fromRef(s, pc.ref, src) : s;
+}
+
+/** `setPanAt` for a state given in the current source's coordinates. */
+export function writePanAt(pc: PanCrop, t: Ticks, state: PanState, src: [number, number]): PanCrop {
+  return setPanAt(pc, t, pc.ref ? toRef(state, pc.ref, src) : state);
 }
 
 /** Frame→source mapping for one state. */

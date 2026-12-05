@@ -10,7 +10,15 @@
 
 The built site includes Mediabunny's code unmodified. Its source is at the link above. MPL-2.0 allows combining it with GPL-3.0-or-later code in a larger work (MPL-2.0 §3.3).
 
-The build tools (TypeScript, Vite and their dependencies) are used only to build SandBox and are not distributed with it.
+### Signalsmith Stretch (revision 88061fd, library version 1.3.2) and Signalsmith Linear 0.6.6
+
+- Source: <https://github.com/Signalsmith-Audio/signalsmith-stretch> at `88061fd4eda56a2353c5d65c74aa3f4ccf76f9da`, and <https://github.com/Signalsmith-Audio/linear> at tag `0.6.6`. The files used are copied unmodified into [third_party/](third_party/README.md).
+- License: MIT. Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd. (Stretch) and Copyright (c) 2025 Signalsmith Audio (Linear). The full license texts are in `third_party/signalsmith-stretch/LICENSE.txt` and `third_party/signalsmith-linear/LICENSE.txt`.
+- Use: duration-preserving pitch shifting of audio events. Compiled together with SandBox's interface (`src/audio/stretch/stretch.cpp`) into `stretch.wasm`, which the built site includes.
+
+The MIT license permits use in this GPL-3.0-or-later program; its copyright and permission notices are reproduced in the license files named above, which the source distribution includes.
+
+The build tools (TypeScript, Vite and their dependencies, and Zig 0.17.1 for rebuilding `stretch.wasm`) are used only to build SandBox and are not distributed with it.
 
 ## Engineering references (no code included)
 

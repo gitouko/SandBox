@@ -5,7 +5,7 @@ import { addTrack } from '../core/edit.ts';
 import { projectEnd } from '../core/model.ts';
 import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
-import { aboutDialog, exportDialog, relinkDialog, settingsDialog, shortcutsDialog } from './dialogs.ts';
+import { aboutDialog, eventPropertiesDialog, exportDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog } from './dialogs.ts';
 import { h, icon, iconButton } from './dom.ts';
 import { EventWindow } from './eventWindow.ts';
 import { closeMenu, showMenu, type MenuItem } from './menu.ts';
@@ -33,10 +33,13 @@ export class Workspace {
     this.media = new MediaPanel(app);
     this.fx = new FxPanel(app);
     this.eventWindow = new EventWindow(app);
-    const openEvent = (id: string) => { app.select([id]); this.eventWindow.open(id); };
+    // Opening keeps a selection that includes the event (effects may have just been added to all of it).
+    const openEvent = (id: string, tab?: string) => { if (!app.selection.has(id)) app.select([id]); this.eventWindow.open(id, tab); };
     this.timeline.onOpenEvent = openEvent;
     this.fx.onOpenEvent = openEvent;
     this.media.onRelink = (a) => relinkDialog(app, a);
+    this.media.onReplace = (a) => void replaceMediaDialog(app, a);
+    this.timeline.onProperties = () => eventPropertiesDialog(app);
 
     const menus: [string, () => (MenuItem | null)[]][] = [
       ['File', () => [
@@ -65,6 +68,12 @@ export class Workspace {
         { label: 'Select All', key: 'Ctrl+A', run: () => app.selectAll() },
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selection.size },
+        null,
+        { label: 'Raise Pitch a Semitone', key: '=', run: () => app.shiftPitch(100), disabled: !app.selectedAudio().length },
+        { label: 'Lower Pitch a Semitone', key: '-', run: () => app.shiftPitch(-100), disabled: !app.selectedAudio().length },
+        { label: 'Reset Pitch', key: 'Ctrl+Shift+=', run: () => app.shiftPitch(0, true), disabled: !app.selectedAudio().length },
+        null,
+        { label: 'Event Properties…', key: 'Alt+Enter', run: () => eventPropertiesDialog(app), disabled: !app.selection.size },
       ]],
       ['Insert', () => [
         { label: 'Video Track', run: () => app.edit('Insert video track', (p) => addTrack(p, 'video', 0).project) },
@@ -75,12 +84,12 @@ export class Workspace {
       ['View', () => [
         { label: 'Event FX and Pan/Crop', run: () => { const f = app.focusEvent(); if (f) this.eventWindow.open(f.event.id); else app.notify('Select a video event first.', 'warn'); } },
         null,
-        { label: 'Zoom In', key: '+', run: () => this.timeline.zoom(1.5) },
-        { label: 'Zoom Out', key: '-', run: () => this.timeline.zoom(1 / 1.5) },
+        { label: 'Zoom In', key: '= (no audio selected)', run: () => this.timeline.zoom(1.5) },
+        { label: 'Zoom Out', key: '- (no audio selected)', run: () => this.timeline.zoom(1 / 1.5) },
         { label: 'Fit Project', key: '\\', run: () => this.timeline.fit() },
         null,
         { label: 'Snapping', checked: app.prefs.snapping, run: () => app.setPref('snapping', !app.prefs.snapping) },
-        { label: 'Automatic Crossfades', checked: app.project.settings.autoCrossfade, run: () => this.toggleCrossfades() },
+        { label: 'Automatic Crossfades (new overlaps)', checked: app.project.settings.autoCrossfade, run: () => this.toggleCrossfades() },
       ]],
       ['Help', () => [
         { label: 'Keyboard Shortcuts', key: '?', run: () => shortcutsDialog() },
@@ -103,7 +112,7 @@ export class Workspace {
       undo: iconButton('undo', 'Undo (Ctrl+Z)', () => app.undo()),
       redo: iconButton('redo', 'Redo (Ctrl+Y)', () => app.redo()),
       snap: toggle('magnet', 'Snapping', () => app.setPref('snapping', !app.prefs.snapping)),
-      xfade: toggle('xfade', 'Automatic crossfades', () => this.toggleCrossfades()),
+      xfade: toggle('xfade', 'Automatic crossfades for overlaps created from now on (existing overlaps stay as they are)', () => this.toggleCrossfades()),
     };
     this.titleEl = h('span', { class: 'doc-title' });
     const toolbar = h('div', { class: 'toolbar', role: 'toolbar', 'aria-label': 'Main toolbar' },
@@ -346,6 +355,25 @@ export class Workspace {
 
   // Keyboard
 
+  /**
+   * Pitch shortcuts, which take = and - (and their numpad keys) whenever audio
+   * events are selected; otherwise those keys zoom the timeline as before.
+   * Physical keys (`code`) decide, so Shift+= means "an octave up" although
+   * it types "+"; layouts without those keys fall back to the typed character.
+   */
+  private pitchKey(e: KeyboardEvent): (() => void) | null {
+    if (e.altKey || !this.app.selectedAudio().length) return null;
+    const up = e.code === 'Equal' || e.code === 'NumpadAdd' || (!['Minus', 'NumpadSubtract'].includes(e.code) && (e.key === '+' || e.key === '='));
+    const down = e.code === 'Minus' || e.code === 'NumpadSubtract' || (!up && (e.key === '-' || e.key === '_'));
+    if (!up && !down) return null;
+    const app = this.app;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && e.shiftKey) return () => app.shiftPitch(0, true);
+    const sign = up ? 1 : -1;
+    if (ctrl) return () => app.shiftPitch(sign);
+    return () => app.shiftPitch(sign * (e.shiftKey ? 1200 : 100));
+  }
+
   private key(e: KeyboardEvent): void {
     const target = e.target as HTMLElement;
     if (target.closest('input, textarea, select, [contenteditable]') && !(target instanceof HTMLInputElement && (target.type === 'range' || target.type === 'checkbox'))) return;
@@ -354,6 +382,10 @@ export class Workspace {
     const ctrl = e.ctrlKey || e.metaKey;
     const k = e.key;
     const run = (fn: () => void) => { e.preventDefault(); closeMenu(); fn(); };
+    // Ctrl+= and Ctrl+- are the browser's zoom keys: taken over only while audio is selected.
+    const pitch = this.pitchKey(e);
+    if (pitch) { run(pitch); return; }
+    if (e.altKey && k === 'Enter') { run(() => eventPropertiesDialog(app)); return; }
     if (ctrl) {
       const lower = k.toLowerCase();
       if (lower === 'z' && !e.shiftKey) run(() => app.undo());

@@ -13,17 +13,19 @@
 import { History } from './core/history.ts';
 import type { Asset, Id, Project, TimelineEvent, Track } from './core/model.ts';
 import { assetMismatch, createProject, DEFAULT_SETTINGS, findEvent, projectEnd } from './core/model.ts';
-import { addAsset, copyEvents, deleteEvents, duplicateEvents, expandGroups, groupEvents, insertMedia, pasteEvents, removeAsset, splitEvents, ungroupEvents, type Clipboard } from './core/edit.ts';
+import { addAsset, addEffect, adjustPitch, copyEvents, deleteEvents, duplicateEvents, expandGroups, groupEvents, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, setAssetLoop, setPitch, splitEvents, ungroupEvents, type Clipboard, type ReplacementPlan } from './core/edit.ts';
+import { EFFECT_INFO, type EffectKind } from './core/effects.ts';
 import { parseProject, serializeProject } from './core/projectFile.ts';
 import { frameTicks, type Ticks } from './core/time.ts';
 import { PcmCache } from './audio/pcm.ts';
+import { PitchCache, workerBackend } from './audio/pitch.ts';
 import { FrameProvider } from './media/frames.ts';
 import { MediaLibrary, probeFile, ImportError, type LoadedMedia } from './media/library.ts';
 import { Compositor } from './render/compositor.ts';
 import { Player } from './engine/player.ts';
 import { store, requestPersistence } from './persist/store.ts';
 
-export const APP_VERSION = '0.1.1';
+export const APP_VERSION = '0.1.2';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -46,6 +48,7 @@ export class App {
   readonly library = new MediaLibrary();
   readonly frames = new FrameProvider(this.library);
   readonly pcm = new PcmCache(this.library);
+  readonly pitchRuns = new PitchCache(this.library, this.pcm, workerBackend);
   readonly compositor: Compositor;
   readonly player: Player;
   selection = new Set<Id>();
@@ -81,6 +84,7 @@ export class App {
       library: this.library,
       frames: this.frames,
       pcm: this.pcm,
+      pitch: this.pitchRuns,
       compositor: this.compositor,
       scale: () => this.previewScale(),
     });
@@ -317,6 +321,52 @@ export class App {
     this.select(this.project.tracks.flatMap((t) => t.events.map((e) => e.id)));
   }
 
+  /**
+   * Adds an effect as one undo step. With no `target`, or a `target` that is
+   * selected, every selected video event gets it (each its own instance); an
+   * unselected `target` gets it alone and becomes the selection. Audio events
+   * never get video effects. Returns the event to show in Event FX and the
+   * effect added to it.
+   */
+  addEffect(kind: EffectKind, target?: Id): { eventId: Id; fxId: Id } | null {
+    const videoSelected = this.selectedEvents().filter((e) => e.type === 'video').map((e) => e.id);
+    const alone = target !== undefined && !this.selection.has(target);
+    const ids = alone ? [target] : videoSelected;
+    if (!ids.length) { this.notify('Select one or more video events first.', 'warn'); return null; }
+    let added = new Map<Id, Id>();
+    this.edit(ids.length > 1 ? `Add ${EFFECT_INFO[kind].name} to ${ids.length} events` : `Add ${EFFECT_INFO[kind].name}`, (p) => {
+      const r = addEffect(p, ids, kind);
+      added = r.added;
+      return r.project;
+    });
+    if (alone) this.select([target]);
+    const eventId = target && added.has(target) ? target : this.focusEvent()?.event.id ?? ids[0];
+    const fxId = added.get(eventId);
+    return fxId ? { eventId, fxId } : null;
+  }
+
+  // Pitch
+
+  private pitchNotice: number | null = null;
+
+  /** Selected audio events. */
+  selectedAudio(): Id[] {
+    return this.selectedEvents().filter((e) => e.type === 'audio').map((e) => e.id);
+  }
+
+  /** Transposes every selected audio event by `cents` from its own pitch; `reset` sets them to 0. One undo step. */
+  shiftPitch(cents: number, reset = false): void {
+    const ids = this.selectedAudio();
+    if (!ids.length) { this.notify('Select one or more audio events to change their pitch.', 'warn'); return; }
+    const label = reset ? 'Reset pitch' : `Pitch ${cents > 0 ? '+' : ''}${Math.abs(cents) % 100 ? `${cents} cents` : `${cents / 100} semitone${Math.abs(cents) === 100 ? '' : 's'}`}`;
+    const changed = this.edit(label, (p) => (reset ? setPitch(p, ids, 0) : adjustPitch(p, ids, cents)));
+    const pitches = this.selectedEvents().flatMap((e) => (e.type === 'audio' ? [e.pitch] : []));
+    const values = [...new Set(pitches)].map(formatPitch);
+    const text = `${ids.length === 1 ? 'Pitch' : `Pitch of ${ids.length} events`}: ${values.length > 3 ? `${values.slice(0, 3).join(', ')}, …` : values.join(', ')}${changed ? '' : ' (at the limit)'}`;
+    if (this.pitchNotice !== null) this.dismiss(this.pitchNotice);
+    this.pitchNotice = this.notify(text);
+  }
+
   // Media
 
   /** Imports files; returns the new asset ids. Unsupported files are reported, not fatal. */
@@ -419,10 +469,46 @@ export class App {
   private attachMedia(id: Id, media: LoadedMedia): void {
     this.frames.forget(id);
     this.pcm.forget(id);
+    this.pitchRuns.forget(id);
     this.library.attach(id, media);
     if (this.missingNotice !== null && !this.missingAssets().length) { this.dismiss(this.missingNotice); this.missingNotice = null; }
     this.player.requestRender();
     this.changed();
+  }
+
+  planReplacement(id: Id, found: Asset): ReplacementPlan {
+    return replacementPlan(this.project, id, found);
+  }
+
+  /**
+   * Replaces the asset `id` by the probed file in every event, as one undo
+   * step. The new file becomes a new asset; the old asset's media stays
+   * attached (its decoded frames and audio are dropped), so undo and redo
+   * switch between both instantly. Returns false when the edit was refused.
+   */
+  replaceMedia(id: Id, probed: { asset: Asset; media: LoadedMedia; warnings: string[] }, handle: FileSystemFileHandle | null, loop: boolean): boolean {
+    const plan = replacementPlan(this.project, id, probed.asset);
+    if (plan.errors.length || (plan.tooShort && !loop) || !this.project.assets[id]) { discard(probed.media); return false; }
+    this.library.attach(probed.asset.id, probed.media);
+    if (!this.edit(`Replace ${this.project.assets[id].name}`, (p) => replaceAsset(p, id, probed.asset, loop))) {
+      this.library.release(probed.asset.id);
+      return false;
+    }
+    if (handle) void store.saveHandle(probed.asset.id, handle).catch(() => {});
+    this.frames.forget(id);
+    this.pcm.forget(id);
+    this.pitchRuns.forget(id);
+    for (const w of probed.warnings) this.notify(w, 'warn');
+    if (this.missingNotice !== null && !this.missingAssets().length) { this.dismiss(this.missingNotice); this.missingNotice = null; }
+    this.notify(`Replaced with ${probed.asset.name}${loop ? ' (looping)' : ''}. Undo restores the previous media.`);
+    return true;
+  }
+
+  /** Turns looping of an asset's media on or off; off is refused while events read past the end of the file. */
+  setLoop(id: Id, loop: boolean): void {
+    const next = setAssetLoop(this.project, id, loop);
+    if (!next) { this.notify(`${this.project.assets[id]?.name ?? 'This media'} cannot stop looping: events read past the end of the file. Shorten them first.`, 'warn'); return; }
+    this.edit(loop ? 'Loop media' : 'Stop looping media', () => next);
   }
 
   /** Removes an unused asset from the project and releases its media. */
@@ -430,6 +516,7 @@ export class App {
     if (!this.edit(label, (p) => removeAsset(p, id))) return;
     this.frames.forget(id);
     this.pcm.forget(id);
+    this.pitchRuns.forget(id);
     this.library.release(id);
   }
 
@@ -463,6 +550,7 @@ export class App {
     this.player.pause();
     this.frames.dispose();
     this.pcm.clear();
+    this.pitchRuns.clear();
     this.library.clear();
     this.selection = new Set();
     this.activeTrack = null;
@@ -517,6 +605,13 @@ export class App {
       this.notify(`Autosave failed: ${(e as Error).message}. Save the project to a file to keep your work.`, 'warn');
     }
   }
+}
+
+/** Pitch in semitones with cents: "+7", "−5.25", "0". */
+export function formatPitch(cents: number): string {
+  if (!cents) return '0 st';
+  const st = cents / 100;
+  return `${cents > 0 ? '+' : '−'}${Math.abs(st).toFixed(cents % 100 ? 2 : 0)} st`;
 }
 
 function discard(media: LoadedMedia): void {

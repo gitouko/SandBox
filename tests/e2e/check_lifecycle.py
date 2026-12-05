@@ -5,11 +5,11 @@ project switching, replaced or released media during generation, and relink iden
 Uses the owner's private test.sbx and fredcrazy.mp4 from tests/e2e/media."""
 import json, os, sys, time
 from playwright.sync_api import sync_playwright
-from harness import serve, launch, MEDIA
+from harness import serve, launch, MEDIA, OWNER_SBX, migrated
 
 srv = serve()
 url = f'http://127.0.0.1:{srv.server_address[1]}/'
-sbx = open(os.path.join(MEDIA, 'test.sbx')).read()
+sbx = open(os.path.join(MEDIA, OWNER_SBX)).read()
 failures = []
 
 def check(name, ok, detail=''):
@@ -82,7 +82,7 @@ with sync_playwright() as p:
     time.sleep(1.0)  # the timeline and media panel ask for thumbnails and peaks while offline
     offline = page.evaluate('() => ({ missing: window.sandbox.app.missingAssets().length, json: window.sandbox.app.serialize() })')
     orig = json.loads(sbx)['project']
-    check('4. test.sbx opens unchanged (49 events, 4 tracks, no migration)', json.loads(offline['json'])['project'] == orig and sum(len(t['events']) for t in orig['tracks']) == 49 and len(orig['tracks']) == 4)
+    check('4. the owner project opens unchanged apart from the format 2 defaults (49 events, 4 tracks)', json.loads(offline['json'])['project'] == migrated(orig) and sum(len(t['events']) for t in orig['tracks']) == 49 and len(orig['tracks']) == 4)
     # A file with the same name and size but other content is refused (0.1.0 accepted it by name and size).
     forged = page.evaluate("""async () => {
       const { app } = window.sandbox;

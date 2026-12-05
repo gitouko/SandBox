@@ -111,3 +111,30 @@ export function formatTimecode(t: Ticks, rate: Rate): string {
   const two = (n: number) => String(n).padStart(2, '0');
   return `${two(hh)}:${two(mm)}:${two(ss)};${two(ff)}`;
 }
+
+/**
+ * Ticks from typed time, rounded to a frame boundary: "hh:mm:ss;ff",
+ * "mm:ss;ff" or "ss;ff" (frames after the semicolon, non-drop counting as in
+ * `formatTimecode`), "mm:ss.sss" or plain seconds ("1.5"). Null for anything
+ * else or a negative time.
+ */
+export function parseTimecode(text: string, rate: Rate): Ticks | null {
+  const t = text.trim().replace(',', '.');
+  const num = (s: string) => (/^\d+(\.\d*)?$|^\.\d+$/.test(s) ? Number(s) : NaN);
+  let frames = 0;
+  const [clock, ff] = t.split(';');
+  if (ff !== undefined) {
+    if (!/^\d+$/.test(ff)) return null;
+    frames = Number(ff);
+  }
+  const parts = clock.split(':');
+  if (!clock || parts.length > 3 || parts.some((p) => !p)) return null;
+  const values = parts.map(num);
+  if (values.some((v) => !Number.isFinite(v))) return null;
+  if (ff !== undefined && values.some((v) => !Number.isInteger(v))) return null;
+  const seconds = values.reduce((acc, v) => acc * 60 + v, 0);
+  const base = Math.round(rate.num / rate.den);
+  if (frames >= base && t.includes(':')) return null;
+  const ticks = secondsToTicks(seconds) + frames * frameTicks(rate);
+  return ticks < 0 ? null : snapToFrame(ticks, rate);
+}

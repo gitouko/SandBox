@@ -17,6 +17,7 @@ import { TICKS_PER_SECOND, floorToFrame, frameTicks, sampleTicks, type Ticks } f
 import { mixInto, neededAudio } from '../audio/mixer.ts';
 import { AudioOutput } from '../audio/output.ts';
 import type { PcmCache } from '../audio/pcm.ts';
+import type { PitchCache } from '../audio/pitch.ts';
 import type { FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import type { Compositor } from '../render/compositor.ts';
@@ -31,6 +32,7 @@ export interface PlayerDeps {
   library: MediaLibrary;
   frames: FrameProvider;
   pcm: PcmCache;
+  pitch: PitchCache;
   compositor: Compositor;
   /** Render pixels per frame pixel for the preview. */
   scale: () => number;
@@ -137,7 +139,10 @@ export class Player {
     const tps = sampleTicks(p.settings.sampleRate);
     // Preroll: the first second of audio and the first picture, so both start together.
     const start = this.position;
-    const loads = neededAudio(p, this.deps.pcm, start, start + 1.0 * tps * p.settings.sampleRate).map((n) => this.deps.pcm.load(n.assetId, n.i0, n.i1));
+    const until = start + 1.0 * tps * p.settings.sampleRate;
+    const loads = neededAudio(p, this.deps.pcm, start, until).map((n) => this.deps.pcm.load(n.assetId, n.i0, n.i1));
+    // Pitched runs process from their start; a failure here only means that part plays silent.
+    loads.push(this.deps.pitch.prepare(p, start, until).catch(() => {}));
     await Promise.race([Promise.all([...loads, this.draw(p, floorToFrame(start, p.settings.rate), 'sequential')]), new Promise((r) => setTimeout(r, 3000))]);
     if (generation !== this.generation) return;
     this.startSample = Math.round(start / tps);
@@ -192,10 +197,11 @@ export class Player {
     const target = audibleSample + Math.ceil(AHEAD_SECONDS * sr);
     const now = audibleSample * tps;
     for (const n of neededAudio(p, this.deps.pcm, now, now + PREFETCH_SECONDS * sr * tps)) void this.deps.pcm.load(n.assetId, n.i0, n.i1);
+    this.deps.pitch.prepare(p, now, now + PREFETCH_SECONDS * sr * tps).catch(() => {});
     while (this.scheduledTo < target) {
       const l = new Float32Array(BLOCK);
       const r = new Float32Array(BLOCK);
-      mixInto(p, this.deps.pcm, this.scheduledTo, BLOCK, l, r);
+      mixInto(p, this.deps.pcm, this.scheduledTo, BLOCK, l, r, this.deps.pitch);
       out.push(this.startFrame + (this.scheduledTo - this.startSample), l, r);
       this.scheduledTo += BLOCK;
     }

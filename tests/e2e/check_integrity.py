@@ -3,7 +3,7 @@ new/open/restore and on closing the page, saves that race with edits or with ope
 another project, autosave flushing when the page is hidden, and single render sessions."""
 import json, sys, time
 from playwright.sync_api import sync_playwright
-from harness import serve, launch
+from harness import serve, launch, OWNER_SBX
 
 srv = serve()
 url = f'http://127.0.0.1:{srv.server_address[1]}/'

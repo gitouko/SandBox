@@ -197,3 +197,37 @@ test('a rotated letterbox that hides nothing (box covers the source) is dropped 
   close(moved.w / moved.h, 16 / 9);
   assert.equal(differences(prev, moved, src, [-120, 60]), 0);
 });
+
+test('replaced media: the same aspect ratio frames identically, another aspect fits inside the old picture', async () => {
+  const { fromRef, toRef, panAt, writePanAt } = await import('../src/core/pancrop.ts');
+  const old: [number, number] = [624, 352];
+  const s: PanState = { ...defaultPanState(old, FRAME), x: 200, y: 100, w: 300, h: 200, rotation: 33, flipH: true, crop: [0.1, 0, 0.2, 0.05] };
+  // Same aspect, three times the size: the frame shows the same part of the picture.
+  const big: [number, number] = [1872, 1056];
+  const m = fromRef(s, old, big);
+  const a = placement(s, old, FRAME, true);
+  const b = placement(m, big, FRAME, true);
+  for (const [x, y] of [[0, 0], [960, 540], [1919, 1079]]) {
+    const [qa, ra] = mapToSource(a, x, y);
+    const [qb, rb] = mapToSource(b, x, y);
+    close(qb / big[0], qa / old[0]); close(rb / big[1], ra / old[1]);
+  }
+  assert.deepEqual(m.crop.map((v) => Math.round(v * 1e9) / 1e9), s.crop);
+  // Another aspect: the whole new picture lands inside the old picture's area, centered, unstretched.
+  const tall: [number, number] = [480, 640];
+  const d = defaultPanState(old, FRAME);
+  const md = fromRef(d, old, tall);
+  const pl = placement(md, tall, FRAME, true);
+  const [lx, ty] = mapToFrame(pl, 0, 0);
+  const [rx, by] = mapToFrame(pl, tall[0], tall[1]);
+  close((rx - lx) / (by - ty), 480 / 640);
+  close(by - ty, 1080 * (352 / d.h), 1e-6);
+  close((lx + rx) / 2, 960); close((ty + by) / 2, 540);
+  // Mapping back is exact, so edits made against the new picture land in the keys' own coordinates.
+  const back = toRef(fromRef(s, old, tall), old, tall);
+  for (const k of ['x', 'y', 'w', 'h', 'rotation'] as const) close(back[k], s[k]);
+  const pc = { keepAspect: true, keys: [{ time: 0, interp: 'linear' as const, ...s }], ref: old };
+  const edited = writePanAt(pc, 0, { ...panAt(pc, 0, tall), x: 10 }, tall);
+  close(panAt(edited, 0, tall).x, 10);
+  close(edited.keys[0].y, s.y);
+});

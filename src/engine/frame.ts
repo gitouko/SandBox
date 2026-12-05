@@ -12,8 +12,9 @@
 
 import type { VideoSample } from 'mediabunny';
 import type { Project, VideoEvent } from '../core/model.ts';
-import { animTime, sourceSize } from '../core/model.ts';
-import { evalPan, placement } from '../core/pancrop.ts';
+import { animTime, mediaTime, sourceSize } from '../core/model.ts';
+import { effectAt } from '../core/effects.ts';
+import { panAt, placement } from '../core/pancrop.ts';
 import { videoLayers } from '../core/timeline.ts';
 import { formatTimecode, ticksToSeconds, type Ticks } from '../core/time.ts';
 import { SUPERSEDED, type FrameProvider } from '../media/frames.ts';
@@ -45,11 +46,12 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const results = await Promise.allSettled(layers.map(async ({ event, mode: blend, weight }): Promise<LayerInput | null> => {
       const e = event as VideoEvent;
       const src = sourceSize(p, e);
+      // Animation time never wraps; only reading looping media does.
       const local = animTime(e, t);
       const base = {
         srcSize: src,
-        placement: placement(evalPan(e.panCrop, local), src, frame, e.panCrop.keepAspect),
-        effects: e.effects,
+        placement: placement(panAt(e.panCrop, local, src), src, frame, e.panCrop.keepAspect),
+        effects: e.effects.map((fx) => effectAt(fx, local)),
         opacity: e.opacity,
         mode: blend,
         weight,
@@ -76,7 +78,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
         if (strict) throw new RenderError(`${name}: this browser cannot decode its video (needed at ${at()}).`);
         return null;
       }
-      const seconds = ticksToSeconds(local);
+      const seconds = ticksToSeconds(mediaTime(asset, local));
       let sample: VideoSample | null;
       try {
         const got = mode === 'exact' ? await frames.exact(asset.id, seconds) : await frames.sequential(e.id, asset.id, seconds);

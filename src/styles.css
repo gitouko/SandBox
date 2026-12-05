@@ -123,8 +123,16 @@ progress::-webkit-progress-value { background: var(--accent); }
 .timeline { display: grid; grid-template-columns: 208px 1fr; height: 100%; min-height: 0; }
 .timeline-left { display: grid; grid-template-rows: 28px 1fr; min-height: 0; border-right: 1px solid var(--line); background: var(--panel); }
 .timeline-corner { border-bottom: 1px solid var(--line); display: flex; align-items: center; padding: 0 8px; }
-.track-headers { overflow: hidden; }
-.track-header { border-bottom: 1px solid var(--line); padding: 5px 6px 4px 0; display: flex; flex-direction: column; justify-content: space-between; border-left: 3px solid #46699e; }
+.track-headers { overflow: hidden; position: relative; }
+.track-grip { color: #5b636e; display: flex; cursor: grab; margin-right: -2px; }
+.track-header.dragging { background: #2f3540; outline: 1px solid var(--accent); cursor: grabbing; }
+.track-header.dragging .track-grip { cursor: grabbing; }
+.track-drop { position: absolute; left: 0; right: 0; height: 2px; background: var(--accent); pointer-events: none; z-index: 2; }
+.track-level-field { flex: none; gap: 3px; }
+.track-level-field .field-label { min-width: 0; font-size: 10px; }
+.track-header .track-level-field input[type='text'] { flex: none; width: 46px; height: 18px; padding: 0 3px; font-size: 10px; text-align: right; }
+.track-level-field .unit { font-size: 10px; }
+.track-header { user-select: none; border-bottom: 1px solid var(--line); padding: 5px 6px 4px 0; display: flex; flex-direction: column; justify-content: space-between; border-left: 3px solid #46699e; }
 .track-header.audio { border-left-color: #3e7668; }
 .track-header.active { background: #2a2f35; }
 .track-top, .track-bottom { display: flex; align-items: center; gap: 4px; padding-left: 5px; }
@@ -194,15 +202,25 @@ progress::-webkit-progress-value { background: var(--accent); }
 .pancrop-canvas:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }
 .pancrop .keyframes { grid-column: 1 / -1; padding: 6px 10px 8px; }
 .button-row.wrap { flex-wrap: wrap; }
-.keyframes { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
-.key-tools { display: flex; align-items: center; gap: 4px; }
-.key-strip { position: relative; height: 22px; background: var(--input); border: 1px solid var(--line); cursor: pointer; }
-.key { position: absolute; top: 5px; width: 10px; height: 10px; margin-left: -5px; background: var(--accent); transform: rotate(45deg); cursor: ew-resize; }
-.key.hold { background: var(--warn); }
-.key.current { outline: 2px solid var(--text); }
-.key-cursor { position: absolute; top: -1px; bottom: -1px; width: 1px; background: var(--text); pointer-events: none; }
+.keyframes { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--line); padding-top: 8px; min-width: 0; }
+.key-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.key-tools .field { flex: none; }
+.key-tools .field input[type='text'] { flex: none; width: 96px; }
+.key-tools .field-label { min-width: 0; }
+.key-tools select { width: auto; }
+.key-status { font-family: var(--mono); white-space: nowrap; }
+.key-canvas { display: block; width: 100%; height: 150px; touch-action: none; outline: none; border: 1px solid var(--line); }
+.key-canvas:focus-visible { border-color: var(--accent); }
+.field-label.disabled { cursor: default; opacity: 0.5; }
 .param-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: center; }
 .effect-panel { display: flex; flex-direction: column; gap: 8px; }
+.window-body.effect-body { padding: 0; overflow: hidden; }
+.effect-editor { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.effect-editor .effect-panel { overflow: auto; padding: 10px; flex: 1; min-height: 0; }
+.effect-editor .keyframes { padding: 6px 10px 8px; flex: none; }
+.dialog.properties { width: min(460px, calc(100vw - 32px)); }
+.dialog.properties .field-label { min-width: 84px; }
+.replace-notes { display: flex; flex-direction: column; gap: 6px; }
 
 .backdrop { position: fixed; inset: 0; z-index: 200; background: rgba(8, 10, 12, 0.6); display: flex; align-items: center; justify-content: center; }
 .dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 64px); background: var(--panel); border: 1px solid var(--line); display: flex; flex-direction: column; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); }

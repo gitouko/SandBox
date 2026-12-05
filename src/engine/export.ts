@@ -17,6 +17,7 @@ import { audibleTracks, videoLayers } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, frameTicks, rateToFps, type Ticks } from '../core/time.ts';
 import { mixInto, neededAudio } from '../audio/mixer.ts';
 import { PcmCache } from '../audio/pcm.ts';
+import { PitchCache, workerBackend } from '../audio/pitch.ts';
 import { FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import { Compositor } from '../render/compositor.ts';
@@ -150,6 +151,7 @@ export async function runExport(
   let compositor: Compositor | null = null;
   let frames: FrameProvider | null = null;
   let pcm: PcmCache | null = null;
+  let pitch: PitchCache | null = null;
   let output: Output | null = null;
   try {
     if (end <= 0) throw new ExportError('The timeline is empty.');
@@ -162,6 +164,7 @@ export async function runExport(
     compositor = new Compositor(canvas);
     frames = new FrameProvider(library);
     pcm = new PcmCache(library);
+    pitch = new PitchCache(library, pcm, workerBackend);
     const target: Target = file ? new StreamTarget(guardedStream(file), { chunked: true }) : new BufferTarget();
     output = new Output({
       format: plan.container === 'mp4' ? new Mp4OutputFormat({ fastStart: file ? false : 'in-memory' }) : new WebMOutputFormat(),
@@ -176,6 +179,7 @@ export async function runExport(
     let audioDone = 0; // project samples already encoded
     const totalSamples = Math.round((end * sampleRate) / TICKS_PER_SECOND);
     const mixPcm = pcm;
+    const mixPitch = pitch;
     const addAudioUntil = async (tick: Ticks) => {
       if (!audio) return;
       const until = Math.min(totalSamples, Math.ceil((tick * sampleRate) / TICKS_PER_SECOND));
@@ -184,8 +188,10 @@ export async function runExport(
         const t0 = (audioDone * TICKS_PER_SECOND) / sampleRate;
         const t1 = ((audioDone + n) * TICKS_PER_SECOND) / sampleRate;
         await Promise.all(neededAudio(p, mixPcm, t0, t1).map((r) => mixPcm.load(r.assetId, r.i0, r.i1)));
+        // Pitched audio is required like any other: a failure fails the render, never plays unshifted.
+        await mixPitch.prepare(p, t0, t1, true).catch((e: Error) => { throw new ExportError(`${e.message} The render was stopped.`); });
         const data = new Float32Array(n * 2);
-        if (mixInto(p, mixPcm, audioDone, n, data.subarray(0, n), data.subarray(n))) throw new ExportError('Some audio could not be decoded for export.');
+        if (mixInto(p, mixPcm, audioDone, n, data.subarray(0, n), data.subarray(n), mixPitch)) throw new ExportError('Some audio could not be decoded or processed for export.');
         const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: audioDone / sampleRate });
         try {
           await audio.add(sample);
@@ -229,6 +235,7 @@ export async function runExport(
   } finally {
     frames?.dispose();
     compositor?.dispose();
+    pitch?.dispose();
     pcm?.clear();
   }
 }

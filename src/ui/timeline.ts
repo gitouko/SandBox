@@ -4,15 +4,15 @@
  * each recomputed from the state at drag start so one drag is one undo step.
  */
 
-import type { App } from '../app.ts';
-import type { Id, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
+import { formatPitch, type App } from '../app.ts';
+import type { Id, Project, TimelineEvent, Track, TrackType } from '../core/model.ts';
 import { eventEnd, findEvent, sourceLimit } from '../core/model.ts';
-import { addTrack, insertText, moveEvents, moveTrack, removeTrack, setTrack, trimEvents, updateEvent } from '../core/edit.ts';
-import { createEffect, type EffectKind } from '../core/effects.ts';
+import { addTrack, insertText, moveEvents, moveTrack, removeTrack, setTrack, trimEvents } from '../core/edit.ts';
+import type { EffectKind } from '../core/effects.ts';
 import { eventFades, eventsInRange } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, formatTimecode, frameTicks, snapToFrame, type Ticks } from '../core/time.ts';
-import { h, icon } from './dom.ts';
-import { showMenu } from './menu.ts';
+import { dbField, h, icon, numberControl } from './dom.ts';
+import { showMenu, type MenuItem } from './menu.ts';
 
 const RULER = 28;
 const EDGE = 6;
@@ -58,8 +58,12 @@ export class TimelineView {
   private drag: Drag | null = null;
   private snapLine: Ticks | null = null;
   private dropHint: { trackIndex: number; t: Ticks } | null = null;
-  private lastTracks: Track[] | null = null;
+  private headerSig = '';
+  /** A track being dragged by its header: insertion before row `to` (0…n). */
+  private trackDrag: { id: Id; from: number; to: number; pointerId: number; y0: number; started: boolean; el: HTMLElement; timer: number; lastY: number } | null = null;
   private readonly app: App;
+  /** Opens Event Properties for the selection. */
+  onProperties: (() => void) | null = null;
 
   constructor(app: App) {
     this.app = app;
@@ -307,7 +311,7 @@ export class TimelineView {
     if (hit?.event.type === 'video') this.onOpenEvent?.(hit.event.id);
   }
 
-  onOpenEvent: ((id: Id) => void) | null = null;
+  onOpenEvent: ((id: Id, tab?: string) => void) | null = null;
 
   private contextMenu(e: MouseEvent): void {
     e.preventDefault();
@@ -319,6 +323,14 @@ export class TimelineView {
     if (hit) {
       if (!app.selection.has(hit.event.id)) app.select([hit.event.id]);
       const video = hit.event.type === 'video';
+      const audio = app.selectedAudio().length > 0;
+      const pitchItems: MenuItem[] = audio ? [
+        { label: 'Raise Pitch a Semitone', key: '=', run: () => app.shiftPitch(100) },
+        { label: 'Lower Pitch a Semitone', key: '-', run: () => app.shiftPitch(-100) },
+        { label: 'Raise Pitch an Octave', key: 'Shift+=', run: () => app.shiftPitch(1200) },
+        { label: 'Lower Pitch an Octave', key: 'Shift+-', run: () => app.shiftPitch(-1200) },
+        { label: 'Reset Pitch', key: 'Ctrl+Shift+=', run: () => app.shiftPitch(0, true) },
+      ] : [];
       showMenu(e.clientX, e.clientY, [
         { label: 'Split at Cursor', key: 'S', run: () => app.split() },
         { label: 'Copy', key: 'Ctrl+C', run: () => app.copy() },
@@ -329,7 +341,9 @@ export class TimelineView {
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selectedEvents().some((ev) => ev.groupId) },
         null,
+        ...(pitchItems.length ? [...pitchItems, null] : []),
         { label: 'Event FX and Pan/Crop…', run: () => this.onOpenEvent?.(hit.event.id), disabled: !video },
+        { label: 'Properties…', key: 'Alt+Enter', run: () => this.onProperties?.() },
       ]);
     } else if (row) {
       showMenu(e.clientX, e.clientY, [
@@ -405,11 +419,11 @@ export class TimelineView {
     const [x, y] = this.local(e);
     const fx = dt.getData(FX_MIME) as EffectKind;
     if (fx) {
+      // Onto a selected event: every selected video event; onto another event: that one alone.
       const hit = this.hit(x, y);
       if (hit?.event.type === 'video') {
-        this.app.edit(`Add effect`, (p) => updateEvent<VideoEvent>(p, hit.event.id, (ev) => ({ ...ev, effects: [...ev.effects, createEffect(fx)] })));
-        this.app.select([hit.event.id]);
-        this.onOpenEvent?.(hit.event.id);
+        const added = this.app.addEffect(fx, hit.event.id);
+        if (added) this.onOpenEvent?.(added.eventId, added.fxId);
       }
       return;
     }
@@ -443,11 +457,11 @@ export class TimelineView {
   // Rendering
 
   render(): void {
-    const tracks = this.app.project.tracks;
-    // Rebuilding headers mid-drag would replace the slider being dragged.
-    const editingHeader = this.app.history.inTransaction && this.headers.contains(document.activeElement);
-    if (tracks !== this.lastTracks && !editingHeader) {
-      this.lastTracks = tracks;
+    // Headers rebuild only when what they show changes, and never during an edit: that
+    // would replace the slider, field or header being dragged. The end of the edit renders again.
+    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}`).join('/') + `|${this.app.activeTrack}`;
+    if (sig !== this.headerSig && !this.app.history.inTransaction && !this.trackDrag) {
+      this.headerSig = sig;
       this.renderHeaders();
     }
     this.followPlayhead();
@@ -459,6 +473,78 @@ export class TimelineView {
     const x = this.x(this.app.time);
     const w = this.canvas.clientWidth;
     if (x > w - 20 || x < 0) this.scrollT = Math.max(0, this.app.time - 40 / this.pxPerTick);
+  }
+
+  // Track reordering
+
+  private startTrackDrag(ev: PointerEvent, id: Id, from: number, el: HTMLElement): void {
+    el.setPointerCapture(ev.pointerId);
+    const d: NonNullable<TimelineView['trackDrag']> = { id, from, to: from, pointerId: ev.pointerId, y0: ev.clientY, started: false, el, timer: 0, lastY: ev.clientY };
+    this.trackDrag = d;
+    const move = (m: PointerEvent) => {
+      d.lastY = m.clientY;
+      if (!d.started && Math.abs(m.clientY - d.y0) < 4) return;
+      if (!d.started) { d.started = true; el.classList.add('dragging'); d.timer = window.setInterval(() => this.autoScrollTrackDrag(), 30); }
+      this.updateTrackDrag();
+    };
+    const finish = (commit: boolean) => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', up);
+      el.removeEventListener('pointercancel', cancel);
+      el.removeEventListener('lostpointercapture', up);
+      window.removeEventListener('keydown', key, true);
+      clearInterval(d.timer);
+      el.classList.remove('dragging');
+      this.trackDrag = null;
+      this.headers.querySelector('.track-drop')?.remove();
+      this.draw();
+      if (!commit || !d.started) return;
+      const to = d.to > d.from ? d.to - 1 : d.to;
+      if (to !== d.from) this.app.edit('Move track', (p) => moveTrack(p, d.id, to));
+    };
+    const up = () => finish(true);
+    const cancel = () => finish(false);
+    const key = (k: KeyboardEvent) => { if (k.key === 'Escape') { k.preventDefault(); k.stopPropagation(); finish(false); } };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', cancel);
+    el.addEventListener('lostpointercapture', up);
+    window.addEventListener('keydown', key, true);
+  }
+
+  /** Insertion point from the pointer: before the row whose middle is below it. */
+  private updateTrackDrag(): void {
+    const d = this.trackDrag;
+    if (!d?.started) return;
+    const top = this.headers.getBoundingClientRect().top;
+    const y = d.lastY - top + this.scrollY;
+    let to = 0;
+    let acc = 0;
+    for (const t of this.app.project.tracks) {
+      if (y > acc + trackHeight(t) / 2) to++;
+      acc += trackHeight(t);
+    }
+    d.to = to;
+    let line = this.headers.querySelector<HTMLElement>('.track-drop');
+    if (!line) { line = h('div', { class: 'track-drop' }); this.headers.append(line); }
+    const at = this.app.project.tracks.slice(0, to).reduce((sum, t) => sum + trackHeight(t), 0);
+    line.style.top = `${at - this.scrollY - 1}px`;
+    this.draw();
+  }
+
+  /** Scrolls the track list while a dragged header is held near its top or bottom edge. */
+  private autoScrollTrackDrag(): void {
+    const d = this.trackDrag;
+    if (!d?.started) return;
+    const r = this.headers.getBoundingClientRect();
+    const edge = 28;
+    const step = d.lastY < r.top + edge ? -12 : d.lastY > r.bottom - edge ? 12 : 0;
+    if (!step) return;
+    const maxY = Math.max(0, this.contentHeight() - (this.canvas.clientHeight - RULER) + 20);
+    const next = Math.min(maxY, Math.max(0, this.scrollY + step));
+    if (next === this.scrollY) return;
+    this.scrollY = next;
+    this.updateTrackDrag();
   }
 
   private renderHeaders(): void {
@@ -479,27 +565,63 @@ export class TimelineView {
       });
       const toggle = (label: string, key: 'mute' | 'solo', on: boolean, title: string) =>
         h('button', { class: `toggle ${key}${on ? ' on' : ''}`, type: 'button', title, 'aria-pressed': String(on), onclick: () => app.edit(title, (p) => setTrack(p, track.id, { [key]: !on })) }, label);
-      const level = h('input', { type: 'range', min: '0', max: video ? '1' : '2', step: '0.01', value: String(track.volume), class: 'track-level', 'aria-label': video ? 'Track opacity' : 'Track volume' });
-      const levelLabel = h('span', { class: 'level-label' }, levelText(track));
-      level.addEventListener('pointerdown', () => app.begin());
-      level.addEventListener('input', () => {
-        const next = setTrack(app.project, track.id, { volume: Number(level.value) });
-        if (app.history.inTransaction) app.update(next); else app.edit('Track level', () => next);
-        levelLabel.textContent = levelText({ ...track, volume: Number(level.value) });
+      const label = video ? 'Track opacity' : 'Track volume';
+      const level = h('input', { type: 'range', min: '0', max: video ? '1' : '2', step: '0.01', value: String(track.volume), class: 'track-level', 'aria-label': label, title: 'Double-click to reset' });
+      // A slider drag is one undo step that always ends: on release, on a lost capture, or reverted on cancel or Esc.
+      let base: Project | null = null;
+      const set = (v: number, final: boolean) => {
+        const from = base ?? app.project;
+        const next = setTrack(from, track.id, { volume: v });
+        if (base) { app.update(next); if (final) { base = null; app.end(label); } }
+        else if (final) app.edit(label, () => next);
+        else { base = app.project; app.begin(); app.update(next); }
+      };
+      const field = video
+        ? numberControl('Level', track.volume * 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, f) => set(v / 100, f), onCancel: () => { base = null; app.cancel(); }, title: 'Track opacity: type a value or drag to adjust' })
+        : dbField('Vol', track.volume, 2, (v, f) => set(v, f), () => { base = null; app.cancel(); }, 'Track volume');
+      field.el.classList.add('track-level-field');
+      const endDrag = (commit: boolean) => {
+        window.removeEventListener('keydown', escKey, true);
+        if (!base) return;
+        if (commit) { base = null; app.end(label); } else { base = null; app.cancel(); }
+      };
+      const escKey = (ev: KeyboardEvent) => { if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); endDrag(false); } };
+      level.addEventListener('pointerdown', (ev) => {
+        if (app.history.inTransaction) return;
+        level.setPointerCapture(ev.pointerId);
+        base = app.project;
+        app.begin();
+        window.addEventListener('keydown', escKey, true);
       });
-      level.addEventListener('change', () => app.end(video ? 'Track opacity' : 'Track volume'));
-      level.addEventListener('dblclick', () => app.edit('Reset level', (p) => setTrack(p, track.id, { volume: 1 })));
+      level.addEventListener('input', () => { set(Number(level.value), false); field.set(video ? Number(level.value) * 100 : Number(level.value)); });
+      level.addEventListener('pointerup', () => endDrag(true));
+      level.addEventListener('lostpointercapture', () => endDrag(true));
+      level.addEventListener('pointercancel', () => endDrag(false));
+      // Keyboard changes arrive without a pointer: each is one step.
+      level.addEventListener('change', () => { if (base) set(Number(level.value), true); });
+      level.addEventListener('dblclick', () => { endDrag(true); app.edit('Reset level', (p) => setTrack(p, track.id, { volume: 1 })); });
+      const grip = h('span', { class: 'track-grip', title: 'Drag to reorder the track' }, icon('grip', 14));
       const el = h('div', { class: `track-header ${track.type}${app.activeTrack === track.id ? ' active' : ''}`, style: `height:${trackHeight(track)}px` },
         h('div', { class: 'track-top' },
+          grip,
           h('span', { class: 'track-icon', title: video ? 'Video track' : 'Audio track' }, icon(video ? 'film' : 'wave', 14)),
           h('span', { class: 'track-num' }, String(index + 1)),
           name,
           toggle('M', 'mute', track.mute, video ? 'Hide track' : 'Mute track'),
           toggle('S', 'solo', track.solo, 'Solo track'),
         ),
-        h('div', { class: 'track-bottom' }, level, levelLabel),
+        h('div', { class: 'track-bottom' }, level, field.el),
       );
-      el.addEventListener('pointerdown', () => { app.activeTrack = track.id; this.headers.querySelectorAll('.track-header').forEach((x) => x.classList.toggle('active', x === el)); });
+      el.addEventListener('pointerdown', (ev) => {
+        app.activeTrack = track.id;
+        this.headers.querySelectorAll('.track-header').forEach((x) => x.classList.toggle('active', x === el));
+        // Reorder by dragging the header itself, never from its controls.
+        const target = ev.target as HTMLElement;
+        if (ev.button !== 0 || target.closest('button, input, select, .field-label') || app.history.inTransaction) return;
+        // No text selection: dragging selected text would start a native drag and cancel this one.
+        ev.preventDefault();
+        this.startTrackDrag(ev, track.id, index, el);
+      });
       el.addEventListener('contextmenu', (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, this.trackMenuItems(track)); });
       return el;
     }));
@@ -554,6 +676,11 @@ export class TimelineView {
     if (snapT !== null) {
       g.fillStyle = C.accent;
       g.fillRect(Math.round(this.x(snapT)), RULER, 1, hgt - RULER);
+    }
+    if (this.trackDrag?.started) {
+      const y = RULER - this.scrollY + p.tracks.slice(0, this.trackDrag.to).reduce((sum, t) => sum + trackHeight(t), 0);
+      g.fillStyle = C.accent;
+      g.fillRect(0, y - 1, w, 2);
     }
     if (this.drag?.kind === 'band') {
       const d = this.drag;
@@ -657,6 +784,8 @@ export class TimelineView {
     let label = isText ? `T  ${(e.source as { text: string }).text.split('\n')[0]}` : asset?.name ?? '';
     if (missing) label = `Missing: ${label}`;
     if (e.type === 'video' && e.effects.some((fx) => !fx.bypass)) label = `fx  ${label}`;
+    if (e.type === 'audio' && e.pitch) label = `♪ ${formatPitch(e.pitch)}  ${label}`;
+    if (asset?.loop) label = `${label}  (looping)`;
     g.fillStyle = selected ? '#10141a' : C.text;
     g.font = '11px system-ui, sans-serif';
     g.fillText(label, Math.max(x0, 0) + 5, top + 11);
@@ -675,9 +804,19 @@ export class TimelineView {
         g.fill();
       }
     }
+    // Loop boundaries of looping media: where the source wraps to the file's start.
+    if (asset?.loop && asset.duration > 0) {
+      g.fillStyle = 'rgba(229,231,234,0.55)';
+      for (let s = Math.ceil((e.offset + 1) / asset.duration) * asset.duration; s < e.offset + e.length; s += asset.duration) {
+        const lx = this.x(e.start + s - e.offset);
+        if (lx < left - 1) continue;
+        if (lx > right + 1) break;
+        for (let yy = top + head; yy < top + hh; yy += 4) g.fillRect(Math.round(lx), yy, 1, 2);
+      }
+    }
     // A crossfade is drawn on the later event, which covers the overlap: an X
     // of the incoming (rising) and outgoing (falling) fades.
-    const f = eventFades(track, e.id, p.settings.autoCrossfade);
+    const f = eventFades(track, e.id);
     if (f.fadeIn > 0) {
       const xe = this.x(e.start + f.fadeIn);
       g.strokeStyle = 'rgba(229,231,234,0.8)';
@@ -719,8 +858,12 @@ export class TimelineView {
     g.fillStyle = C.wave;
     const secPerPx = 1 / this.pxPerSecond;
     const gain = e.type === 'audio' ? e.gain : 1;
+    const asset = this.app.project.assets[e.source.assetId];
+    const loop = asset?.loop ? asset.duration : 0;
     for (let px = Math.floor(left); px < right; px++) {
-      const s0 = (e.offset + (px - x0) / this.pxPerTick) / TICKS_PER_SECOND;
+      let src = e.offset + (px - x0) / this.pxPerTick;
+      if (loop) src = ((src % loop) + loop) % loop;
+      const s0 = src / TICKS_PER_SECOND;
       const b0 = Math.max(0, Math.floor(s0 * peaks.rate));
       const b1 = Math.max(b0 + 1, Math.floor((s0 + secPerPx) * peaks.rate));
       let lo = 0;
@@ -742,10 +885,5 @@ export class TimelineView {
     const x = this.x(ref.event.start);
     if (x < 0 || x > this.canvas.clientWidth) { this.scrollT = Math.max(0, ref.event.start - 40 / this.pxPerTick); this.draw(); }
   }
-}
-
-function levelText(t: Track): string {
-  if (t.type === 'video') return `${Math.round(t.volume * 100)}%`;
-  return t.volume <= 0 ? '-∞ dB' : `${(20 * Math.log10(t.volume)).toFixed(1)} dB`;
 }
 

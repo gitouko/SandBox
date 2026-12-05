@@ -7,6 +7,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(HERE, '..', '..', 'dist')
 MEDIA = os.path.join(HERE, 'media')
 CHROME = os.environ.get('CHROME', '/usr/bin/google-chrome')
+# The owner's private regression project: the 0.1.0 fixture when present, else the 0.1.1 one
+# (same media, same event ids for the events the checks use).
+OWNER_SBX = next((n for n in ('test.sbx', 'test 0.1.1.sbx') if os.path.exists(os.path.join(MEDIA, n))), 'test.sbx')
 # Screenshots and rendered files go to out/.
 OUT = os.path.join(HERE, 'out')
 os.makedirs(OUT, exist_ok=True)
@@ -51,3 +54,18 @@ async (names) => {
   return await window.sandbox.app.importFiles(files);
 }
 """
+
+
+def migrated(project):
+    """A format 1 project as SandBox 0.1.2 holds it: every event gets the crossfade flags the
+    project's automatic crossfade setting implied, audio events pitch 0. Nothing else changes."""
+    import copy
+    p = copy.deepcopy(project)
+    auto = p['settings']['autoCrossfade']
+    for t in p['tracks']:
+        for e in t['events']:
+            e.setdefault('crossfadeIn', auto)
+            e.setdefault('crossfadeOut', auto)
+            if e['type'] == 'audio':
+                e.setdefault('pitch', 0)
+    return p

@@ -15,8 +15,8 @@ test('partial overlap creates a crossfade equal to the overlap', () => {
   const p = twoClips(-2 * S);
   const track = p.tracks[0];
   const [a, b] = track.events;
-  assert.deepEqual(eventFades(track, a.id, true), { fadeIn: 0, fadeOut: 2 * S });
-  assert.deepEqual(eventFades(track, b.id, true), { fadeIn: 2 * S, fadeOut: 0 });
+  assert.deepEqual(eventFades(track, a.id), { fadeIn: 0, fadeOut: 2 * S });
+  assert.deepEqual(eventFades(track, b.id), { fadeIn: 2 * S, fadeOut: 0 });
   const layers = videoLayers(p, 9 * S)[0].layers;
   assert.deepEqual(layers.map((l) => [l.event.id, l.mode, l.weight]), [[a.id, 'over', 1], [b.id, 'dissolve', 0.5]]);
 });
@@ -25,14 +25,14 @@ test('removing the overlap removes the crossfade', () => {
   const p = twoClips(-2 * S);
   const b = p.tracks[0].events[1];
   const moved = moveEvents(p, [b.id], 2 * S);
-  for (const e of moved.tracks[0].events) assert.deepEqual(eventFades(moved.tracks[0], e.id, true), { fadeIn: 0, fadeOut: 0 });
+  for (const e of moved.tracks[0].events) assert.deepEqual(eventFades(moved.tracks[0], e.id), { fadeIn: 0, fadeOut: 0 });
 });
 
 test('trimming changes the crossfade length with the overlap', () => {
   const p = twoClips(-2 * S);
   const [a, b] = p.tracks[0].events;
   const t = trimEvents(p, [a.id], 'end', -1 * S);
-  assert.equal(eventFades(t.tracks[0], b.id, true).fadeIn, 1 * S);
+  assert.equal(eventFades(t.tracks[0], b.id).fadeIn, 1 * S);
 });
 
 test('equal-power audio gains keep constant power through the crossfade', () => {
@@ -52,19 +52,57 @@ test('contained and same-start events stack instead of crossfading', () => {
   ({ project } = insertMedia(project, 'img', 2 * S));
   ({ project } = insertMedia(project, 'av', 0));
   const track = project.tracks[0];
-  for (const e of track.events) assert.deepEqual(eventFades(track, e.id, true), { fadeIn: 0, fadeOut: 0 });
+  for (const e of track.events) assert.deepEqual(eventFades(track, e.id), { fadeIn: 0, fadeOut: 0 });
   const layers = videoLayers(project, 3 * S)[0].layers;
   assert.ok(layers.every((l) => l.mode === 'over'));
   assert.equal(layers.length, 3);
   assert.equal(layers.at(-1)!.event.start, 2 * S, 'the later start draws on top');
 });
 
-test('with crossfades disabled overlaps stack deterministically', () => {
-  const p = twoClips(-2 * S);
-  const off = { ...p, settings: { ...p.settings, autoCrossfade: false } };
-  const layers = videoLayers(off, 9 * S)[0].layers;
+const off = (p: Project): Project => ({ ...p, settings: { ...p.settings, autoCrossfade: false } });
+const on = (p: Project): Project => ({ ...p, settings: { ...p.settings, autoCrossfade: true } });
+
+test('overlaps created with automatic crossfades off stack deterministically', () => {
+  let { project } = insertMedia(off(sampleProject()), 'av', 0);
+  ({ project } = insertMedia(project, 'av', 8 * S));
+  const layers = videoLayers(project, 9 * S)[0].layers;
   assert.deepEqual(layers.map((l) => [l.mode, l.weight]), [['over', 1], ['over', 1]]);
-  assert.ok(audioParts(off, 9 * S, 9 * S + 1).every((x) => crossfadeGain(x.event, x.fades, 9 * S) === 1));
+  assert.ok(audioParts(project, 9 * S, 9 * S + 1).every((x) => crossfadeGain(x.event, x.fades, 9 * S) === 1));
+});
+
+test('turning automatic crossfades off keeps established crossfades, also through trims and moves', () => {
+  const p = off(twoClips(-2 * S));
+  const [a, b] = p.tracks[0].events;
+  assert.equal(eventFades(p.tracks[0], b.id).fadeIn, 2 * S, 'the toggle alone changes nothing');
+  const trimmed = trimEvents(p, [a.id], 'end', -1 * S);
+  assert.equal(eventFades(trimmed.tracks[0], b.id).fadeIn, 1 * S, 'an existing overlap keeps crossfading');
+  const moved = moveEvents(p, [b.id], 1 * S);
+  assert.equal(eventFades(moved.tracks[0], b.id).fadeIn, 1 * S);
+});
+
+test('a new overlap takes the setting at the moment it is created', () => {
+  const apart = twoClips(2 * S);
+  const [a, b] = apart.tracks[0].events;
+  const stacked = moveEvents(off(apart), [b.id], -4 * S);
+  assert.deepEqual(eventFades(stacked.tracks[0], b.id), { fadeIn: 0, fadeOut: 0 }, 'created with the setting off');
+  assert.equal(eventFades(on(stacked).tracks[0], b.id).fadeIn, 0, 'turning it on later does not add a crossfade');
+  const faded = moveEvents(on(apart), [b.id], -4 * S);
+  assert.equal(eventFades(faded.tracks[0], b.id).fadeIn, 2 * S);
+  // Separating the crossfaded pair and overlapping it again with the setting off: a new overlap.
+  const apartAgain = moveEvents(off(faded), [b.id], 10 * S);
+  const back = moveEvents(apartAgain, [b.id], -10 * S);
+  assert.deepEqual(eventFades(back.tracks[0], b.id), { fadeIn: 0, fadeOut: 0 });
+  assert.deepEqual(eventFades(back.tracks[0], a.id), { fadeIn: 0, fadeOut: 0 }, 'the stationary event follows the setting for the new overlap too');
+  // Within one drag (one edit from the same base) an existing overlap stays an existing overlap.
+  const dragged = moveEvents(off(faded), [b.id], 1 * S);
+  assert.equal(eventFades(dragged.tracks[0], b.id).fadeIn, 1 * S);
+});
+
+test('splitting keeps the crossfade flags on both halves', () => {
+  const p = off(twoClips(-2 * S));
+  const split = splitEvents(p, null, 12 * S).project;
+  const b = split.tracks[0].events.find((e) => e.start === 8 * S)!;
+  assert.equal(eventFades(split.tracks[0], b.id).fadeIn, 2 * S);
 });
 
 test('triple overlaps nest dissolves in start order', () => {

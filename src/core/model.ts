@@ -10,6 +10,9 @@
 import type { Rate, Ticks } from './time.ts';
 import { TICKS_PER_SECOND, frameTicks } from './time.ts';
 import type { Effect } from './effects.ts';
+import type { Interp, Span } from './anim.ts';
+
+export type { Interp, Span } from './anim.ts';
 
 export type Id = string;
 
@@ -22,7 +25,11 @@ export interface ProjectSettings {
   height: number;
   rate: Rate;
   sampleRate: number;
-  /** Overlapping events on a track crossfade; otherwise the later event covers the earlier one. */
+  /**
+   * Overlaps created while this is on crossfade; overlaps created while it is
+   * off do not. Changing it leaves existing overlaps as they are (see
+   * `crossfadeIn` and `crossfadeOut` on events).
+   */
   autoCrossfade: boolean;
 }
 
@@ -65,9 +72,14 @@ export interface Asset {
   duration: Ticks;
   video?: VideoInfo;
   audio?: AudioInfo;
+  /**
+   * Media sampling repeats every `duration`: an event reading source time s
+   * reads the media at s mod duration, so events may run past the end of the
+   * file. Animation time does not wrap. Set when replacing media with a
+   * shorter file.
+   */
+  loop?: boolean;
 }
-
-export type Interp = 'linear' | 'hold';
 
 /** Crop as fractions of the source size: left, top, right, bottom. */
 export type Crop = [number, number, number, number];
@@ -78,6 +90,8 @@ export interface PanKey {
   time: Ticks;
   /** How values travel to the next keyframe. */
   interp: Interp;
+  /** The part of the easing curve the segment to the next key uses (see `anim.ts`); absent means all of it. */
+  span?: Span;
   x: number;
   y: number;
   w: number;
@@ -95,6 +109,12 @@ export interface PanCrop {
   keepAspect: boolean;
   /** Sorted by time; always at least one. A single key is a static transform. */
   keys: PanKey[];
+  /**
+   * Source size the keys are expressed in, when it differs from the current
+   * source (its media was replaced by a file of another size). Absent: the
+   * current source size. See `pancrop.ts` for the mapping.
+   */
+  ref?: [number, number];
 }
 
 export interface TextStyle {
@@ -121,6 +141,15 @@ interface EventBase {
   offset: Ticks;
   /** Events sharing a group id are selected and edited together (linked A/V). */
   groupId: Id | null;
+  /**
+   * Whether this event crossfades where it partially overlaps an earlier
+   * (`crossfadeIn`) or a later (`crossfadeOut`) event on its track; an overlap
+   * crossfades when the earlier event's `crossfadeOut` and the later event's
+   * `crossfadeIn` are both set. Edits that create an overlap set both sides
+   * from the automatic crossfade setting at that moment.
+   */
+  crossfadeIn: boolean;
+  crossfadeOut: boolean;
 }
 
 export interface VideoEvent extends EventBase {
@@ -136,6 +165,8 @@ export interface AudioEvent extends EventBase {
   source: { kind: 'media'; assetId: Id };
   /** Linear event gain. */
   gain: number;
+  /** Duration-preserving transposition in cents (100 per semitone), an integer in ±2400. */
+  pitch: number;
 }
 
 export type TimelineEvent = VideoEvent | AudioEvent;
@@ -181,12 +212,19 @@ export function minEventLength(project: Project): Ticks {
   return frameTicks(project.settings.rate);
 }
 
-/** Longest the event may extend from its offset; Infinity for stills and text. */
+/** Longest the event may extend from its offset; Infinity for stills, text and looping media. */
 export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
   if (e.source.kind !== 'media') return Infinity;
   const asset = project.assets[e.source.assetId];
-  if (!asset || asset.kind === 'image') return Infinity;
+  if (!asset || asset.kind === 'image' || asset.loop) return Infinity;
   return asset.duration;
+}
+
+/** Where the media is read for source time `s`: wrapped into the file for looping assets. */
+export function mediaTime(asset: Asset | undefined, s: Ticks): Ticks {
+  if (!asset?.loop || asset.duration <= 0) return s;
+  const r = s % asset.duration;
+  return r < 0 ? r + asset.duration : r;
 }
 
 /** Displayed source size in pixels for Pan/Crop; text uses the frame size. */

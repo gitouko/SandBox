@@ -3,18 +3,21 @@
  * events crossfade, and how tracks stack. Shared by preview, playback and
  * export so all three render the same thing.
  *
- * Automatic crossfades (when enabled) are derived from overlaps, never
- * stored. On one track, with events ordered by start:
+ * Crossfade lengths are derived from overlaps, never stored; whether an
+ * overlap crossfades is stored on its two events (`crossfadeOut` on the
+ * earlier, `crossfadeIn` on the later), set when an edit creates the overlap
+ * (see `stampCrossfades`). On one track, with events ordered by start:
  * - A later event B *partially* overlapping an earlier event A
- *   (A.start < B.start < A.end < B.end) crossfades over [B.start, A.end):
- *   video dissolves linearly, audio uses equal-power gains (A cos, B sin).
+ *   (A.start < B.start < A.end < B.end) crossfades over [B.start, A.end) when
+ *   A.crossfadeOut and B.crossfadeIn are set: video dissolves linearly, audio
+ *   uses equal-power gains (A cos, B sin).
  * - An event contained in another, or starting at the same time, does not
  *   crossfade; it simply draws on top.
- * - With several overlaps, each event's fade-in is its longest partial
+ * - With several overlaps, each event's fade-in is its longest crossfading
  *   overlap with an earlier event and its fade-out its longest with a later
  *   one; dissolves nest in start order.
- * With crossfades disabled, later events draw over earlier ones and
- * overlapping audio is summed.
+ * Overlaps that do not crossfade stack: later events draw over earlier ones
+ * and overlapping audio is summed.
  */
 
 import type { AudioEvent, Id, Project, TimelineEvent, Track, VideoEvent } from './model.ts';
@@ -43,7 +46,7 @@ function trackIndex(track: Track): TrackIndex {
     const aEnd = eventEnd(a);
     for (let j = i + 1; j < ev.length && ev[j].start < aEnd; j++) {
       const b = ev[j];
-      if (b.start > a.start && eventEnd(b) > aEnd) {
+      if (b.start > a.start && eventEnd(b) > aEnd && a.crossfadeOut && b.crossfadeIn) {
         const overlap = aEnd - b.start;
         const fa = fades.get(a.id) ?? { ...NO_FADE };
         const fb = fades.get(b.id) ?? { ...NO_FADE };
@@ -62,8 +65,21 @@ function trackIndex(track: Track): TrackIndex {
   return ix;
 }
 
-export function eventFades(track: Track, id: Id, auto: boolean): Fades {
-  return auto ? (trackIndex(track).fades.get(id) ?? NO_FADE) : NO_FADE;
+export function eventFades(track: Track, id: Id): Fades {
+  return trackIndex(track).fades.get(id) ?? NO_FADE;
+}
+
+/** Pairs [earlier, later] of events on the track that partially overlap (whether or not they crossfade). */
+export function partialOverlaps(track: Track): [TimelineEvent, TimelineEvent][] {
+  const ev = track.events;
+  const out: [TimelineEvent, TimelineEvent][] = [];
+  for (let i = 0; i < ev.length; i++) {
+    const aEnd = eventEnd(ev[i]);
+    for (let j = i + 1; j < ev.length && ev[j].start < aEnd; j++) {
+      if (ev[j].start > ev[i].start && eventEnd(ev[j]) > aEnd) out.push([ev[i], ev[j]]);
+    }
+  }
+  return out;
 }
 
 /** Events with start <= t < end, in stacking order (bottom first). */
@@ -138,7 +154,6 @@ export function audibleTracks(p: Project, type: Track['type']): Track[] {
  * track's opacity.
  */
 export function videoLayers(p: Project, t: Ticks): { track: Track; layers: VideoLayer[] }[] {
-  const auto = p.settings.autoCrossfade;
   const out: { track: Track; layers: VideoLayer[] }[] = [];
   const tracks = audibleTracks(p, 'video');
   for (let i = tracks.length - 1; i >= 0; i--) {
@@ -147,7 +162,7 @@ export function videoLayers(p: Project, t: Ticks): { track: Track; layers: Video
     const layers: VideoLayer[] = [];
     for (const e of activeEvents(track, t)) {
       const event = e as VideoEvent;
-      const f = eventFades(track, e.id, auto);
+      const f = eventFades(track, e.id);
       const u = fadeInProgress(e, f, t);
       layers.push(u < 1 ? { event, track, mode: 'dissolve', weight: u } : { event, track, mode: 'over', weight: 1 });
     }
@@ -164,11 +179,10 @@ export interface AudioPart {
 
 /** Audio events overlapping [t0, t1) on audible tracks, with their crossfades. */
 export function audioParts(p: Project, t0: Ticks, t1: Ticks): AudioPart[] {
-  const auto = p.settings.autoCrossfade;
   const out: AudioPart[] = [];
   for (const track of audibleTracks(p, 'audio')) {
     if (track.volume <= 0) continue;
-    for (const e of eventsInRange(track, t0, t1)) out.push({ event: e as AudioEvent, track, fades: eventFades(track, e.id, auto) });
+    for (const e of eventsInRange(track, t0, t1)) out.push({ event: e as AudioEvent, track, fades: eventFades(track, e.id) });
   }
   return out;
 }

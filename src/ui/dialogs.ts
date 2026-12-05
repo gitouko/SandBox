@@ -1,12 +1,14 @@
 /** Modal dialogs: export, media relinking, project properties, shortcuts and about. */
 
 import { APP_VERSION, type App } from '../app.ts';
-import type { Asset, ProjectSettings } from '../core/model.ts';
-import { projectEnd } from '../core/model.ts';
-import { PROJECT_RATES, TICKS_PER_SECOND, rateLabel } from '../core/time.ts';
+import type { Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
+import { expandGroups, moveEvents, setPitch, slipEvents, trimEvents, updateEvent } from '../core/edit.ts';
+import { projectEnd, sourceLimit } from '../core/model.ts';
+import { PROJECT_RATES, TICKS_PER_SECOND, formatTimecode, frameTicks, parseTimecode, rateLabel } from '../core/time.ts';
+import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
 import { exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
-import { formatSeconds, h, icon } from './dom.ts';
+import { checkControl, dbField, formatSeconds, h, icon, numberControl, parseNumber } from './dom.ts';
 
 export function modal(title: string, ...content: (Node | string)[]): { el: HTMLElement; close: () => void; body: HTMLElement; footer: HTMLElement; onClose: (() => void) | null } {
   const body = h('div', { class: 'dialog-body' }, ...content);
@@ -214,8 +216,9 @@ export function settingsDialog(app: App): void {
     h('p', { class: 'hint' }, 'Changing the size keeps each event\'s Pan/Crop box in source pixels; pictures may need refitting.'),
   );
   d.footer.append(button('Cancel', () => d.close()), button('OK', () => {
-    const even = (v: string) => Math.max(16, Math.min(8192, Math.round(Number(v) / 2) * 2 || 16));
-    const next: ProjectSettings = { ...s, width: even(w.value), height: even(hgt.value), rate: { ...PROJECT_RATES[Number(rate.value)] }, sampleRate: Number(sr.value) };
+    // An empty or malformed size keeps the current one rather than becoming 16 px.
+    const even = (v: string, current: number) => { const n = parseNumber(v); return n === null ? current : Math.max(16, Math.min(8192, Math.round(n / 2) * 2)); };
+    const next: ProjectSettings = { ...s, width: even(w.value, s.width), height: even(hgt.value, s.height), rate: { ...PROJECT_RATES[Number(rate.value)] }, sampleRate: Number(sr.value) };
     app.edit('Project properties', (p) => ({ ...p, settings: next }));
     d.close();
   }, 'primary'));
@@ -225,8 +228,15 @@ export const SHORTCUTS: [string, string][] = [
   ['Space', 'Play / pause'], ['Left / Right', 'Previous / next frame'], ['Home / End', 'Go to start / end'],
   ['S', 'Split at cursor'], ['Delete', 'Delete selected events'], ['Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste at cursor'],
   ['Ctrl+D', 'Duplicate'], ['Ctrl+Z / Ctrl+Y', 'Undo / redo'], ['Ctrl+A', 'Select all events'], ['G / U', 'Group / ungroup'],
-  ['+ / -', 'Zoom in / out'], ['\\', 'Fit project in timeline'], ['Ctrl+wheel', 'Zoom timeline'], ['Shift+wheel', 'Scroll timeline'],
+  ['Alt+Enter', 'Event properties'],
+  ['= / -', 'Audio selected: pitch up / down a semitone; otherwise zoom in / out'],
+  ['Shift+= / Shift+-', 'Pitch up / down an octave (12 semitones)'],
+  ['Ctrl+= / Ctrl+-', 'Pitch up / down a cent (0.01 semitone)'],
+  ['Ctrl+Shift+= or -', 'Reset pitch'],
+  ['Numpad + / -', 'Same as = / - (Shift: octave)'],
+  ['\\', 'Fit project in timeline'], ['Ctrl+wheel', 'Zoom timeline'], ['Shift+wheel', 'Scroll timeline'],
   ['Ctrl+S / Ctrl+O', 'Save / open project'], ['Ctrl+I', 'Import media'], ['Ctrl+M', 'Render as…'], ['Esc', 'Cancel drag / close window'],
+  ['Keyframes: Ins / Del', 'Add / delete keyframes (in the keyframe lane)'], ['Keyframes: Page Up / Down', 'Previous / next keyframe'],
 ];
 
 export function shortcutsDialog(): void {
@@ -238,7 +248,174 @@ export function aboutDialog(): void {
   const d = modal('About SandBox',
     h('p', {}, h('strong', {}, `SandBox ${APP_VERSION} (prototype)`)),
     h('p', {}, 'A free, open-source, browser-based video editor for YouTube Poops, YTPMVs and any other creative editing. Your media stays on your computer.'),
-    h('p', {}, 'Licensed under the GNU General Public License, version 3 or later. Uses Mediabunny (MPL-2.0) for media containers.'),
+    h('p', {}, 'Licensed under the GNU General Public License, version 3 or later. Uses Mediabunny (MPL-2.0) for media containers and Signalsmith Stretch with Signalsmith Linear (MIT) for pitch shifting. ', h('a', { href: 'THIRD_PARTY_LICENSES.txt', target: '_blank', rel: 'noopener' }, 'Third-party licenses')),
   );
   d.footer.append(button('Close', () => d.close(), 'primary'));
 }
+
+/**
+ * Event Properties: exact values for the selected events, applied as you
+ * type (each change one undo step). Timing edits move, trim or slip the
+ * focused event together with its group, so linked audio and video stay in
+ * sync; a value the source or the timeline cannot honour is limited, and the
+ * dialog says so. Opacity applies to every selected video event, gain and
+ * pitch to every selected audio event, as absolute values; fields whose
+ * selected events differ show "mixed" until a value is typed.
+ */
+export function eventPropertiesDialog(app: App): void {
+  const pick = () => app.selectedEvents();
+  if (!pick().length) { app.notify('Select one or more events first.', 'warn'); return; }
+  const first = pick()[0];
+  const focusId: Id = (app.focusEvent()?.event ?? first).id;
+  const rate = () => app.project.settings.rate;
+  const ft = () => frameTicks(rate());
+  const timeOpts = (onTicks: (t: number, final: boolean) => void, title: string) => ({
+    step: 1, digits: 0, integer: true, title,
+    format: (frames: number) => formatTimecode(frames * ft(), rate()),
+    parse: (t: string) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
+    onInput: (frames: number, final: boolean) => { if (final) onTicks(frames * ft(), final); },
+  });
+  const focus = () => app.project.tracks.flatMap((t) => t.events).find((e) => e.id === focusId) ?? null;
+  const limited = (what: string) => app.notify(`${what} was limited by the source media or the start of the timeline.`, 'warn');
+  const position = numberControl('Position', 0, timeOpts((t) => {
+    const e = focus();
+    if (!e) return;
+    app.edit('Event position', (p) => moveEvents(p, [e.id], t - e.start));
+    if (focus()?.start !== t) limited('The position');
+  }, 'Start of the event on the timeline; its group moves with it'));
+  const length = numberControl('Length', 0, { ...timeOpts((t) => {
+    const e = focus();
+    if (!e) return;
+    app.edit('Event length', (p) => trimEvents(p, [e.id], 'end', t - e.length));
+    if (focus()?.length !== t) limited('The length');
+  }, 'Duration on the timeline; its group changes with it'), min: 1 });
+  const offset = numberControl('Source start', 0, timeOpts((t) => {
+    const e = focus();
+    if (!e) return;
+    let applied = 0;
+    app.edit('Slip event', (p) => { const r = slipEvents(p, [e.id], t - e.offset); applied = r.applied; return r.project; });
+    if (applied !== t - e.offset) limited('The source start');
+  }, 'Where the event starts reading its source (slip): the content moves under the event, position and length stay'));
+  const setVideo = (label: string, fn: (e: VideoEvent) => VideoEvent) => app.edit(label, (p) => pick().filter((e) => e.type === 'video').reduce((acc, e) => updateEvent<VideoEvent>(acc, e.id, fn), p));
+  const setAudio = (label: string, fn: (e: AudioEvent) => AudioEvent) => app.edit(label, (p) => pick().filter((e) => e.type === 'audio').reduce((acc, e) => updateEvent<AudioEvent>(acc, e.id, fn), p));
+  const opacity = numberControl('Opacity', 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, final) => { if (final) setVideo('Event opacity', (e) => ({ ...e, opacity: v / 100 })); } });
+  const gain = dbField('Gain', 1, 16, (v, final) => { if (final) setAudio('Event gain', (e) => ({ ...e, gain: v })); }, undefined, 'Event gain');
+  const pitch = numberControl('Pitch', 0, {
+    step: 1, min: -24, max: 24, digits: 2, unit: 'st',
+    title: 'Transposition in semitones, two decimals (cents); the duration does not change',
+    onInput: (st, final) => { if (final) app.edit('Event pitch', (p) => setPitch(p, pick().filter((e) => e.type === 'audio').map((e) => e.id), Math.round(st * 100))); },
+  });
+  const pitchCents = h('span', { class: 'hint' });
+  const info = h('div', { class: 'export-info' });
+  const timingNote = h('p', { class: 'hint' });
+  const videoRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Video'), opacity.el);
+  const audioRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Audio'), gain.el,
+    h('div', { class: 'button-row' }, pitch.el, pitchCents, h('button', { type: 'button', onclick: () => app.edit('Reset pitch', (p) => setPitch(p, pick().filter((e) => e.type === 'audio').map((e) => e.id), 0)) }, 'Reset')));
+  const d = modal('Event Properties',
+    info,
+    h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Timing'), position.el, length.el, offset.el, timingNote),
+    videoRows,
+    audioRows,
+  );
+  d.el.classList.add('properties');
+  const same = <T,>(values: T[], ctrl: { set(v: number): void; setMixed(): void }, toNumber: (v: T) => number) => {
+    if (!values.length) return;
+    if (values.every((v) => v === values[0])) ctrl.set(toNumber(values[0]));
+    else ctrl.setMixed();
+  };
+  const refresh = () => {
+    const sel = pick();
+    if (!sel.length) { d.close(); return; }
+    const e = focus() ?? sel[0];
+    const group = expandGroups(app.project, [e.id]);
+    // Timing edits are relative moves of one event and its group; with more selected they would be ambiguous.
+    const single = sel.every((x) => group.has(x.id));
+    for (const c of [position, length, offset]) c.setDisabled(!single);
+    position.set(e.start / ft());
+    length.set(e.length / ft());
+    offset.set(e.offset / ft());
+    const limit = sourceLimit(app.project, e);
+    timingNote.textContent = single
+      ? `${group.size > 1 ? `Linked: ${group.size} events change together. ` : ''}${Number.isFinite(limit) ? `Source length ${formatTimecode(limit, rate())}.` : e.source.kind === 'media' && app.project.assets[e.source.assetId]?.loop ? 'The source loops, so the event may run past its end.' : ''}`
+      : 'Timing applies to one event (and its group) at a time; select a single event to edit it.';
+    const videos = sel.filter((x): x is VideoEvent => x.type === 'video');
+    const audios = sel.filter((x): x is AudioEvent => x.type === 'audio');
+    videoRows.hidden = !videos.length;
+    audioRows.hidden = !audios.length;
+    same(videos.map((x) => x.opacity), opacity, (v) => v * 100);
+    same(audios.map((x) => x.gain), gain, (v) => v);
+    same(audios.map((x) => x.pitch), pitch, (v) => v / 100);
+    const pitches = [...new Set(audios.map((x) => x.pitch))];
+    pitchCents.textContent = pitches.length === 1 ? `${pitches[0]} cents` : `${pitches.length} values`;
+    const names = [...new Set(sel.map((x: TimelineEvent) => (x.source.kind === 'media' ? app.project.assets[x.source.assetId]?.name ?? '' : 'Generated text')))];
+    info.textContent = `${sel.length === 1 ? '1 event' : `${sel.length} events`}: ${names.slice(0, 3).join(', ')}${names.length > 3 ? ', …' : ''}${sel.length > 1 ? ` · editing ${formatTimecode(e.start, rate())}` : ''}`;
+  };
+  const off = app.subscribe(refresh);
+  d.onClose = () => off();
+  d.footer.append(button('Close', () => d.close(), 'primary'));
+  refresh();
+}
+
+/**
+ * Replace Media: substitutes another file for an asset everywhere it is used,
+ * keeping every event's timing, source offsets, Pan/Crop, effects, pitch,
+ * gain and crossfades. Unlike relinking (the same media found again), the
+ * content is meant to change. The replacement must have the streams the
+ * events use; if it is shorter than the source times they read, it may loop.
+ */
+export async function replaceMediaDialog(app: App, asset: Asset): Promise<void> {
+  const picker = (window as unknown as { showOpenFilePicker?: (o: object) => Promise<FileSystemFileHandle[]> }).showOpenFilePicker;
+  let file: File | null = null;
+  let handle: FileSystemFileHandle | null = null;
+  if (picker) {
+    try { [handle] = await picker({ multiple: false }); file = await handle.getFile(); } catch { return; }
+  } else {
+    file = await new Promise<File | null>((res) => { const i = h('input', { type: 'file' }); i.addEventListener('change', () => res(i.files?.[0] ?? null)); i.addEventListener('cancel', () => res(null)); i.click(); });
+  }
+  if (!file) return;
+  const session = app.session;
+  let probed: Awaited<ReturnType<typeof probeFile>>;
+  try {
+    probed = await probeFile(file);
+  } catch (e) {
+    app.notify(e instanceof ImportError ? e.message : `${file.name}: ${(e as Error).message}`, 'error');
+    return;
+  }
+  const discardProbe = () => { probed.media.input?.dispose(); probed.media.image?.close(); };
+  if (session !== app.session || !app.project.assets[asset.id]) { discardProbe(); return; }
+  const plan = app.planReplacement(asset.id, probed.asset);
+  const found = probed.asset;
+  const describe = (a: Asset) => [
+    a.video ? `${a.kind === 'image' ? 'image' : 'video'} ${a.video.width}×${a.video.height}` : 'no picture',
+    a.audio ? `audio ${(a.audio.sampleRate / 1000).toFixed(1)} kHz` : 'no sound',
+    a.kind === 'image' ? '' : formatSeconds(a.duration / TICKS_PER_SECOND),
+  ].filter(Boolean).join(' · ');
+  const loopBox = checkControl(`Loop ${found.name}`, false, () => update(), 'Repeat the file: events keep their source times, the media is read at those times wrapped into the file. Animation keeps running; it does not restart at each repeat.');
+  const replaceBtn = button('Replace', () => go(), 'primary');
+  const notes = h('div', { class: 'replace-notes' }, ...plan.notes.map((n: string) => h('p', { class: 'note' }, n)));
+  const d = modal('Replace Media',
+    h('div', { class: 'export-info' },
+      h('div', {}, h('strong', {}, asset.name), ` — ${describe(asset)}`),
+      h('div', {}, '→ ', h('strong', {}, found.name), ` — ${describe(found)}`),
+      h('div', { class: 'hint' }, `${plan.events} event${plan.events === 1 ? '' : 's'} use this media. Their timing, source offsets, Pan/Crop, effects, pitch, gain and crossfades stay as they are.`),
+    ),
+    ...plan.errors.map((e: string) => h('p', { class: 'note error' }, e)),
+    notes,
+    ...(plan.tooShort ? [h('p', { class: 'note' }, plan.tooShort), loopBox.el] : []),
+  );
+  d.onClose = () => { if (!done) discardProbe(); };
+  let done = false;
+  const update = () => {
+    const loopChecked = (loopBox.el.querySelector('input') as HTMLInputElement).checked;
+    replaceBtn.disabled = plan.errors.length > 0 || (!!plan.tooShort && !loopChecked);
+  };
+  const go = () => {
+    const loop = !!plan.tooShort && (loopBox.el.querySelector('input') as HTMLInputElement).checked;
+    if (session !== app.session) { d.close(); return; }
+    done = app.replaceMedia(asset.id, probed, handle, loop);
+    d.close();
+  };
+  d.footer.append(button('Cancel', () => d.close()), replaceBtn);
+  update();
+}
+

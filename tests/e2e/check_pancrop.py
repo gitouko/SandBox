@@ -4,11 +4,11 @@ state, move/resize/rotate gestures as single undo steps, cancel, event switching
 gesture, field sync, high-DPI backing stores and square corners."""
 import json, math, os, sys, time
 from playwright.sync_api import sync_playwright
-from harness import serve, launch, MEDIA
+from harness import serve, launch, MEDIA, OWNER_SBX
 
 srv = serve()
 url = f'http://127.0.0.1:{srv.server_address[1]}/'
-sbx = open(os.path.join(MEDIA, 'test.sbx')).read()
+sbx = open(os.path.join(MEDIA, OWNER_SBX)).read()
 failures = []
 
 def check(name, ok, detail=''):

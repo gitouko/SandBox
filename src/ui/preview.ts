@@ -9,7 +9,7 @@ import type { App, PreviewQuality } from '../app.ts';
 import type { Project, VideoEvent } from '../core/model.ts';
 import { animTime, eventEnd, findEvent, projectEnd, sourceSize } from '../core/model.ts';
 import { updateEvent } from '../core/edit.ts';
-import { evalPan, fromObject, mapToFrame, mapToSource, placement, setPanAt, toObject, type ObjectTransform } from '../core/pancrop.ts';
+import { fromObject, mapToFrame, mapToSource, panAt, placement, toObject, writePanAt, type ObjectTransform } from '../core/pancrop.ts';
 import { videoLayers } from '../core/timeline.ts';
 import { formatTimecode, rateLabel } from '../core/time.ts';
 import { h, icon, iconButton } from './dom.ts';
@@ -127,7 +127,7 @@ export class PreviewView {
     const p = app.project;
     const frame: [number, number] = [p.settings.width, p.settings.height];
     const src = sourceSize(p, e);
-    const state = evalPan(e.panCrop, animTime(e, t));
+    const state = panAt(e.panCrop, animTime(e, t), src);
     const pl = placement(state, src, frame, e.panCrop.keepAspect);
     const k = this.display[0] / frame[0];
     const [l, tp, r, b] = pl.limits;
@@ -220,7 +220,7 @@ export class PreviewView {
     for (let i = stacks.length - 1; i >= 0; i--) {
       for (let j = stacks[i].layers.length - 1; j >= 0; j--) {
         const e = stacks[i].layers[j].event;
-        const pl = placement(evalPan(e.panCrop, animTime(e, t)), sourceSize(p, e), frame, e.panCrop.keepAspect);
+        const pl = placement(panAt(e.panCrop, animTime(e, t), sourceSize(p, e)), sourceSize(p, e), frame, e.panCrop.keepAspect);
         const [qx, qy] = mapToSource(pl, fx, fy);
         const [l, tp, r, b] = pl.limits;
         if (fx >= pl.clip[0] && fx < pl.clip[2] && fy >= pl.clip[1] && fy < pl.clip[3] && qx >= l && qx < r && qy >= tp && qy < b) return e.id;
@@ -295,9 +295,9 @@ export class PreviewView {
     const frame: [number, number] = [d.base.settings.width, d.base.settings.height];
     const src = sourceSize(d.base, ev);
     const at = animTime(ev, app.time);
-    const prev = evalPan(ev.panCrop, at);
+    const prev = panAt(ev.panCrop, at, src);
     const next = fromObject(o, prev, src, frame, ev.panCrop.keepAspect);
-    app.update(updateEvent<VideoEvent>(d.base, ev.id, (x) => ({ ...x, panCrop: setPanAt(x.panCrop, at, next) })));
+    app.update(updateEvent<VideoEvent>(d.base, ev.id, (x) => ({ ...x, panCrop: writePanAt(x.panCrop, at, next, src) })));
   }
 
   private pointerUp(): void {
