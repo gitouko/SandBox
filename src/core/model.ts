@@ -8,7 +8,7 @@
  */
 
 import type { Rate, Ticks } from './time.ts';
-import { frameTicks } from './time.ts';
+import { TICKS_PER_SECOND, frameTicks } from './time.ts';
 import type { Effect } from './effects.ts';
 
 export type Id = string;
@@ -222,4 +222,27 @@ export function projectEnd(project: Project): Ticks {
   let end = 0;
   for (const t of project.tracks) for (const e of t.events) end = Math.max(end, eventEnd(e));
   return end;
+}
+
+/**
+ * Why `found` (a probed file) is not the media `recorded` in the project, or
+ * null when it is the same media. Identity is the size and content
+ * fingerprint; stream metadata both sides report must agree as well, so a
+ * fingerprint collision cannot substitute a different picture or sound.
+ * Streams the browser cannot decode are absent from `found`; that is a
+ * decoding limitation, not a different file, so it is not compared.
+ */
+export function assetMismatch(recorded: Asset, found: Asset): string | null {
+  if (found.size !== recorded.size) return `its size differs (${found.size} bytes, expected ${recorded.size})`;
+  if (found.fingerprint !== recorded.fingerprint) return 'its content differs';
+  if ((recorded.kind === 'image') !== (found.kind === 'image')) return found.kind === 'image' ? 'it is an image' : 'it is not an image';
+  // Container durations are exact for one file; allow a millisecond for parser rounding.
+  if (Math.abs(found.duration - recorded.duration) > TICKS_PER_SECOND / 1000) return 'its duration differs';
+  const rv = recorded.video;
+  const fv = found.video;
+  if (rv && fv && (rv.width !== fv.width || rv.height !== fv.height || rv.rotation !== fv.rotation)) return `its picture is ${fv.width}×${fv.height}, expected ${rv.width}×${rv.height}`;
+  const ra = recorded.audio;
+  const fa = found.audio;
+  if (ra && fa && (ra.sampleRate !== fa.sampleRate || ra.channels !== fa.channels)) return 'its audio format differs';
+  return null;
 }

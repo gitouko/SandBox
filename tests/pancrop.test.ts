@@ -137,3 +137,63 @@ test('single key edits stay static; animated edits create keys at the cursor', (
   assert.deepEqual(moveKey(p, 50, 100).keys.map((k) => k.time), [0, 50, 100], 'occupied target is refused');
   assert.deepEqual(moveKey(p, 50, 150).keys.map((k) => k.time), [0, 100, 150]);
 });
+
+/** The source point frame pixel `p` shows, or null where the frame is transparent. */
+function shows(s: PanState, src: [number, number], keep: boolean, p: [number, number]): [number, number] | null {
+  const pl = placement(s, src, FRAME, keep);
+  if (p[0] < pl.clip[0] || p[0] >= pl.clip[2] || p[1] < pl.clip[1] || p[1] >= pl.clip[3]) return null;
+  const q = mapToSource(pl, p[0], p[1]);
+  const [l, t, r, b] = pl.limits;
+  return q[0] >= l && q[0] < r && q[1] >= t && q[1] < b ? q : null;
+}
+
+/** Counts frame pixels (sampled) where `after` at p + shift differs from `before` at p. */
+function differences(before: PanState, after: PanState, src: [number, number], shift: [number, number] = [0, 0]): number {
+  let n = 0;
+  for (let y = 3.5; y < FRAME[1]; y += 23) for (let x = 2.5; x < FRAME[0]; x += 29) {
+    const px = x + shift[0];
+    const py = y + shift[1];
+    if (px < 0 || py < 0 || px >= FRAME[0] || py >= FRAME[1]) continue;
+    const a = shows(before, src, true, [x, y]);
+    const b = shows(after, src, true, [px, py]);
+    if (!a !== !b || (a && b && Math.hypot(a[0] - b[0], a[1] - b[1]) > 1e-6)) n++;
+  }
+  return n;
+}
+
+test('direct manipulation of a rotated, letterboxed box keeps its letterbox', () => {
+  const src: [number, number] = [1280, 720];
+  // A square box zoomed into the source at 33°: the bars hide source content.
+  const prev: PanState = { ...defaultPanState(src, FRAME), x: 600, y: 380, w: 400, h: 400, rotation: 33 };
+  const o = toObject(prev, src, FRAME, true);
+  assert.equal(differences(prev, fromObject(o, prev, src, FRAME, true), src), 0, 'starting a drag changes nothing');
+  const moved = fromObject({ ...o, x: o.x + 210, y: o.y - 90, scaleX: o.scaleX * 1.3, scaleY: o.scaleY * 1.3 }, prev, src, FRAME, true);
+  const a = placement(prev, src, FRAME, true);
+  const b = placement(moved, src, FRAME, true);
+  assert.deepEqual(b.clip.map((v) => Math.round(v * 1e6)), a.clip.map((v) => Math.round(v * 1e6)), 'the letterbox window stays');
+  // Inside the window the picture follows the requested transform: source center moved and scaled.
+  const [cx, cy] = mapToFrame(b, src[0] / 2, src[1] / 2);
+  close(cx, o.x + 210); close(cy, o.y - 90);
+  close(b.scale[0], a.scale[0] * 1.3);
+});
+
+test('quarter-turn letterboxed boxes move as a whole, their footprint kept as crop', () => {
+  const src: [number, number] = [1280, 720];
+  for (const rotation of [90, 180, -90, 270]) {
+    const prev: PanState = { ...defaultPanState(src, FRAME), x: 640, y: 360, w: 500, h: 300, rotation };
+    const o = toObject(prev, src, FRAME, true);
+    assert.equal(differences(prev, fromObject(o, prev, src, FRAME, true), src), 0, `identity at ${rotation}°`);
+    const moved = fromObject({ ...o, x: o.x + 150, y: o.y + 40 }, prev, src, FRAME, true);
+    assert.equal(differences(prev, moved, src, [150, 40]), 0, `moved at ${rotation}°`);
+  }
+});
+
+test('a rotated letterbox that hides nothing (box covers the source) is dropped without visible change', () => {
+  const src: [number, number] = [1280, 720];
+  // After switching the project to 4:3, a 16:9 box covering the source is letterboxed but hides no content.
+  const prev: PanState = { ...defaultPanState(src, FRAME), w: 2400, h: 2400, rotation: 20 };
+  const o = toObject(prev, src, FRAME, true);
+  const moved = fromObject({ ...o, x: o.x - 120, y: o.y + 60 }, prev, src, FRAME, true);
+  close(moved.w / moved.h, 16 / 9);
+  assert.equal(differences(prev, moved, src, [-120, 60]), 0);
+});

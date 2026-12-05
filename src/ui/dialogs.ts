@@ -4,84 +4,111 @@ import { APP_VERSION, type App } from '../app.ts';
 import type { Asset, ProjectSettings } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { PROJECT_RATES, TICKS_PER_SECOND, rateLabel } from '../core/time.ts';
-import { ExportError, pickExportFile, planExport, runExport, type Container } from '../engine/export.ts';
+import { RenderError } from '../engine/frame.ts';
+import { exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
 import { formatSeconds, h, icon } from './dom.ts';
 
-export function modal(title: string, ...content: (Node | string)[]): { el: HTMLElement; close: () => void; body: HTMLElement; footer: HTMLElement } {
+export function modal(title: string, ...content: (Node | string)[]): { el: HTMLElement; close: () => void; body: HTMLElement; footer: HTMLElement; onClose: (() => void) | null } {
   const body = h('div', { class: 'dialog-body' }, ...content);
   const footer = h('footer', { class: 'dialog-footer' });
   const box = h('section', { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('header', { class: 'window-title' }, h('span', {}, title)), body, footer);
   const backdrop = h('div', { class: 'backdrop' }, box);
   const previous = document.activeElement as HTMLElement | null;
-  const close = () => { backdrop.remove(); previous?.focus?.(); };
+  const result = { el: box, close: () => {}, body, footer, onClose: null as (() => void) | null };
+  result.close = () => { backdrop.remove(); previous?.focus?.(); result.onClose?.(); };
   backdrop.addEventListener('keydown', (e) => {
     e.stopPropagation();
-    if (e.key === 'Escape' && !box.dataset.busy) close();
+    if (e.key === 'Escape' && !box.dataset.busy) result.close();
   });
   document.body.append(backdrop);
   setTimeout(() => (box.querySelector('button.primary, input, select, button') as HTMLElement | null)?.focus(), 0);
-  return { el: box, close, body, footer };
+  return result;
 }
 
 const button = (label: string, run: () => void, cls = ''): HTMLButtonElement => h('button', { type: 'button', class: cls, onclick: run }, label);
 
 export function exportDialog(app: App): void {
+  if (app.exporting) return;
   const p = app.project;
   const end = projectEnd(p);
   if (end <= 0) { app.notify('The timeline is empty; add media before rendering.', 'warn'); return; }
-  if (app.missingAssets().some((a) => p.tracks.some((t) => t.events.some((e) => e.source.kind === 'media' && e.source.assetId === a.id)))) {
-    app.notify('Some media used on the timeline is offline. Locate it before rendering.', 'error');
+  const problems = exportProblems(p, app.library);
+  if (problems.length) {
+    app.notify(`The render would not match the timeline: ${problems.join('; ')}. ${problems.some((x) => x.endsWith('offline')) ? 'Locate the missing media first.' : ''}`.trim(), 'error');
     return;
   }
   app.player.pause();
+  app.exporting = true;
   const format = h('select', { 'aria-label': 'Format' }, h('option', { value: 'mp4' }, 'MP4 (H.264 video, AAC audio)'), h('option', { value: 'webm' }, 'WebM (VP9 video, Opus audio)'));
   const info = h('div', { class: 'export-info' });
+  const silenceBox = h('input', { type: 'checkbox' });
+  const silence = h('label', { class: 'check', hidden: true }, silenceBox, h('span', {}, 'Render without sound'));
   const progress = h('progress', { max: '1', value: '0', class: 'export-progress', hidden: true });
   const status = h('div', { class: 'export-status', 'aria-live': 'polite' });
   const d = modal('Render As',
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Format'), format),
-    info, progress, status,
+    info, silence, progress, status,
   );
+  d.onClose = () => { app.exporting = false; };
+  const audible = hasAudibleAudio(p);
+  let plan: ExportPlan | null = null;
+  let running = false;
+  const updateStart = () => { start.disabled = running || !plan || (!plan.audioCodec && audible && !silenceBox.checked); };
+  silenceBox.addEventListener('change', updateStart);
   const describe = async () => {
+    plan = null;
+    updateStart();
     info.textContent = 'Checking encoder support…';
+    const container = format.value as Container;
     try {
-      const plan = await planExport(p, format.value as Container);
+      const next = await planExport(p, container);
+      if (format.value !== container) return;
+      plan = next;
       info.replaceChildren(
         h('div', {}, `${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps, ${formatSeconds(end / TICKS_PER_SECOND)}`),
-        h('div', {}, `Video ${plan.videoCodec.toUpperCase()} ${(plan.videoBitrate / 1e6).toFixed(1)} Mb/s · Audio ${plan.audioCodec ? `${plan.audioCodec.toUpperCase()} ${plan.audioBitrate / 1000} kb/s` : 'none'}`),
-        ...plan.notes.map((n) => h('div', { class: 'note' }, n)),
+        h('div', {}, `Video ${next.videoCodec.toUpperCase()} ${(next.videoBitrate / 1e6).toFixed(1)} Mb/s · Audio ${next.audioCodec ? `${next.audioCodec.toUpperCase()} ${next.audioBitrate / 1000} kb/s` : 'none'}`),
+        ...next.notes.map((n) => h('div', { class: 'note' }, n)),
       );
-      start.disabled = false;
+      silence.hidden = !!next.audioCodec || !audible;
     } catch (e) {
       info.replaceChildren(h('div', { class: 'note error' }, (e as Error).message));
-      start.disabled = true;
     }
+    updateStart();
   };
   format.addEventListener('change', () => void describe());
   let controller: AbortController | null = null;
-  const cancel = button('Cancel', () => { if (controller) controller.abort(); else d.close(); });
+  const cancel = button('Cancel', () => { if (controller) controller.abort(); else if (!running) d.close(); });
   const start = button('Render', () => void go(), 'primary');
-  start.disabled = true;
   d.footer.append(cancel, start);
   const go = async () => {
-    const container = format.value as Container;
-    let writable: FileSystemWritableFileStream | null = null;
-    const base = app.fileName.replace(/\.sbx$/i, '') || 'SandBox';
-    try {
-      writable = await pickExportFile(container, `${base}.${container}`);
-    } catch (e) {
-      if ((e as DOMException).name === 'AbortError') return;
-    }
-    const plan = await planExport(p, container);
-    controller = new AbortController();
+    // Set before the first await, so a second click cannot start another render.
+    if (running || !plan) return;
+    running = true;
     d.el.dataset.busy = '1';
-    start.disabled = true;
+    updateStart();
+    const container = format.value as Container;
+    const chosen: ExportPlan = { ...plan, acceptSilence: silenceBox.checked };
+    const base = app.fileName.replace(/\.sbx$/i, '') || 'SandBox';
+    let dest: ExportDestination | null = null;
+    try {
+      dest = await pickExportFile(container, `${base}.${container}`);
+    } catch (e) {
+      running = false;
+      delete d.el.dataset.busy;
+      updateStart();
+      if ((e as DOMException).name !== 'AbortError') status.replaceChildren(h('span', { class: 'note error' }, `Could not open the file: ${(e as Error).message}`));
+      return;
+    }
+    const outName = dest?.handle.name ?? `${base}.${container}`;
+    controller = new AbortController();
     format.disabled = true;
+    silenceBox.disabled = true;
     progress.hidden = false;
+    status.textContent = '';
     const t0 = performance.now();
     try {
-      const blob = await runExport(p, app.library, plan, writable, (pr) => {
+      const blob = await runExport(p, app.library, chosen, dest?.writable ?? null, (pr) => {
         progress.value = pr.frame / pr.frames;
         const rate = pr.frame / (pr.elapsedMs / 1000);
         const left = (pr.frames - pr.frame) / rate;
@@ -90,21 +117,24 @@ export function exportDialog(app: App): void {
       const seconds = (performance.now() - t0) / 1000;
       if (blob) {
         const url = URL.createObjectURL(blob);
-        const a = h('a', { href: url, download: `${base}.${container}` });
+        const a = h('a', { href: url, download: outName });
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 60_000);
       }
-      app.notify(`Rendered ${base}.${container} in ${formatSeconds(seconds)}.`);
+      app.notify(`Rendered ${outName} in ${formatSeconds(seconds)}.`);
       d.close();
     } catch (e) {
-      if ((e as DOMException).name === 'AbortError') { status.textContent = 'Render canceled. The partial file was discarded.'; }
-      else status.replaceChildren(h('span', { class: 'note error' }, e instanceof ExportError ? e.message : `Render failed: ${(e as Error).message}`));
+      const untouched = !dest ? '' : dest.previousSize > 0 ? ` ${outName} was not changed.` : ` Nothing was written; ${outName} was left empty and can be deleted.`;
+      if ((e as DOMException).name === 'AbortError') status.textContent = `Render canceled.${untouched}`;
+      else status.replaceChildren(h('span', { class: 'note error' }, `${e instanceof RenderError ? e.message : `Render failed: ${(e as Error).message}`}${untouched}`));
       delete d.el.dataset.busy;
-      start.disabled = false;
       format.disabled = false;
+      silenceBox.disabled = false;
       progress.hidden = true;
     } finally {
       controller = null;
+      running = false;
+      updateStart();
     }
   };
   void describe();
@@ -149,7 +179,7 @@ export function relinkDialog(app: App, only?: Asset): void {
           if (!asset) continue;
           const fh = entry as FileSystemFileHandle;
           const file = await fh.getFile();
-          if (file.size === asset.size && (await app.relink(asset, file, fh))) found++;
+          if (file.size === asset.size && (await app.relink(asset, file, fh, true))) found++;
         }
       }
     };

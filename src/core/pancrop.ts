@@ -223,19 +223,46 @@ export function toObject(s: PanState, src: [number, number], frame: [number, num
   };
 }
 
+const isQuarterTurn = (deg: number) => {
+  const r = ((deg % 90) + 90) % 90;
+  return r < 1e-9 || 90 - r < 1e-9;
+};
+
+/** Whether the rotated box covers the whole visible (edge-cropped) source, so its letterbox hides nothing. */
+function boxCoversSource(s: PanState, src: [number, number]): boolean {
+  const rad = (s.rotation * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const n = Math.sin(rad);
+  const [l, t, r, b] = s.crop.map((v) => Math.min(1, Math.max(0, v)));
+  const tol = 1e-6 * Math.max(s.w, s.h);
+  return [[l * src[0], t * src[1]], [(1 - r) * src[0], t * src[1]], [(1 - r) * src[0], (1 - b) * src[1]], [l * src[0], (1 - b) * src[1]]].every(([qx, qy]) => {
+    const dx = qx - s.x;
+    const dy = qy - s.y;
+    return Math.abs(dx * c + dy * n) <= s.w / 2 + tol && Math.abs(-dx * n + dy * c) <= s.h / 2 + tol;
+  });
+}
+
 /**
- * The Pan/Crop state that produces object transform `o`. With the aspect
- * maintained, the box takes the frame's aspect so the whole frame stays
- * visible; letterboxing the previous unrotated box applied is moved into the
- * edge crop so the visible content does not change. Rotated boxes cannot carry
- * their letterbox into an axis-aligned crop, so it is dropped.
+ * The Pan/Crop state that produces object transform `o`, keeping exactly what
+ * the previous state `prev` showed.
+ *
+ * Normally the box takes the frame's aspect, so the whole picture moves
+ * freely. A box of another aspect with the aspect maintained is letterboxed:
+ * the frame shows only the box's footprint. That letterbox is preserved:
+ * - box edges along the source axes (rotation a multiple of 90°): the
+ *   footprint becomes an edge crop, and the cropped picture moves as a whole;
+ * - any other rotation, when the box covers the whole visible source: the
+ *   letterbox hides nothing, so nothing needs preserving;
+ * - otherwise an axis-aligned crop cannot express a rotated footprint, so the
+ *   box keeps its shape and the letterbox window stays where it is while the
+ *   picture moves, scales and turns inside it.
  */
 export function fromObject(o: ObjectTransform, prev: PanState, src: [number, number], frame: [number, number], keepAspect: boolean): PanState {
   const [W, H] = frame;
   const sx = o.scaleX;
   const sy = keepAspect ? o.scaleX : o.scaleY;
-  const w = W / sx;
-  const h = H / sy;
+  let w = W / sx;
+  let h = H / sy;
   const rotation = oneFlip(o) ? o.rotation : 0 - o.rotation;
   const rad = (rotation * Math.PI) / 180;
   const c = Math.cos(rad);
@@ -246,14 +273,23 @@ export function fromObject(o: ObjectTransform, prev: PanState, src: [number, num
   const dx = (fx * (o.x - W / 2)) / sx;
   const dy = (fy * (o.y - H / 2)) / sy;
   let crop = prev.crop;
-  if (keepAspect && Math.abs(prev.w / prev.h - W / H) > 1e-9 && Math.abs(prev.rotation % 360) < 1e-9) {
-    const [l, t, r, b] = prev.crop;
-    crop = [
-      Math.max(l, (prev.x - prev.w / 2) / src[0]),
-      Math.max(t, (prev.y - prev.h / 2) / src[1]),
-      Math.max(r, 1 - (prev.x + prev.w / 2) / src[0]),
-      Math.max(b, 1 - (prev.y + prev.h / 2) / src[1]),
-    ].map((v) => Math.min(1, Math.max(0, v))) as Crop;
+  if (keepAspect && Math.abs(prev.w / prev.h - W / H) > 1e-9) {
+    if (isQuarterTurn(prev.rotation)) {
+      // The footprint's extent along the source axes (width and height swap at 90° and 270°).
+      const across = Math.abs(Math.sin((prev.rotation * Math.PI) / 180)) > 0.5;
+      const [ew, eh] = across ? [prev.h, prev.w] : [prev.w, prev.h];
+      const [l, t, r, b] = prev.crop;
+      crop = [
+        Math.max(l, (prev.x - ew / 2) / src[0]),
+        Math.max(t, (prev.y - eh / 2) / src[1]),
+        Math.max(r, 1 - (prev.x + ew / 2) / src[0]),
+        Math.max(b, 1 - (prev.y + eh / 2) / src[1]),
+      ].map((v) => Math.min(1, Math.max(0, v))) as Crop;
+    } else if (!boxCoversSource(prev, src)) {
+      const k = Math.min(W / prev.w, H / prev.h) / sx;
+      w = prev.w * k;
+      h = prev.h * k;
+    }
   }
   return {
     x: src[0] / 2 - (c * dx - n * dy),

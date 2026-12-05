@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>SandBox export check</title>
+    <style>
+      body { background: #191b1e; color: #e5e7ea; font: 13px system-ui, sans-serif; margin: 24px; }
+      table { border-collapse: collapse; }
+      td, th { padding: 4px 10px; border-bottom: 1px solid #383d44; text-align: left; vertical-align: top; }
+      .pass { color: #8fd18f; } .fail { color: #e08080; }
+    </style>
+  </head>
+  <body>
+    <h1>Export check</h1>
+    <p>Renders small projects through the real export path (WebCodecs, WebGL, Mediabunny) into a simulated file and checks success, failure reporting, cancellation and what reaches the file. Needs the media from <code>tests/e2e/make_media.sh</code>.</p>
+    <div id="out">Running…</div>
+    <script type="module" src="./export.ts"></script>
+  </body>
+</html>

@@ -3,19 +3,24 @@
  * full resolution) and drawn by its own compositor; audio comes from the same
  * mixer as playback. Output streams to a file when the browser allows it, so
  * long renders never accumulate in memory.
+ *
+ * A render either completes or changes nothing: the destination file is
+ * written through the File System Access API's pending copy and replaced only
+ * after the output is finalized. Required media that is offline or cannot be
+ * decoded fails the render with a message naming it.
  */
 
-import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output, StreamTarget, WebMOutputFormat, canEncodeAudio, canEncodeVideo, type Target } from 'mediabunny';
+import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output, StreamTarget, WebMOutputFormat, canEncodeAudio, canEncodeVideo, type StreamTargetChunk, type Target } from 'mediabunny';
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
-import { videoLayers } from '../core/timeline.ts';
+import { audibleTracks, videoLayers } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, frameTicks, rateToFps, type Ticks } from '../core/time.ts';
 import { mixInto, neededAudio } from '../audio/mixer.ts';
 import { PcmCache } from '../audio/pcm.ts';
 import { FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import { Compositor } from '../render/compositor.ts';
-import { buildFrame } from './frame.ts';
+import { RenderError, buildFrame } from './frame.ts';
 
 export type Container = 'mp4' | 'webm';
 
@@ -26,9 +31,11 @@ export interface ExportPlan {
   videoBitrate: number;
   audioBitrate: number;
   notes: string[];
+  /** The user accepted a render without sound although the project has audio (no audio encoder). */
+  acceptSilence?: boolean;
 }
 
-export class ExportError extends Error {}
+export class ExportError extends RenderError {}
 
 /** Picks codecs the browser can actually encode at the project's size, or explains why it cannot. */
 export async function planExport(p: Project, container: Container): Promise<ExportPlan> {
@@ -58,78 +65,145 @@ export interface ExportProgress {
   elapsedMs: number;
 }
 
-/** Writes to a file chosen with the File System Access API, or returns null if unavailable. */
-export async function pickExportFile(container: Container, suggestedName: string): Promise<FileSystemWritableFileStream | null> {
+export interface ExportDestination {
+  handle: FileSystemFileHandle;
+  writable: FileSystemWritableFileStream;
+  /** Size of the chosen file before rendering; 0 when the picker created it. */
+  previousSize: number;
+}
+
+/** Opens a file chosen with the File System Access API, or returns null if the API is unavailable. */
+export async function pickExportFile(container: Container, suggestedName: string): Promise<ExportDestination | null> {
   const picker = (window as unknown as { showSaveFilePicker?: (o: object) => Promise<FileSystemFileHandle> }).showSaveFilePicker;
   if (!picker) return null;
   const handle = await picker({
     suggestedName,
     types: [{ description: container === 'mp4' ? 'MP4 video' : 'WebM video', accept: container === 'mp4' ? { 'video/mp4': ['.mp4'] } : { 'video/webm': ['.webm'] } }],
   });
-  return handle.createWritable();
+  const previousSize = (await handle.getFile()).size;
+  return { handle, writable: await handle.createWritable(), previousSize };
+}
+
+/** True when some audible audio event would contribute to the render. */
+export function hasAudibleAudio(p: Project): boolean {
+  return audibleTracks(p, 'audio').some((t) => t.volume > 0 && t.events.some((e) => e.type === 'audio' && e.gain > 0));
 }
 
 /**
- * Renders the whole project. With `writable` the file is streamed to disk;
- * otherwise the result is returned as a Blob.
+ * Problems that would make the render silently differ from the timeline:
+ * offline media and streams this browser cannot decode. Muted tracks and
+ * silent events don't count.
+ */
+export function exportProblems(p: Project, library: MediaLibrary): string[] {
+  const problems = new Map<string, string>();
+  const add = (assetId: string, what: string) => {
+    const name = p.assets[assetId]?.name ?? assetId;
+    problems.set(`${assetId}:${what}`, `${name}: ${what}`);
+  };
+  for (const track of audibleTracks(p, 'video')) {
+    if (track.volume <= 0) continue;
+    for (const e of track.events) {
+      if (e.type !== 'video' || e.source.kind !== 'media') continue;
+      const m = library.get(e.source.assetId);
+      if (!m) add(e.source.assetId, 'offline');
+      else if (!m.image && !m.video) add(e.source.assetId, 'this browser cannot decode its video');
+    }
+  }
+  for (const track of audibleTracks(p, 'audio')) {
+    if (track.volume <= 0) continue;
+    for (const e of track.events) {
+      if (e.type !== 'audio' || e.gain <= 0) continue;
+      const m = library.get(e.source.assetId);
+      if (!m) add(e.source.assetId, 'offline');
+      else if (!m.audio) add(e.source.assetId, 'this browser cannot decode its audio');
+    }
+  }
+  return [...problems.values()];
+}
+
+/**
+ * Forwards Mediabunny's positioned writes to the file but ignores its close:
+ * the file is committed (`close`) or discarded (`abort`) by `runExport` alone,
+ * because Mediabunny closes its target on cancel too, which would replace the
+ * destination with a partial file.
+ */
+function guardedStream(file: FileSystemWritableFileStream): WritableStream<StreamTargetChunk> {
+  return new WritableStream<StreamTargetChunk>({ write: (chunk) => file.write(chunk) });
+}
+
+/**
+ * Renders the whole project. With `file` the result streams to it and is
+ * committed only when complete (the function returns null); otherwise the
+ * result is returned as a Blob. On failure or cancel the file is discarded and
+ * the error is rethrown (an AbortError for cancel).
  */
 export async function runExport(
   p: Project,
   library: MediaLibrary,
   plan: ExportPlan,
-  writable: FileSystemWritableFileStream | null,
+  file: FileSystemWritableFileStream | null,
   onProgress: (pr: ExportProgress) => void,
   signal: AbortSignal,
 ): Promise<Blob | null> {
   const { width, height, rate, sampleRate } = p.settings;
   const end = projectEnd(p);
-  if (end <= 0) throw new ExportError('The timeline is empty.');
-  const ft = frameTicks(rate);
-  const frameCount = Math.ceil(end / ft);
-  const canvas = new OffscreenCanvas(width, height);
-  const compositor = new Compositor(canvas);
-  const frames = new FrameProvider(library);
-  const pcm = new PcmCache(library);
-  const target: Target = writable ? new StreamTarget(writable as unknown as WritableStream, { chunked: true }) : new BufferTarget();
-  const output = new Output({
-    format: plan.container === 'mp4' ? new Mp4OutputFormat({ fastStart: writable ? false : 'in-memory' }) : new WebMOutputFormat(),
-    target,
-  });
-  const video = new CanvasSource(canvas, { codec: plan.videoCodec, bitrate: plan.videoBitrate, keyFrameInterval: 2 });
-  output.addVideoTrack(video, { frameRate: rateToFps(rate) });
-  const audio = plan.audioCodec ? new AudioSampleSource({ codec: plan.audioCodec, bitrate: plan.audioBitrate }) : null;
-  if (audio) output.addAudioTrack(audio);
-
-  const started = performance.now();
-  let audioDone = 0; // project samples already encoded
-  const totalSamples = Math.round((end * sampleRate) / TICKS_PER_SECOND);
-  const addAudioUntil = async (tick: Ticks) => {
-    if (!audio) return;
-    const until = Math.min(totalSamples, Math.ceil((tick * sampleRate) / TICKS_PER_SECOND));
-    while (audioDone < until) {
-      const n = Math.min(sampleRate, totalSamples - audioDone);
-      const t0 = (audioDone * TICKS_PER_SECOND) / sampleRate;
-      const t1 = ((audioDone + n) * TICKS_PER_SECOND) / sampleRate;
-      await Promise.all(neededAudio(p, pcm, t0, t1).map((r) => pcm.load(r.assetId, r.i0, r.i1)));
-      const data = new Float32Array(n * 2);
-      if (mixInto(p, pcm, audioDone, n, data.subarray(0, n), data.subarray(n))) throw new ExportError('Some audio could not be decoded for export.');
-      const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: audioDone / sampleRate });
-      try {
-        await audio.add(sample);
-      } finally {
-        sample.close();
-      }
-      audioDone += n;
-    }
-  };
-
+  let compositor: Compositor | null = null;
+  let frames: FrameProvider | null = null;
+  let pcm: PcmCache | null = null;
+  let output: Output | null = null;
   try {
+    if (end <= 0) throw new ExportError('The timeline is empty.');
+    const problems = exportProblems(p, library);
+    if (problems.length) throw new ExportError(`The render would not match the timeline: ${problems.join('; ')}.`);
+    if (!plan.audioCodec && hasAudibleAudio(p) && !plan.acceptSilence) throw new ExportError('This browser cannot encode audio; confirm rendering without sound first.');
+    const ft = frameTicks(rate);
+    const frameCount = Math.ceil(end / ft);
+    const canvas = new OffscreenCanvas(width, height);
+    compositor = new Compositor(canvas);
+    frames = new FrameProvider(library);
+    pcm = new PcmCache(library);
+    const target: Target = file ? new StreamTarget(guardedStream(file), { chunked: true }) : new BufferTarget();
+    output = new Output({
+      format: plan.container === 'mp4' ? new Mp4OutputFormat({ fastStart: file ? false : 'in-memory' }) : new WebMOutputFormat(),
+      target,
+    });
+    const video = new CanvasSource(canvas, { codec: plan.videoCodec, bitrate: plan.videoBitrate, keyFrameInterval: 2 });
+    output.addVideoTrack(video, { frameRate: rateToFps(rate) });
+    const audio = plan.audioCodec ? new AudioSampleSource({ codec: plan.audioCodec, bitrate: plan.audioBitrate }) : null;
+    if (audio) output.addAudioTrack(audio);
+
+    const started = performance.now();
+    let audioDone = 0; // project samples already encoded
+    const totalSamples = Math.round((end * sampleRate) / TICKS_PER_SECOND);
+    const mixPcm = pcm;
+    const addAudioUntil = async (tick: Ticks) => {
+      if (!audio) return;
+      const until = Math.min(totalSamples, Math.ceil((tick * sampleRate) / TICKS_PER_SECOND));
+      while (audioDone < until) {
+        const n = Math.min(sampleRate, totalSamples - audioDone);
+        const t0 = (audioDone * TICKS_PER_SECOND) / sampleRate;
+        const t1 = ((audioDone + n) * TICKS_PER_SECOND) / sampleRate;
+        await Promise.all(neededAudio(p, mixPcm, t0, t1).map((r) => mixPcm.load(r.assetId, r.i0, r.i1)));
+        const data = new Float32Array(n * 2);
+        if (mixInto(p, mixPcm, audioDone, n, data.subarray(0, n), data.subarray(n))) throw new ExportError('Some audio could not be decoded for export.');
+        const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: audioDone / sampleRate });
+        try {
+          await audio.add(sample);
+        } finally {
+          sample.close();
+        }
+        audioDone += n;
+      }
+    };
+
+    const aborted = () => { if (signal.aborted) throw new DOMException('Export canceled', 'AbortError'); };
+    aborted();
     await output.start();
     for (let i = 0; i < frameCount; i++) {
-      if (signal.aborted) throw new DOMException('Export canceled', 'AbortError');
+      aborted();
       const t = i * ft;
       await addAudioUntil(t + TICKS_PER_SECOND);
-      const built = await buildFrame(p, t, library, frames, 'sequential');
+      const built = await buildFrame(p, t, library, frames, 'sequential', true);
       try {
         compositor.render(built.tracks, [width, height], 1);
       } finally {
@@ -141,15 +215,20 @@ export async function runExport(
       onProgress({ frame: i + 1, frames: frameCount, elapsedMs: performance.now() - started });
     }
     await addAudioUntil(end);
+    aborted();
     await output.finalize();
-    if (!writable) return new Blob([(target as BufferTarget).buffer!], { type: plan.container === 'mp4' ? 'video/mp4' : 'video/webm' });
-    return null;
+    if (file) {
+      await file.close();
+      return null;
+    }
+    return new Blob([(target as BufferTarget).buffer!], { type: plan.container === 'mp4' ? 'video/mp4' : 'video/webm' });
   } catch (e) {
-    if (output.state === 'started' || output.state === 'pending') await output.cancel().catch(() => {});
-    if (writable) await writable.abort().catch(() => {});
+    if (output && output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
+    if (file) await file.abort().catch(() => {});
     throw e;
   } finally {
-    frames.dispose();
-    compositor.dispose();
+    frames?.dispose();
+    compositor?.dispose();
+    pcm?.clear();
   }
 }

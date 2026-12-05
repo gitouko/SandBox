@@ -12,6 +12,8 @@ export interface AutosaveRecord {
   json: string;
   savedAt: number;
   name: string;
+  /** The autosaved state had not been saved to a file. Missing in 0.1.0 records, which are treated as unsaved. */
+  unsaved?: boolean;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;

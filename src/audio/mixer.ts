@@ -3,9 +3,12 @@
  * into stereo at the project sample rate with event gain, track volume and
  * equal-power crossfades, then applies the output safety clipper.
  *
- * Sources are read at their native rate with 4-point Hermite interpolation,
- * which is adequate for the usual 44.1/48 kHz conversions; it is not a
- * band-limited resampler, so downsampling high-rate sources can alias.
+ * Sources are read at their native rate through a band-limited interpolator:
+ * a 32-tap Kaiser-windowed sinc, tabulated at 4096 phases. When the rates
+ * differ, its cutoff sits just below the lower Nyquist frequency, so the
+ * images a 44.1 kHz source would otherwise fold into a 48 kHz mix (and the
+ * aliases of downsampling) are suppressed. At equal rates, whole-sample
+ * positions pass through unchanged.
  */
 
 import type { Id, Project } from '../core/model.ts';
@@ -24,13 +27,50 @@ export function softClip(x: number): number {
   return Math.sign(x) * (CLIP_KNEE + range * Math.tanh((a - CLIP_KNEE) / range));
 }
 
-function hermite(xm1: number, x0: number, x1: number, x2: number, t: number): number {
-  const c = (x1 - xm1) * 0.5;
-  const v = x0 - x1;
-  const w = c + v;
-  const a = w + v + (x2 - x0) * 0.5;
-  const b = w + a;
-  return (((a * t) - b) * t + c) * t + x0;
+/** Taps on each side of the interpolated position. */
+export const HALF_TAPS = 16;
+const TAPS = HALF_TAPS * 2;
+const PHASES = 4096;
+const KAISER_BETA = 8.6;
+/** Passband edge as a fraction of the lower rate when converting. */
+const CUTOFF = 0.46;
+
+function besselI0(x: number): number {
+  let sum = 1;
+  let term = 1;
+  for (let k = 1; k < 30; k++) {
+    term *= (x / (2 * k)) ** 2;
+    sum += term;
+  }
+  return sum;
+}
+
+const kernels = new Map<number, Float32Array>();
+
+/**
+ * Coefficients for every phase: row p holds the taps for fractional position
+ * p / PHASES, applied to samples k − HALF_TAPS + 1 … k + HALF_TAPS. `cut` is the
+ * cutoff in cycles per source sample. Each row sums to 1 (unity gain at DC).
+ */
+function kernel(cut: number): Float32Array {
+  let t = kernels.get(cut);
+  if (t) return t;
+  t = new Float32Array((PHASES + 1) * TAPS);
+  const norm = besselI0(KAISER_BETA);
+  for (let p = 0; p <= PHASES; p++) {
+    const frac = p / PHASES;
+    let sum = 0;
+    for (let j = 0; j < TAPS; j++) {
+      const x = j - HALF_TAPS + 1 - frac;
+      const w = Math.abs(x) >= HALF_TAPS ? 0 : besselI0(KAISER_BETA * Math.sqrt(1 - (x / HALF_TAPS) ** 2)) / norm;
+      const v = x === 0 ? 2 * cut : Math.sin(2 * Math.PI * cut * x) / (Math.PI * x);
+      t[p * TAPS + j] = v * w;
+      sum += v * w;
+    }
+    for (let j = 0; j < TAPS; j++) t[p * TAPS + j] /= sum;
+  }
+  kernels.set(cut, t);
+  return t;
 }
 
 export interface NeededRange { assetId: Id; i0: number; i1: number }
@@ -43,7 +83,7 @@ export function neededAudio(p: Project, pcm: PcmCache, t0: Ticks, t1: Ticks): Ne
     if (!rate) continue;
     const s0 = e.offset + (Math.max(t0, e.start) - e.start);
     const s1 = e.offset + (Math.min(t1, e.start + e.length) - e.start);
-    out.push({ assetId: e.source.assetId, i0: Math.floor((s0 * rate) / TICKS_PER_SECOND) - 2, i1: Math.ceil((s1 * rate) / TICKS_PER_SECOND) + 3 });
+    out.push({ assetId: e.source.assetId, i0: Math.floor((s0 * rate) / TICKS_PER_SECOND) - HALF_TAPS, i1: Math.ceil((s1 * rate) / TICKS_PER_SECOND) + HALF_TAPS + 1 });
   }
   return out;
 }
@@ -73,29 +113,56 @@ export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number
     const nativeTicks = TICKS_PER_SECOND / rate;
     const fadeInEnd = e.start + fades.fadeIn;
     const fadeOutStart = end - fades.fadeOut;
+    const sameRate = rate === sr;
+    const table = kernel(sameRate ? 0.5 : CUTOFF * Math.min(1, sr / rate));
     let cached: ReturnType<PcmCache['chunkAt']> = null;
+    const chunkFor = (i: number) => {
+      if (!cached || i < cached.base || i >= cached.base + cached.chunk.l.length) cached = pcm.chunkAt(assetId, i, rate);
+      return cached;
+    };
     const at = (ch: 0 | 1, i: number): number => {
       if (i < 0) return 0;
-      if (!cached || i < cached.base || i >= cached.base + cached.chunk.l.length) {
-        cached = pcm.chunkAt(assetId, i, rate);
-        if (!cached) { missing = true; return 0; }
-      }
-      return (ch === 0 ? cached.chunk.l : cached.chunk.r)[i - cached.base];
+      const c = chunkFor(i);
+      if (!c) { missing = true; return 0; }
+      return (ch === 0 ? c.chunk.l : c.chunk.r)[i - c.base];
     };
     for (let i = i0; i < i1; i++) {
       const t = t0 + i * tps;
       const pos = (e.offset + (t - e.start)) / nativeTicks;
-      const k = Math.floor(pos);
-      const f = pos - k;
+      let k = Math.floor(pos);
+      let phase = Math.round((pos - k) * PHASES);
+      if (phase === PHASES) { k++; phase = 0; }
       let g = gain;
       if (t < fadeInEnd || t >= fadeOutStart) g *= crossfadeGain(e, fades, t);
-      if (f === 0) {
+      if (sameRate && phase === 0) {
         l[i] += at(0, k) * g;
         r[i] += at(1, k) * g;
-      } else {
-        l[i] += hermite(at(0, k - 1), at(0, k), at(0, k + 1), at(0, k + 2), f) * g;
-        r[i] += hermite(at(1, k - 1), at(1, k), at(1, k + 1), at(1, k + 2), f) * g;
+        continue;
       }
+      const first = k - HALF_TAPS + 1;
+      const row = phase * TAPS;
+      let sl = 0;
+      let sr2 = 0;
+      // Fast path: every tap inside the current chunk.
+      const c0 = first >= 0 ? chunkFor(first) : null;
+      if (c0 && first + TAPS <= c0.base + c0.chunk.l.length) {
+        const cl = c0.chunk.l;
+        const cr = c0.chunk.r;
+        const o = first - c0.base;
+        for (let j = 0; j < TAPS; j++) {
+          const c = table[row + j];
+          sl += cl[o + j] * c;
+          sr2 += cr[o + j] * c;
+        }
+      } else {
+        for (let j = 0; j < TAPS; j++) {
+          const c = table[row + j];
+          sl += at(0, first + j) * c;
+          sr2 += at(1, first + j) * c;
+        }
+      }
+      l[i] += sl * g;
+      r[i] += sr2 * g;
     }
   }
   for (let i = 0; i < frames; i++) {

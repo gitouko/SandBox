@@ -8,11 +8,16 @@
  *   ahead restarts it from the nearest keyframe. Two events showing the same
  *   file at different times get independent lanes.
  * - `exact`: random access for a paused or scrubbed playhead. Each asset has
- *   at most one decode in flight; a newer request replaces any queued one and
- *   superseded requests resolve to null, so the latest position always wins.
+ *   at most one decode in flight per channel; a newer request replaces any
+ *   queued one and superseded requests resolve to SUPERSEDED, so the latest
+ *   position always wins. Separate channels (the preview, the Pan/Crop
+ *   workspace) do not supersede each other.
  *
  * Every returned sample is a clone owned by the caller, who must close it.
- * VideoFrames pin decoder memory, so caches stay small.
+ * VideoFrames pin decoder memory, so caches stay small. Everything held for
+ * an asset belongs to one attachment of its media (`MediaLibrary.generation`):
+ * after a relink, older decoders, lanes and cached frames are dropped and
+ * results still in flight for them are discarded.
  */
 
 import { VideoSampleSink, type VideoSample } from 'mediabunny';
@@ -27,6 +32,7 @@ const covers = (s: VideoSample, t: number) => s.timestamp <= t + EPS && t < s.ti
 
 interface Lane {
   assetId: Id;
+  generation: number;
   /** Source time the lane started decoding from. */
   from: number;
   /** Whether `current` has moved past the first decoded frame. */
@@ -48,7 +54,7 @@ interface ExactState {
 export const SUPERSEDED = Symbol('superseded');
 
 export class FrameProvider {
-  private sinks = new Map<Id, VideoSampleSink>();
+  private sinks = new Map<Id, { generation: number; sink: VideoSampleSink }>();
   private lanes = new Map<string, Lane>();
   private exactState = new Map<Id, ExactState>();
   /** Recently decoded frames per asset for exact access (owned here). */
@@ -61,14 +67,16 @@ export class FrameProvider {
   }
 
   private sink(assetId: Id): VideoSampleSink | null {
+    const generation = this.library.generation(assetId);
     let s = this.sinks.get(assetId);
+    if (s && s.generation !== generation) { this.forget(assetId); s = undefined; }
     if (!s) {
       const track = this.library.get(assetId)?.video;
       if (!track) return null;
-      s = new VideoSampleSink(track);
+      s = { generation, sink: new VideoSampleSink(track) };
       this.sinks.set(assetId, s);
     }
-    return s;
+    return s.sink;
   }
 
   /** Frame for forward playback or export on the lane `key` (normally the event id). */
@@ -79,14 +87,15 @@ export class FrameProvider {
     // A lane serves forward requests from where it started, up to a short distance past its
     // current frame. Asking for a time before the current frame means going back: restart.
     const cur = lane?.current;
-    const usable = lane && lane.assetId === assetId && t + EPS >= lane.from &&
+    const generation = this.library.generation(assetId);
+    const usable = lane && lane.assetId === assetId && lane.generation === generation && t + EPS >= lane.from &&
       (!cur || !lane.advanced || cur.timestamp <= t + EPS) &&
       t - Math.max(lane.from, cur?.timestamp ?? lane.from) < MAX_FORWARD_DECODE;
     if (!usable) {
       if (lane) this.closeLane(key);
       const sink = this.sink(assetId);
       if (!sink) return null;
-      lane = { assetId, from: t, advanced: false, iter: sink.samples(t), current: null, next: null, ended: false, busy: null, lastUsed: performance.now() };
+      lane = { assetId, generation, from: t, advanced: false, iter: sink.samples(t), current: null, next: null, ended: false, busy: null, lastUsed: performance.now() };
       this.lanes.set(key, lane);
     }
     const l = lane!;
@@ -95,6 +104,11 @@ export class FrameProvider {
     l.busy = work;
     try {
       await work;
+    } catch (e) {
+      // A failed decoder cannot continue; the next request starts a fresh lane.
+      l.busy = null;
+      this.closeLane(key);
+      throw e;
     } finally {
       l.busy = null;
     }
@@ -148,13 +162,15 @@ export class FrameProvider {
    * Random-access frame: null when the file has no frame at `t` (before its
    * first frame), SUPERSEDED when a newer request for the same file replaced it.
    */
-  exact(assetId: Id, t: number): Promise<VideoSample | null | typeof SUPERSEDED> {
+  exact(assetId: Id, t: number, channel = 'preview'): Promise<VideoSample | null | typeof SUPERSEDED> {
+    if (!this.sink(assetId)) return Promise.resolve(null);
     const hit = this.cache.get(assetId)?.find((s) => covers(s, t));
     if (hit) return Promise.resolve(hit.clone());
-    let st = this.exactState.get(assetId);
+    const key = `${channel}|${assetId}`;
+    let st = this.exactState.get(key);
     if (!st) {
       st = { inFlight: false, queued: null };
-      this.exactState.set(assetId, st);
+      this.exactState.set(key, st);
     }
     return new Promise((resolve) => {
       st.queued?.resolve(SUPERSEDED);
@@ -170,8 +186,12 @@ export class FrameProvider {
       st.queued = null;
       try {
         const cached = this.cache.get(assetId)?.find((s) => covers(s, t));
-        const sample = cached ? cached : await this.sink(assetId)?.getSample(t) ?? null;
-        if (sample && !cached) this.remember(assetId, sample);
+        if (cached) { resolve(cached.clone()); continue; }
+        const sink = this.sink(assetId);
+        const sample = sink ? await sink.getSample(t) : null;
+        // The media changed while decoding: this frame belongs to the old file.
+        if (sink !== this.sink(assetId)) { sample?.close(); resolve(SUPERSEDED); continue; }
+        if (sample) this.remember(assetId, sample);
         resolve(sample?.clone() ?? null);
       } catch (e) {
         console.warn('Frame decode failed', e);
@@ -194,12 +214,19 @@ export class FrameProvider {
     for (const s of this.cache.get(assetId) ?? []) s.close();
     this.cache.delete(assetId);
     this.sinks.delete(assetId);
-    this.exactState.get(assetId)?.queued?.resolve(SUPERSEDED);
-    this.exactState.delete(assetId);
+    for (const [key, st] of this.exactState) {
+      if (!key.endsWith(`|${assetId}`)) continue;
+      st.queued?.resolve(SUPERSEDED);
+      st.queued = null;
+      // A pump still running finishes its current decode and stops.
+      this.exactState.delete(key);
+    }
   }
 
   dispose(): void {
     this.releaseLanes(0);
-    for (const id of [...this.cache.keys()]) this.forget(id);
+    for (const id of new Set([...this.cache.keys(), ...this.sinks.keys()])) this.forget(id);
+    for (const st of this.exactState.values()) st.queued?.resolve(SUPERSEDED);
+    this.exactState.clear();
   }
 }

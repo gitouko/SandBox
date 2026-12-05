@@ -150,9 +150,11 @@ export class Workspace {
     }).catch(() => {});
 
     window.addEventListener('keydown', (e) => this.key(e));
+    // The autosave timer may not get to run once the page is going away, so write it now.
     window.addEventListener('beforeunload', (e) => {
-      if (app.dirty && projectEnd(app.project) > 0) { void app.autosave(); e.preventDefault(); }
+      if (app.dirty) { app.flushAutosave(); e.preventDefault(); }
     });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') app.flushAutosave(); });
     document.addEventListener('dragover', (e) => e.preventDefault());
     document.addEventListener('drop', (e) => e.preventDefault());
     app.subscribe(() => this.render());
@@ -229,7 +231,7 @@ export class Workspace {
   // Files
 
   private newProject(): void {
-    if (this.app.dirty && projectEnd(this.app.project) > 0 && !confirm('Start a new project? Unsaved changes in this one will be lost (the last autosave is replaced).')) return;
+    if (this.app.dirty && !confirm('Start a new project? Unsaved changes in this one will be lost (the last autosave is replaced).')) return;
     this.app.newProject();
   }
 
@@ -238,37 +240,55 @@ export class Workspace {
     if (files.length) await this.app.importFiles(files, handles);
   }
 
-  async save(as: boolean): Promise<void> {
+  private saving: Promise<void> = Promise.resolve();
+
+  /** Saves to the project's file (or a new one); one save runs at a time. */
+  save(as: boolean): Promise<void> {
+    const run = this.saving.then(() => this.saveNow(as));
+    this.saving = run.catch(() => {});
+    return run;
+  }
+
+  private async saveNow(as: boolean): Promise<void> {
     const app = this.app;
-    const text = app.serialize();
+    // The exact state written; edits made while the write is in progress stay unsaved.
+    const session = app.session;
+    const project = app.project;
+    const text = app.serialize(project);
     type Picker = (o: object) => Promise<FileSystemFileHandle>;
     const picker = (window as unknown as { showSaveFilePicker?: Picker }).showSaveFilePicker;
     try {
+      let name = app.fileName;
       if (picker) {
         let handle = as ? null : app.fileHandle;
         handle ??= await picker({ suggestedName: app.fileName, types: [{ description: 'SandBox project', accept: { 'application/x-sandbox-project': ['.sbx'] } }] });
         // The browser writes to a temporary file that replaces the original only on close().
         const w = await handle.createWritable();
-        await w.write(text);
-        await w.close();
-        app.fileHandle = handle;
-        app.fileName = handle.name;
+        try {
+          await w.write(text);
+          await w.close();
+        } catch (e) {
+          await w.abort().catch(() => {});
+          throw e;
+        }
+        name = handle.name;
+        app.markSaved(project, session, handle, name);
       } else {
         const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-        h('a', { href: url, download: app.fileName.endsWith('.sbx') ? app.fileName : `${app.fileName}.sbx` }).click();
+        h('a', { href: url, download: name.endsWith('.sbx') ? name : `${name}.sbx` }).click();
         setTimeout(() => URL.revokeObjectURL(url), 30_000);
+        app.markSaved(project, session, null, name);
       }
-      app.dirty = false;
-      void app.autosave();
-      app.notify(`Saved ${app.fileName}. Media files are referenced, not embedded.`);
+      if (session === app.session) void app.autosave();
+      app.notify(`Saved ${name}. Media files are referenced, not embedded.`);
     } catch (e) {
-      if ((e as DOMException).name !== 'AbortError') app.notify(`Could not save: ${(e as Error).message}`, 'error');
+      if ((e as DOMException).name !== 'AbortError') app.notify(`Could not save: ${(e as Error).message}. The file on disk was not changed.`, 'error');
     }
   }
 
   async open(): Promise<void> {
     const app = this.app;
-    if (app.dirty && projectEnd(app.project) > 0 && !confirm('Open another project? Unsaved changes in this one will be lost.')) return;
+    if (app.dirty && !confirm('Open another project? Unsaved changes in this one will be lost.')) return;
     type Picker = (o: object) => Promise<FileSystemFileHandle[]>;
     const picker = (window as unknown as { showOpenFilePicker?: Picker }).showOpenFilePicker;
     let file: File | null = null;
@@ -285,16 +305,18 @@ export class Workspace {
     await this.openText(await file.text(), file.name, handle);
   }
 
-  async openText(text: string, name: string, handle: FileSystemFileHandle | null = null): Promise<void> {
+  async openText(text: string, name: string, handle: FileSystemFileHandle | null = null, unsaved = false): Promise<void> {
     const app = this.app;
     try {
-      app.load(text, name);
+      app.load(text, name, unsaved);
     } catch (e) {
       app.notify(e instanceof ProjectFileError ? e.message : `Could not open ${name}: ${(e as Error).message}`, 'error');
       return;
     }
     app.fileHandle = handle;
+    const session = app.session;
     await app.reconnectStoredHandles(false);
+    if (session !== app.session) return;
     this.timeline.fit();
     const missing = app.missingAssets().length;
     if (missing) {
@@ -313,7 +335,11 @@ export class Workspace {
     if (!rec) return;
     const when = new Date(rec.savedAt).toLocaleString();
     const id = this.app.notify(`Restore the autosaved session from ${when}?`, 'info', [
-      { label: 'Restore', run: () => { this.app.dismiss(id); void this.openText(rec.json, rec.name); } },
+      { label: 'Restore', run: () => {
+        if (this.app.dirty && !confirm('Replace the current project with the autosaved session? Unsaved changes in the current project will be lost.')) return;
+        this.app.dismiss(id);
+        void this.openText(rec.json, rec.name, null, rec.unsaved ?? true);
+      } },
       { label: 'Discard', run: () => { this.app.dismiss(id); void store.clearAutosave(); } },
     ]);
   }

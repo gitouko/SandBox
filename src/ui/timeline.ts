@@ -59,7 +59,6 @@ export class TimelineView {
   private snapLine: Ticks | null = null;
   private dropHint: { trackIndex: number; t: Ticks } | null = null;
   private lastTracks: Track[] | null = null;
-  private thumbs = new Map<Id, ImageBitmap | null>();
   private readonly app: App;
 
   constructor(app: App) {
@@ -702,14 +701,10 @@ export class TimelineView {
     g.strokeRect(x0 + (selected ? 1 : 0.5), top + (selected ? 1 : 0.5), Math.max(1, x1 - x0 - (selected ? 2 : 1)), hh - (selected ? 2 : 1));
   }
 
+  /** Thumbnails and peaks come from the library; it redraws the workspace when they become ready. */
   private drawThumb(assetId: Id, x: number, y: number, hh: number): void {
     if (hh < 16) return;
-    if (!this.thumbs.has(assetId)) {
-      this.thumbs.set(assetId, null);
-      void this.app.library.thumbnail(assetId).then((b) => { this.thumbs.set(assetId, b); this.draw(); });
-      return;
-    }
-    const b = this.thumbs.get(assetId);
+    const b = this.app.library.thumbnail(assetId);
     if (!b) return;
     const w = (b.width / b.height) * hh;
     this.g.drawImage(b, x + 1, y, w, hh);
@@ -717,8 +712,8 @@ export class TimelineView {
 
   private drawWave(e: TimelineEvent, x0: number, y: number, hh: number, left: number, right: number): void {
     if (e.source.kind !== 'media' || hh < 8) return;
-    const peaks = this.app.library.peaksIfReady(e.source.assetId);
-    if (!peaks) { void this.app.library.waveform(e.source.assetId); return; }
+    const peaks = this.app.library.waveform(e.source.assetId);
+    if (!peaks) return;
     const g = this.g;
     const mid = y + hh / 2;
     g.fillStyle = C.wave;

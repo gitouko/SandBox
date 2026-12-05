@@ -2,7 +2,7 @@
 
 import type { App } from '../app.ts';
 import type { Asset, Id, VideoEvent } from '../core/model.ts';
-import { removeAsset, updateEvent } from '../core/edit.ts';
+import { updateEvent } from '../core/edit.ts';
 import { EFFECT_INFO, createEffect, type EffectKind } from '../core/effects.ts';
 import { TICKS_PER_SECOND } from '../core/time.ts';
 import { formatBytes, formatSeconds, h, icon, iconButton } from './dom.ts';
@@ -33,7 +33,7 @@ export class MediaPanel {
   readonly el: HTMLElement;
   private list: HTMLElement;
   private lastAssets: unknown = null;
-  private lastMissing = '';
+  private lastMedia = '';
   private readonly app: App;
   onRelink: ((asset: Asset) => void) | null = null;
 
@@ -61,10 +61,12 @@ export class MediaPanel {
 
   render(): void {
     const assets = this.app.project.assets;
-    const missing = this.app.missingAssets().map((a) => a.id).join(',');
-    if (assets === this.lastAssets && missing === this.lastMissing) return;
+    const lib = this.app.library;
+    // Media identity and thumbnail readiness: relinking or a finished thumbnail redraws the list.
+    const media = Object.keys(assets).map((id) => `${lib.generation(id)}${lib.thumbnail(id) ? '+' : ''}`).join(',');
+    if (assets === this.lastAssets && media === this.lastMedia) return;
     this.lastAssets = assets;
-    this.lastMissing = missing;
+    this.lastMedia = media;
     const list = Object.values(assets);
     if (!list.length) {
       this.list.replaceChildren(h('div', { class: 'empty' }, icon('import', 28), h('p', {}, 'No media yet'), h('p', { class: 'hint' }, 'Import video, audio or images, or drop files here. Files stay on your computer.')));
@@ -80,7 +82,8 @@ export class MediaPanel {
     const g = thumb.getContext('2d')!;
     g.fillStyle = '#111316';
     g.fillRect(0, 0, 96, 54);
-    if (!missing && a.kind !== 'audio') void app.library.thumbnail(a.id).then((b) => { if (b) g.drawImage(b, 0, 0, 96, 54); });
+    const bmp = missing || a.kind === 'audio' ? null : app.library.thumbnail(a.id);
+    if (bmp) g.drawImage(bmp, 0, 0, 96, 54);
     const parts: string[] = [];
     if (a.video && a.kind !== 'audio') parts.push(`${a.video.width}×${a.video.height}`);
     if (a.video?.fps) parts.push(`${a.video.fps.toFixed(a.video.fps % 1 ? 3 : 0)} fps`);
@@ -104,7 +107,7 @@ export class MediaPanel {
       showMenu(e.clientX, e.clientY, [
         { label: 'Add at Cursor', key: 'Enter', run: add, disabled: missing },
         { label: 'Locate File…', run: () => this.onRelink?.(a) },
-        { label: used ? 'Remove from Project (in use)' : 'Remove from Project', disabled: used, run: () => { app.edit(`Remove ${a.name}`, (p) => removeAsset(p, a.id)); app.library.release(a.id); } },
+        { label: used ? 'Remove from Project (in use)' : 'Remove from Project', disabled: used, run: () => app.removeAsset(a.id, `Remove ${a.name}`) },
       ]);
     });
     return el;

@@ -117,3 +117,33 @@ test('missing decoded audio is reported and plays as silence', () => {
   assert.equal(mixInto(p, empty, 0, 100, l, r), true);
   assert.ok(l.every((v) => v === 0));
 });
+
+test('44.1 kHz high frequencies convert to 48 kHz without audible images', () => {
+  // 4-point Hermite left an image of a 15 kHz tone at 18.9 kHz only 14 dB down.
+  const p = insertMedia(audioProject(), 'b', 0).project;
+  const pcm = fakePcm({ b: { rate: 44100, freq: 15000, amp: 0.5, seconds: 4 } });
+  const n = 9600;
+  const l = new Float32Array(n);
+  const r = new Float32Array(n);
+  mixInto(p, pcm, 48000, n, l, r);
+  // Least-squares fit of the 15 kHz tone; whatever remains is distortion.
+  let ss = 0, cc = 0, sc = 0, ys = 0, yc = 0;
+  for (let i = 0; i < n; i++) {
+    const w = (2 * Math.PI * 15000 * (i + 48000)) / 48000;
+    const s = Math.sin(w), c = Math.cos(w);
+    ss += s * s; cc += c * c; sc += s * c; ys += l[i] * s; yc += l[i] * c;
+  }
+  const det = ss * cc - sc * sc;
+  const a = (ys * cc - yc * sc) / det;
+  const b = (yc * ss - ys * sc) / det;
+  let res = 0, sig = 0;
+  for (let i = 0; i < n; i++) {
+    const w = (2 * Math.PI * 15000 * (i + 48000)) / 48000;
+    const fit = a * Math.sin(w) + b * Math.cos(w);
+    res += (l[i] - fit) ** 2;
+    sig += fit * fit;
+  }
+  const db = 10 * Math.log10(res / sig);
+  assert.ok(db < -60, `residual ${db.toFixed(1)} dB`);
+  assert.ok(Math.abs(Math.hypot(a, b) - 0.5) < 0.5 * 0.03, `passband gain ${Math.hypot(a, b)}`);
+});

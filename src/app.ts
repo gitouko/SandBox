@@ -3,22 +3,27 @@
  * playback and persistence, and notifies the workspace of changes. Every
  * edit goes through `edit` (one undo step) or a `begin`/`update`/`end`
  * transaction (one undo step per drag).
+ *
+ * Unsaved work is tracked by identity: projects are immutable, so the work is
+ * saved exactly when the current project is the object last written to a file.
+ * Asynchronous work (imports, relinks, saves) records the project session it
+ * started in and is discarded if another project was opened meanwhile.
  */
 
 import { History } from './core/history.ts';
 import type { Asset, Id, Project, TimelineEvent, Track } from './core/model.ts';
-import { createProject, DEFAULT_SETTINGS, findEvent, projectEnd } from './core/model.ts';
-import { addAsset, copyEvents, deleteEvents, duplicateEvents, expandGroups, groupEvents, insertMedia, pasteEvents, splitEvents, ungroupEvents, type Clipboard } from './core/edit.ts';
+import { assetMismatch, createProject, DEFAULT_SETTINGS, findEvent, projectEnd } from './core/model.ts';
+import { addAsset, copyEvents, deleteEvents, duplicateEvents, expandGroups, groupEvents, insertMedia, pasteEvents, removeAsset, splitEvents, ungroupEvents, type Clipboard } from './core/edit.ts';
 import { parseProject, serializeProject } from './core/projectFile.ts';
 import { frameTicks, type Ticks } from './core/time.ts';
 import { PcmCache } from './audio/pcm.ts';
 import { FrameProvider } from './media/frames.ts';
-import { MediaLibrary, probeFile, ImportError } from './media/library.ts';
+import { MediaLibrary, probeFile, ImportError, type LoadedMedia } from './media/library.ts';
 import { Compositor } from './render/compositor.ts';
 import { Player } from './engine/player.ts';
 import { store, requestPersistence } from './persist/store.ts';
 
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.1.1';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -50,7 +55,10 @@ export class App {
   prefs: Prefs = { snapping: true, previewQuality: 'auto', lockAspect: true };
   fileName = 'Untitled.sbx';
   fileHandle: FileSystemFileHandle | null = null;
-  dirty = false;
+  /** Increments whenever another project replaces this one. */
+  session = 0;
+  /** True while a render is running. */
+  exporting = false;
   notices: Notice[] = [];
   /** The "media not connected" notice, dismissed once everything is linked. */
   missingNotice: number | null = null;
@@ -61,6 +69,8 @@ export class App {
   private autosaveTimer = 0;
   private noticeId = 0;
   private offeredMatch = false;
+  /** The project as last saved to (or opened from) a file; null when never saved in this form. */
+  private savedProject: Project | null;
 
   constructor(previewCanvas: HTMLCanvasElement) {
     this.compositor = new Compositor(previewCanvas);
@@ -74,9 +84,10 @@ export class App {
       compositor: this.compositor,
       scale: () => this.previewScale(),
     });
+    this.savedProject = this.history.present;
     this.player.onTime = () => this.changed();
     this.player.onState = () => this.changed();
-    this.library.onPeaks = () => this.changed();
+    this.library.onChange = () => this.changed();
     void store.loadPref<Prefs>('prefs').then((p) => { if (p) { this.prefs = { ...this.prefs, ...p }; this.changed(); } }).catch(() => {});
   }
 
@@ -86,6 +97,20 @@ export class App {
 
   get time(): Ticks {
     return this.player.time();
+  }
+
+  /** Whether the project has changes not written to its file, including imports and settings in an empty project. */
+  get dirty(): boolean {
+    return this.project !== this.savedProject;
+  }
+
+  /** Records that `project`, serialized during `session`, reached the file `handle`. Newer edits stay unsaved. */
+  markSaved(project: Project, session: number, handle: FileSystemFileHandle | null, name: string): void {
+    if (session !== this.session) return;
+    this.savedProject = project;
+    this.fileHandle = handle;
+    this.fileName = name;
+    this.changed();
   }
 
   subscribe(fn: () => void): () => void {
@@ -136,7 +161,6 @@ export class App {
   // Editing
 
   private afterEdit(): void {
-    this.dirty = true;
     // Selection may reference deleted events.
     for (const id of [...this.selection]) if (!findEvent(this.project, id)) this.selection.delete(id);
     if (this.activeTrack && !this.project.tracks.some((t) => t.id === this.activeTrack)) this.activeTrack = null;
@@ -297,17 +321,19 @@ export class App {
 
   /** Imports files; returns the new asset ids. Unsupported files are reported, not fatal. */
   async importFiles(files: File[], handles: (FileSystemFileHandle | null)[] = []): Promise<Id[]> {
+    const session = this.session;
     const ids: Id[] = [];
     const assets: Asset[] = [];
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       try {
         const { asset, media, warnings } = await probeFile(file);
+        if (session !== this.session) { discard(media); return []; }
         // Reuse an existing asset with the same content.
         const same = Object.values(this.project.assets).find((a) => a.fingerprint === asset.fingerprint && a.size === asset.size);
         if (same) {
-          if (!this.library.has(same.id)) this.library.attach(same.id, media);
-          else { media.input?.dispose(); media.image?.close(); }
+          if (!this.library.has(same.id) && !assetMismatch(same, asset)) this.attachMedia(same.id, media);
+          else discard(media);
           ids.push(same.id);
           continue;
         }
@@ -358,36 +384,61 @@ export class App {
     return Object.values(this.project.assets).filter((a) => !this.library.has(a.id));
   }
 
-  /** Attaches a file to an existing asset after checking it is the same media. */
-  async relink(asset: Asset, file: File, handle?: FileSystemFileHandle | null): Promise<boolean> {
+  /**
+   * Attaches `file` to an existing asset after verifying it is the same media
+   * (`assetMismatch`): a different file is refused, never substituted.
+   * Returns false when refused, failed, or made obsolete by another project
+   * being opened meanwhile. `quiet` suppresses the mismatch notice.
+   */
+  async relink(asset: Asset, file: File, handle?: FileSystemFileHandle | null, quiet = false): Promise<boolean> {
+    const session = this.session;
+    let probed: Awaited<ReturnType<typeof probeFile>>;
     try {
-      const { asset: probed, media } = await probeFile(file, asset.id);
-      const same = probed.fingerprint === asset.fingerprint || (probed.size === asset.size && probed.name === asset.name);
-      const compatible = probed.kind === asset.kind && Math.abs(probed.duration - asset.duration) <= frameTicks(this.project.settings.rate);
-      if (!same && !compatible) {
-        media.input?.dispose(); media.image?.close();
-        this.notify(`${file.name} does not match ${asset.name}.`, 'error');
-        return false;
-      }
-      this.frames.forget(asset.id);
-      this.pcm.forget(asset.id);
-      this.library.attach(asset.id, media);
-      if (handle) void store.saveHandle(asset.id, handle).catch(() => {});
-      if (!same) this.notify(`${file.name} was linked to ${asset.name}; its content differs but its type and length match.`, 'warn');
-      if (this.missingNotice !== null && !this.missingAssets().length) { this.dismiss(this.missingNotice); this.missingNotice = null; }
-      this.player.requestRender();
-      this.changed();
-      return true;
+      probed = await probeFile(file, asset.id);
     } catch (e) {
-      this.notify(e instanceof ImportError ? e.message : `${file.name}: ${(e as Error).message}`, 'error');
+      if (!quiet) this.notify(e instanceof ImportError ? e.message : `${file.name}: ${(e as Error).message}`, 'error');
       return false;
     }
+    const { asset: found, media } = probed;
+    const recorded = this.project.assets[asset.id];
+    if (session !== this.session || !recorded || recorded.fingerprint !== asset.fingerprint) { discard(media); return false; }
+    const mismatch = assetMismatch(recorded, found);
+    if (mismatch) {
+      discard(media);
+      if (!quiet) this.notify(`${file.name} is not the media ${recorded.name} refers to: ${mismatch}. Locate the original file.`, 'error');
+      return false;
+    }
+    this.attachMedia(asset.id, media);
+    if (handle) void store.saveHandle(asset.id, handle).catch(() => {});
+    if (recorded.kind !== 'image' && recorded.video && !media.video) this.notify(`${recorded.name}: this browser cannot decode its video, so its picture will be missing.`, 'warn');
+    if (recorded.audio && !media.audio) this.notify(`${recorded.name}: this browser cannot decode its audio, so it will be silent.`, 'warn');
+    return true;
+  }
+
+  /** Connects media to an asset, dropping everything derived from previously attached media. */
+  private attachMedia(id: Id, media: LoadedMedia): void {
+    this.frames.forget(id);
+    this.pcm.forget(id);
+    this.library.attach(id, media);
+    if (this.missingNotice !== null && !this.missingAssets().length) { this.dismiss(this.missingNotice); this.missingNotice = null; }
+    this.player.requestRender();
+    this.changed();
+  }
+
+  /** Removes an unused asset from the project and releases its media. */
+  removeAsset(id: Id, label: string): void {
+    if (!this.edit(label, (p) => removeAsset(p, id))) return;
+    this.frames.forget(id);
+    this.pcm.forget(id);
+    this.library.release(id);
   }
 
   /** Reconnects media through stored file handles; permission prompts need a user gesture. */
   async reconnectStoredHandles(prompt: boolean): Promise<number> {
+    const session = this.session;
     let n = 0;
     for (const asset of this.missingAssets()) {
+      if (session !== this.session) break;
       try {
         const h = await store.loadHandle(asset.id);
         if (!h) continue;
@@ -404,55 +455,73 @@ export class App {
 
   // Projects
 
-  newProject(): void {
+  /** Replaces the whole project; everything still pending for the previous one becomes obsolete. */
+  private replaceProject(project: Project, saved: boolean): void {
+    this.session++;
+    clearTimeout(this.autosaveTimer);
+    this.autosaveTimer = 0;
     this.player.pause();
     this.frames.dispose();
     this.pcm.clear();
     this.library.clear();
     this.selection = new Set();
-    this.history.reset(createProject(DEFAULT_SETTINGS));
-    this.fileName = 'Untitled.sbx';
-    this.fileHandle = null;
-    this.dirty = false;
-    this.offeredMatch = false;
-    this.player.seek(0);
-    void store.clearAutosave().catch(() => {});
-    this.changed();
-  }
-
-  serialize(): string {
-    return serializeProject(this.project, APP_VERSION);
-  }
-
-  /** Loads project text; media must then be relinked or reconnected. */
-  load(text: string, name: string): void {
-    const project = parseProject(text);
-    this.player.pause();
-    this.frames.dispose();
-    this.pcm.clear();
-    this.library.clear();
-    this.selection = new Set();
+    this.activeTrack = null;
     this.history.reset(project);
-    this.fileName = name;
-    this.dirty = false;
-    this.offeredMatch = true;
+    this.savedProject = saved ? project : null;
+    this.fileHandle = null;
+    if (this.missingNotice !== null) { this.dismiss(this.missingNotice); this.missingNotice = null; }
     this.player.seek(0);
     this.changed();
+  }
+
+  newProject(): void {
+    this.replaceProject(createProject(DEFAULT_SETTINGS), true);
+    this.fileName = 'Untitled.sbx';
+    this.offeredMatch = false;
+    void store.clearAutosave().catch(() => {});
+  }
+
+  serialize(project: Project = this.project): string {
+    return serializeProject(project, APP_VERSION);
+  }
+
+  /**
+   * Loads project text; media must then be relinked or reconnected. `unsaved`
+   * marks recovered work that was never written to a file.
+   */
+  load(text: string, name: string, unsaved = false): void {
+    const project = parseProject(text);
+    this.replaceProject(project, !unsaved);
+    this.fileName = name;
+    this.offeredMatch = true;
   }
 
   private scheduleAutosave(): void {
     clearTimeout(this.autosaveTimer);
-    this.autosaveTimer = window.setTimeout(() => void this.autosave(), 1500);
+    this.autosaveTimer = window.setTimeout(() => { this.autosaveTimer = 0; void this.autosave(); }, 1500);
+  }
+
+  /** Writes a pending autosave now, e.g. when the page is being hidden or closed. */
+  flushAutosave(): void {
+    if (!this.autosaveTimer && !this.dirty) return;
+    clearTimeout(this.autosaveTimer);
+    this.autosaveTimer = 0;
+    void this.autosave();
   }
 
   async autosave(): Promise<void> {
     try {
-      await store.saveAutosave({ json: this.serialize(), savedAt: Date.now(), name: this.fileName });
+      await store.saveAutosave({ json: this.serialize(), savedAt: Date.now(), name: this.fileName, unsaved: this.dirty });
       void requestPersistence();
     } catch (e) {
       this.notify(`Autosave failed: ${(e as Error).message}. Save the project to a file to keep your work.`, 'warn');
     }
   }
+}
+
+function discard(media: LoadedMedia): void {
+  media.input?.dispose();
+  media.image?.close();
 }
 
 function even(n: number): number {

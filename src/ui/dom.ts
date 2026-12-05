@@ -50,6 +50,10 @@ const PATHS: Record<string, string> = {
   link: 'M6.5 9.5l3-3M5 7.5L3.5 9a2.5 2.5 0 003.5 3.5L8.5 11M11 8.5l1.5-1.5A2.5 2.5 0 009 3.5L7.5 5',
   menu: 'M2.5 4h11M2.5 8h11M2.5 12h11',
   help: 'M6 6a2 2 0 114 0c0 1.5-2 1.5-2 3M8 11.5v.5',
+  maximize: 'M3 3h10v10H3zM3 5.5h10',
+  restore: 'M5.5 3h7.5v7.5M3 5.5h7.5V13H3z',
+  fit: 'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
+  grid: 'M2.5 2.5h11v11h-11zM6.2 2.5v11M9.8 2.5v11M2.5 6.2h11M2.5 9.8h11',
 };
 
 export function icon(name: keyof typeof PATHS | string, size = 16): SVGSVGElement {
@@ -79,49 +83,78 @@ export function iconButton(name: string, label: string, onClick: () => void, ext
   return b;
 }
 
-/** Numeric field: typing commits on Enter/blur, dragging the label scrubs. */
-export function numberField(label: string, value: number, opts: { step: number; min?: number; max?: number; digits?: number; onInput: (v: number, final: boolean) => void; onBegin?: () => void; unit?: string }): HTMLElement {
+export interface NumberControl {
+  el: HTMLElement;
+  /** Shows a new value unless the user is typing in the field or scrubbing it. */
+  set(v: number): void;
+}
+
+/**
+ * Numeric field: typing commits on Enter/blur, arrow keys step, dragging the
+ * label scrubs. `onInput(v, final)` reports each change; `final` marks the end
+ * of an edit (Enter, blur, arrow key, or the end of a scrub, including a lost
+ * pointer capture), so callers can make each edit one undo step.
+ */
+export function numberControl(label: string, value: number, opts: { step: number; min?: number; max?: number; digits?: number; onInput: (v: number, final: boolean) => void; unit?: string }): NumberControl {
   const digits = opts.digits ?? 3;
+  let current = value;
+  let scrubbing = false;
   const input = h('input', { type: 'text', inputmode: 'decimal', value: fmt(value, digits), 'aria-label': label, spellcheck: 'false' });
   const clamp = (v: number) => Math.min(opts.max ?? Infinity, Math.max(opts.min ?? -Infinity, v));
   const commit = () => {
     const v = Number(input.value.replace(',', '.'));
-    if (Number.isFinite(v)) { opts.onBegin?.(); opts.onInput(clamp(v), true); } else input.value = fmt(value, digits);
+    if (Number.isFinite(v) && fmt(clamp(v), digits) !== fmt(current, digits)) opts.onInput(clamp(v), true);
+    else input.value = fmt(current, digits);
   };
   input.addEventListener('keydown', (e) => {
     e.stopPropagation();
     if (e.key === 'Enter') { commit(); input.blur(); }
-    else if (e.key === 'Escape') { input.value = fmt(value, digits); input.blur(); }
+    else if (e.key === 'Escape') { input.value = fmt(current, digits); input.blur(); }
     else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault();
       const v = clamp(Number(input.value) + (e.key === 'ArrowUp' ? 1 : -1) * opts.step * (e.shiftKey ? 10 : 1));
       input.value = fmt(v, digits);
-      opts.onBegin?.();
       opts.onInput(v, true);
     }
   });
   input.addEventListener('change', commit);
   const lab = h('span', { class: 'field-label', title: 'Drag to adjust' }, label);
   lab.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
     const startX = e.clientX;
     const start = Number(input.value) || 0;
     lab.setPointerCapture(e.pointerId);
-    opts.onBegin?.();
+    scrubbing = true;
     let last = start;
     const move = (ev: PointerEvent) => {
       last = clamp(start + (ev.clientX - startX) * opts.step * (ev.shiftKey ? 10 : 1));
       input.value = fmt(last, digits);
       opts.onInput(last, false);
     };
-    const up = () => {
+    const done = () => {
       lab.removeEventListener('pointermove', move);
-      lab.removeEventListener('pointerup', up);
+      lab.removeEventListener('pointerup', done);
+      lab.removeEventListener('pointercancel', done);
+      lab.removeEventListener('lostpointercapture', done);
+      scrubbing = false;
       opts.onInput(last, true);
     };
     lab.addEventListener('pointermove', move);
-    lab.addEventListener('pointerup', up);
+    lab.addEventListener('pointerup', done);
+    lab.addEventListener('pointercancel', done);
+    lab.addEventListener('lostpointercapture', done);
   });
-  return h('label', { class: 'field' }, lab, input, opts.unit ? h('span', { class: 'unit' }, opts.unit) : null);
+  return {
+    el: h('label', { class: 'field' }, lab, input, opts.unit ? h('span', { class: 'unit' }, opts.unit) : null),
+    set: (v) => {
+      current = v;
+      if (!scrubbing && document.activeElement !== input) input.value = fmt(v, digits);
+    },
+  };
+}
+
+export function numberField(label: string, value: number, opts: Parameters<typeof numberControl>[2]): HTMLElement {
+  return numberControl(label, value, opts).el;
 }
 
 export function fmt(v: number, digits = 3): string {
@@ -129,26 +162,13 @@ export function fmt(v: number, digits = 3): string {
 }
 
 export function checkbox(label: string, checked: boolean, onChange: (v: boolean) => void, title?: string): HTMLElement {
-  const input = h('input', { type: 'checkbox', checked, onchange: () => onChange(input.checked) });
-  return h('label', { class: 'check', title }, input, h('span', {}, label));
+  return checkControl(label, checked, onChange, title).el;
 }
 
-/** Makes a panel draggable by its handle; keeps it inside the window. */
-export function makeDraggable(panel: HTMLElement, handle: HTMLElement): void {
-  handle.addEventListener('pointerdown', (e) => {
-    if ((e.target as HTMLElement).closest('button,input,select')) return;
-    const r = panel.getBoundingClientRect();
-    const dx = e.clientX - r.left;
-    const dy = e.clientY - r.top;
-    handle.setPointerCapture(e.pointerId);
-    const move = (ev: PointerEvent) => {
-      panel.style.left = `${Math.min(window.innerWidth - 80, Math.max(0, ev.clientX - dx))}px`;
-      panel.style.top = `${Math.min(window.innerHeight - 40, Math.max(0, ev.clientY - dy))}px`;
-    };
-    const up = () => { handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', up); };
-    handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', up);
-  });
+/** Checkbox whose state can be updated in place. */
+export function checkControl(label: string, checked: boolean, onChange: (v: boolean) => void, title?: string): { el: HTMLElement; set(v: boolean): void } {
+  const input = h('input', { type: 'checkbox', checked, onchange: () => onChange(input.checked) });
+  return { el: h('label', { class: 'check', title }, input, h('span', {}, label)), set: (v) => { input.checked = v; } };
 }
 
 export function formatBytes(n: number): string {

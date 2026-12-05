@@ -17,4 +17,11 @@ ffmpeg -v error -y -display_rotation 90 -i plain.mp4 -c copy rotated.mp4
 ffmpeg -v error -y -display_rotation -90 -i plain.mp4 -c copy rot_m90.mp4
 ffmpeg -v error -y -display_rotation 180 -i plain.mp4 -c copy rot_180.mp4
 rm plain.mp4
+# Export failure handling: an index-first file (the export check makes its second half unreadable),
+# and sources whose audio and video streams end at different times.
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -t 4 -c:v libx264 -pix_fmt yuv420p -g 30 -movflags +faststart faststart.mp4
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 2 -filter_complex "[1]atrim=0:1[a]" -map 0:v -map "[a]" -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 2 shortaudio.mp4
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine=frequency=440:sample_rate=48000" -filter_complex "[0]trim=0:1[v]" -map "[v]" -map 1:a -t 2 -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 2 shortvideo.mp4
+# Variable frame rate: 3 of every 10 frames dropped, timestamps kept (gaps of up to 4 frame durations).
+ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -t 2 -vf "select='lt(mod(n\,10)\,7)'" -fps_mode vfr -c:v libx264 -pix_fmt yuv420p vfr.mp4
 echo "Test media written to $(pwd)"

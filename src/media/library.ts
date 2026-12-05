@@ -21,11 +21,17 @@ export interface LoadedMedia {
   file: File;
   input?: Input;
   video?: InputVideoTrack;
+  /** Timestamp (seconds) of the first video frame; the source shows nothing before it. */
+  videoStart?: number;
   audio?: InputAudioTrack;
   image?: ImageBitmap;
 }
 
-/** Content identity for relinking: size plus SHA-256 of the first and last MiB. */
+/**
+ * Content identity for relinking: SHA-256 over the size and the first and last
+ * MiB (the whole file below 2 MiB). It is a partial-content identity: two
+ * files of equal size that differ only in their middle get the same value.
+ */
 export async function fingerprint(file: File): Promise<string> {
   const part = 1 << 20;
   const head = await file.slice(0, part).arrayBuffer();
@@ -100,7 +106,8 @@ export async function probeFile(file: File, id: Id = newId()): Promise<{ asset: 
       };
     }
     if (audio) asset.audio = { sampleRate: audio.sampleRate, channels: audio.numberOfChannels, codec: audio.codec ?? 'unknown' };
-    return { asset, media: { file, input, video, audio }, warnings };
+    const videoStart = video ? await video.getFirstTimestamp() : undefined;
+    return { asset, media: { file, input, video, videoStart, audio }, warnings };
   } catch (e) {
     input.dispose();
     throw e;
@@ -114,55 +121,85 @@ export interface Peaks {
   data: Float32Array;
 }
 
-/** Runtime handles of the project's assets. */
+interface Entry {
+  media: LoadedMedia;
+  /** Distinguishes successive attachments of one asset, so results computed for older media are discarded. */
+  generation: number;
+  thumb: Promise<void> | null;
+  thumbReady: ImageBitmap | null;
+  peaks: Promise<void> | null;
+  peaksReady: Peaks | null;
+}
+
+/**
+ * Runtime handles of the project's assets and the data derived from them.
+ * Thumbnails and peaks belong to one attachment of an asset: attaching or
+ * releasing media discards them (closing bitmaps) and any computation still
+ * running for the previous media. Offline assets cache nothing, so a request
+ * made before media reconnects simply runs again afterwards.
+ */
 export class MediaLibrary {
-  private media = new Map<Id, LoadedMedia>();
-  private thumbs = new Map<Id, Promise<ImageBitmap | null>>();
-  private peaks = new Map<Id, Promise<Peaks | null>>();
-  private peaksReady = new Map<Id, Peaks>();
-  onPeaks: ((id: Id) => void) | null = null;
+  private entries = new Map<Id, Entry>();
+  private generations = 0;
+  /** Called when media attaches or detaches and when a thumbnail or waveform becomes ready. */
+  onChange: ((id: Id) => void) | null = null;
 
   get(id: Id): LoadedMedia | undefined {
-    return this.media.get(id);
+    return this.entries.get(id)?.media;
   }
 
   has(id: Id): boolean {
-    return this.media.has(id);
+    return this.entries.has(id);
+  }
+
+  /** Identity of the media currently attached to `id`; 0 when offline. */
+  generation(id: Id): number {
+    return this.entries.get(id)?.generation ?? 0;
   }
 
   attach(id: Id, media: LoadedMedia): void {
-    this.release(id);
-    this.media.set(id, media);
+    this.drop(id);
+    this.entries.set(id, { media, generation: ++this.generations, thumb: null, thumbReady: null, peaks: null, peaksReady: null });
+    this.onChange?.(id);
   }
 
   release(id: Id): void {
-    const m = this.media.get(id);
-    if (!m) return;
-    m.input?.dispose();
-    m.image?.close();
-    this.media.delete(id);
-    this.thumbs.delete(id);
-    this.peaks.delete(id);
-    this.peaksReady.delete(id);
+    if (this.drop(id)) this.onChange?.(id);
+  }
+
+  private drop(id: Id): boolean {
+    const e = this.entries.get(id);
+    if (!e) return false;
+    this.entries.delete(id);
+    e.media.input?.dispose();
+    e.media.image?.close();
+    e.thumbReady?.close();
+    e.thumbReady = null;
+    e.peaksReady = null;
+    return true;
   }
 
   clear(): void {
-    for (const id of [...this.media.keys()]) this.release(id);
+    for (const id of [...this.entries.keys()]) this.release(id);
   }
 
-  /** A small poster frame for the media panel. */
-  thumbnail(id: Id): Promise<ImageBitmap | null> {
-    let p = this.thumbs.get(id);
-    if (!p) {
-      p = this.makeThumbnail(id).catch(() => null);
-      this.thumbs.set(id, p);
-    }
-    return p;
+  /**
+   * A small poster frame, or null until it is ready (`onChange` fires then).
+   * The bitmap stays owned by the library: draw it right away, don't keep it.
+   */
+  thumbnail(id: Id): ImageBitmap | null {
+    const e = this.entries.get(id);
+    if (!e) return null;
+    e.thumb ??= this.makeThumbnail(e).then((bmp) => {
+      if (this.entries.get(id) !== e) { bmp?.close(); return; }
+      e.thumbReady = bmp;
+      if (bmp) this.onChange?.(id);
+    }, (err) => console.warn('Thumbnail failed', err));
+    return e.thumbReady;
   }
 
-  private async makeThumbnail(id: Id): Promise<ImageBitmap | null> {
-    const m = this.media.get(id);
-    if (!m) return null;
+  private async makeThumbnail(e: Entry): Promise<ImageBitmap | null> {
+    const m = e.media;
     const w = 160;
     const h = 90;
     const canvas = new OffscreenCanvas(w, h);
@@ -188,28 +225,26 @@ export class MediaLibrary {
     return canvas.transferToImageBitmap();
   }
 
-  peaksIfReady(id: Id): Peaks | undefined {
-    return this.peaksReady.get(id);
+  /** Waveform peaks, or null until computed in the background (`onChange` fires then). */
+  waveform(id: Id): Peaks | null {
+    const e = this.entries.get(id);
+    if (!e) return null;
+    e.peaks ??= this.computePeaks(id, e).then((peaks) => {
+      if (!peaks || this.entries.get(id) !== e) return;
+      e.peaksReady = peaks;
+      this.onChange?.(id);
+    }, (err) => console.warn('Waveform failed', err));
+    return e.peaksReady;
   }
 
-  /** Waveform peaks, computed once in the background by streaming the audio. */
-  waveform(id: Id): Promise<Peaks | null> {
-    let p = this.peaks.get(id);
-    if (!p) {
-      p = this.computePeaks(id).catch(() => null);
-      this.peaks.set(id, p);
-    }
-    return p;
-  }
-
-  private async computePeaks(id: Id): Promise<Peaks | null> {
-    const m = this.media.get(id);
-    if (!m?.audio) return null;
+  private async computePeaks(id: Id, e: Entry): Promise<Peaks | null> {
+    const audio = e.media.audio;
+    if (!audio) return null;
     const rate = 200;
-    const duration = await m.audio.computeDuration();
+    const duration = await audio.computeDuration();
     const buckets = Math.ceil(duration * rate) + 1;
     const data = new Float32Array(buckets * 2);
-    const sink = new AudioSampleSink(m.audio);
+    const sink = new AudioSampleSink(audio);
     let scratch = new Float32Array(0);
     for await (const sample of sink.samples()) {
       const n = sample.numberOfFrames;
@@ -226,11 +261,9 @@ export class MediaLibrary {
         }
       }
       sample.close();
-      if (!this.media.has(id)) return null;
+      // Leaving the loop ends the decode; the media was replaced or released.
+      if (this.entries.get(id) !== e) return null;
     }
-    const peaks = { rate, data };
-    this.peaksReady.set(id, peaks);
-    this.onPeaks?.(id);
-    return peaks;
+    return { rate, data };
   }
 }

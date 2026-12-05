@@ -1,6 +1,6 @@
 {
   "name": "sandbox-editor",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Free, open-source, browser-based nonlinear video editor for YTP, YTPMV and general creative editing.",
   "license": "GPL-3.0-or-later",
   "private": true,
