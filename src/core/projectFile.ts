@@ -2,35 +2,72 @@
  * The `.sbx` project format: versioned JSON holding the authoritative model.
  * Media is referenced by identity (name, size, modification time,
  * fingerprint), never embedded. Loading validates and sanitizes everything:
- * a project file is untrusted input and contains no executable content.
+ * a project file is untrusted input and contains no executable content (no
+ * scripts, shaders or code of any kind; component kinds are names of
+ * SandBox's own built-in components).
  *
- * Version 2 (SandBox 0.1.2) adds: six keyframe interpolations and curve
- * spans, effect keyframes, per-event crossfade flags, audio pitch, looping
- * assets and Pan/Crop reference sizes. Version 1 files (0.1.0, 0.1.1) are
- * migrated on load to exactly what they meant: every overlap crossfades when
- * the project's automatic crossfade setting was on and none does when it was
- * off; pitch 0; effects static; no looping. Saving writes version 2, which
- * older SandBox versions refuse rather than misread.
+ * Version 3 (SandBox 0.1.3) adds: the position of Pan/Crop in the effect
+ * chain (`panCropIndex`), effect parameters animated independently (`anim`,
+ * one channel per parameter, instead of keys holding every parameter), the
+ * vignette's center as one vector, crossfades as explicit relationships per
+ * overlap (`crossfadeFrom`) instead of per-event flags, transitions and
+ * entrance/exit fades on video events, generated media (`kind: 'generated'`,
+ * which now holds text), and the time selection as session information
+ * outside the project.
+ *
+ * Version 2 (0.1.2) added six interpolations and curve spans, effect keys,
+ * per-event crossfade flags, pitch, looping assets and Pan/Crop reference
+ * sizes. Version 1 (0.1.0, 0.1.1) knew none of that.
+ *
+ * Older files are migrated on load to exactly what they meant: an overlap
+ * crossfades exactly when its two flags (version 1: the project's automatic
+ * crossfade setting) were set; grouped effect keys become one channel per
+ * parameter with the same times, curves and spans; Pan/Crop is first in the
+ * chain; text becomes the text generator; pitch 0 and no looping before
+ * version 2. They are never rewritten by opening. Saving writes version 3,
+ * which older SandBox versions refuse rather than misread.
  */
 
-import type { Asset, AudioEvent, Crop, PanCrop, PanKey, Project, ProjectSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
-import { sortEvents } from './model.ts';
+import type { Asset, AudioEvent, Crop, GeneratedSource, Id, PanCrop, PanKey, Project, ProjectSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
+import { eventEnd, sortEvents } from './model.ts';
 import { INTERPS, type Interp, type KeyBase } from './anim.ts';
-import { EFFECT_INFO, sanitizeEffect, type Effect, type EffectKind } from './effects.ts';
-import { isExactRate } from './time.ts';
+import { EFFECT_INFO, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, upgradeParams, type Effect } from './effects.ts';
+import { isGeneratorKind, sanitizeGeneratorChannels, sanitizeGeneratorParams } from './generators.ts';
+import type { Channels, ParamKey } from './params.ts';
+import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './transitions.ts';
+import { isExactRate, type Ticks } from './time.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 2;
+export const FORMAT_VERSION = 3;
+
+/** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
+export interface SessionInfo {
+  /** The timeline's time selection, [start, end) in ticks. */
+  timeSelection?: [Ticks, Ticks];
+}
+
+export interface ProjectFile {
+  project: Project;
+  session: SessionInfo;
+  /** Format version the file was saved in (older versions were migrated). */
+  version: number;
+}
 /** Project JSON larger than this is rejected before parsing. */
 export const MAX_PROJECT_BYTES = 64 * 1024 * 1024;
 
 export class ProjectFileError extends Error {}
 
-export function serializeProject(project: Project, appVersion: string): string {
-  return JSON.stringify({ format: FORMAT, version: FORMAT_VERSION, app: `SandBox ${appVersion}`, savedAt: new Date().toISOString(), project });
+export function serializeProject(project: Project, appVersion: string, session: SessionInfo = {}): string {
+  const doc: Record<string, unknown> = { format: FORMAT, version: FORMAT_VERSION, app: `SandBox ${appVersion}`, savedAt: new Date().toISOString(), project };
+  if (session.timeSelection) doc.session = { timeSelection: session.timeSelection };
+  return JSON.stringify(doc);
 }
 
 export function parseProject(text: string): Project {
+  return parseProjectFile(text).project;
+}
+
+export function parseProjectFile(text: string): ProjectFile {
   if (text.length > MAX_PROJECT_BYTES) throw new ProjectFileError('The project file is too large to be a SandBox project.');
   let doc: unknown;
   try {
@@ -43,7 +80,16 @@ export function parseProject(text: string): Project {
   if (typeof root.version !== 'number' || !Number.isInteger(root.version)) throw new ProjectFileError('The project file has no valid format version.');
   if (root.version > FORMAT_VERSION) throw new ProjectFileError(`This project was saved by a newer SandBox (format ${root.version}); this version reads formats up to ${FORMAT_VERSION}.`);
   if (root.version < 1) throw new ProjectFileError('The project file has no valid format version.');
-  return validateProject(root.project, root.version);
+  return { project: validateProject(root.project, root.version), session: validateSession(root.session), version: root.version };
+}
+
+/** Session information is optional and never fails a load: anything invalid is dropped. */
+function validateSession(v: unknown): SessionInfo {
+  const out: SessionInfo = {};
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  const sel = (v as Record<string, unknown>).timeSelection;
+  if (Array.isArray(sel) && sel.length === 2 && sel.every((x) => Number.isSafeInteger(x) && (x as number) >= 0) && (sel[0] as number) < (sel[1] as number)) out.timeSelection = [sel[0] as number, sel[1] as number];
+  return out;
 }
 
 type Obj = Record<string, unknown>;
@@ -190,16 +236,32 @@ function validatePanKey(v: unknown, path: string, version: number): PanKey {
   };
 }
 
-function validateSource(v: unknown, path: string, assets: Record<string, Asset>): VideoSource {
+function validateSource(v: unknown, path: string, assets: Record<string, Asset>, version: number): VideoSource {
   const s = obj(v, path);
   if (s.kind === 'media') {
     const assetId = id(s.assetId, `${path}.assetId`);
     if (!assets[assetId]) fail(path, 'refers to an unknown asset');
     return { kind: 'media', assetId };
   }
-  if (s.kind !== 'text') fail(`${path}.kind`, 'expected media or text');
+  if (version < 3) {
+    // Versions 1 and 2 held text directly in the source; it is the text generator now.
+    if (s.kind !== 'text') fail(`${path}.kind`, 'expected media or text');
+    return { kind: 'generated', generator: 'text', params: validateTextStyle(s, path) };
+  }
+  if (s.kind !== 'generated') fail(`${path}.kind`, 'expected media or generated');
+  const generator = isGeneratorKind(s.generator) ? s.generator : fail(`${path}.generator`, 'unknown generator');
+  const raw = obj(s.params, `${path}.params`);
+  const params = generator === 'text' ? validateTextStyle(raw, `${path}.params`) : sanitizeGeneratorParams(generator, raw);
+  const out: GeneratedSource = { kind: 'generated', generator, params };
+  if (s.anim !== undefined) {
+    const anim = sanitizeGeneratorChannels(generator, validateChannels(s.anim, `${path}.anim`, version));
+    if (anim) out.anim = anim;
+  }
+  return out;
+}
+
+function validateTextStyle(s: Obj, path: string): Record<string, string | number | boolean> {
   return {
-    kind: 'text',
     text: str(s.text, `${path}.text`, 10_000),
     font: str(s.font, `${path}.font`, 200),
     size: num(s.size, `${path}.size`, 1, 2000),
@@ -210,18 +272,51 @@ function validateSource(v: unknown, path: string, assets: Record<string, Asset>)
   };
 }
 
+/** Per-parameter keys: each channel a sorted list of keys with values (checked against the component later). */
+function validateChannels(v: unknown, path: string, version: number): Channels {
+  const o = obj(v, path);
+  const out: Channels = {};
+  const names = Object.keys(o);
+  if (names.length > 64) fail(path, 'too many animated parameters');
+  for (const name of names) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) fail(path, 'invalid parameter name');
+    const keys = arr(o[name], `${path}.${name}`).map((k, i): ParamKey => {
+      const ko = obj(k, `${path}.${name}[${i}]`);
+      const value = ko.value;
+      if (!(typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string' || (Array.isArray(value) && value.length <= 16 && value.every((x) => typeof x === 'number')))) fail(`${path}.${name}[${i}].value`, 'expected a number, a list of numbers, true/false or text');
+      if (typeof value === 'string' && value.length > 1000) fail(`${path}.${name}[${i}].value`, 'text too long');
+      return { ...validateKeyBase(ko, `${path}.${name}[${i}]`, version), value };
+    });
+    out[name] = sortedKeys(keys, `${path}.${name}`);
+  }
+  return out;
+}
+
 function validateEffect(v: unknown, path: string, version: number): Effect {
   const f = obj(v, path);
-  const kind = oneOf(f.kind, `${path}.kind`, Object.keys(EFFECT_INFO) as EffectKind[]);
-  const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params: obj(f.params, `${path}.params`) } as Record<string, unknown>;
-  if (version >= 2 && f.keys !== undefined) {
+  const kind = isEffectKind(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${Object.keys(EFFECT_INFO).join(', ')}`);
+  const raw = obj(f.params, `${path}.params`);
+  const params = sanitizeEffectParams(kind, version < 3 ? upgradeParams(kind, raw) : raw);
+  const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params } as Effect;
+  let anim: Channels | undefined;
+  if (version === 2 && f.keys !== undefined) {
     const keys = arr(f.keys, `${path}.keys`).map((k, i) => {
       const o = obj(k, `${path}.keys[${i}]`);
       return { ...validateKeyBase(o, `${path}.keys[${i}]`, version), params: obj(o.params, `${path}.keys[${i}].params`) };
     });
-    fx.keys = sortedKeys(keys, `${path}.keys`);
+    anim = channelsFromKeys(kind, sortedKeys(keys, `${path}.keys`));
+  } else if (version >= 3 && f.anim !== undefined) {
+    anim = sanitizeChannels(kind, validateChannels(f.anim, `${path}.anim`, version));
   }
-  return sanitizeEffect(fx as unknown as Effect);
+  if (anim && Object.keys(anim).length) fx.anim = anim;
+  return fx;
+}
+
+function validateTransition(v: unknown, path: string): TransitionSpec {
+  const o = obj(v, path);
+  if (!isTransitionKind(o.kind)) fail(`${path}.kind`, 'unknown transition');
+  const interp = oneOf(o.interp, `${path}.interp`, INTERPS);
+  return sanitizeTransition(o.kind, interp, o.params === undefined ? {} : obj(o.params, `${path}.params`));
 }
 
 function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
@@ -236,34 +331,78 @@ function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
   return out;
 }
 
-function validateEvent(v: unknown, path: string, type: Track['type'], assets: Record<string, Asset>, settings: ProjectSettings, version: number): TimelineEvent {
+interface Flags { crossfadeIn: boolean; crossfadeOut: boolean }
+
+function validateEvent(v: unknown, path: string, type: Track['type'], assets: Record<string, Asset>, settings: ProjectSettings, version: number, flags: Map<Id, Flags>): TimelineEvent {
   const e = obj(v, path);
-  const base = {
+  const base: Omit<VideoEvent, 'type' | 'source' | 'panCrop' | 'effects' | 'opacity'> = {
     id: id(e.id, `${path}.id`),
     start: int(e.start, `${path}.start`, 0),
     length: int(e.length, `${path}.length`, 1),
     offset: int(e.offset, `${path}.offset`),
     groupId: e.groupId === null ? null : id(e.groupId, `${path}.groupId`),
-    // Version 1 crossfaded every overlap exactly when the project setting was on.
-    crossfadeIn: version >= 2 ? bool(e.crossfadeIn, `${path}.crossfadeIn`) : settings.autoCrossfade,
-    crossfadeOut: version >= 2 ? bool(e.crossfadeOut, `${path}.crossfadeOut`) : settings.autoCrossfade,
   };
+  if (version < 3) {
+    // Version 1 crossfaded every overlap exactly when the project setting was on; version 2 per side.
+    flags.set(base.id, {
+      crossfadeIn: version >= 2 ? bool(e.crossfadeIn, `${path}.crossfadeIn`) : settings.autoCrossfade,
+      crossfadeOut: version >= 2 ? bool(e.crossfadeOut, `${path}.crossfadeOut`) : settings.autoCrossfade,
+    });
+  } else if (e.crossfadeFrom !== undefined) {
+    const from = arr(e.crossfadeFrom, `${path}.crossfadeFrom`);
+    if (from.length > 1000) fail(`${path}.crossfadeFrom`, 'too many entries');
+    const ids = [...new Set(from.map((x, i) => id(x, `${path}.crossfadeFrom[${i}]`)))];
+    if (ids.length) base.crossfadeFrom = ids;
+  }
   if (type === 'audio') {
-    const source = validateSource(e.source, `${path}.source`, assets);
+    const source = validateSource(e.source, `${path}.source`, assets, version);
     if (source.kind !== 'media' || !assets[source.assetId].audio) fail(`${path}.source`, 'audio events need media with sound');
     const pitch = version >= 2 ? int(e.pitch, `${path}.pitch`, -2400, 2400) : 0;
     return { ...base, type: 'audio', source, gain: num(e.gain, `${path}.gain`, 0, 16), pitch } satisfies AudioEvent;
   }
-  const source = validateSource(e.source, `${path}.source`, assets);
+  const source = validateSource(e.source, `${path}.source`, assets, version);
   if (source.kind === 'media' && !assets[source.assetId].video) fail(`${path}.source`, 'video events need media with a picture');
-  return {
+  const effects = arr(e.effects, `${path}.effects`).map((fx, i) => validateEffect(fx, `${path}.effects[${i}]`, version));
+  const out: VideoEvent = {
     ...base,
     type: 'video',
     source,
     panCrop: validatePanCrop(e.panCrop, `${path}.panCrop`, version),
-    effects: arr(e.effects, `${path}.effects`).map((fx, i) => validateEffect(fx, `${path}.effects[${i}]`, version)),
+    effects,
     opacity: num(e.opacity, `${path}.opacity`, 0, 1),
-  } satisfies VideoEvent;
+  };
+  if (version >= 3) {
+    if (e.panCropIndex !== undefined) {
+      const i = int(e.panCropIndex, `${path}.panCropIndex`, 0, effects.length);
+      if (i) out.panCropIndex = i;
+    }
+    if (e.transition !== undefined) out.transition = validateTransition(e.transition, `${path}.transition`);
+    if (e.transitionOut !== undefined) out.transitionOut = validateTransition(e.transitionOut, `${path}.transitionOut`);
+    for (const key of ['fadeIn', 'fadeOut'] as const) {
+      if (e[key] === undefined) continue;
+      const len = Math.min(base.length, int(e[key], `${path}.${key}`, 0));
+      if (len) out[key] = len;
+    }
+  }
+  return out;
+}
+
+/**
+ * Format 1 and 2 crossfade flags as explicit relationships: on each track,
+ * the later event of every partial overlap crossfades in from the earlier
+ * one exactly when the earlier's `crossfadeOut` and the later's
+ * `crossfadeIn` were set, which is what those formats rendered.
+ */
+function migrateCrossfades(events: TimelineEvent[], flags: Map<Id, Flags>): TimelineEvent[] {
+  const from = new Map<Id, Id[]>();
+  for (let i = 0; i < events.length; i++) {
+    const a = events[i];
+    for (let j = i + 1; j < events.length && events[j].start < eventEnd(a); j++) {
+      const b = events[j];
+      if (b.start > a.start && eventEnd(b) > eventEnd(a) && flags.get(a.id)?.crossfadeOut && flags.get(b.id)?.crossfadeIn) from.set(b.id, [...(from.get(b.id) ?? []), a.id]);
+    }
+  }
+  return events.map((e) => (from.has(e.id) ? { ...e, crossfadeFrom: from.get(e.id)! } : e));
 }
 
 export function validateProject(v: unknown, version: number = FORMAT_VERSION): Project {
@@ -286,11 +425,13 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
     const path = `tracks[${i}]`;
     const o = obj(t, path);
     const type = oneOf(o.type, `${path}.type`, ['video', 'audio'] as const);
-    const events = arr(o.events, `${path}.events`).map((e, j) => {
-      const ev = validateEvent(e, `${path}.events[${j}]`, type, assets, settings, version);
+    const flags = new Map<Id, Flags>();
+    let events = sortEvents(arr(o.events, `${path}.events`).map((e, j) => {
+      const ev = validateEvent(e, `${path}.events[${j}]`, type, assets, settings, version, flags);
       unique(ev.id, `${path}.events[${j}].id`);
       return ev;
-    });
+    }));
+    if (version < 3) events = migrateCrossfades(events, flags);
     return {
       id: unique(id(o.id, `${path}.id`), `${path}.id`),
       type,
@@ -298,7 +439,7 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
       mute: bool(o.mute, `${path}.mute`),
       solo: bool(o.solo, `${path}.solo`),
       volume: num(o.volume, `${path}.volume`, 0, 16),
-      events: sortEvents(events),
+      events,
     };
   });
   return { settings, assets, tracks };

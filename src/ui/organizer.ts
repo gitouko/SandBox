@@ -1,0 +1,285 @@
+/**
+ * The component organizer, shared by the Video FX, Audio FX, Transitions and
+ * Media Generators tabs: search (names, descriptions and categories),
+ * category filters, favorites (kept in this browser, not in projects), the
+ * components of the chosen category, the presets of the chosen component
+ * with previews, and its description.
+ *
+ * Previews are rendered by the real compositor from built-in synthetic
+ * pictures, lazily and cached; what a tile shows is what the preset does.
+ * Applying follows the same rules as everywhere else: double-click, Enter or
+ * the Apply button applies to the selection (effects and pitch to the
+ * selected events, transitions to their existing fades, generators at the
+ * cursor); dragging a component or preset onto the timeline applies it where
+ * it is dropped.
+ */
+
+import type { App } from '../app.ts';
+import { COMPONENTS, PITCH_SHIFT_ID, TYPE_LABELS, type Component, type ComponentType, type Preset } from '../core/components.ts';
+import { createEffect, isEffectKind } from '../core/effects.ts';
+import { GENERATOR_INFO, isGeneratorKind, type GeneratorKind } from '../core/generators.ts';
+import { defaultPanState, placement } from '../core/pancrop.ts';
+import { createTransition, isTransitionKind } from '../core/transitions.ts';
+import type { TextStyle } from '../core/model.ts';
+import { Compositor, type LayerInput } from '../render/compositor.ts';
+import { rasterizeText, textKey } from '../render/text.ts';
+import { generatedUniforms } from '../engine/frame.ts';
+import { store } from '../persist/store.ts';
+import { h, icon } from './dom.ts';
+import { AUDIO_TYPE, FX_MIME, GEN_TYPE, TRANSITION_TYPE } from './timeline.ts';
+
+let favorites = new Set<string>();
+const favoritesLoaded = store.loadPref<string[]>('organizerFavorites').then((f) => { if (Array.isArray(f)) favorites = new Set(f.filter((x) => typeof x === 'string')); }).catch(() => {});
+
+const HINTS: Record<ComponentType, string> = {
+  'video-fx': 'Double-click a preset (or Apply) to add it to the selected video events, or drag it onto an event.',
+  'audio-fx': 'Double-click a preset (or Apply) to set the pitch of the selected audio events, or drag it onto an audio event.',
+  transition: 'Drag onto an overlap, a cut or an event edge; double-click (or Apply) to use it on the selected events\' existing fades.',
+  generator: 'Double-click a preset (or Apply) to add it at the cursor, or drag it onto a video track.',
+};
+
+export class Organizer {
+  readonly el: HTMLElement;
+  private readonly app: App;
+  private readonly type: ComponentType;
+  private search: HTMLInputElement;
+  private cats: HTMLElement;
+  private list: HTMLElement;
+  private presets: HTMLElement;
+  private desc: HTMLElement;
+  private category = 'All';
+  private chosen: string | null = null;
+  /** Opens Event FX for an event (after adding an effect or a generator). */
+  onOpenEvent: ((id: string, tab?: string) => void) | null = null;
+
+  constructor(app: App, type: ComponentType) {
+    this.app = app;
+    this.type = type;
+    this.search = h('input', { type: 'search', class: 'org-search', placeholder: `Search ${TYPE_LABELS[type]}`, 'aria-label': `Search ${TYPE_LABELS[type]}` });
+    this.search.addEventListener('input', () => this.renderList());
+    this.search.addEventListener('keydown', (e) => e.stopPropagation());
+    this.cats = h('div', { class: 'org-cats', role: 'tablist', 'aria-label': 'Categories' });
+    this.list = h('div', { class: 'org-list', role: 'listbox', 'aria-label': TYPE_LABELS[type] });
+    this.presets = h('div', { class: 'org-presets', role: 'list', 'aria-label': 'Presets' });
+    this.desc = h('div', { class: 'org-desc' });
+    this.el = h('div', { class: 'organizer', 'data-type': type },
+      h('div', { class: 'org-top' }, this.search),
+      this.cats,
+      h('div', { class: 'org-main' }, this.list, this.presets),
+      this.desc,
+    );
+    this.chosen = this.components()[0]?.id ?? null;
+    void favoritesLoaded.then(() => this.render());
+    this.render();
+  }
+
+  private components(): Component[] {
+    return COMPONENTS.filter((c) => c.type === this.type);
+  }
+
+  private visible(): Component[] {
+    const q = this.search.value.trim().toLowerCase();
+    return this.components().filter((c) => {
+      if (this.category === 'Favorites' && !favorites.has(c.id)) return false;
+      if (this.category !== 'All' && this.category !== 'Favorites' && c.category !== this.category) return false;
+      return !q || `${c.name} ${c.description} ${c.category} ${c.presets.map((p) => p.name).join(' ')}`.toLowerCase().includes(q);
+    });
+  }
+
+  render(): void {
+    const categories = ['All', 'Favorites', ...new Set(this.components().map((c) => c.category))];
+    this.cats.replaceChildren(...categories.map((c) => {
+      const b = h('button', { type: 'button', class: `org-cat${c === this.category ? ' on' : ''}`, role: 'tab', 'aria-selected': String(c === this.category) }, c === 'Favorites' ? h('span', { class: 'star on', 'aria-hidden': 'true' }, '★') : null, c);
+      b.addEventListener('click', () => { this.category = c; this.render(); });
+      return b;
+    }));
+    this.renderList();
+  }
+
+  private renderList(): void {
+    const items = this.visible();
+    if (!items.some((c) => c.id === this.chosen)) this.chosen = items[0]?.id ?? null;
+    if (!items.length) {
+      const q = this.search.value.trim();
+      this.list.replaceChildren(h('div', { class: 'org-empty' }, q ? `Nothing matches “${q}”.` : this.category === 'Favorites' ? 'No favorites yet: click a star to keep a component here.' : 'Nothing here.'));
+    } else {
+      this.list.replaceChildren(...items.map((c) => this.item(c)));
+    }
+    this.renderPresets();
+  }
+
+  private item(c: Component): HTMLElement {
+    const fav = favorites.has(c.id);
+    const star = h('button', { type: 'button', class: `star${fav ? ' on' : ''}`, title: fav ? 'Remove from favorites' : 'Add to favorites', 'aria-label': fav ? `Remove ${c.name} from favorites` : `Add ${c.name} to favorites`, 'aria-pressed': String(fav) }, fav ? '★' : '☆');
+    star.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (favorites.has(c.id)) favorites.delete(c.id); else favorites.add(c.id);
+      void store.savePref('organizerFavorites', [...favorites]).catch(() => {});
+      this.renderList();
+    });
+    const el = h('div', { class: `org-item${c.id === this.chosen ? ' on' : ''}`, role: 'option', 'aria-selected': String(c.id === this.chosen), tabindex: '0', draggable: 'true', title: c.description }, star, h('span', { class: 'org-name' }, c.name));
+    el.addEventListener('click', () => { this.chosen = c.id; this.renderList(); });
+    el.addEventListener('dblclick', () => this.apply(c, c.presets[0]));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); this.apply(c, c.presets[0]); }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const next = (e.key === 'ArrowDown' ? el.nextElementSibling : el.previousElementSibling) as HTMLElement | null;
+        next?.click();
+        next?.focus();
+      }
+    });
+    el.addEventListener('dragstart', (e) => this.drag(e, c, 0));
+    return el;
+  }
+
+  private renderPresets(): void {
+    const c = this.components().find((x) => x.id === this.chosen && this.visible().includes(x));
+    if (!c) {
+      this.presets.replaceChildren();
+      this.desc.replaceChildren(h('span', { class: 'hint' }, HINTS[this.type]));
+      return;
+    }
+    this.presets.replaceChildren(...c.presets.map((p, i) => {
+      const canvas = h('canvas', { class: 'org-thumb', width: String(THUMB[0]), height: String(THUMB[1]), 'aria-hidden': 'true' });
+      const tile = h('div', { class: 'org-preset', role: 'listitem', tabindex: '0', draggable: 'true', title: `${c.name}: ${p.name}` }, canvas, h('span', { class: 'org-preset-name' }, p.name));
+      tile.addEventListener('dblclick', () => this.apply(c, p));
+      tile.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.apply(c, p); } });
+      tile.addEventListener('dragstart', (e) => this.drag(e, c, i));
+      requestAnimationFrame(() => drawPreview(canvas, c, p));
+      return tile;
+    }));
+    const apply = h('button', { type: 'button', class: 'primary', onclick: () => this.apply(c, c.presets[0]) }, icon('plus', 14), 'Apply');
+    this.desc.replaceChildren(h('div', { class: 'org-desc-name' }, c.name, h('span', { class: 'hint' }, ` · ${c.category}`)), h('div', {}, c.description), h('div', { class: 'org-desc-row' }, h('span', { class: 'hint' }, HINTS[this.type]), apply));
+  }
+
+  private drag(e: DragEvent, c: Component, preset: number): void {
+    const dt = e.dataTransfer!;
+    dt.setData(FX_MIME, JSON.stringify({ id: c.id, preset }));
+    if (c.type === 'generator') dt.setData(GEN_TYPE, '');
+    if (c.type === 'audio-fx') dt.setData(AUDIO_TYPE, '');
+    if (c.type === 'transition') dt.setData(TRANSITION_TYPE, '');
+    dt.effectAllowed = 'copy';
+  }
+
+  /** Applies a preset to the selection (or at the cursor, for generators). */
+  private apply(c: Component, p: Preset): void {
+    const app = this.app;
+    if (c.type === 'video-fx' && isEffectKind(c.id)) {
+      const added = app.addEffect(c.id, undefined, structuredClone(p.params) as never);
+      if (added) this.onOpenEvent?.(added.eventId, added.fxId);
+    } else if (c.type === 'audio-fx' && c.id === PITCH_SHIFT_ID) {
+      app.applyPitch(Number(p.params.cents));
+    } else if (c.type === 'transition' && isTransitionKind(c.id)) {
+      app.transitionSelected(createTransition(c.id, p.params, p.interp));
+    } else if (c.type === 'generator' && isGeneratorKind(c.id)) {
+      const id = app.insertGenerator(c.id, structuredClone(p.params), app.time);
+      if (id) this.onOpenEvent?.(id);
+    }
+  }
+}
+
+// Previews
+
+const THUMB: [number, number] = [128, 72];
+const FRAME: [number, number] = [1920, 1080];
+let previewer: Compositor | null | undefined;
+const previews = new Map<string, ImageBitmap | OffscreenCanvas>();
+let pictures: [OffscreenCanvas, OffscreenCanvas] | null = null;
+
+/** Two synthetic pictures (a color chart and a striped pattern) that previews are made from. */
+function samplePictures(): [OffscreenCanvas, OffscreenCanvas] {
+  if (pictures) return pictures;
+  const [w, hh] = [320, 180];
+  const a = new OffscreenCanvas(w, hh);
+  const g = a.getContext('2d')!;
+  const bars = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+  bars.forEach((c, i) => { g.fillStyle = c; g.fillRect((i * w) / bars.length, 0, w / bars.length + 1, hh * 0.7); });
+  const grad = g.createLinearGradient(0, 0, w, 0);
+  grad.addColorStop(0, '#000');
+  grad.addColorStop(1, '#fff');
+  g.fillStyle = grad;
+  g.fillRect(0, hh * 0.7, w, hh * 0.3);
+  g.fillStyle = '#ffffff';
+  g.beginPath();
+  g.arc(w * 0.5, hh * 0.38, hh * 0.16, 0, Math.PI * 2);
+  g.fill();
+  const b = new OffscreenCanvas(w, hh);
+  const gb = b.getContext('2d')!;
+  for (let i = 0; i < 12; i++) { gb.fillStyle = i % 2 ? '#e07b28' : '#2a3f7a'; gb.fillRect(0, (i * hh) / 12, w, hh / 12 + 1); }
+  gb.fillStyle = '#f2f2f2';
+  gb.font = 'bold 64px sans-serif';
+  gb.textAlign = 'center';
+  gb.textBaseline = 'middle';
+  gb.fillText('B', w / 2, hh / 2);
+  pictures = [a, b];
+  return pictures;
+}
+
+function layerOf(key: string, src: OffscreenCanvas): LayerInput {
+  const size: [number, number] = [src.width, src.height];
+  return { key, version: 'v', source: () => src, srcSize: size, orientation: 0, placement: placement(defaultPanState(size, FRAME), size, FRAME, true), pre: [], effects: [], opacity: 1, mode: 'over', weight: 1 };
+}
+
+/** Renders a preset's preview with the real compositor (cached), and draws it into `canvas`. */
+function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset): void {
+  const g = canvas.getContext('2d')!;
+  g.fillStyle = '#111316';
+  g.fillRect(0, 0, canvas.width, canvas.height);
+  if (c.type === 'audio-fx') {
+    const cents = Number(p.params.cents);
+    g.fillStyle = '#9fd6c4';
+    g.font = 'bold 22px system-ui, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(cents ? `${cents > 0 ? '+' : '−'}${Math.abs(cents / 100)} st` : '0 st', canvas.width / 2, canvas.height / 2 - 6);
+    g.font = '10px system-ui, sans-serif';
+    g.fillStyle = '#9aa1ab';
+    g.fillText(cents ? `×${(2 ** (cents / 1200)).toFixed(3)} frequency` : 'original pitch', canvas.width / 2, canvas.height / 2 + 16);
+    return;
+  }
+  const key = `${c.id}#${c.presets.indexOf(p)}`;
+  let img = previews.get(key);
+  if (!img) {
+    if (previewer === undefined) {
+      try { previewer = new Compositor(new OffscreenCanvas(THUMB[0], THUMB[1])); } catch { previewer = null; }
+    }
+    if (!previewer) return;
+    const [a, b] = samplePictures();
+    const scale = THUMB[0] / FRAME[0];
+    let tracks;
+    if (c.type === 'video-fx' && isEffectKind(c.id)) {
+      tracks = [{ opacity: 1, layers: [{ ...layerOf('preview:a', a), effects: [createEffect(c.id, structuredClone(p.params) as never)] }] }];
+    } else if (c.type === 'transition' && isTransitionKind(c.id)) {
+      const spec = createTransition(c.id, p.params, p.interp);
+      tracks = [{ opacity: 1, layers: [layerOf('preview:a', a), { ...layerOf('preview:b', b), mode: 'transition' as const, steps: [{ spec, p: 0.4, exit: false }] }] }];
+    } else if (c.type === 'generator' && isGeneratorKind(c.id)) {
+      const q = { ...structuredClone(COMPONENTS.find((x) => x.id === c.id)!.presets[0].params), ...structuredClone(p.params) };
+      const base = layerOf('preview:gen', a);
+      const id: LayerInput = c.id === 'text'
+        ? { ...base, key: textKey({ ...(DEFAULT_TEXT), ...q } as TextStyle, FRAME[0], FRAME[1]), source: () => rasterizeText({ ...DEFAULT_TEXT, ...q } as TextStyle, FRAME[0], FRAME[1]), srcSize: FRAME, placement: placement(defaultPanState(FRAME, FRAME), FRAME, FRAME, true) }
+        : { ...base, key: `preview:gen:${key}`, version: key, srcSize: FRAME, placement: placement(defaultPanState(FRAME, FRAME), FRAME, FRAME, true), generate: generatedUniforms(c.id, { ...GENERATOR_DEFAULTS(c.id), ...q }, FRAME) };
+      // Generators show over a dark checkerboard so transparency is visible.
+      tracks = [{ opacity: 1, layers: [{ ...layerOf('preview:bg', checker()) }, id] }];
+    } else return;
+    previewer.render(tracks, FRAME, scale);
+    const copy = new OffscreenCanvas(THUMB[0], THUMB[1]);
+    copy.getContext('2d')!.drawImage(previewer.canvas, 0, 0);
+    img = copy;
+    previews.set(key, img);
+  }
+  g.drawImage(img, 0, 0, canvas.width, canvas.height);
+}
+
+const GENERATOR_DEFAULTS = (k: GeneratorKind) => structuredClone(GENERATOR_INFO[k].defaults);
+const DEFAULT_TEXT = GENERATOR_INFO.text.defaults as unknown as TextStyle;
+
+let checkerPic: OffscreenCanvas | null = null;
+function checker(): OffscreenCanvas {
+  if (checkerPic) return checkerPic;
+  const c = new OffscreenCanvas(320, 180);
+  const g = c.getContext('2d')!;
+  for (let y = 0; y < 18; y++) for (let x = 0; x < 32; x++) { g.fillStyle = (x + y) % 2 ? '#2a2d31' : '#1f2124'; g.fillRect(x * 10, y * 10, 10, 10); }
+  checkerPic = c;
+  return c;
+}

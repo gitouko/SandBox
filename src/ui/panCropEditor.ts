@@ -13,16 +13,18 @@
  */
 
 import type { App } from '../app.ts';
-import type { Id, PanKey, Project, VideoEvent } from '../core/model.ts';
+import type { Id, Project, TextStyle, VideoEvent } from '../core/model.ts';
+import { generatePixel, generatorParamsAt, type GeneratorKind } from '../core/generators.ts';
+import type { Params } from '../core/params.ts';
 import { findEvent, mediaTime, sourceSize } from '../core/model.ts';
 import { updateEvent } from '../core/edit.ts';
-import { addKey, defaultPanCrop, panAt, writePanAt, type PanState } from '../core/pancrop.ts';
+import { defaultPanCrop, panAt, writePanAt, type PanState } from '../core/pancrop.ts';
 import { ticksToSeconds } from '../core/time.ts';
 import { SUPERSEDED } from '../media/frames.ts';
 import { store } from '../persist/store.ts';
 import { rasterizeText } from '../render/text.ts';
 import { checkControl, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
-import { KeyframeController, type Curve } from './keyframes.ts';
+import type { KeyframeView } from './keyframes.ts';
 
 type Handle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 type Pt = [number, number];
@@ -66,7 +68,8 @@ export class PanCropEditor {
   private fields: Record<'x' | 'y' | 'w' | 'h' | 'rotation' | 'opacity' | 'zoom' | 'cropL' | 'cropT' | 'cropR' | 'cropB', NumberControl>;
   private checks: Record<'keepAspect' | 'flipH' | 'flipV' | 'lock' | 'grid' | 'snap' | 'center', { el: HTMLElement; set(v: boolean): void }>;
   private axisButtons: Record<Tools['axis'], HTMLButtonElement>;
-  private keys: KeyframeController<PanKey>;
+  /** The Event FX window's keyframe view: its cursor is where the workspace and fields edit. */
+  private keys: KeyframeView;
   private sourceInfo: HTMLElement;
   private zoomLabel: HTMLElement;
   private snapGuides: { x: number | null; y: number | null } = { x: null, y: null };
@@ -77,30 +80,13 @@ export class PanCropEditor {
   private resize: ResizeObserver;
   private destroyed = false;
 
-  constructor(app: App, eventId: Id) {
+  constructor(app: App, eventId: Id, keys: KeyframeView) {
     this.app = app;
     this.eventId = eventId;
     this.canvas = h('canvas', { class: 'pancrop-canvas', tabindex: '0', 'aria-label': 'Pan/Crop workspace: drag the box to move it, its handles to resize, the round handle to rotate; drag elsewhere or scroll to pan and zoom' });
     this.g = this.canvas.getContext('2d')!;
     const src = () => { const e = this.event(); return e ? sourceSize(this.app.project, e) : ([1, 1] as [number, number]); };
-    const curve = (label: string, unit: string, digits: number, value: (s: PanState) => number): Curve =>
-      ({ label, unit, digits, at: (e, t) => value(panAt(e.panCrop, t, sourceSize(this.app.project, e))) });
-    this.keys = new KeyframeController<PanKey>(app, {
-      kind: 'pan',
-      keys: (e) => e.panCrop.keys,
-      edit: (label, fn, final) => this.edit(label, (e) => ({ ...e, panCrop: { ...e.panCrop, keys: fn(e.panCrop.keys, e) } }), final),
-      cancel: () => this.cancelEdit(),
-      addAt: (keys, at) => addKey({ keepAspect: true, keys }, at).keys,
-      curves: [
-        curve('X', 'px', 1, (s) => s.x), curve('Y', 'px', 1, (s) => s.y),
-        curve('Width', 'px', 1, (s) => s.w), curve('Height', 'px', 1, (s) => s.h),
-        curve('Angle', '°', 1, (s) => s.rotation),
-        curve('Crop left', '%', 2, (s) => s.crop[0] * 100), curve('Crop top', '%', 2, (s) => s.crop[1] * 100),
-        curve('Crop right', '%', 2, (s) => s.crop[2] * 100), curve('Crop bottom', '%', 2, (s) => s.crop[3] * 100),
-      ],
-      minKeys: 1,
-    }, () => this.event(), 'Pan/Crop');
-    this.keys.onCursor = () => this.update();
+    this.keys = keys;
     const ev = this.event()!;
     const st = this.state(ev).state;
     // Each field edits the state at the cursor as it was when the edit began.
@@ -175,7 +161,6 @@ export class PanCropEditor {
     this.el = h('div', { class: 'pancrop' },
       props,
       h('div', { class: 'pancrop-stage' }, toolbar, this.canvas),
-      this.keys.el,
     );
     this.attachPointer();
     this.resize = new ResizeObserver(() => { if (this.autoFit) this.fit(); else this.requestDraw(); });
@@ -232,7 +217,6 @@ export class PanCropEditor {
 
   /** Ends the gesture in progress; with `commit` false the project returns to its state before it. */
   cancelGesture(commit = false): boolean {
-    if (this.keys.cancelGesture(commit)) return true;
     const g = this.gesture;
     this.gesture = null;
     this.snapGuides = { x: null, y: null };
@@ -252,7 +236,6 @@ export class PanCropEditor {
 
   destroy(): void {
     this.cancelGesture(true);
-    this.keys.destroy();
     this.destroyed = true;
     this.resize.disconnect();
     this.frame?.bmp.close();
@@ -298,7 +281,6 @@ export class PanCropEditor {
     const { width, height } = this.app.project.settings;
     this.sourceInfo.textContent = `Source ${src[0]}×${src[1]} · frame ${width}×${height}`;
     this.sourceInfo.textContent += e.panCrop.ref ? ` · keys made for ${e.panCrop.ref[0]}×${e.panCrop.ref[1]}` : '';
-    this.keys.sync();
     this.requestFrame(e, at);
     this.requestDraw();
   }
@@ -393,7 +375,11 @@ export class PanCropEditor {
   }
 
   private sourceImage(e: VideoEvent): CanvasImageSource | null {
-    if (e.source.kind === 'text') return rasterizeText(e.source, this.app.project.settings.width, this.app.project.settings.height);
+    const { width, height } = this.app.project.settings;
+    if (e.source.kind === 'generated') {
+      if (e.source.generator === 'text') return rasterizeText(e.source.params as unknown as TextStyle, width, height);
+      return generatorPreview(e.source.generator, generatorParamsAt(e.source.params, e.source.anim, this.keys.at(e)), width, height);
+    }
     const media = this.app.library.get(e.source.assetId);
     if (media?.image) return media.image;
     const prefix = `${e.source.assetId}#${this.app.library.generation(e.source.assetId)}@`;
@@ -735,4 +721,35 @@ export class PanCropEditor {
     const cl: Pt = fromCenter ? [0, 0] : [hx ? anchor[0] + (hx * w) / 2 : 0, hy ? anchor[1] + (hy * h) / 2 : 0];
     return { ...s0, w, h, x: s0.x + cl[0] * cos - cl[1] * sin, y: s0.y + cl[0] * sin + cl[1] * cos };
   }
+}
+
+let preview: { key: string; canvas: OffscreenCanvas } | null = null;
+
+/**
+ * A generator drawn on the CPU from the reference math, at most 480 pixels
+ * wide, for the Pan/Crop workspace (the renderer draws it on the GPU).
+ */
+function generatorPreview(kind: GeneratorKind, q: Params, width: number, height: number): OffscreenCanvas {
+  const key = `${kind}|${width}x${height}|${JSON.stringify(q)}`;
+  if (preview?.key === key) return preview.canvas;
+  const k = Math.min(1, 480 / width);
+  const w = Math.max(1, Math.round(width * k));
+  const hh = Math.max(1, Math.round(height * k));
+  const canvas = new OffscreenCanvas(w, hh);
+  const g = canvas.getContext('2d')!;
+  const img = g.createImageData(w, hh);
+  for (let y = 0; y < hh; y++) {
+    for (let x = 0; x < w; x++) {
+      const c = generatePixel(kind, q, (x + 0.5) / k, (y + 0.5) / k, width, height);
+      const i = (y * w + x) * 4;
+      const a = c[3];
+      img.data[i] = a > 0 ? (c[0] / a) * 255 : 0;
+      img.data[i + 1] = a > 0 ? (c[1] / a) * 255 : 0;
+      img.data[i + 2] = a > 0 ? (c[2] / a) * 255 : 0;
+      img.data[i + 3] = a * 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+  preview = { key, canvas };
+  return canvas;
 }

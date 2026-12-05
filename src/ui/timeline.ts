@@ -5,11 +5,14 @@
  */
 
 import { formatPitch, type App } from '../app.ts';
-import type { Id, Project, TimelineEvent, Track, TrackType } from '../core/model.ts';
-import { eventEnd, findEvent, sourceLimit } from '../core/model.ts';
-import { addTrack, insertText, moveEvents, moveTrack, removeTrack, setTrack, trimEvents } from '../core/edit.ts';
-import type { EffectKind } from '../core/effects.ts';
-import { eventFades, eventsInRange } from '../core/timeline.ts';
+import type { Id, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
+import { eventEnd, findEvent, projectEnd, sourceLimit } from '../core/model.ts';
+import { addTrack, insertText, moveEvents, moveTrack, removeTrack, setCrossfade, setFade, setTrack, setTransition, trimEvents } from '../core/edit.ts';
+import { isEffectKind } from '../core/effects.ts';
+import { GENERATOR_INFO, isGeneratorKind } from '../core/generators.ts';
+import { componentById, PITCH_SHIFT_ID } from '../core/components.ts';
+import { eventFades, eventsInRange, videoFades } from '../core/timeline.ts';
+import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, isTransitionKind } from '../core/transitions.ts';
 import { TICKS_PER_SECOND, formatTimecode, frameTicks, snapToFrame, type Ticks } from '../core/time.ts';
 import { dbField, h, icon, numberControl } from './dom.ts';
 import { showMenu, type MenuItem } from './menu.ts';
@@ -18,7 +21,24 @@ const RULER = 28;
 const EDGE = 6;
 const SNAP_PX = 8;
 export const ASSET_MIME = 'application/x-sandbox-asset';
+/** A component from the organizer: JSON `{ id, preset }` (a bare effect kind is accepted too). */
 export const FX_MIME = 'application/x-sandbox-fx';
+/** Extra drag data types naming the component type, so drag-over can tell targets apart. */
+export const GEN_TYPE = 'application/x-sandbox-kind-generator';
+export const AUDIO_TYPE = 'application/x-sandbox-kind-audio';
+export const TRANSITION_TYPE = 'application/x-sandbox-kind-transition';
+/** Height of the time selection bar at the top of the ruler. */
+const SEL_BAR = 9;
+
+/** A component dragged from the organizer. */
+export function readComponent(data: string): { id: string; preset: number } | null {
+  if (!data) return null;
+  if (isEffectKind(data)) return { id: data, preset: 0 };
+  try {
+    const v = JSON.parse(data) as { id?: unknown; preset?: unknown };
+    return typeof v.id === 'string' && componentById(v.id) ? { id: v.id, preset: Number.isInteger(v.preset) ? (v.preset as number) : 0 } : null;
+  } catch { return null; }
+}
 
 const C = {
   bg: '#191b1e',
@@ -45,7 +65,9 @@ type Drag =
   | { kind: 'move'; base: Project; ids: Id[]; x0: number; y0: number; startTrack: number; type: TrackType; started: boolean; anchor: TimelineEvent; clickT: Ticks }
   | { kind: 'trim'; base: Project; ids: Id[]; edge: 'start' | 'end'; x0: number; anchor: TimelineEvent }
   | { kind: 'scrub' }
-  | { kind: 'band'; x0: number; y0: number; x1: number; y1: number; additive: boolean; base: Set<Id> };
+  | { kind: 'band'; x0: number; y0: number; x1: number; y1: number; additive: boolean; base: Set<Id> }
+  /** Time selection on the ruler: created from `anchor`, an edge resized, or moved whole. */
+  | { kind: 'range'; mode: 'new' | 'start' | 'end' | 'move'; x0: number; anchor: Ticks; started: boolean; base: [Ticks, Ticks] | null };
 
 export class TimelineView {
   readonly el: HTMLElement;
@@ -195,9 +217,7 @@ export class TimelineView {
     const [x, y] = this.local(e);
     this.canvas.setPointerCapture(e.pointerId);
     if (y < RULER) {
-      if (this.app.player.playing) this.app.player.pause();
-      this.drag = { kind: 'scrub' };
-      this.app.seek(snapToFrame(Math.max(0, this.t(x)), this.app.project.settings.rate));
+      this.rulerDown(e, x, y);
       return;
     }
     const hit = this.hit(x, y);
@@ -228,7 +248,21 @@ export class TimelineView {
     const d = this.drag;
     if (!d) {
       const hit = y >= RULER ? this.hit(x, y) : null;
-      this.canvas.style.cursor = hit ? (hit.zone === 'body' ? 'grab' : 'ew-resize') : y < RULER ? 'text' : 'default';
+      const range = y < RULER ? this.rangeZone(x, y) : null;
+      this.canvas.style.cursor = hit ? (hit.zone === 'body' ? 'grab' : 'ew-resize') : range === 'start' || range === 'end' ? 'ew-resize' : range === 'move' ? 'grab' : y < RULER ? 'text' : 'default';
+      return;
+    }
+    if (d.kind === 'range') {
+      if (!d.started && Math.abs(x - d.x0) < 3) return;
+      d.started = true;
+      const t = this.snap(Math.max(0, this.t(x)), new Set());
+      if (d.mode === 'new') this.app.setTimeSelection([d.anchor, t]);
+      else if (d.mode === 'move' && d.base) {
+        const len = d.base[1] - d.base[0];
+        const start = this.snap(Math.max(0, d.base[0] + (this.t(x) - this.t(d.x0))), new Set());
+        this.app.setTimeSelection([start, start + len]);
+      } else if (d.base) this.app.setTimeSelection(d.mode === 'start' ? [t, d.base[1]] : [d.base[0], t]);
+      this.draw();
       return;
     }
     if (d.kind === 'scrub') {
@@ -279,7 +313,10 @@ export class TimelineView {
     this.drag = null;
     this.snapLine = null;
     if (!d) return;
-    if (d.kind === 'trim') this.app.end('Trim');
+    if (d.kind === 'range') {
+      // A click without a drag positions the cursor, as before.
+      if (!d.started && d.mode === 'new') this.app.seek(snapToFrame(Math.max(0, this.t(d.x0)), this.app.project.settings.rate));
+    } else if (d.kind === 'trim') this.app.end('Trim');
     else if (d.kind === 'move') {
       if (d.started) this.app.end('Move');
       else this.app.seek(snapToFrame(Math.max(0, d.clickT), this.app.project.settings.rate));
@@ -293,6 +330,7 @@ export class TimelineView {
 
   private cancelDrag(): void {
     if (this.drag && (this.drag.kind === 'trim' || (this.drag.kind === 'move' && this.drag.started))) this.app.cancel();
+    if (this.drag?.kind === 'range' && this.drag.started) this.app.setTimeSelection(this.drag.base);
     this.drag = null;
     this.snapLine = null;
     this.draw();
@@ -307,8 +345,96 @@ export class TimelineView {
 
   private doubleClick(e: MouseEvent): void {
     const [x, y] = this.local(e);
+    if (y < RULER) {
+      // Double-clicking the selection bar selects the whole project's time.
+      if (y < SEL_BAR) this.app.setTimeSelection([0, projectEnd(this.app.project)]);
+      return;
+    }
+    const tr = this.transitionAt(x, y);
+    if (tr) { this.onTransition?.(tr.event.id, tr.edge); return; }
     const hit = this.hit(x, y);
     if (hit?.event.type === 'video') this.onOpenEvent?.(hit.event.id);
+  }
+
+  /** Opens a transition's properties: the fade-in (`in`) or the exit fade (`out`) of a video event. */
+  onTransition: ((id: Id, edge: 'in' | 'out') => void) | null = null;
+  /** Opens the time selection's properties. */
+  onTimeSelection: (() => void) | null = null;
+  /** Renders the time selection. */
+  onRenderSelection: (() => void) | null = null;
+
+  /** The transition region (a fade-in or an exit fade of a video event) under the point. */
+  private transitionAt(x: number, y: number): { event: VideoEvent; edge: 'in' | 'out' } | null {
+    const row = this.rowAt(y);
+    if (!row || row.track.type !== 'video' || y < row.y + 2) return null;
+    const t = this.t(x);
+    const slack = 3 / this.pxPerTick;
+    const list = eventsInRange(row.track, t - slack, t + slack);
+    for (let i = list.length - 1; i >= 0; i--) {
+      const e = list[i] as VideoEvent;
+      if (t < e.start - slack || t > eventEnd(e) + slack) continue;
+      const f = videoFades(row.track, e);
+      if (f.fadeIn && t <= e.start + f.fadeIn) return { event: e, edge: 'in' };
+      if (f.fadeOut && t >= eventEnd(e) - f.fadeOut) return { event: e, edge: 'out' };
+      return null;
+    }
+    return null;
+  }
+
+  // Time selection
+
+  /** Which part of the time selection the point on the ruler is on. */
+  private rangeZone(x: number, y: number): 'start' | 'end' | 'move' | null {
+    const r = this.app.timeSelection;
+    if (!r) return null;
+    const x0 = this.x(r[0]);
+    const x1 = this.x(r[1]);
+    if (Math.abs(x - x0) <= 5) return 'start';
+    if (Math.abs(x - x1) <= 5) return 'end';
+    if (y < SEL_BAR && x > x0 && x < x1) return 'move';
+    return null;
+  }
+
+  /**
+   * The ruler: dragging makes a time selection (or resizes or moves the one
+   * there); a click without a drag positions the cursor; dragging from the
+   * cursor's head scrubs; Shift+click extends the selection to the click.
+   */
+  private rulerDown(e: PointerEvent, x: number, y: number): void {
+    const app = this.app;
+    const t = this.snap(Math.max(0, this.t(x)), new Set());
+    const zone = this.rangeZone(x, y);
+    if (zone) {
+      this.drag = { kind: 'range', mode: zone, x0: x, anchor: t, started: false, base: app.timeSelection };
+      return;
+    }
+    if (e.shiftKey) {
+      const r = app.timeSelection;
+      const c = app.player.position;
+      app.setTimeSelection(r ? [Math.min(r[0], t), Math.max(r[1], t)] : [Math.min(c, t), Math.max(c, t)]);
+      this.drag = null;
+      return;
+    }
+    if (y >= SEL_BAR && Math.abs(x - this.x(app.time)) <= 6) {
+      if (app.player.playing) app.player.pause();
+      this.drag = { kind: 'scrub' };
+      app.seek(snapToFrame(Math.max(0, this.t(x)), app.project.settings.rate));
+      return;
+    }
+    this.drag = { kind: 'range', mode: 'new', x0: x, anchor: t, started: false, base: app.timeSelection };
+  }
+
+  private rulerMenu(e: MouseEvent): void {
+    const app = this.app;
+    const r = app.timeSelection;
+    showMenu(e.clientX, e.clientY, [
+      { label: 'Time Selection…', run: () => this.onTimeSelection?.() },
+      { label: 'Select Whole Project', run: () => app.setTimeSelection([0, projectEnd(app.project)]), disabled: projectEnd(app.project) <= 0 },
+      { label: 'Clear Time Selection', run: () => app.setTimeSelection(null), disabled: !r },
+      null,
+      { label: 'Loop Playback', key: 'Q', checked: app.loopPlayback, run: () => app.setLoopPlayback(!app.loopPlayback) },
+      { label: 'Render Selection…', run: () => this.onRenderSelection?.(), disabled: !r },
+    ]);
   }
 
   onOpenEvent: ((id: Id, tab?: string) => void) | null = null;
@@ -316,20 +442,34 @@ export class TimelineView {
   private contextMenu(e: MouseEvent): void {
     e.preventDefault();
     const [x, y] = this.local(e);
+    if (y < RULER) { this.rulerMenu(e); return; }
     const hit = this.hit(x, y);
     const app = this.app;
     const row = this.rowAt(y);
     const at = snapToFrame(Math.max(0, this.t(x)), app.project.settings.rate);
+    const tr = this.transitionAt(x, y);
+    if (tr) {
+      const { event: ev, edge } = tr;
+      const spec = edge === 'in' ? ev.transition : ev.transitionOut;
+      const track = row!.track;
+      const partners = edge === 'in' ? (ev.crossfadeFrom ?? []).filter((id) => track.events.some((o) => o.id === id && o.start < ev.start && eventEnd(o) > ev.start && eventEnd(o) < eventEnd(ev))) : [];
+      const explicit = edge === 'in' ? ev.fadeIn : ev.fadeOut;
+      showMenu(e.clientX, e.clientY, [
+        { label: 'Transition Properties…', run: () => this.onTransition?.(ev.id, edge) },
+        null,
+        ...TRANSITION_KINDS.map((k) => ({ label: TRANSITION_INFO[k].name, checked: (spec?.kind ?? 'dissolve') === k, run: () => app.edit(`${TRANSITION_INFO[k].name} transition`, (p) => setTransition(p, ev.id, edge, k === (spec?.kind ?? 'dissolve') ? spec ?? null : createTransition(k, undefined, spec?.interp ?? 'linear'))) })),
+        null,
+        ...(partners.length ? [{ label: 'Remove Crossfade (cut)', run: () => app.edit('Remove crossfade', (p) => partners.reduce((q, a) => setCrossfade(q, a, ev.id, false), p)) }] : []),
+        ...(explicit ? [{ label: edge === 'in' ? 'Remove Fade In' : 'Remove Fade Out', run: () => app.edit(edge === 'in' ? 'Remove fade in' : 'Remove fade out', (p) => setFade(p, ev.id, edge, 0)) }] : []),
+      ]);
+      return;
+    }
     if (hit) {
       if (!app.selection.has(hit.event.id)) app.select([hit.event.id]);
       const video = hit.event.type === 'video';
-      const audio = app.selectedAudio().length > 0;
-      const pitchItems: MenuItem[] = audio ? [
-        { label: 'Raise Pitch a Semitone', key: '=', run: () => app.shiftPitch(100) },
-        { label: 'Lower Pitch a Semitone', key: '-', run: () => app.shiftPitch(-100) },
-        { label: 'Raise Pitch an Octave', key: 'Shift+=', run: () => app.shiftPitch(1200) },
-        { label: 'Lower Pitch an Octave', key: 'Shift+-', run: () => app.shiftPitch(-1200) },
-        { label: 'Reset Pitch', key: 'Ctrl+Shift+=', run: () => app.shiftPitch(0, true) },
+      const fadeItems: MenuItem[] = video ? [
+        { label: 'Add Fade In', run: () => app.edit('Add fade in', (p) => setFade(p, hit.event.id, 'in', Math.min(app.transitionLength(), Math.floor(hit.event.length / 2)))), disabled: !!(hit.event as VideoEvent).fadeIn },
+        { label: 'Add Fade Out', run: () => app.edit('Add fade out', (p) => setFade(p, hit.event.id, 'out', Math.min(app.transitionLength(), Math.floor(hit.event.length / 2)))), disabled: !!(hit.event as VideoEvent).fadeOut },
       ] : [];
       showMenu(e.clientX, e.clientY, [
         { label: 'Split at Cursor', key: 'S', run: () => app.split() },
@@ -341,7 +481,7 @@ export class TimelineView {
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selectedEvents().some((ev) => ev.groupId) },
         null,
-        ...(pitchItems.length ? [...pitchItems, null] : []),
+        ...(fadeItems.length ? [...fadeItems, null] : []),
         { label: 'Event FX and Pan/Crop…', run: () => this.onOpenEvent?.(hit.event.id), disabled: !video },
         { label: 'Properties…', key: 'Alt+Enter', run: () => this.onProperties?.() },
       ]);
@@ -401,9 +541,17 @@ export class TimelineView {
     const [x, y] = this.local(e);
     const row = this.rowAt(y);
     if (types.includes(FX_MIME)) {
+      // The component type travels in the data type list (the data itself is readable only on drop).
+      const generator = types.includes(GEN_TYPE);
+      const audio = types.includes(AUDIO_TYPE);
       const hit = this.hit(x, y);
-      e.dataTransfer!.dropEffect = hit?.event.type === 'video' ? 'copy' : 'none';
-      this.dropHint = null;
+      if (generator) {
+        e.dataTransfer!.dropEffect = row?.track.type === 'video' || !row ? 'copy' : 'none';
+        this.dropHint = { trackIndex: row?.index ?? -1, t: this.snap(Math.max(0, this.t(x)), new Set()) };
+      } else {
+        e.dataTransfer!.dropEffect = hit && (hit.event.type === 'audio') === audio ? 'copy' : 'none';
+        this.dropHint = null;
+      }
     } else {
       e.dataTransfer!.dropEffect = 'copy';
       this.dropHint = { trackIndex: row?.index ?? -1, t: this.snap(Math.max(0, this.t(x)), new Set()) };
@@ -417,14 +565,10 @@ export class TimelineView {
     this.dropHint = null;
     if (!dt) return;
     const [x, y] = this.local(e);
-    const fx = dt.getData(FX_MIME) as EffectKind;
-    if (fx) {
-      // Onto a selected event: every selected video event; onto another event: that one alone.
-      const hit = this.hit(x, y);
-      if (hit?.event.type === 'video') {
-        const added = this.app.addEffect(fx, hit.event.id);
-        if (added) this.onOpenEvent?.(added.eventId, added.fxId);
-      }
+    const comp = readComponent(dt.getData(FX_MIME));
+    if (comp) {
+      this.dropComponent(comp.id, comp.preset, x, y, e.shiftKey);
+      this.draw();
       return;
     }
     const at = this.snap(Math.max(0, this.t(x)), new Set());
@@ -452,6 +596,36 @@ export class TimelineView {
       t += asset.kind === 'image' ? 5 * TICKS_PER_SECOND : asset.duration;
     }
     this.draw();
+  }
+
+  /**
+   * A component dropped from the organizer: an effect onto a video event (to
+   * every selected video event when dropped on a selected one), a pitch
+   * preset onto an audio event (likewise), a transition onto an overlap, a
+   * cut or an event edge, a generator onto a video track at the drop time.
+   */
+  private dropComponent(id: string, preset: number, x: number, y: number, shift = false): void {
+    const app = this.app;
+    const comp = componentById(id);
+    if (!comp) return;
+    const pr = comp.presets[preset] ?? comp.presets[0];
+    const hit = this.hit(x, y);
+    const t = Math.max(0, this.t(x));
+    if (comp.type === 'video-fx' && isEffectKind(id)) {
+      if (hit?.event.type !== 'video') return;
+      const added = app.addEffect(id, hit.event.id, structuredClone(pr.params) as never);
+      if (added) this.onOpenEvent?.(added.eventId, added.fxId);
+    } else if (comp.type === 'audio-fx' && id === PITCH_SHIFT_ID) {
+      if (hit?.event.type === 'audio') app.applyPitch(Number(pr.params.cents), hit.event.id);
+    } else if (comp.type === 'transition' && isTransitionKind(id)) {
+      if (hit?.event.type !== 'video') { app.notify('Drop transitions onto video events: an overlap, a cut or an event edge.', 'warn'); return; }
+      const target = app.dropTransition(createTransition(id, pr.params, pr.interp), hit.event.id, snapToFrame(t, app.project.settings.rate));
+      if (target && !shift) this.onTransition?.(target.id, target.edge);
+    } else if (comp.type === 'generator' && isGeneratorKind(id)) {
+      const row = this.rowAt(y);
+      const created = app.insertGenerator(id, structuredClone(pr.params), this.snap(t, new Set()), row?.track.type === 'video' ? row.track.id : null);
+      if (created) this.onOpenEvent?.(created);
+    }
   }
 
   // Rendering
@@ -660,7 +834,24 @@ export class TimelineView {
       this.drawRow(r.track, r.y, r.h, t0, t1, w);
     }
 
+    const sel = this.app.timeSelection;
+    if (sel) {
+      const sx0 = Math.max(-1, this.x(sel[0]));
+      const sx1 = Math.min(w + 1, this.x(sel[1]));
+      if (sx1 > sx0) {
+        g.fillStyle = this.app.loopPlayback ? 'rgba(118,157,220,0.13)' : 'rgba(229,231,234,0.07)';
+        g.fillRect(sx0, RULER, sx1 - sx0, hgt - RULER);
+      }
+    }
     this.drawRuler(w);
+    if (sel) {
+      const sx0 = this.x(sel[0]);
+      const sx1 = this.x(sel[1]);
+      g.fillStyle = this.app.loopPlayback ? C.accent : '#8a929c';
+      g.fillRect(Math.max(0, sx0), 0, Math.max(1, Math.min(w, sx1) - Math.max(0, sx0)), SEL_BAR - 2);
+      g.fillStyle = C.text;
+      for (const sx of [sx0, sx1]) if (sx >= -1 && sx <= w + 1) g.fillRect(Math.round(sx), 0, 1, hgt);
+    }
     const px = this.x(this.app.time);
     if (px >= -1 && px <= w + 1) {
       g.fillStyle = C.text;
@@ -716,7 +907,7 @@ export class TimelineView {
       const x0 = this.x(e.start);
       const x1 = this.x(eventEnd(e));
       if (x1 - x0 < 3) {
-        const color = this.app.selection.has(e.id) ? C.accent : e.type === 'audio' ? C.audioHead : e.source.kind === 'text' ? C.textHead : C.videoHead;
+        const color = this.app.selection.has(e.id) ? C.accent : e.type === 'audio' ? C.audioHead : e.source.kind === 'generated' ? C.textHead : C.videoHead;
         const a = Math.floor(x0);
         const b = Math.max(a + 1, Math.ceil(x1));
         if (color === runColor && a <= runEnd) runEnd = Math.max(runEnd, b);
@@ -763,7 +954,8 @@ export class TimelineView {
     const right = Math.min(viewW + 2, x1);
     if (right <= left) return;
     const selected = this.app.selection.has(e.id);
-    const isText = e.type === 'video' && e.source.kind === 'text';
+    const generated = e.type === 'video' && e.source.kind === 'generated' ? e.source : null;
+    const isText = !!generated;
     const missing = e.source.kind === 'media' && !this.app.library.has(e.source.assetId);
     const head = 15;
     const top = y + 2;
@@ -781,7 +973,7 @@ export class TimelineView {
     if (e.type === 'video' && e.source.kind === 'media') this.drawThumb(e.source.assetId, x0, top + head, hh - head);
     if (e.type === 'audio') this.drawWave(e, x0, top + head, hh - head, left, right);
     const asset = e.source.kind === 'media' ? p.assets[e.source.assetId] : null;
-    let label = isText ? `T  ${(e.source as { text: string }).text.split('\n')[0]}` : asset?.name ?? '';
+    let label = generated ? (generated.generator === 'text' ? `T  ${String(generated.params.text).split('\n')[0]}` : GENERATOR_INFO[generated.generator].name) : asset?.name ?? '';
     if (missing) label = `Missing: ${label}`;
     if (e.type === 'video' && e.effects.some((fx) => !fx.bypass)) label = `fx  ${label}`;
     if (e.type === 'audio' && e.pitch) label = `♪ ${formatPitch(e.pitch)}  ${label}`;
@@ -815,18 +1007,40 @@ export class TimelineView {
       }
     }
     // A crossfade is drawn on the later event, which covers the overlap: an X
-    // of the incoming (rising) and outgoing (falling) fades.
-    const f = eventFades(track, e.id);
+    // of the incoming (rising) and outgoing (falling) fades. An entrance fade
+    // rises from the bottom left; an exit fade falls to the bottom right.
+    // Transitions other than a linear dissolve are named over their window.
+    const f = e.type === 'video' ? videoFades(track, e) : eventFades(track, e.id);
+    const crossIn = eventFades(track, e.id).fadeIn;
+    g.strokeStyle = 'rgba(229,231,234,0.8)';
+    g.lineWidth = 1;
+    const badge = (xa: number, xb: number, text: string) => {
+      if (xb - xa < 30) return;
+      g.font = '10px system-ui, sans-serif';
+      const w = Math.min(xb - xa - 4, g.measureText(text).width + 8);
+      g.fillStyle = 'rgba(16,20,26,0.75)';
+      g.fillRect(xa + 2, top + head + 2, w, 13);
+      g.fillStyle = C.text;
+      g.fillText(text, xa + 6, top + head + 12, w - 8);
+    };
     if (f.fadeIn > 0) {
       const xe = this.x(e.start + f.fadeIn);
-      g.strokeStyle = 'rgba(229,231,234,0.8)';
-      g.lineWidth = 1;
       g.beginPath();
       g.moveTo(x0, top + hh);
       g.lineTo(xe, top + head);
-      g.moveTo(x0, top + head);
-      g.lineTo(xe, top + hh);
+      if (crossIn > 0) { g.moveTo(x0, top + head); g.lineTo(xe, top + hh); }
       g.stroke();
+      const spec = e.type === 'video' ? e.transition : undefined;
+      if (spec && (spec.kind !== 'dissolve' || spec.interp !== 'linear')) badge(x0, xe, TRANSITION_INFO[spec.kind].name);
+    }
+    if (e.type === 'video' && f.fadeOut > 0) {
+      const xs = this.x(eventEnd(e) - f.fadeOut);
+      g.beginPath();
+      g.moveTo(xs, top + head);
+      g.lineTo(x1, top + hh);
+      g.stroke();
+      const spec = e.transitionOut;
+      if (spec && (spec.kind !== 'dissolve' || spec.interp !== 'linear')) badge(xs, x1, TRANSITION_INFO[spec.kind].name);
     }
     g.restore();
     // Source end reached: a notch on the event's right edge.

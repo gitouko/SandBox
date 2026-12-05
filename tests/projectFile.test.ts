@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { insertMedia, insertText, setPitch, splitEvents, updateEvent } from '../src/core/edit.ts';
-import { animateEffect, createEffect, setEffectParamsAt } from '../src/core/effects.ts';
+import { insertGenerator, insertMedia, insertText, setPitch, splitEvents, updateEvent } from '../src/core/edit.ts';
+import { animateEffect, createEffect, effectParams, setEffectParamsAt, type VignetteParams } from '../src/core/effects.ts';
+import { evaluate } from '../src/core/anim.ts';
+import { createTransition } from '../src/core/transitions.ts';
 import type { VideoEvent } from '../src/core/model.ts';
 import { addKey, setKeyInterp } from '../src/core/pancrop.ts';
-import { ProjectFileError, parseProject, serializeProject } from '../src/core/projectFile.ts';
+import { ProjectFileError, parseProject, parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
 import { S, sampleProject } from './helpers.ts';
 
 function richProject() {
@@ -55,26 +57,32 @@ test('unknown fields are dropped and effect values are clamped', () => {
   assert.equal((e.effects[0].params as { saturation: number }).saturation, 2);
 });
 
-test('version 2 round-trips curves, effect keys, pitch, looping, reference sizes and crossfade flags', () => {
+test('version 3 round-trips chain order, channels, transitions, fades, generators and crossfade relationships', () => {
   let p = richProject();
   const vid = p.tracks[0].events[0] as VideoEvent;
   p = updateEvent<VideoEvent>(p, vid.id, (e) => {
     let pc = setKeyInterp(e.panCrop, e.panCrop.keys[0].time, 'sharp');
     pc = { ...addKey(pc, S / 2), ref: [624, 352] };
     let fx = animateEffect(e.effects[0], 0);
-    fx = setEffectParamsAt(fx, S, { hue: 0.5, saturation: 1, lightness: 1 });
-    return { ...e, panCrop: pc, effects: [fx, e.effects[1]], crossfadeIn: false };
+    fx = setEffectParamsAt(fx, S, { hue: 0.5 });
+    return { ...e, panCrop: pc, panCropIndex: 1, effects: [fx, e.effects[1]], transition: createTransition('iris', { shape: 'diamond' }, 'smooth'), fadeOut: S / 2, transitionOut: createTransition('push') };
   });
   const aud = p.tracks.find((t) => t.type === 'audio')!.events[0];
   p = setPitch(p, [aud.id], -1234);
   p = { ...p, assets: { ...p.assets, snd: { ...p.assets.snd, loop: true } } };
-  const text = serializeProject(p, 'test');
-  assert.equal(JSON.parse(text).version, 2);
-  const loaded = parseProject(text);
-  assert.deepEqual(loaded, JSON.parse(text).project);
-  const e = loaded.tracks[0].events[0] as VideoEvent;
+  ({ project: p } = insertGenerator(p, 'checkerboard', 4 * S, null, { rotation: 30 }));
+  const text = serializeProject(p, 'test', { timeSelection: [S, 3 * S] });
+  assert.equal(JSON.parse(text).version, 3);
+  const file = parseProjectFile(text);
+  assert.deepEqual(file.project, JSON.parse(text).project);
+  assert.deepEqual(file.session, { timeSelection: [S, 3 * S] });
+  const e = file.project.tracks[0].events[0] as VideoEvent;
   assert.ok(e.panCrop.keys[0].span, 'the subdivided sharp curve keeps its span');
-  assert.equal(e.effects[0].keys!.length, 2);
+  assert.equal(e.effects[0].anim!.hue.length, 2);
+  assert.equal(e.effects[0].anim!.saturation.length, 1);
+  assert.equal(e.panCropIndex, 1);
+  assert.equal(e.transition!.kind, 'iris');
+  assert.ok(file.project.tracks.some((t) => t.events.some((x) => x.crossfadeFrom?.length)), 'crossfade relationships are saved');
 });
 
 test('version 1 projects migrate to what they meant', () => {
@@ -82,14 +90,22 @@ test('version 1 projects migrate to what they meant', () => {
     const doc = JSON.parse(serializeProject(richProject(), 'test'));
     doc.version = 1;
     doc.project.settings.autoCrossfade = auto;
-    for (const t of doc.project.tracks) for (const ev of t.events) { delete ev.crossfadeIn; delete ev.crossfadeOut; delete ev.pitch; }
-    const p = parseProject(JSON.stringify(doc));
-    for (const ev of p.tracks.flatMap((t) => t.events)) {
-      assert.equal(ev.crossfadeIn, auto);
-      assert.equal(ev.crossfadeOut, auto);
-      if (ev.type === 'audio') assert.equal(ev.pitch, 0);
-      else assert.ok(ev.effects.every((fx) => fx.keys === undefined));
+    for (const t of doc.project.tracks) for (const ev of t.events) {
+      delete ev.crossfadeFrom; delete ev.pitch;
+      if (ev.source.kind === 'generated') ev.source = { kind: 'text', ...ev.source.params };
+      for (const fx of ev.effects ?? []) if (fx.kind === 'vignette') { fx.params.cx = fx.params.center[0]; fx.params.cy = fx.params.center[1]; delete fx.params.center; }
     }
+    const p = parseProject(JSON.stringify(doc));
+    for (const track of p.tracks) {
+      for (const ev of track.events) {
+        // Every partial overlap crossfades exactly when the setting was on.
+        const partners = track.events.filter((a) => ev.start > a.start && ev.start < a.start + a.length && ev.start + ev.length > a.start + a.length);
+        assert.deepEqual(ev.crossfadeFrom ?? [], auto ? partners.map((a) => a.id) : []);
+        if (ev.type === 'audio') assert.equal(ev.pitch, 0);
+        else assert.ok(ev.effects.every((fx) => fx.anim === undefined));
+      }
+    }
+    assert.ok(p.tracks.some((t) => t.events.some((ev) => ev.type === 'video' && ev.source.kind === 'generated' && ev.source.generator === 'text')), 'text becomes the text generator');
   }
   // Fields version 1 could not hold are not read from a version 1 file.
   const doc = JSON.parse(serializeProject(richProject(), 'test'));
@@ -98,28 +114,77 @@ test('version 1 projects migrate to what they meant', () => {
   assert.throws(() => parseProject(JSON.stringify(doc)), /interp/);
 });
 
-test('version 2 values are validated', () => {
-  const doc = JSON.parse(serializeProject(richProject(), 'test'));
+test('version 2 projects migrate exactly: grouped effect keys become channels, flags become relationships, cx/cy a center', () => {
+  // A version 2 track: A [0,10) B [8,20) C [9,15) D [14,30) with per-side flags, B and C overlapping A, D overlapping B and C.
+  const ev = (id: string, start: number, length: number, inF: boolean, outF: boolean) => ({
+    id, type: 'video', start: start * S, length: length * S, offset: 0, groupId: null, crossfadeIn: inF, crossfadeOut: outF,
+    source: { kind: 'text', text: id, font: 'sans-serif', size: 96, color: '#ffffff', bold: true, italic: false, align: 'center' },
+    panCrop: { keepAspect: true, keys: [{ time: 0, interp: 'linear', x: 960, y: 540, w: 1920, h: 1080, rotation: 0, flipH: false, flipV: false, crop: [0, 0, 0, 0] }] },
+    effects: [], opacity: 1,
+  });
+  const vignetteKeys = [
+    { time: 0, interp: 'sharp', span: [0.25, 1], params: { outer: 1, inner: 0, aspect: 1, cx: 0.2, cy: 0.5, rotation: 0, feather: 5, color: [1, 0, 0, 1], invert: false } },
+    { time: 2 * S, interp: 'hold', params: { outer: 0.5, inner: 0.2, aspect: 2, cx: 0.8, cy: 0.4, rotation: 90, feather: 1, color: [0, 1, 0, 1], invert: true } },
+    { time: 3 * S, interp: 'linear', params: { outer: 0.7, inner: 0, aspect: 1, cx: 0.5, cy: 0.5, rotation: 0, feather: 5, color: [0, 0, 1, 1], invert: false } },
+  ];
+  const a = { ...ev('A', 0, 10, true, true), effects: [{ id: 'fx1', kind: 'vignette', bypass: false, params: vignetteKeys[0].params, keys: vignetteKeys }] };
+  const doc = {
+    format: 'sandbox-project', version: 2, app: 'SandBox 0.1.2', savedAt: '', project: {
+      settings: { width: 1920, height: 1080, rate: { num: 60, den: 1 }, sampleRate: 48000, autoCrossfade: true }, assets: {},
+      tracks: [{ id: 't1', type: 'video', name: 'V', mute: false, solo: false, volume: 1, events: [a, ev('B', 8, 12, true, false), ev('C', 9, 6, true, true), ev('D', 14, 16, true, true)] }],
+    },
+  };
+  const p = parseProject(JSON.stringify(doc));
+  const byId = (id: string) => p.tracks[0].events.find((e) => e.id === id) as VideoEvent;
+  assert.deepEqual(byId('B').crossfadeFrom, ['A'], 'A.out and B.in');
+  assert.deepEqual(byId('C').crossfadeFrom, ['A'], 'C is contained in B: no crossfade with B');
+  assert.deepEqual(byId('D').crossfadeFrom, ['C'], 'B.out is off, so only C (both sides set) crossfades into D');
+  const fx = byId('A').effects[0];
+  assert.deepEqual(Object.keys(fx.anim!).sort(), ['aspect', 'center', 'color', 'feather', 'inner', 'invert', 'outer', 'rotation']);
+  for (let t = -S; t <= 4 * S; t += S / 7) {
+    const old = evaluate(vignetteKeys as never[], t, (k: { params: Record<string, unknown> }) => k.params) as Record<string, any>;
+    const now = effectParams(fx, t) as VignetteParams;
+    assert.ok(Math.abs(now.outer - old.outer) < 1e-12 && Math.abs(now.center[0] - old.cx) < 1e-12 && Math.abs(now.center[1] - old.cy) < 1e-12, `at ${t}`);
+    assert.deepEqual(now.color, old.color);
+    assert.equal(now.invert, old.invert);
+  }
+});
+
+test('version 3 values are validated', () => {
+  let rich = richProject();
+  rich = updateEvent<VideoEvent>(rich, rich.tracks[0].events[0].id, (e) => ({ ...e, effects: [animateEffect(e.effects[0], 0), e.effects[1]] }));
+  const doc = JSON.parse(serializeProject(rich, 'test'));
   const bad = (mutate: (d: any) => void, pattern: RegExp) => {
     const d = structuredClone(doc);
     mutate(d);
     assert.throws(() => parseProject(JSON.stringify(d)), pattern);
   };
   const audio = (d: any) => d.project.tracks.find((t: any) => t.type === 'audio').events[0];
-  bad((d) => { d.project.tracks[0].events[0].panCrop.keys[0].interp = 'bounce'; }, /interp/);
-  bad((d) => { d.project.tracks[0].events[0].panCrop.keys[0].span = [0.5, 0.2]; }, /span/);
-  bad((d) => { d.project.tracks[0].events[0].panCrop.keys[0].span = [0, 2]; }, /span/);
-  bad((d) => { d.project.tracks[0].events[0].panCrop.ref = [0, 100]; }, /ref/);
+  const v0 = (d: any) => d.project.tracks[0].events[0];
+  bad((d) => { v0(d).panCrop.keys[0].interp = 'bounce'; }, /interp/);
+  bad((d) => { v0(d).panCrop.keys[0].span = [0.5, 0.2]; }, /span/);
+  bad((d) => { v0(d).panCrop.ref = [0, 100]; }, /ref/);
   bad((d) => { audio(d).pitch = 2401; }, /pitch/);
-  bad((d) => { audio(d).pitch = 1.5; }, /pitch/);
-  bad((d) => { delete audio(d).crossfadeIn; }, /crossfadeIn/);
-  bad((d) => { d.project.tracks[0].events[0].effects[0].keys = []; }, /at least one keyframe/);
-  bad((d) => { d.project.tracks[0].events[0].effects[0].keys = [{ time: 0, interp: 'linear', params: {} }, { time: 0, interp: 'linear', params: {} }]; }, /duplicate/);
+  bad((d) => { v0(d).effects[0].anim.hue = []; }, /at least one keyframe/);
+  bad((d) => { v0(d).effects[0].anim.hue = [{ time: 0, interp: 'linear', value: 0 }, { time: 0, interp: 'linear', value: 0 }]; }, /duplicate/);
+  bad((d) => { v0(d).effects[0].anim.hue[0].value = { evil: 1 }; }, /value/);
+  bad((d) => { v0(d).effects[0].kind = 'shader:custom'; }, /kind/);
+  bad((d) => { v0(d).panCropIndex = 3; }, /panCropIndex/);
+  bad((d) => { v0(d).transition = { kind: 'page-curl', interp: 'linear', params: {} }; }, /transition/);
+  bad((d) => { v0(d).crossfadeFrom = ['<x>']; }, /identifier/);
+  bad((d) => { v0(d).fadeIn = -1; }, /fadeIn/);
   bad((d) => { d.project.assets.img.loop = true; }, /loop/);
-  bad((d) => { d.version = 3; }, /newer SandBox/);
-  // Effect key parameters are clamped like static ones.
+  bad((d) => { d.version = 4; }, /newer SandBox/);
+  bad((d) => { d.project.tracks.find((t: any) => t.events.some((e: any) => e.source.kind === 'generated')).events.find((e: any) => e.source.kind === 'generated').source.generator = 'plasma'; }, /generator/);
+  // Values are clamped like static ones; unknown parameters are dropped.
   const d = structuredClone(doc);
-  d.project.tracks[0].events[0].effects[0].keys = [{ time: 0, interp: 'fast', params: { hue: 7, saturation: 'x' } }];
+  v0(d).effects[0].anim.hue = [{ time: 0, interp: 'fast', value: 7 }];
+  v0(d).effects[0].anim.bogus = [{ time: 0, interp: 'fast', value: 7 }];
   const fx = (parseProject(JSON.stringify(d)).tracks[0].events[0] as VideoEvent).effects[0];
-  assert.deepEqual(fx.keys![0].params, { hue: 1, saturation: 1, lightness: 1 });
+  assert.equal(fx.anim!.hue[0].value, 1);
+  assert.equal(fx.anim!.bogus, undefined);
+  // Session information never fails a load.
+  const s = structuredClone(doc);
+  s.session = { timeSelection: [5, 2] };
+  assert.deepEqual(parseProjectFile(JSON.stringify(s)).session, {});
 });

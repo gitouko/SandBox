@@ -26,4 +26,6 @@ ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -t 2 -vf "select='lt(mod(n\,10)\,7)'" -fps_mode vfr -c:v libx264 -pix_fmt yuv420p vfr.mp4
 # A one-second clip for Replace Media with looping (shorter than the source times the owner's project reads).
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine=frequency=330:sample_rate=44100" -t 1 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac -ac 2 onesec.mp4
+# Three minutes of a slowly rising tone with a beat, for long pitched events (measure_pitch_seek.py).
+ffmpeg -v error -y -f lavfi -i "aevalsrc='0.4*sin(2*PI*(220*t+0.5*t*t/60))*(0.6+0.4*sin(2*PI*2*t))|0.4*sin(2*PI*(330*t+0.5*t*t/60))*(0.6+0.4*sin(2*PI*2*t))':s=48000" -t 180 -c:a aac -b:a 160k long180.m4a
 echo "Test media written to $(pwd)"

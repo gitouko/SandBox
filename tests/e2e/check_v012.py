@@ -1,6 +1,7 @@
-"""Prototype 0.1.2 features through the real interface, with the owner's project (private:
-tests/e2e/media/test 0.1.1.sbx or test.sbx, fredcrazy.mp4) and synthetic media from
-make_media.sh: format 2 save/reopen, the keyframe controller (zoom, drag, cancel, multi-select,
+"""Prototype 0.1.2 features through the real interface (updated for 0.1.3's interface: the
+organizers, the keyframe hierarchy, independent parameter channels, format 3), with the owner's
+project (private: tests/e2e/media/test 0.1.2.sbx or older, fredcrazy.mp4) and synthetic media from
+make_media.sh: save/reopen in the current format, the keyframe controller (zoom, drag, cancel, multi-select,
 copy/paste, typed times, interpolation), exact split keyframes (pixels), batch Video FX from
 every entry point, animated effects, pointer track reordering, numeric fields, Event
 Properties, pitch shortcuts, Replace Media with and without looping, and crossfade state."""
@@ -44,6 +45,10 @@ def maxdiff(a, b):
 def lane(page):
     return page.locator('canvas.key-canvas').first.bounding_box()
 
+KXY = """([row, frame]) => { const kv = window.sandbox.workspace.eventWindow.keys; const r = kv.canvas.getBoundingClientRect();
+  const v = kv.visible.find((x) => x.row.id === row); const F = 141120000 / 60;
+  return [r.left + kv.xOf(frame * F), r.top + 18 + v.y - kv.labels.scrollTop + v.h / 2]; }"""
+
 with sync_playwright() as p:
     b, page, logs = launch(p, 1700, 1050)
     page.on('dialog', lambda d: d.accept())
@@ -58,7 +63,7 @@ with sync_playwright() as p:
       const h = await root.getFileHandle('v2.sbx', { create: true }); window.showSaveFilePicker = async () => h; }""")
     page.evaluate('() => window.sandbox.workspace.save(true)')
     saved = page.evaluate("async () => (await (await (await navigator.storage.getDirectory()).getFileHandle('v2.sbx')).getFile()).text()")
-    check('1. saves format 2', json.loads(saved)['version'] == 2 and json.loads(saved)['app'].endswith('0.1.2'), json.loads(saved)['app'])
+    check('1. saves the current format (3)', json.loads(saved)['version'] == 3 and json.loads(saved)['app'].endswith('0.1.3'), json.loads(saved)['app'])
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "v2.sbx"); }', saved)
     page.evaluate(OPEN.replace("await workspace.openText(t, 'owner.sbx');", ''), '')
     check('1. the saved project reopens identical', page.evaluate(PROJECT) == original)
@@ -78,11 +83,11 @@ with sync_playwright() as p:
     time.sleep(0.3)
     check('2. zooming and scrolling the keyframe view never changes the project', page.evaluate(HIST) == h0 and page.evaluate(EV, ev) == e0)
     page.locator('.key-tools button[title^="Fit"]').click()
+    # The wheel above also scrolled the rows (0.1.3's hierarchy); bring the Pan/Crop row back into view.
+    page.evaluate("() => { const kv = window.sandbox.workspace.eventWindow.keys; kv.labels.scrollTop = 0; kv.labels.dispatchEvent(new Event('scroll')); }")
     time.sleep(0.3)
-    box = lane(page)
-    frames = e0['length'] // F
-    xk = lambda frame: box['x'] + box['width'] * frame / frames
-    yk = box['y'] + 18 + 12
+    xk = lambda frame: page.evaluate(KXY, ['pan', frame])[0]
+    yk = page.evaluate(KXY, ['pan', 0])[1]
     keys0 = [k['time'] for k in e0['panCrop']['keys']]
     # Drag the key at frame 26 six frames left.
     page.mouse.move(xk(26), yk); page.mouse.down(); page.mouse.move(xk(23), yk, steps=4); page.mouse.move(xk(20), yk, steps=4); page.mouse.up()
@@ -129,7 +134,7 @@ with sync_playwright() as p:
     page.locator('.event-window button[aria-label="Close"]').click()
 
     # 3. Splitting an animated event: the right half gets a key at its first frame; pictures stay identical.
-    ev = 'e51fef2781d2'  # keys at 0 and 65856000, rotation to 499.75°, flipped
+    ev = '81b0ef62bd7f'  # keys at frames 0 and 25 (and one before), rotation to 499.75°, flipped
     e0 = page.evaluate(EV, ev)
     times = [e0['start'] + k * F for k in (3, 11, 13, 20, 30, 40)]
     before = [pixels_at(page, t) for t in times]
@@ -146,11 +151,13 @@ with sync_playwright() as p:
     page.evaluate(f"() => window.sandbox.app.select({json.dumps(ids)})")
     sel0 = page.evaluate('() => [...window.sandbox.app.selection].sort()')
     page.get_by_role('tab', name='Video FX').click()
-    page.locator('.fx-panel .fx-item').nth(1).locator('button').click()  # Invert
+    page.locator('.organizer[data-type="video-fx"] .org-item', has_text='Invert').click()
+    page.locator('.organizer[data-type="video-fx"] button.primary', has_text='Apply').click()
     time.sleep(0.4)
+    page.evaluate("() => window.sandbox.workspace.eventWindow.close()")
     fx = [page.evaluate(EV, i)['effects'] for i in ids]
     added = [f[-1] for f in fx]
-    check('4. the Video FX panel adds the effect to every selected video event, each its own instance', all(a['kind'] == 'invert' for a in added) and added[0]['id'] != added[1]['id'] and page.evaluate(HIST)['undo'].startswith('Add Invert to 2'))
+    check('4. the Video FX organizer adds the effect to every selected video event, each its own instance', all(a['kind'] == 'invert' for a in added) and added[0]['id'] != added[1]['id'] and page.evaluate(HIST)['undo'].startswith('Add Invert to 2'))
     check('4. the selection is kept', page.evaluate('() => [...window.sandbox.app.selection].sort()') == sel0)
     page.evaluate('() => window.sandbox.app.undo()')
     DROP = """([x, y, kind]) => { const c = document.querySelector('.timeline-canvas'); const dt = new DataTransfer(); dt.setData('application/x-sandbox-fx', kind);
@@ -162,10 +169,12 @@ with sync_playwright() as p:
     page.evaluate('() => window.sandbox.workspace.timeline.fit()')
     page.evaluate(DROP, [*event_point(ids[1]), 'hsl'])
     time.sleep(0.3)
+    page.evaluate("() => window.sandbox.workspace.eventWindow.close()")
     check('4. dropping on a selected event adds to every selected video event', all(page.evaluate(EV, i)['effects'][-1]['kind'] == 'hsl' for i in ids))
     page.evaluate('() => window.sandbox.app.undo()')
     page.evaluate(DROP, [*event_point('92ba02dbac64'), 'vignette'])
     time.sleep(0.3)
+    page.evaluate("() => window.sandbox.workspace.eventWindow.close()")
     check('4. dropping on an unselected event adds to that event alone and selects it', page.evaluate(EV, '92ba02dbac64')['effects'][-1]['kind'] == 'vignette' and all(page.evaluate(EV, i)['effects'] == page.evaluate(EV, i)['effects'] and not any(f['kind'] == 'vignette' for f in page.evaluate(EV, i)['effects']) for i in ids) and '92ba02dbac64' in page.evaluate('() => [...window.sandbox.app.selection]'))
     page.evaluate('() => window.sandbox.app.undo()')
     page.evaluate(f"() => {{ window.sandbox.app.select({json.dumps(ids)}); window.sandbox.workspace.eventWindow.open('{ids[0]}'); }}")
@@ -185,6 +194,7 @@ with sync_playwright() as p:
     page.locator('.effect-editor label.check', has_text='Animate').click()
     time.sleep(0.3)
     sat = page.locator('.effect-editor input[aria-label="Saturation"][type="text"]')
+    chan = lambda fx: sorted(fx.get('anim', {}).get('saturation', []), key=lambda k: k['time'])
     sat.fill('0'); sat.press('Enter')
     page.evaluate(f"window.sandbox.app.seek({e0['start'] + 70 * F})")  # past the end: the key lands on the last frame
     time.sleep(0.3)
@@ -194,7 +204,8 @@ with sync_playwright() as p:
     sat.fill('2'); sat.press('Enter')
     time.sleep(0.3)
     fxs = page.evaluate(EV, ev)['effects'][-1]
-    check('5. animating an effect stores keys with the values set at each cursor', len(fxs.get('keys', [])) == 3 and [k['params']['saturation'] for k in fxs['keys']] == [0, 2, 1.5], json.dumps(fxs.get('keys')))
+    others = {k: len(v) for k, v in fxs.get('anim', {}).items() if k != 'saturation'}
+    check('5. animating an effect stores keys with the values set at each cursor, in that parameter\'s own channel', [k['value'] for k in chan(fxs)] == [0, 2, 1.5] and others == {'hue': 1, 'lightness': 1}, json.dumps(fxs.get('anim')))
     page.locator('.event-window button[aria-label="Close"]').click()
     mid = pixels_at(page, e0['start'] + 28 * F)
     start = pixels_at(page, e0['start'])
@@ -206,9 +217,9 @@ with sync_playwright() as p:
     page.locator('.effect-editor label.check', has_text='Animate').click()
     time.sleep(0.3)
     off = page.evaluate(EV, ev)['effects'][-1]
-    k0, k1, k2 = fxs['keys']
+    k0, k1, k2 = chan(fxs)
     expect = 2 * (e0['offset'] + 15 * F - k0['time']) / (k1['time'] - k0['time'])
-    check('5. turning animation off (confirmed) keeps the values at the cursor', 'keys' not in off and abs(off['params']['saturation'] - expect) < 1e-9, f"{off['params']['saturation']} (expected {expect})")
+    check('5. turning animation off (confirmed) keeps the values at the cursor', 'anim' not in off and abs(off['params']['saturation'] - expect) < 1e-9, f"{off['params']['saturation']} (expected {expect})")
     check('5. a keyframe set past the end of the event lands on its last frame', k2['time'] - e0['offset'] == e0['length'] - F)
     for _ in range(6): page.evaluate('() => window.sandbox.app.undo()')
     page.locator('.event-window button[aria-label="Close"]').click()
@@ -259,7 +270,7 @@ with sync_playwright() as p:
     page.locator('.event-window button[aria-label="Close"]').click()
 
     # 8. Event Properties and 9. pitch shortcuts.
-    audio = ['55f4ae6e0a14', '5bf4e5c485ff', '86bd552eabca']
+    audio = ['55f4ae6e0a14', 'a653b3112a5c', '86bd552eabca']
     page.evaluate(f"() => window.sandbox.app.select({json.dumps(audio)})")
     page.locator('.timeline-canvas').focus()
     page.keyboard.press('Equal')
@@ -344,7 +355,7 @@ with sync_playwright() as p:
     check('11. replacing keeps every event\'s timing, offsets, effects, pitch, gain and keyframes', len(new_id) == 1 and old_id not in pr['assets'] and same and keys_same and all(e['source'].get('assetId') in (None, new_id[0]) for e in evs1 if e['source']['kind'] == 'media'))
     check('11. Pan/Crop keeps its keys in the old picture\'s coordinates (reference size recorded)', refs == {(624, 352)}, str(refs))
     check('11. a different aspect ratio is explained before replacing', any('shape differs' in n for n in note), ' | '.join(note)[:200])
-    shown = pixels_at(page, int(0.5 * TPS))
+    shown = pixels_at(page, int(0.25 * TPS))  # inside the first event (the 0.1.2 fixture has a gap at 0.5 s)
     check('11. the replacement is shown', max(shown) > 40)
     page.evaluate('() => window.sandbox.app.undo()')
     check('11. undo restores the original media and project exactly', page.evaluate(PROJECT) == original and page.evaluate(f"() => window.sandbox.app.library.has('{old_id}')"))
@@ -372,7 +383,7 @@ with sync_playwright() as p:
       const h = await root.getFileHandle('loop.sbx', { create: true }); window.showSaveFilePicker = async () => h; }""")
     page.evaluate('() => window.sandbox.workspace.save(true)')
     loop_text = page.evaluate("async () => (await (await (await navigator.storage.getDirectory()).getFileHandle('loop.sbx')).getFile()).text()")
-    check('11. looping survives saving (format 2)', any(a.get('loop') for a in json.loads(loop_text)['project']['assets'].values()))
+    check('11. looping survives saving', any(a.get('loop') for a in json.loads(loop_text)['project']['assets'].values()))
 
     # 12. Pitch through the real worker, playback and the strict render.
     page.evaluate('() => window.sandbox.app.newProject()')
@@ -456,8 +467,8 @@ with sync_playwright() as p:
     time.sleep(1.0)
     dims = page.evaluate("() => { const c = document.querySelector('canvas.key-canvas'); return [c.width, c.height, c.clientWidth, c.clientHeight, devicePixelRatio]; }")
     check('13. at 1.5× the keyframe view\'s backing store is its CSS size × devicePixelRatio', abs(dims[0] - round(dims[2] * dims[4])) <= 1 and abs(dims[1] - round(dims[3] * dims[4])) <= 1, str(dims))
-    cost = page.evaluate("""() => { const ed = window.sandbox.workspace.eventWindow.editor; const k = ed.keys; const n = k.keys(ed.event()).length;
-      const ts = []; for (let i = 0; i < 30; i++) { const t0 = performance.now(); ed.update(); k.draw(); ts.push(performance.now() - t0); }
+    cost = page.evaluate("""() => { const ew = window.sandbox.workspace.eventWindow; const ed = ew.editor; const k = ew.keys; const n = k.current().panCrop.keys.length;
+      const ts = []; for (let i = 0; i < 30; i++) { const t0 = performance.now(); ed.update(); k.sync(); k.draw(); ts.push(performance.now() - t0); }
       ts.sort((a, b) => a - b); return { keys: n, median: ts[15], p90: ts[27] }; }""")
     check('13. refreshing the Pan/Crop editor with its keyframe view and curve stays fast with 500 keys', cost['keys'] == 500 and cost['median'] < 30, json.dumps(cost))
     rounded = page.evaluate("() => [...document.querySelectorAll('.event-window *')].filter(el => parseFloat(getComputedStyle(el).borderTopLeftRadius) > 0).map(el => el.className).slice(0, 5)")

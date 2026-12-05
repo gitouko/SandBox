@@ -19,7 +19,7 @@ function animated(): { project: Project; id: string } {
     pc = setKeyInterp(pc, 0, 'smooth');
     let fx = animateEffect(createEffect('hsl'), 0);
     fx = setEffectParamsAt(fx, 6 * S, { hue: 0.8, saturation: 0.5, lightness: 1.2 });
-    fx = { ...fx, keys: fx.keys!.map((k) => (k.time === 0 ? { ...k, interp: 'sharp' } : k)) } as Effect;
+    fx = { ...fx, anim: Object.fromEntries(Object.entries(fx.anim!).map(([id, keys]) => [id, keys.map((k) => (k.time === 0 ? { ...k, interp: 'sharp' } : k))])) } as Effect;
     return { ...e, panCrop: pc, effects: [fx, createEffect('invert')] };
   });
   return { project: p, id };
@@ -35,8 +35,8 @@ test('a split right half starts with an editable keyframe holding exactly the an
   const left = video(split, id);
   const at = right.offset;
   assert.ok(right.panCrop.keys.some((k) => k.time === at), 'Pan/Crop key at the right half\'s first frame');
-  assert.ok(right.effects[0].keys!.some((k) => k.time === at), 'effect key at the right half\'s first frame');
-  assert.equal(right.effects[1].keys, undefined, 'static effects stay static');
+  assert.ok(Object.values(right.effects[0].anim!).every((keys) => keys.some((k) => k.time === at)), 'a key at the right half\'s first frame in every animated parameter');
+  assert.equal(right.effects[1].anim, undefined, 'static effects stay static');
   assert.deepEqual(left.panCrop, before.panCrop, 'the left half is unchanged');
   // Both halves evaluate exactly as the unsplit event did, frame by frame.
   for (let t = 0; t < 10 * S; t += 5 * F) {
@@ -94,20 +94,21 @@ test('duplicates get independent effect instances and keys', () => {
 test('effect animation: static until enabled, keys at the cursor once animated, off keeps the values at the cursor', () => {
   const fx = createEffect('vignette');
   const moved = setEffectParamsAt(fx, 5 * S, { ...fx.params, outer: 2 });
-  assert.equal(moved.keys, undefined);
+  assert.equal(moved.anim, undefined);
   assert.equal((effectParams(moved, 0) as VignetteParams).outer, 2);
   let a = animateEffect(fx, 0);
   a = setEffectParamsAt(a, 4 * S, { ...fx.params, outer: 2, color: [1, 0, 0, 1], invert: true });
-  assert.equal(a.keys!.length, 2);
+  assert.equal(a.anim!.outer.length, 2);
+  assert.equal(a.anim!.inner.length, 1, 'parameters that did not change get no key');
   const mid = effectParams(a, 2 * S) as VignetteParams;
   assert.ok(Math.abs(mid.outer - 1.5) < 1e-12);
   assert.deepEqual(mid.color, [0.5, 0, 0, 1]);
   assert.equal(mid.invert, false, 'switches change at the next key');
   assert.equal((effectParams(a, 4 * S) as VignetteParams).invert, true);
   const rendered = effectAt(a, 2 * S);
-  assert.equal(rendered.keys, undefined);
+  assert.equal(rendered.anim, undefined);
   const off = stopAnimation(a, 2 * S);
-  assert.equal(off.keys, undefined);
+  assert.equal(off.anim, undefined);
   assert.deepEqual(off.params, mid);
 });
 

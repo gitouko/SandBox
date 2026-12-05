@@ -25,8 +25,8 @@ with sync_playwright() as p:
     aev = page.evaluate("window.sandbox.app.project.tracks[0].events[0].id")
     bev = page.evaluate("window.sandbox.app.project.tracks[0].events[1].id")
     def alone(hide):
-        # Crossfades are stored on the events (format 2): clear them so each clip renders alone.
-        page.evaluate("window.sandbox.app.edit('t', p => ({...p, tracks: p.tracks.map(t => ({...t, events: t.events.map(e => ({...e, crossfadeIn: false, crossfadeOut: false}))}))}))")
+        # Crossfades are relationships stored on the events (format 3): clear them so each clip renders alone.
+        page.evaluate("window.sandbox.app.edit('t', p => ({...p, tracks: p.tracks.map(t => ({...t, events: t.events.map(e => { const { crossfadeFrom, ...rest } = e; return rest; })}))}))")
         page.evaluate(f"window.sandbox.app.edit('t', p => ({{...p, tracks: p.tracks.map((t, i) => i ? t : {{...t, events: t.events.map(e => e.id === '{hide}' ? {{...e, opacity: 0}} : e)}})}}))")
         px = render_at(page, 7*S)
         page.keyboard.press('Control+z'); page.keyboard.press('Control+z')
@@ -35,7 +35,7 @@ with sync_playwright() as p:
     mix = [(a + b) / 2 for a, b in zip(px_a, px_b)]
     R['crossfade_is_average'] = maxdiff(px_x, mix) <= 3
     R['crossfade_detail'] = {'max_vs_average': maxdiff(px_x, mix), 'a_vs_b': maxdiff(px_a, px_b)}
-    R['undo_restored_xfade'] = page.evaluate("(() => { const e = window.sandbox.app.project.tracks[0].events; return e[0].crossfadeOut && e[1].crossfadeIn; })()")
+    R['undo_restored_xfade'] = page.evaluate("(() => { const e = window.sandbox.app.project.tracks[0].events; return !!e[1].crossfadeFrom && e[1].crossfadeFrom.includes(e[0].id); })()")
     # Toolbar toggle turns automatic crossfades off and back on.
     page.get_by_role('button', name='Automatic crossfades').click()
     R['toggle_off'] = page.evaluate("window.sandbox.app.project.settings.autoCrossfade") is False
@@ -79,14 +79,14 @@ with sync_playwright() as p:
     # Effects: drag Invert from the Video FX tab onto event A.
     px_plain = render_at(page, S)
     page.get_by_role('tab', name='Video FX').click()
-    page.locator('.fx-item', has_text='Invert').drag_to(canvas, target_position={'x': 1.2 * pps, 'y': 50})
+    page.locator('.organizer[data-type="video-fx"] .org-item', has_text='Invert').drag_to(canvas, target_position={'x': 1.2 * pps, 'y': 50})
     page.wait_for_timeout(200)
     R['fx_added'] = page.evaluate("window.sandbox.app.project.tracks[0].events[0].effects.map(f => f.kind)")
     px_inv = render_at(page, S)
     R['invert_pixels'] = maxdiff([255 - v for v in px_plain], px_inv) <= 2
     # Add HSL from the chain's Add menu, set saturation 0 by typing.
     win.locator('.chain-add').click(); page.get_by_role('menuitem', name='HSL Adjust').click()
-    sat = win.locator('label.field', has_text='Saturation').locator('input'); sat.fill('0'); sat.press('Enter')
+    sat = win.locator('.effect-panel label.field', has_text='Saturation').locator('input'); sat.fill('0'); sat.press('Enter')
     px_gray = render_at(page, S)
     R['hsl_gray'] = max(max(px_gray[i:i+3]) - min(px_gray[i:i+3]) for i in range(0, len(px_gray), 3)) <= 2
     win.get_by_role('button', name='Move earlier in the chain').click()
@@ -97,7 +97,7 @@ with sync_playwright() as p:
     page.locator('.timeline-canvas').focus(); page.evaluate(f"window.sandbox.app.seek({S})")
     page.keyboard.press('t'); page.wait_for_timeout(200)
     ta = win.locator('textarea'); ta.fill('YTP TIME\nsecond line'); ta.blur(); page.wait_for_timeout(200)
-    R['text'] = page.evaluate("window.sandbox.app.focusEvent().event.source.text")
+    R['text'] = page.evaluate("window.sandbox.app.focusEvent().event.source.params.text")
     size = win.locator('label.field', has_text='Size').locator('input'); size.fill('140'); size.press('Enter')
     win.get_by_role('button', name='Close').click()
     render_at(page, int(1.5*S)); page.screenshot(path='shot_text.png')

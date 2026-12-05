@@ -5,11 +5,15 @@ import { addTrack } from '../core/edit.ts';
 import { projectEnd } from '../core/model.ts';
 import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
-import { aboutDialog, eventPropertiesDialog, exportDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog } from './dialogs.ts';
+import { aboutDialog, eventPropertiesDialog, exportDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog, transitionDialog } from './dialogs.ts';
 import { h, icon, iconButton } from './dom.ts';
 import { EventWindow } from './eventWindow.ts';
 import { closeMenu, showMenu, type MenuItem } from './menu.ts';
-import { FxPanel, MediaPanel, pickMediaFiles } from './panels.ts';
+import { Organizer } from './organizer.ts';
+import { MediaPanel, pickMediaFiles } from './panels.ts';
+import { FORMAT_VERSION } from '../core/projectFile.ts';
+import { GENERATOR_INFO, GENERATOR_KINDS } from '../core/generators.ts';
+import type { ComponentType } from '../core/components.ts';
 import { PreviewView } from './preview.ts';
 import { TimelineView } from './timeline.ts';
 
@@ -18,12 +22,12 @@ export class Workspace {
   private timeline: TimelineView;
   private preview: PreviewView;
   private media: MediaPanel;
-  private fx: FxPanel;
+  private organizers: Record<ComponentType, Organizer>;
   private eventWindow: EventWindow;
   private notices: HTMLElement;
   private titleEl: HTMLElement;
   private toggles: { snap: HTMLButtonElement; xfade: HTMLButtonElement; undo: HTMLButtonElement; redo: HTMLButtonElement };
-  private tabs: { media: HTMLButtonElement; fx: HTMLButtonElement };
+  private tabs: Record<'media' | ComponentType, HTMLButtonElement>;
   private readonly app: App;
 
   constructor(app: App) {
@@ -31,12 +35,20 @@ export class Workspace {
     this.timeline = new TimelineView(app);
     this.preview = new PreviewView(app);
     this.media = new MediaPanel(app);
-    this.fx = new FxPanel(app);
+    this.organizers = {
+      'video-fx': new Organizer(app, 'video-fx'),
+      'audio-fx': new Organizer(app, 'audio-fx'),
+      transition: new Organizer(app, 'transition'),
+      generator: new Organizer(app, 'generator'),
+    };
     this.eventWindow = new EventWindow(app);
     // Opening keeps a selection that includes the event (effects may have just been added to all of it).
     const openEvent = (id: string, tab?: string) => { if (!app.selection.has(id)) app.select([id]); this.eventWindow.open(id, tab); };
     this.timeline.onOpenEvent = openEvent;
-    this.fx.onOpenEvent = openEvent;
+    for (const o of Object.values(this.organizers)) o.onOpenEvent = openEvent;
+    this.timeline.onTransition = (id, edge) => transitionDialog(app, id, edge);
+    this.timeline.onTimeSelection = () => timeSelectionDialog(app);
+    this.timeline.onRenderSelection = () => exportDialog(app, true);
     this.media.onRelink = (a) => relinkDialog(app, a);
     this.media.onReplace = (a) => void replaceMediaDialog(app, a);
     this.timeline.onProperties = () => eventPropertiesDialog(app);
@@ -52,6 +64,7 @@ export class Workspace {
         { label: 'Locate Missing Media…', run: () => relinkDialog(app), disabled: !app.missingAssets().length },
         null,
         { label: 'Render As…', key: 'Ctrl+M', run: () => exportDialog(app) },
+        { label: 'Render Time Selection…', run: () => exportDialog(app, true), disabled: !app.timeSelection },
         { label: 'Project Properties…', run: () => settingsDialog(app) },
       ]],
       ['Edit', () => [
@@ -69,9 +82,8 @@ export class Workspace {
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selection.size },
         null,
-        { label: 'Raise Pitch a Semitone', key: '=', run: () => app.shiftPitch(100), disabled: !app.selectedAudio().length },
-        { label: 'Lower Pitch a Semitone', key: '-', run: () => app.shiftPitch(-100), disabled: !app.selectedAudio().length },
-        { label: 'Reset Pitch', key: 'Ctrl+Shift+=', run: () => app.shiftPitch(0, true), disabled: !app.selectedAudio().length },
+        { label: 'Time Selection…', run: () => timeSelectionDialog(app) },
+        { label: 'Clear Time Selection', run: () => app.setTimeSelection(null), disabled: !app.timeSelection },
         null,
         { label: 'Event Properties…', key: 'Alt+Enter', run: () => eventPropertiesDialog(app), disabled: !app.selection.size },
       ]],
@@ -80,6 +92,7 @@ export class Workspace {
         { label: 'Audio Track', run: () => app.edit('Insert audio track', (p) => addTrack(p, 'audio').project) },
         null,
         { label: 'Text at Cursor', key: 'T', run: () => this.timeline.insertTextAt(app.time) },
+        ...GENERATOR_KINDS.filter((k) => k !== 'text').map((k) => ({ label: `${GENERATOR_INFO[k].name} at Cursor`, run: () => { const id = app.insertGenerator(k, {}, app.time); if (id) openEvent(id); } })),
       ]],
       ['View', () => [
         { label: 'Event FX and Pan/Crop', run: () => { const f = app.focusEvent(); if (f) this.eventWindow.open(f.event.id); else app.notify('Select a video event first.', 'warn'); } },
@@ -88,6 +101,7 @@ export class Workspace {
         { label: 'Zoom Out', key: '- (no audio selected)', run: () => this.timeline.zoom(1 / 1.5) },
         { label: 'Fit Project', key: '\\', run: () => this.timeline.fit() },
         null,
+        { label: 'Loop Playback', key: 'Q', checked: app.loopPlayback, run: () => app.setLoopPlayback(!app.loopPlayback) },
         { label: 'Snapping', checked: app.prefs.snapping, run: () => app.setPref('snapping', !app.prefs.snapping) },
         { label: 'Automatic Crossfades (new overlaps)', checked: app.project.settings.autoCrossfade, run: () => this.toggleCrossfades() },
       ]],
@@ -132,14 +146,18 @@ export class Workspace {
       h('button', { class: 'render-btn', type: 'button', title: 'Render the project to a video file (Ctrl+M)', onclick: () => exportDialog(app) }, icon('render', 16), 'Render'),
     );
 
+    const tab = (key: 'media' | ComponentType, label: string) => h('button', { class: `tab${key === 'media' ? ' on' : ''}`, role: 'tab', type: 'button', onclick: () => this.showTab(key) }, label);
     this.tabs = {
-      media: h('button', { class: 'tab on', role: 'tab', type: 'button', onclick: () => this.showTab('media') }, 'Project Media'),
-      fx: h('button', { class: 'tab', role: 'tab', type: 'button', onclick: () => this.showTab('fx') }, 'Video FX'),
+      media: tab('media', 'Project Media'),
+      'video-fx': tab('video-fx', 'Video FX'),
+      'audio-fx': tab('audio-fx', 'Audio FX'),
+      transition: tab('transition', 'Transitions'),
+      generator: tab('generator', 'Media Generators'),
     };
-    this.fx.el.hidden = true;
-    const left = h('section', { class: 'side panel', 'aria-label': 'Media and effects' },
-      h('div', { class: 'tabs', role: 'tablist' }, this.tabs.media, this.tabs.fx),
-      this.media.el, this.fx.el);
+    for (const o of Object.values(this.organizers)) o.el.hidden = true;
+    const left = h('section', { class: 'side panel', 'aria-label': 'Media, effects, transitions and generators' },
+      h('div', { class: 'tabs', role: 'tablist' }, ...Object.values(this.tabs)),
+      this.media.el, ...Object.values(this.organizers).map((o) => o.el));
     this.notices = h('div', { class: 'notices', 'aria-live': 'polite' });
     const vSplit = h('div', { class: 'splitter vertical', role: 'separator', 'aria-orientation': 'vertical', tabindex: '0', title: 'Drag to resize' });
     const hSplit = h('div', { class: 'splitter horizontal', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0', title: 'Drag to resize' });
@@ -194,11 +212,10 @@ export class Workspace {
     });
   }
 
-  private showTab(tab: 'media' | 'fx'): void {
+  private showTab(tab: 'media' | ComponentType): void {
     this.media.el.hidden = tab !== 'media';
-    this.fx.el.hidden = tab !== 'fx';
-    this.tabs.media.classList.toggle('on', tab === 'media');
-    this.tabs.fx.classList.toggle('on', tab === 'fx');
+    for (const [k, o] of Object.entries(this.organizers)) o.el.hidden = tab !== k;
+    for (const [k, b] of Object.entries(this.tabs)) { b.classList.toggle('on', tab === k); b.setAttribute('aria-selected', String(tab === k)); }
   }
 
   private toggleCrossfades(): void {
@@ -258,7 +275,8 @@ export class Workspace {
     return run;
   }
 
-  private async saveNow(as: boolean): Promise<void> {
+  private async saveNow(asNew: boolean): Promise<void> {
+    let as = asNew;
     const app = this.app;
     // The exact state written; edits made while the write is in progress stay unsaved.
     const session = app.session;
@@ -268,6 +286,8 @@ export class Workspace {
     const picker = (window as unknown as { showSaveFilePicker?: Picker }).showSaveFilePicker;
     try {
       let name = app.fileName;
+      // A file from an older SandBox is not overwritten without asking: the newer format would not open there.
+      if (!as && app.fileHandle && app.openedVersion < FORMAT_VERSION && !confirm(`${app.fileName} was saved by an older SandBox (project format ${app.openedVersion}). Saving converts it to format ${FORMAT_VERSION}, which older versions cannot open.\n\nOK: overwrite it. Cancel: save a copy under a new name instead.`)) as = true;
       if (picker) {
         let handle = as ? null : app.fileHandle;
         handle ??= await picker({ suggestedName: app.fileName, types: [{ description: 'SandBox project', accept: { 'application/x-sandbox-project': ['.sbx'] } }] });
@@ -282,6 +302,7 @@ export class Workspace {
         }
         name = handle.name;
         app.markSaved(project, session, handle, name);
+        if (session === app.session) app.openedVersion = FORMAT_VERSION;
       } else {
         const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
         h('a', { href: url, download: name.endsWith('.sbx') ? name : `${name}.sbx` }).click();
@@ -414,6 +435,7 @@ export class Workspace {
       case 'g': case 'G': run(() => app.group()); break;
       case 'u': case 'U': run(() => app.ungroup()); break;
       case 't': case 'T': run(() => this.timeline.insertTextAt(app.time)); break;
+      case 'q': case 'Q': run(() => app.setLoopPlayback(!app.loopPlayback)); break;
       case '+': case '=': run(() => this.timeline.zoom(1.5)); break;
       case '-': case '_': run(() => this.timeline.zoom(1 / 1.5)); break;
       case '\\': run(() => this.timeline.fit()); break;

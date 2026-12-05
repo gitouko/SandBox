@@ -98,7 +98,7 @@ test('a new overlap takes the setting at the moment it is created', () => {
   assert.equal(eventFades(dragged.tracks[0], b.id).fadeIn, 1 * S);
 });
 
-test('splitting keeps the crossfade flags on both halves', () => {
+test('splitting keeps the crossfade relationships on both halves', () => {
   const p = off(twoClips(-2 * S));
   const split = splitEvents(p, null, 12 * S).project;
   const b = split.tracks[0].events.find((e) => e.start === 8 * S)!;

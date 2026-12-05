@@ -37,6 +37,9 @@ with sync_playwright() as p:
 
     # Importing media without placing it is unsaved work.
     page.evaluate(f"async () => {{ await window.sandbox.app.importFiles([await ({FETCH})('clipA.mp4')]); }}")
+    # The title follows the state on the next animation frame (listeners are batched).
+    try: page.wait_for_function("document.title.startsWith('•')", timeout=3000)
+    except Exception: pass
     d = page.evaluate(DIRTY)
     check('importing media into an empty timeline marks the project unsaved', d['dirty'] and d['title'].startswith('•'), json.dumps(d))
     dialogs = []

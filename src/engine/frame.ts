@@ -11,16 +11,39 @@
  */
 
 import type { VideoSample } from 'mediabunny';
-import type { Project, VideoEvent } from '../core/model.ts';
+import type { GeneratedSource, Project, TextStyle, VideoEvent } from '../core/model.ts';
 import { animTime, mediaTime, sourceSize } from '../core/model.ts';
 import { effectAt } from '../core/effects.ts';
+import { generatorParamsAt } from '../core/generators.ts';
+import type { Params } from '../core/params.ts';
 import { panAt, placement } from '../core/pancrop.ts';
 import { videoLayers } from '../core/timeline.ts';
 import { formatTimecode, ticksToSeconds, type Ticks } from '../core/time.ts';
 import { SUPERSEDED, type FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
-import type { LayerInput, TrackInput } from '../render/compositor.ts';
+import type { Generated, LayerInput, TrackInput } from '../render/compositor.ts';
 import { rasterizeText, textKey } from '../render/text.ts';
+
+type Color = [number, number, number, number];
+
+/** A generator's parameters (other than text) as the GENERATE shader's uniforms. */
+export function generatedUniforms(kind: GeneratedSource['generator'], q: Params, frame: [number, number]): Generated {
+  const [w, h] = frame;
+  const v = (id: string) => q[id] as number[];
+  switch (kind) {
+    case 'color-gradient': {
+      const a = (Number(q.angle) * Math.PI) / 180;
+      const extent = Math.abs(Math.cos(a)) * w + Math.abs(Math.sin(a)) * h;
+      return { kind: 1, c1: v('color1') as Color, c2: v('color2') as Color, a: [q.mode === 'radial' ? 1 : 0, a, Number(q.size), extent], b: [v('center')[0], v('center')[1], 0.5 * Math.hypot(w, h), 0] };
+    }
+    case 'checkerboard':
+      return { kind: 2, c1: v('color1') as Color, c2: v('color2') as Color, a: [v('cell')[0], v('cell')[1], v('offset')[0], v('offset')[1]], b: [(Number(q.rotation) * Math.PI) / 180, 0, 0, 0] };
+    case 'shapes':
+      return { kind: 3, c1: v('color') as Color, c2: [0, 0, 0, 0], a: [v('size')[0], v('size')[1], v('center')[0], v('center')[1]], b: [q.shape === 'ellipse' ? 1 : 0, Number(q.opacity), 0, 0] };
+    default:
+      return { kind: 0, c1: v('color') as Color, c2: [0, 0, 0, 0], a: [0, 0, 0, 0], b: [0, 0, 0, 0] };
+  }
+}
 
 export type FetchMode = 'exact' | 'sequential';
 
@@ -43,22 +66,33 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
   let current = true;
   // allSettled: when one layer fails, wait for the others so every decoded frame can be closed.
   const settled = await Promise.allSettled(videoLayers(p, t).map(async ({ track, layers }): Promise<TrackInput> => {
-    const results = await Promise.allSettled(layers.map(async ({ event, mode: blend, weight }): Promise<LayerInput | null> => {
+    const results = await Promise.allSettled(layers.map(async ({ event, mode: blend, weight, steps }): Promise<LayerInput | null> => {
       const e = event as VideoEvent;
       const src = sourceSize(p, e);
       // Animation time never wraps; only reading looping media does.
       const local = animTime(e, t);
+      const effects = e.effects.map((fx) => effectAt(fx, local));
+      const split = Math.min(effects.length, e.panCropIndex ?? 0);
       const base = {
         srcSize: src,
         placement: placement(panAt(e.panCrop, local, src), src, frame, e.panCrop.keepAspect),
-        effects: e.effects.map((fx) => effectAt(fx, local)),
+        pre: effects.slice(0, split),
+        effects: effects.slice(split),
         opacity: e.opacity,
         mode: blend,
         weight,
+        steps,
       };
-      if (e.source.kind === 'text') {
-        const style = e.source;
-        return { ...base, key: textKey(style, frame[0], frame[1]), version: 'static', orientation: 0, source: () => rasterizeText(style, frame[0], frame[1]) };
+      if (e.source.kind === 'generated') {
+        const gen = e.source;
+        if (gen.generator === 'text') {
+          const style = gen.params as unknown as TextStyle;
+          return { ...base, key: textKey(style, frame[0], frame[1]), version: 'static', orientation: 0, source: () => rasterizeText(style, frame[0], frame[1]) };
+        }
+        const q = generatorParamsAt(gen.params, gen.anim, local);
+        const sig = JSON.stringify(q);
+        // Static generators with equal parameters share one texture; animated ones redraw theirs.
+        return { ...base, key: gen.anim ? `gen:${e.id}` : `gen:${gen.generator}:${sig}`, version: sig, orientation: 0, source: () => null, generate: generatedUniforms(gen.generator, q, frame) };
       }
       const asset = p.assets[e.source.assetId];
       const media = library.get(e.source.assetId);

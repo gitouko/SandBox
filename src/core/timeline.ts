@@ -1,21 +1,28 @@
 /**
  * Timeline evaluation: which events are active at a time, how overlapping
- * events crossfade, and how tracks stack. Shared by preview, playback and
- * export so all three render the same thing.
+ * events crossfade and transition, and how tracks stack. Shared by preview,
+ * playback and export so all three render the same thing.
  *
  * Crossfade lengths are derived from overlaps, never stored; whether an
- * overlap crossfades is stored on its two events (`crossfadeOut` on the
- * earlier, `crossfadeIn` on the later), set when an edit creates the overlap
- * (see `stampCrossfades`). On one track, with events ordered by start:
+ * overlap crossfades is one explicit relationship stored on the later event
+ * (`crossfadeFrom` lists the earlier events it crossfades in from), set when
+ * an edit creates the overlap (see `stampCrossfades`). On one track, with
+ * events ordered by start:
  * - A later event B *partially* overlapping an earlier event A
  *   (A.start < B.start < A.end < B.end) crossfades over [B.start, A.end) when
- *   A.crossfadeOut and B.crossfadeIn are set: video dissolves linearly, audio
- *   uses equal-power gains (A cos, B sin).
+ *   A is in B.crossfadeFrom: video fades in with B's transition (a linear
+ *   dissolve unless set), audio uses equal-power gains (A cos, B sin).
  * - An event contained in another, or starting at the same time, does not
- *   crossfade; it simply draws on top.
+ *   crossfade; it simply draws on top. (Exception: the halves of a split at
+ *   the exact start or end of a crossfade keep it; see `crossfades`.)
  * - With several overlaps, each event's fade-in is its longest crossfading
  *   overlap with an earlier event and its fade-out its longest with a later
- *   one; dissolves nest in start order.
+ *   one; fades nest in start order. A video event's fade-in transition is
+ *   between the track's picture below it (whatever earlier events show) and
+ *   the event, so one event has exactly one fade-in, whatever its partners.
+ * - Video events may also have explicit entrance (`fadeIn`) and exit
+ *   (`fadeOut`) fades against what is below them on the track. The fade-in
+ *   window is the longer of the entrance fade and the crossfades.
  * Overlaps that do not crossfade stack: later events draw over earlier ones
  * and overlapping audio is summed.
  */
@@ -23,6 +30,7 @@
 import type { AudioEvent, Id, Project, TimelineEvent, Track, VideoEvent } from './model.ts';
 import { eventEnd } from './model.ts';
 import type { Ticks } from './time.ts';
+import { isDissolve, transitionProgress, type TransitionSpec } from './transitions.ts';
 
 export interface Fades { fadeIn: Ticks; fadeOut: Ticks }
 
@@ -46,7 +54,7 @@ function trackIndex(track: Track): TrackIndex {
     const aEnd = eventEnd(a);
     for (let j = i + 1; j < ev.length && ev[j].start < aEnd; j++) {
       const b = ev[j];
-      if (b.start > a.start && eventEnd(b) > aEnd && a.crossfadeOut && b.crossfadeIn) {
+      if (crossfades(a, aEnd, b)) {
         const overlap = aEnd - b.start;
         const fa = fades.get(a.id) ?? { ...NO_FADE };
         const fb = fades.get(b.id) ?? { ...NO_FADE };
@@ -65,21 +73,22 @@ function trackIndex(track: Track): TrackIndex {
   return ix;
 }
 
-export function eventFades(track: Track, id: Id): Fades {
-  return trackIndex(track).fades.get(id) ?? NO_FADE;
+/**
+ * Whether the later-listed `b` crossfades in from `a` (which ends at `aEnd`):
+ * `b` has the relationship and partially overlaps `a`. Partial includes
+ * sharing one edge with `a` (the same start, or the same end) but not both,
+ * which only a split at the exact start or end of a crossfade produces: the
+ * relationship carries over to the halves, and the crossfade keeps its window
+ * and look. Overlaps created by editing get relationships only when strictly
+ * partial (`stampCrossfades`).
+ */
+function crossfades(a: TimelineEvent, aEnd: Ticks, b: TimelineEvent): boolean {
+  const bEnd = eventEnd(b);
+  return b.start >= a.start && bEnd >= aEnd && (b.start > a.start || bEnd > aEnd) && b.start < aEnd && !!b.crossfadeFrom?.includes(a.id);
 }
 
-/** Pairs [earlier, later] of events on the track that partially overlap (whether or not they crossfade). */
-export function partialOverlaps(track: Track): [TimelineEvent, TimelineEvent][] {
-  const ev = track.events;
-  const out: [TimelineEvent, TimelineEvent][] = [];
-  for (let i = 0; i < ev.length; i++) {
-    const aEnd = eventEnd(ev[i]);
-    for (let j = i + 1; j < ev.length && ev[j].start < aEnd; j++) {
-      if (ev[j].start > ev[i].start && eventEnd(ev[j]) > aEnd) out.push([ev[i], ev[j]]);
-    }
-  }
-  return out;
+export function eventFades(track: Track, id: Id): Fades {
+  return trackIndex(track).fades.get(id) ?? NO_FADE;
 }
 
 /** Events with start <= t < end, in stacking order (bottom first). */
@@ -130,15 +139,45 @@ export function crossfadeGain(e: TimelineEvent, f: Fades, t: Ticks): number {
   return Math.sin((Math.PI / 2) * fadeInProgress(e, f, t)) * Math.cos((Math.PI / 2) * fadeOutProgress(e, f, t));
 }
 
+/** One transition applied to a layer at a time: its fade-in (entrance) or its exit fade. */
+export interface TransitionStep {
+  spec: TransitionSpec;
+  /** Progress through the curve, 0..1. */
+  p: number;
+  exit: boolean;
+}
+
 export interface VideoLayer {
   event: VideoEvent;
   track: Track;
   /**
    * 'over': drawn over what is below. 'dissolve': below·(1−weight) + this·weight,
-   * the linear crossfade from the event it fades in from.
+   * a dissolving fade-in (the legacy crossfade). 'transition': `steps` combine
+   * the event with what is below (fade-in first, then the exit fade).
    */
-  mode: 'over' | 'dissolve';
+  mode: 'over' | 'dissolve' | 'transition';
   weight: number;
+  steps?: TransitionStep[];
+}
+
+/** A video event's fade windows: fade-in from its crossfades and entrance fade, exit from its exit fade; both within the event. */
+export function videoFades(track: Track, e: VideoEvent): Fades {
+  const d = eventFades(track, e.id);
+  return { fadeIn: Math.min(e.length, Math.max(d.fadeIn, e.fadeIn ?? 0)), fadeOut: Math.min(e.length, e.fadeOut ?? 0) };
+}
+
+/** How a video event combines with what is below it at time t. */
+export function videoLayer(track: Track, e: VideoEvent, t: Ticks): VideoLayer {
+  const f = videoFades(track, e);
+  const u = fadeInProgress(e, f, t);
+  const out = fadeOutProgress(e, f, t);
+  if (u >= 1 && out <= 0) return { event: e, track, mode: 'over', weight: 1 };
+  const steps: TransitionStep[] = [];
+  if (u < 1) steps.push({ spec: e.transition ?? { kind: 'dissolve', interp: 'linear', params: {} }, p: transitionProgress(e.transition, u), exit: false });
+  if (out > 0) steps.push({ spec: e.transitionOut ?? { kind: 'dissolve', interp: 'linear', params: {} }, p: transitionProgress(e.transitionOut, out), exit: true });
+  // A dissolving fade-in alone is the constant-weight blend 0.1.2 used (identical pixels).
+  if (steps.length === 1 && !steps[0].exit && isDissolve(steps[0].spec)) return { event: e, track, mode: 'dissolve', weight: steps[0].p };
+  return { event: e, track, mode: 'transition', weight: 1, steps };
 }
 
 /** Tracks that contribute output: solo wins over mute within each track type. */
@@ -160,12 +199,7 @@ export function videoLayers(p: Project, t: Ticks): { track: Track; layers: Video
     const track = tracks[i];
     if (track.volume <= 0) continue;
     const layers: VideoLayer[] = [];
-    for (const e of activeEvents(track, t)) {
-      const event = e as VideoEvent;
-      const f = eventFades(track, e.id);
-      const u = fadeInProgress(e, f, t);
-      layers.push(u < 1 ? { event, track, mode: 'dissolve', weight: u } : { event, track, mode: 'over', weight: 1 });
-    }
+    for (const e of activeEvents(track, t)) layers.push(videoLayer(track, e as VideoEvent, t));
     if (layers.length) out.push({ track, layers });
   }
   return out;

@@ -1,8 +1,9 @@
 /**
  * Video effect definitions and CPU reference math.
  *
- * Effects run in SDR on encoded (non-linear) values with straight alpha,
- * after the event's Pan/Crop placement, in chain order. Each effect's result
+ * Effects run in SDR on encoded (non-linear) values with straight alpha, in
+ * chain order: those before Pan/Crop on the source picture (in its pixels),
+ * the others on the placed frame (see `VideoEvent.panCropIndex`). Each effect's result
  * is clipped to 0..1, as an 8-bit pipeline would hold it. The WebGL shaders in
  * `render/shaders.ts` implement the same formulas; tests compare against the
  * functions here.
@@ -13,161 +14,184 @@
  */
 
 import { newId } from './model.ts';
-import { evaluate, insertKey, type KeyBase } from './anim.ts';
+import { type Channels, type ParamDef, type Params, animatable, animateParam, channelsFromGrouped, isAnimatedIn, keyAllAt, paramsAt, sanitizeParams, sanitizeValue, stopParam, writeParamsAt } from './params.ts';
+import type { KeyBase } from './anim.ts';
 import type { Ticks } from './time.ts';
 
-export interface HslParams { hue: number; saturation: number; lightness: number }
-export interface InvertParams { amount: number }
-export interface VignetteParams {
+export type HslParams = { hue: number; saturation: number; lightness: number };
+export type InvertParams = { amount: number };
+export type VignetteParams = {
   outer: number;
   inner: number;
   aspect: number;
-  /** Center as fractions of the frame, origin top left. */
-  cx: number;
-  cy: number;
+  /** Center as fractions of the frame (or of the source before Pan/Crop), origin top left. */
+  center: [number, number];
   /** Degrees. */
   rotation: number;
   feather: number;
   /** Straight RGBA, 0..1. */
   color: [number, number, number, number];
   invert: boolean;
-}
-
-/** One keyframe of an animated effect: every parameter at once. */
-export type EffectKey<P> = KeyBase & { params: P };
+};
 
 /**
- * An effect instance. Without `keys` its parameters are the static `params`.
- * With `keys` (at least one) the effect is animated: the parameters come from
- * the keys at the event's animation time and `params` is not used until
- * animation is turned off again (which stores the values at the cursor).
+ * An effect instance. `kind` is the component's stable identifier (see
+ * `components.ts`). Parameters are static (`params`) unless they have keys
+ * in `anim`, each parameter on its own (see `params.ts`).
  */
-type Instance<K extends string, P> = { id: string; kind: K; bypass: boolean; params: P; keys?: EffectKey<P>[] };
+type Instance<K extends string, P extends Params> = { id: string; kind: K; bypass: boolean; params: P; anim?: Channels };
 
 export type Effect = Instance<'hsl', HslParams> | Instance<'invert', InvertParams> | Instance<'vignette', VignetteParams>;
 
 export type EffectKind = Effect['kind'];
 export type EffectParams = Effect['params'];
 
-export interface ParamSpec {
-  key: string;
-  label: string;
-  min: number;
-  max: number;
-  step: number;
+export interface EffectInfo {
+  name: string;
+  params: ParamDef[];
+  defaults: Params;
 }
 
-export const EFFECT_INFO: Record<EffectKind, { name: string; params: ParamSpec[] }> = {
+export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   hsl: {
     name: 'HSL Adjust',
     params: [
-      { key: 'hue', label: 'Add to hue', min: 0, max: 1, step: 0.001 },
-      { key: 'saturation', label: 'Saturation', min: 0, max: 2, step: 0.001 },
-      { key: 'lightness', label: 'Luminance', min: 0, max: 2, step: 0.001 },
+      { id: 'hue', label: 'Add to hue', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, cyclic: true, help: 'Turns of the color wheel added to every hue (0 and 1 are the same)' },
+      { id: 'saturation', label: 'Saturation', type: 'number', min: 0, max: 2, step: 0.001, digits: 3 },
+      { id: 'lightness', label: 'Luminance', type: 'number', min: 0, max: 2, step: 0.001, digits: 3 },
     ],
+    defaults: { hue: 0, saturation: 1, lightness: 1 },
   },
   invert: {
     name: 'Invert',
-    params: [{ key: 'amount', label: 'Blend amount', min: 0, max: 1, step: 0.001 }],
+    params: [{ id: 'amount', label: 'Blend amount', type: 'number', min: 0, max: 1, step: 0.001, digits: 3 }],
+    defaults: { amount: 1 },
   },
   vignette: {
     name: 'Vignette',
     params: [
-      { key: 'outer', label: 'Outer radius', min: 0, max: 3, step: 0.001 },
-      { key: 'inner', label: 'Inner radius', min: 0, max: 1, step: 0.001 },
-      { key: 'aspect', label: 'Aspect', min: 0.25, max: 4, step: 0.001 },
-      { key: 'cx', label: 'Center X', min: 0, max: 1, step: 0.001 },
-      { key: 'cy', label: 'Center Y', min: 0, max: 1, step: 0.001 },
-      { key: 'rotation', label: 'Rotation', min: 0, max: 360, step: 0.1 },
-      { key: 'feather', label: 'Feather', min: 0, max: 10, step: 0.001 },
+      { id: 'outer', label: 'Outer radius', type: 'number', min: 0, max: 3, step: 0.001, digits: 3, help: 'In half diagonals of the image' },
+      { id: 'inner', label: 'Inner radius', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, help: 'As a share of the outer radius' },
+      { id: 'aspect', label: 'Aspect', type: 'number', min: 0.25, max: 4, step: 0.001, digits: 3 },
+      { id: 'center', label: 'Center', type: 'vector', components: [{ label: 'X', min: 0, max: 1, step: 0.001, digits: 3 }, { label: 'Y', min: 0, max: 1, step: 0.001, digits: 3 }], help: 'As fractions of the image, from the top left' },
+      { id: 'rotation', label: 'Rotation', type: 'number', min: 0, max: 360, step: 0.1, digits: 2, unit: '°', cyclic: true },
+      { id: 'feather', label: 'Feather', type: 'number', min: 0, max: 10, step: 0.001, digits: 3 },
+      { id: 'color', label: 'Color', type: 'color' },
+      { id: 'invert', label: 'Invert (cover the middle)', type: 'bool' },
     ],
+    defaults: { outer: 1, inner: 0, aspect: 1, center: [0.5, 0.5], rotation: 0, feather: 5, color: [0, 0, 0, 1], invert: false },
   },
 };
 
-interface ParamsOf { hsl: HslParams; invert: InvertParams; vignette: VignetteParams }
+export const isEffectKind = (k: unknown): k is EffectKind => typeof k === 'string' && Object.hasOwn(EFFECT_INFO, k);
 
-const DEFAULTS: ParamsOf = {
-  hsl: { hue: 0, saturation: 1, lightness: 1 },
-  invert: { amount: 1 },
-  vignette: { outer: 1, inner: 0, aspect: 1, cx: 0.5, cy: 0.5, rotation: 0, feather: 5, color: [0, 0, 0, 1], invert: false },
-};
-
-export function defaultParams<K extends EffectKind>(kind: K): ParamsOf[K] {
-  return structuredClone(DEFAULTS[kind]);
+export function defaultParams<K extends EffectKind>(kind: K): Extract<Effect, { kind: K }>['params'] {
+  return structuredClone(EFFECT_INFO[kind].defaults) as never;
 }
 
-export function createEffect(kind: EffectKind): Effect {
-  return { id: newId(), kind, bypass: false, params: defaultParams(kind) } as Effect;
+export function createEffect(kind: EffectKind, params?: Partial<EffectParams>): Effect {
+  const base = defaultParams(kind) as Params;
+  return { id: newId(), kind, bypass: false, params: params ? sanitizeParams(EFFECT_INFO[kind].params, base, { ...base, ...structuredClone(params) }) : base } as Effect;
 }
 
 /** Every parameter in its documented range; anything missing or invalid becomes the default. */
-export function sanitizeParams(kind: EffectKind, input: unknown): EffectParams {
-  const given = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
-  const params: Record<string, unknown> = { ...defaultParams(kind) };
-  for (const spec of EFFECT_INFO[kind].params) {
-    const v = Number(given[spec.key]);
-    if (given[spec.key] !== undefined && given[spec.key] !== null && Number.isFinite(v)) params[spec.key] = Math.min(spec.max, Math.max(spec.min, v));
-  }
-  if (kind === 'vignette') {
-    const c = Array.isArray(given.color) ? given.color.slice(0, 4).map(Number) : [];
-    if (c.length === 4 && c.every(Number.isFinite)) params.color = c.map(clamp01);
-    params.invert = given.invert === true;
-  }
-  return params as unknown as EffectParams;
+export function sanitizeEffectParams(kind: EffectKind, input: unknown): EffectParams {
+  return sanitizeParams(EFFECT_INFO[kind].params, EFFECT_INFO[kind].defaults, input) as EffectParams;
 }
 
 /**
- * Clamps every numeric parameter to its documented range (used when loading
- * projects). Keys must already be validated for time, order and
- * interpolation; their parameters are sanitized here.
+ * Format 2's parameters as format 3 holds them: the vignette's center was
+ * two numbers `cx` and `cy`, now one vector.
  */
-export function sanitizeEffect(e: Effect): Effect {
-  const out = { id: String(e.id || newId()), kind: e.kind, bypass: e.bypass === true, params: sanitizeParams(e.kind, e.params) } as Effect;
-  if (e.keys?.length) out.keys = e.keys.map((k) => ({ ...k, params: sanitizeParams(e.kind, k.params) })) as never;
-  return out;
+export function upgradeParams(kind: EffectKind, input: unknown): unknown {
+  if (kind !== 'vignette' || !input || typeof input !== 'object') return input;
+  const { cx, cy, ...rest } = input as Record<string, unknown>;
+  return { ...rest, center: [cx, cy] };
 }
 
-export const isAnimated = (fx: Effect): boolean => !!fx.keys?.length;
+/**
+ * 0.1.2 kept animated effects as grouped keys (every parameter at every key).
+ * They become independent channels that evaluate exactly as before.
+ */
+export function channelsFromKeys(kind: EffectKind, keys: readonly (KeyBase & { params: unknown })[]): Channels {
+  const info = EFFECT_INFO[kind];
+  const sanitized = keys.map((k) => ({ ...k, params: sanitizeEffectParams(kind, upgradeParams(kind, k.params)) as Params }));
+  return channelsFromGrouped(sanitized, info.params.filter(animatable).map((d) => d.id));
+}
+
+/** Validates an effect's channels against its definitions: known animatable parameters, values in range. */
+export function sanitizeChannels(kind: EffectKind, anim: Channels): Channels | undefined {
+  const defs = EFFECT_INFO[kind].params;
+  const out: Channels = {};
+  for (const d of defs) {
+    const keys = anim[d.id];
+    if (!keys?.length || !animatable(d)) continue;
+    const fallback = EFFECT_INFO[kind].defaults[d.id];
+    out[d.id] = keys.map((k) => ({ ...k, value: sanitizeValue(d, k.value, structuredClone(fallback)) }));
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+export const isAnimated = (fx: Effect): boolean => isAnimatedIn(fx.anim);
 
 /** The effect's parameters at animation time `t`. */
 export function effectParams<E extends Effect>(fx: E, t: Ticks): E['params'] {
-  const keys = fx.keys as EffectKey<E['params']>[] | undefined;
-  return keys?.length ? evaluate(keys, t, (k) => k.params) : fx.params;
+  return paramsAt(fx.params, fx.anim, t);
 }
 
 /** The effect as it renders at animation time `t`: static parameters, no keys. */
 export function effectAt(fx: Effect, t: Ticks): Effect {
-  if (!fx.keys?.length) return fx;
+  if (!fx.anim) return fx;
   return { id: fx.id, kind: fx.kind, bypass: fx.bypass, params: effectParams(fx, t) } as Effect;
 }
 
 /**
- * Writes parameters at animation time `t`: static effects change everywhere;
- * animated ones change the key at `t` or get a new key there (splitting its
- * segment exactly, see `anim.ts`), even when they have only one key so far.
+ * Writes parameters at animation time `t`. Only parameters whose value
+ * changes are written: static ones everywhere, animated ones at a key at `t`
+ * (added by exact subdivision when needed). Other parameters are untouched.
  */
-export function setEffectParamsAt(fx: Effect, t: Ticks, params: EffectParams): Effect {
-  const keys = fx.keys as EffectKey<EffectParams>[] | undefined;
-  if (!keys?.length) return { ...fx, params } as Effect;
-  // Unlike Pan/Crop, a single key is already animation: editing elsewhere adds a key.
-  const make = (base: EffectKey<EffectParams>, p: EffectParams) => ({ ...base, params: p });
-  const next = keys.some((k) => k.time === t) ? keys : insertKey(keys, t, (k) => k.params, make);
-  return { ...fx, keys: next.map((k) => (k.time === t ? { ...k, params } : k)) } as Effect;
+export function setEffectParamsAt(fx: Effect, t: Ticks, params: Partial<EffectParams>): Effect {
+  const r = writeParamsAt(fx.params as Params, fx.anim, t, params as Params);
+  if (r.params === fx.params && r.anim === fx.anim) return fx;
+  return withAnim({ ...fx, params: r.params } as Effect, r.anim);
 }
 
-/** Turns animation on with one key at `t` holding the static values. */
+function withAnim(fx: Effect, anim: Channels | undefined): Effect {
+  if (anim && Object.keys(anim).length) return { ...fx, anim } as Effect;
+  const { anim: _a, ...rest } = fx;
+  return rest as Effect;
+}
+
+/** Animates every animatable parameter that is still static, each with one key at `t` holding its value. */
 export function animateEffect(fx: Effect, t: Ticks): Effect {
-  if (fx.keys?.length) return fx;
-  return { ...fx, keys: [{ time: t, interp: 'linear', params: structuredClone(fx.params) }] } as Effect;
+  let anim = fx.anim;
+  for (const d of EFFECT_INFO[fx.kind].params) if (animatable(d)) anim = animateParam(fx.params as Params, anim, d.id, t);
+  return withAnim(fx, anim);
 }
 
-/** Turns animation off, keeping the values at `t` as the static parameters. */
+/** Animates one parameter with a key at `t` holding its current value. */
+export function animateEffectParam(fx: Effect, id: string, t: Ticks): Effect {
+  return withAnim(fx, animateParam(fx.params as Params, fx.anim, id, t));
+}
+
+/** Stops animating one parameter, keeping its value at `t`. */
+export function stopEffectParam(fx: Effect, id: string, t: Ticks): Effect {
+  const r = stopParam(fx.params as Params, fx.anim, id, t);
+  return withAnim({ ...fx, params: r.params } as Effect, r.anim);
+}
+
+/** Turns all animation off, keeping the values at `t` as the static parameters. */
 export function stopAnimation(fx: Effect, t: Ticks): Effect {
-  if (!fx.keys?.length) return fx;
-  const { keys: _keys, ...rest } = fx;
+  if (!fx.anim) return fx;
+  const { anim: _keys, ...rest } = fx;
   return { ...rest, params: effectParams(fx, t) } as Effect;
 }
 
+/** A key at `t` in every animated parameter, holding exactly its value there (used by splits). */
+export function keyEffectAt(fx: Effect, t: Ticks): Effect {
+  const anim = keyAllAt(fx.anim, t);
+  return anim === fx.anim ? fx : ({ ...fx, anim } as Effect);
+}
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
@@ -221,8 +245,8 @@ export function applyInvert(c: RGB, p: InvertParams): RGB {
  * vertically, rotated, and measured in units of the frame's half diagonal.
  */
 export function vignetteShare(px: number, py: number, w: number, h: number, p: VignetteParams): number {
-  const dx = px - p.cx * w;
-  const dy = py - p.cy * h;
+  const dx = px - p.center[0] * w;
+  const dy = py - p.center[1] * h;
   const rad = (p.rotation * Math.PI) / 180;
   const sn = Math.sin(rad);
   const cs = Math.cos(rad);
@@ -244,7 +268,7 @@ export function applyVignette(c: RGB, share: number, p: VignetteParams): RGB {
   return c.map((v, i) => clamp01(v * (1 - share) + p.color[i] * share)) as RGB;
 }
 
-/** Runs a chain on one straight-alpha pixel at (px, py); bypassed effects are skipped. */
+/** Runs a chain on one straight-alpha pixel at (px, py) of a w×h image; bypassed effects are skipped. */
 export function applyChain(rgba: RGBA, effects: readonly Effect[], px: number, py: number, w: number, h: number): RGBA {
   let c: RGB = [rgba[0], rgba[1], rgba[2]];
   for (const e of effects) {

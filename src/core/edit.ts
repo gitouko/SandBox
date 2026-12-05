@@ -5,11 +5,14 @@
  * aligned.
  */
 
-import type { Asset, AudioEvent, Id, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
+import type { Asset, AudioEvent, GeneratedSource, Id, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
 import { createTrack, eventEnd, minEventLength, newId, sortEvents, sourceLimit, sourceSize } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
-import { createEffect, effectParams, isAnimated, setEffectParamsAt, type Effect, type EffectKind } from './effects.ts';
-import { eventsInRange } from './timeline.ts';
+import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
+import { GENERATOR_INFO, generatorDefaults, sanitizeGeneratorParams, type GeneratorKind } from './generators.ts';
+import { keyAllAt, type Params } from './params.ts';
+import { eventsInRange, videoFades } from './timeline.ts';
+import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './transitions.ts';
 import type { Ticks } from './time.ts';
 import { TICKS_PER_SECOND } from './time.ts';
 
@@ -109,11 +112,9 @@ function trackOfType(p: Project, type: TrackType, preferred?: Id | null): { proj
   return addTrack(p, type, type === 'video' ? 0 : p.tracks.length);
 }
 
-const crossfades = (p: Project) => ({ crossfadeIn: p.settings.autoCrossfade, crossfadeOut: p.settings.autoCrossfade });
-
 export function newVideoEvent(p: Project, source: VideoEvent['source'], start: Ticks, length: Ticks, offset = 0): VideoEvent {
   const e: VideoEvent = {
-    id: newId(), type: 'video', start, length, offset, groupId: null, ...crossfades(p), source,
+    id: newId(), type: 'video', start, length, offset, groupId: null, source,
     panCrop: { keepAspect: true, keys: [] }, effects: [], opacity: 1,
   };
   e.panCrop = defaultPanCrop(sourceSize(p, e), [p.settings.width, p.settings.height]);
@@ -139,21 +140,29 @@ export function insertMedia(p: Project, assetId: Id, at: Ticks, videoTrack?: Id 
   }
   if (asset.audio) {
     const r = trackOfType(project, 'audio', audioTrack);
-    const e: AudioEvent = { id: newId(), type: 'audio', start: at, length, offset: 0, groupId, ...crossfades(project), source: { kind: 'media', assetId }, gain: 1, pitch: 0 };
+    const e: AudioEvent = { id: newId(), type: 'audio', start: at, length, offset: 0, groupId, source: { kind: 'media', assetId }, gain: 1, pitch: 0 };
     project = insertInto(r.project, r.trackId, [e]);
     ids.push(e.id);
   }
   return { project: stampCrossfades(p, project, ids), ids };
 }
 
-export const DEFAULT_TEXT: TextStyle = {
-  text: 'Sample Text', font: 'sans-serif', size: 96, color: '#ffffff', bold: true, italic: false, align: 'center',
-};
+export const DEFAULT_TEXT: TextStyle = GENERATOR_INFO.text.defaults as unknown as TextStyle;
+
+/**
+ * Places generated media of `kind` at `at` (the default length is five
+ * seconds; generated media can be trimmed and extended freely). `params`
+ * override the generator's defaults.
+ */
+export function insertGenerator(p: Project, kind: GeneratorKind, at: Ticks, trackId?: Id | null, params?: Params, length: Ticks = DEFAULT_STILL_LENGTH): { project: Project; id: Id } {
+  const r = trackOfType(p, 'video', trackId);
+  const source: GeneratedSource = { kind: 'generated', generator: kind, params: sanitizeGeneratorParams(kind, { ...generatorDefaults(kind), ...structuredClone(params ?? {}) }) };
+  const e = newVideoEvent(r.project, source, at, length);
+  return { project: stampCrossfades(p, insertInto(r.project, r.trackId, [e]), [e.id]), id: e.id };
+}
 
 export function insertText(p: Project, at: Ticks, trackId?: Id | null, style: TextStyle = DEFAULT_TEXT): { project: Project; id: Id } {
-  const r = trackOfType(p, 'video', trackId);
-  const e = newVideoEvent(r.project, { kind: 'text', ...style }, at, DEFAULT_STILL_LENGTH);
-  return { project: stampCrossfades(p, insertInto(r.project, r.trackId, [e]), [e.id]), id: e.id };
+  return insertGenerator(p, 'text', at, trackId, { ...style });
 }
 
 // Moving
@@ -258,16 +267,21 @@ function cloneEffects(e: TimelineEvent): TimelineEvent {
 }
 
 /**
- * Gives an event that starts at animation time `t` a keyframe there, holding
- * exactly the animated value (a no-op for static Pan/Crop and effects, and
- * where a key already exists). The motion does not change (`anim.ts`), and the
- * keys before `t` stay as context, so extending the event back to the left
- * restores the original animation.
+ * Gives an event that starts at animation time `t` a keyframe there in every
+ * animated value, holding exactly its animated value (a no-op for static
+ * Pan/Crop, static parameters, and where a key already exists). The motion
+ * does not change (`anim.ts`), and the keys before `t` stay as context, so
+ * extending the event back to the left restores the original animation.
  */
 function startKeys(e: VideoEvent, t: Ticks): VideoEvent {
   const panCrop: PanCrop = e.panCrop.keys.length > 1 ? addKey(e.panCrop, t) : e.panCrop;
-  const effects = e.effects.map((fx) => (isAnimated(fx) && !fx.keys!.some((k) => k.time === t) ? setEffectParamsAt(fx, t, effectParams(fx, t)) : fx));
-  return { ...e, panCrop, effects };
+  const effects = e.effects.map((fx) => keyEffectAt(fx, t));
+  let source = e.source;
+  if (source.kind === 'generated' && source.anim) {
+    const anim = keyAllAt(source.anim, t);
+    if (anim !== source.anim) source = { ...source, anim };
+  }
+  return { ...e, panCrop, effects, source };
 }
 
 /**
@@ -286,6 +300,7 @@ export function splitEvents(p: Project, ids: Iterable<Id> | null, at: Ticks): { 
   const tracks = p.tracks.map((t) => {
     if (!t.events.some((e) => set.has(e.id))) return t;
     const events: TimelineEvent[] = [];
+    const halves = new Map<Id, Id>();
     for (const e of t.events) {
       if (!set.has(e.id)) { events.push(e); continue; }
       const cut = at - e.start;
@@ -295,17 +310,38 @@ export function splitEvents(p: Project, ids: Iterable<Id> | null, at: Ticks): { 
         groupMap.set(e.groupId, groupId);
       }
       let right = cloneEffects({ ...e, id: newId(), start: at, length: e.length - cut, offset: e.offset + cut, groupId });
-      if (right.type === 'video') right = startKeys(right, right.offset);
-      events.push({ ...e, length: cut }, right);
+      let left: TimelineEvent = { ...e, length: cut };
+      if (right.type === 'video' && left.type === 'video') {
+        // The entrance fade stays at the start, the exit fade at the end; transition styles go to both halves.
+        const { fadeIn: _in, ...r } = startKeys(right, right.offset);
+        const { fadeOut: _out, ...l } = left;
+        right = r;
+        left = l;
+      }
+      events.push(left, right);
       rightIds.push(right.id);
+      halves.set(e.id, right.id);
     }
-    return { ...t, events: sortEvents(events) };
+    // Crossfade relationships are copied to the right halves, as both halves carry the original's edges.
+    const linked = events.map((x) => {
+      const from = x.crossfadeFrom;
+      if (!from?.some((id) => halves.has(id))) return x;
+      return { ...x, crossfadeFrom: from.flatMap((id) => (halves.has(id) ? [id, halves.get(id)!] : [id])) };
+    });
+    return { ...t, events: sortEvents(linked) };
   });
   return { project: withTracks(p, tracks), rightIds };
 }
 
+/** Deletes events (and their groups); crossfade relationships to them are dropped. */
 export function deleteEvents(p: Project, ids: Iterable<Id>): Project {
-  return mapEvents(p, expandGroups(p, ids), () => null);
+  const set = expandGroups(p, ids);
+  const deleted = mapEvents(p, set, () => null);
+  if (deleted === p) return p;
+  return withTracks(deleted, deleted.tracks.map((t) => {
+    if (!t.events.some((e) => e.crossfadeFrom?.some((id) => set.has(id)))) return t;
+    return { ...t, events: t.events.map((e) => (e.crossfadeFrom?.some((id) => set.has(id)) ? withFrom(e, e.crossfadeFrom.filter((id) => !set.has(id))) : e)) };
+  }));
 }
 
 // Clipboard
@@ -400,44 +436,72 @@ function overlapsOf(track: Track, ids: ReadonlySet<Id>): [TimelineEvent, Timelin
   return out;
 }
 
+function withFrom<T extends TimelineEvent>(e: T, from: Id[]): T {
+  if (from.length) return { ...e, crossfadeFrom: from };
+  const { crossfadeFrom: _f, ...rest } = e;
+  return rest as T;
+}
+
 /**
  * After an edit that placed, moved or resized the events `ids`, the partial
  * overlaps they have in `after` and did not have in `before` (on the same
- * track) take the automatic crossfade setting: the earlier event's
- * `crossfadeOut` and the later event's `crossfadeIn` are set to it. Overlaps
- * that already existed keep their state even when their length changed, so
- * turning the setting off never removes established crossfades.
+ * track) take the automatic crossfade setting: the later event's
+ * `crossfadeFrom` gains or loses the earlier one. Overlaps that already
+ * existed keep their state even when their length changed, so turning the
+ * setting off never removes established crossfades, and no other overlap is
+ * touched. Relationships of the edited events to events they no longer
+ * partially overlap are dropped.
  */
 export function stampCrossfades(before: Project, after: Project, ids: Iterable<Id>): Project {
   const set = new Set(ids);
   if (!set.size) return after;
   const on = after.settings.autoCrossfade;
-  const patch = new Map<Id, Partial<Pick<TimelineEvent, 'crossfadeIn' | 'crossfadeOut'>>>();
+  const next = new Map<Id, { e: TimelineEvent; from: Id[] }>();
   for (const track of after.tracks) {
     if (!track.events.some((e) => set.has(e.id))) continue;
     const old = before.tracks.find((t) => t.id === track.id);
     const existed = new Set(old ? overlapsOf(old, set).map(([a, b]) => `${a.id}|${b.id}`) : []);
-    for (const [a, b] of overlapsOf(track, set)) {
+    const pairs = overlapsOf(track, set);
+    const entry = (e: TimelineEvent) => {
+      let x = next.get(e.id);
+      if (!x) {
+        // Edited events keep only partners they still partially overlap.
+        const current = new Set(pairs.filter(([, b]) => b.id === e.id).map(([a]) => a.id));
+        x = { e, from: (e.crossfadeFrom ?? []).filter((id) => !set.has(e.id) || current.has(id)) };
+        next.set(e.id, x);
+      }
+      return x;
+    };
+    for (const e of track.events) if (set.has(e.id)) entry(e);
+    for (const [a, b] of pairs) {
       if (existed.has(`${a.id}|${b.id}`)) continue;
-      if (a.crossfadeOut !== on) patch.set(a.id, { ...patch.get(a.id), crossfadeOut: on });
-      if (b.crossfadeIn !== on) patch.set(b.id, { ...patch.get(b.id), crossfadeIn: on });
+      const x = entry(b);
+      const has = x.from.includes(a.id);
+      if (on && !has) x.from.push(a.id);
+      if (!on && has) x.from = x.from.filter((id) => id !== a.id);
     }
   }
-  return patch.size ? mapEvents(after, new Set(patch.keys()), (e) => ({ ...e, ...patch.get(e.id) })) : after;
+  const patch = new Map<Id, Id[]>();
+  for (const [id, { e, from }] of next) {
+    const old = e.crossfadeFrom ?? [];
+    if (old.length !== from.length || old.some((x, i) => x !== from[i])) patch.set(id, from);
+  }
+  return patch.size ? mapEvents(after, new Set(patch.keys()), (e) => withFrom(e, patch.get(e.id)!)) : after;
 }
 
 // Effects
 
 /**
- * Adds a new effect of `kind` to the end of the chain of every video event in
- * `ids` (audio events are skipped). Each event gets its own instance with its
- * own id, parameters and keys. Returns the new effect id per event.
+ * Adds a new effect of `kind` (with `params` over its defaults) to the end of
+ * the chain of every video event in `ids` (audio events are skipped). Each
+ * event gets its own instance with its own id, parameters and keys. Returns
+ * the new effect id per event.
  */
-export function addEffect(p: Project, ids: Iterable<Id>, kind: EffectKind): { project: Project; added: Map<Id, Id> } {
+export function addEffect(p: Project, ids: Iterable<Id>, kind: EffectKind, params?: Partial<EffectParams>): { project: Project; added: Map<Id, Id> } {
   const added = new Map<Id, Id>();
   const project = mapEvents(p, new Set(ids), (e) => {
     if (e.type !== 'video') return e;
-    const fx = createEffect(kind);
+    const fx = createEffect(kind, params);
     added.set(e.id, fx.id);
     return { ...e, effects: [...e.effects, fx] };
   });
@@ -447,6 +511,221 @@ export function addEffect(p: Project, ids: Iterable<Id>, kind: EffectKind): { pr
 /** Replaces the effect `fxId` of event `id`. */
 export function updateEffect(p: Project, id: Id, fxId: Id, fn: (fx: Effect) => Effect): Project {
   return updateEvent<VideoEvent>(p, id, (e) => ({ ...e, effects: e.effects.map((fx) => (fx.id === fxId ? fn(fx) : fx)) }));
+}
+
+/** Chain item id standing for Pan/Crop in `chainOrder`. */
+export const PAN_CROP = 'pancrop';
+
+/** The event's processing chain as ids, Pan/Crop included at its position. */
+export function chainOrder(e: VideoEvent): Id[] {
+  const ids = e.effects.map((fx) => fx.id);
+  ids.splice(Math.min(ids.length, e.panCropIndex ?? 0), 0, PAN_CROP);
+  return ids;
+}
+
+/** The event with its chain in `order` (a permutation of `chainOrder(e)`); anything else leaves it unchanged. */
+export function withChainOrder(e: VideoEvent, order: readonly Id[]): VideoEvent {
+  const current = chainOrder(e);
+  if (order.length !== current.length || current.some((id) => !order.includes(id))) return e;
+  if (order.every((id, i) => id === current[i])) return e;
+  const byId = new Map(e.effects.map((fx) => [fx.id, fx]));
+  const effects = order.filter((id) => id !== PAN_CROP).map((id) => byId.get(id)!);
+  const index = order.indexOf(PAN_CROP);
+  const { panCropIndex: _old, ...rest } = e;
+  return index ? { ...rest, effects, panCropIndex: index } : { ...rest, effects };
+}
+
+/** Moves chain item `itemId` (an effect or Pan/Crop) to position `to` of the chain. */
+export function moveChainItem(p: Project, id: Id, itemId: Id, to: number): Project {
+  return updateEvent<VideoEvent>(p, id, (e) => {
+    const order = chainOrder(e).filter((x) => x !== itemId);
+    if (order.length === chainOrder(e).length) return e;
+    order.splice(Math.max(0, Math.min(order.length, to)), 0, itemId);
+    return withChainOrder(e, order);
+  });
+}
+
+/** Removes effect `fxId`; Pan/Crop keeps its place relative to the other effects. */
+export function removeEffect(p: Project, id: Id, fxId: Id): Project {
+  return updateEvent<VideoEvent>(p, id, (e) => {
+    const order = chainOrder(e);
+    if (!order.includes(fxId)) return e;
+    const { panCropIndex: _i, ...rest } = e;
+    const index = order.filter((x) => x !== fxId).indexOf(PAN_CROP);
+    const effects = e.effects.filter((fx) => fx.id !== fxId);
+    return index ? { ...rest, effects, panCropIndex: index } : { ...rest, effects };
+  });
+}
+
+// Transitions
+
+/** Sets (or with null resets to a linear dissolve) the transition of an event's fade-in or exit fade. */
+export function setTransition(p: Project, id: Id, edge: 'in' | 'out', spec: TransitionSpec | null): Project {
+  const key = edge === 'in' ? 'transition' : 'transitionOut';
+  return updateEvent<VideoEvent>(p, id, (e) => {
+    if (e.type !== 'video') return e;
+    const { [key]: _old, ...rest } = e;
+    if (spec && !isTransitionKind(spec.kind)) return e;
+    // Every parameter present and in range, whatever the caller passed (a drop, a preset, a script of the future).
+    return spec ? { ...rest, [key]: sanitizeTransition(spec.kind, spec.interp, structuredClone(spec.params)) } : (rest as VideoEvent);
+  });
+}
+
+/** Sets the length of an event's entrance (`in`) or exit (`out`) fade; 0 removes it. Clamped to the event. */
+export function setFade(p: Project, id: Id, edge: 'in' | 'out', length: Ticks): Project {
+  const key = edge === 'in' ? 'fadeIn' : 'fadeOut';
+  return updateEvent<VideoEvent>(p, id, (e) => {
+    if (e.type !== 'video') return e;
+    const v = Math.max(0, Math.min(e.length, Math.round(length)));
+    if ((e[key] ?? 0) === v) return e;
+    const { [key]: _old, ...rest } = e;
+    return v ? { ...rest, [key]: v } : (rest as VideoEvent);
+  });
+}
+
+/** Turns the crossfade of one overlap on or off: `laterId` crossfades in from `earlierId` (one relationship, nothing else changes). */
+export function setCrossfade(p: Project, earlierId: Id, laterId: Id, on: boolean): Project {
+  return updateEvent(p, laterId, (e) => {
+    const from = e.crossfadeFrom ?? [];
+    if (from.includes(earlierId) === on) return e;
+    return withFrom(e, on ? [...from, earlierId] : from.filter((x) => x !== earlierId));
+  });
+}
+
+/** The overlap between two events on one track, when `b` partially overlaps `a` from the right. */
+export function partialOverlap(a: TimelineEvent, b: TimelineEvent): Ticks {
+  return b.start > a.start && eventEnd(b) > eventEnd(a) && b.start < eventEnd(a) ? eventEnd(a) - b.start : 0;
+}
+
+export interface OverlapResult {
+  project: Project;
+  /** The overlap actually made, which may be shorter than asked for where the media ends. */
+  length: Ticks;
+  /** Why it is shorter, or why nothing changed. */
+  note: string | null;
+}
+
+/**
+ * Makes events `a` (earlier) and `b` (later) on one track overlap by
+ * `length`, keeping their meeting point centered: `a`'s end and `b`'s start
+ * move by half each (with their groups, so linked audio stays in sync), as
+ * far as their media allows; the rest goes to the other side. Content never
+ * moves on the timeline, and the overlap is set to crossfade with the event's
+ * transition. Used for turning a cut into a transition and for typed
+ * transition durations.
+ */
+export function setOverlap(p: Project, aId: Id, bId: Id, length: Ticks): OverlapResult {
+  const a = allEvents(p, new Set([aId]))[0];
+  const b = allEvents(p, new Set([bId]))[0];
+  if (!a || !b || a.start >= b.start) return { project: p, length: 0, note: 'The events are not in order on one track.' };
+  const current = eventEnd(a) - b.start;
+  const want = Math.max(minEventLength(p), Math.round(length));
+  if (eventEnd(b) <= eventEnd(a)) return { project: p, length: 0, note: 'One event contains the other, so they cannot transition.' };
+  // How far a's end may move right (its media) and b's start may move left (its media), for both groups.
+  const room = (e: TimelineEvent, edge: 'start' | 'end') => {
+    let r = Infinity;
+    for (const x of allEvents(p, expandGroups(p, [e.id]))) {
+      const limit = sourceLimit(p, x);
+      if (edge === 'end') r = Math.min(r, limit - x.offset - x.length);
+      else r = Math.min(r, Number.isFinite(limit) ? x.offset : Infinity, x.start);
+    }
+    return Math.max(0, r);
+  };
+  // Shrinking can never pass the events' own minimum length.
+  const delta = want - current;
+  let da: number;
+  let db: number;
+  if (delta >= 0) {
+    const ra = room(a, 'end');
+    const rb = room(b, 'start');
+    da = Math.min(ra, Math.ceil(delta / 2));
+    db = Math.min(rb, delta - da);
+    da = Math.min(ra, delta - db);
+  } else {
+    const shrink = Math.min(-delta, current);
+    da = -Math.ceil(shrink / 2);
+    db = -(shrink + da);
+  }
+  let project = trimEvents(p, [aId], 'end', da);
+  const aAfter = allEvents(project, new Set([aId]))[0];
+  project = trimEvents(project, [bId], 'start', -db);
+  const bAfter = allEvents(project, new Set([bId]))[0];
+  const made = Math.max(0, eventEnd(aAfter) - bAfter.start);
+  if (made > 0 && partialOverlap(aAfter, bAfter)) project = setCrossfade(project, aId, bId, true);
+  const short = made < want ? (made === current ? 'The media has no more frames beyond these events, so the overlap could not change.' : 'The media ends before the full length, so the overlap is shorter.') : null;
+  return { project, length: made, note: short };
+}
+
+/** An event edge a transition belongs to: its fade-in (`in`) or its exit fade (`out`). */
+export interface TransitionTarget { id: Id; edge: 'in' | 'out' }
+
+export interface DropResult {
+  project: Project;
+  target: TransitionTarget | null;
+  /** Why nothing changed, or what was limited. */
+  note: string | null;
+}
+
+/**
+ * Applies `spec` where it is dropped at timeline time `t` on video event
+ * `id`, following VEGAS's rules for where a dropped transition goes:
+ * - inside the event's fade-in (a crossfade or an entrance fade): that
+ *   fade-in's transition; inside its exit fade: that transition;
+ * - inside a partial overlap that does not crossfade yet: the overlap starts
+ *   crossfading with the transition;
+ * - otherwise on the half of the event nearer the edge: at a cut (an event
+ *   ending exactly where this one starts, or starting where it ends) the cut
+ *   becomes an overlap of `length` centered on it, as far as the media allows
+ *   (`setOverlap`); at a free edge an entrance or exit fade of `length`
+ *   (at most half the event) against what is below.
+ * Linked events are trimmed with their group, so linked audio stays in sync.
+ */
+export function dropTransition(p: Project, id: Id, t: Ticks, spec: TransitionSpec, length: Ticks): DropResult {
+  const track = p.tracks.find((tr) => tr.type === 'video' && tr.events.some((e) => e.id === id));
+  const e = track?.events.find((x) => x.id === id) as VideoEvent | undefined;
+  if (!track || !e) return { project: p, target: null, note: 'Drop transitions on video events.' };
+  const f = videoFades(track, e);
+  if (t < e.start + f.fadeIn) return { project: setTransition(p, id, 'in', spec), target: { id, edge: 'in' }, note: null };
+  if (f.fadeOut && t >= eventEnd(e) - f.fadeOut) return { project: setTransition(p, id, 'out', spec), target: { id, edge: 'out' }, note: null };
+  // A partial overlap that does not crossfade yet.
+  for (const o of eventsInRange(track, t, t + 1)) {
+    if (o === e) continue;
+    const [a, b] = o.start < e.start ? [o, e] : [e, o];
+    if (partialOverlap(a, b) && t >= b.start && t < eventEnd(a)) {
+      const project = setTransition(setCrossfade(p, a.id, b.id, true), b.id, 'in', spec);
+      return { project, target: { id: b.id, edge: 'in' }, note: null };
+    }
+  }
+  const edge: 'in' | 'out' = t < e.start + e.length / 2 ? 'in' : 'out';
+  const neighbor = track.events.find((x) => x !== e && (edge === 'in' ? eventEnd(x) === e.start : x.start === eventEnd(e)));
+  if (neighbor) {
+    const [a, b] = edge === 'in' ? [neighbor, e] : [e, neighbor];
+    const r = setOverlap(p, a.id, b.id, length);
+    if (!r.length) return { project: p, target: null, note: `This cut cannot become a transition: ${r.note ?? 'there is no media beyond the events to overlap.'}` };
+    return { project: setTransition(r.project, b.id, 'in', spec), target: { id: b.id, edge: 'in' }, note: r.note };
+  }
+  const fade = Math.max(minEventLength(p), Math.min(length, Math.floor(e.length / 2)));
+  return { project: setTransition(setFade(p, id, edge, fade), id, edge, spec), target: { id, edge }, note: null };
+}
+
+/**
+ * Sets `spec` on every existing fade (crossfades in, entrance and exit
+ * fades) of the video events in `ids`, as VEGAS does when a transition is
+ * applied to a selection. Cuts and edges without fades are left alone.
+ */
+export function transitionSelection(p: Project, ids: Iterable<Id>, spec: TransitionSpec): { project: Project; count: number } {
+  let project = p;
+  let count = 0;
+  for (const track of p.tracks) {
+    if (track.type !== 'video') continue;
+    for (const e of track.events as VideoEvent[]) {
+      if (![...ids].includes(e.id)) continue;
+      const f = videoFades(track, e);
+      if (f.fadeIn) { project = setTransition(project, e.id, 'in', spec); count++; }
+      if (f.fadeOut) { project = setTransition(project, e.id, 'out', spec); count++; }
+    }
+  }
+  return { project, count };
 }
 
 // Pitch

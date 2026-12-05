@@ -82,7 +82,7 @@ with sync_playwright() as p:
     time.sleep(1.0)  # the timeline and media panel ask for thumbnails and peaks while offline
     offline = page.evaluate('() => ({ missing: window.sandbox.app.missingAssets().length, json: window.sandbox.app.serialize() })')
     orig = json.loads(sbx)['project']
-    check('4. the owner project opens unchanged apart from the format 2 defaults (49 events, 4 tracks)', json.loads(offline['json'])['project'] == migrated(orig) and sum(len(t['events']) for t in orig['tracks']) == 49 and len(orig['tracks']) == 4)
+    check('4. the owner project opens unchanged apart from the format 3 representation (49 events, 4 tracks)', json.loads(offline['json'])['project'] == migrated(orig) and sum(len(t['events']) for t in orig['tracks']) == 49 and len(orig['tracks']) == 4)
     # A file with the same name and size but other content is refused (0.1.0 accepted it by name and size).
     forged = page.evaluate("""async () => {
       const { app } = window.sandbox;

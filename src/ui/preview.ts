@@ -35,6 +35,7 @@ export class PreviewView {
   private og: CanvasRenderingContext2D;
   private timecode: HTMLElement;
   private stats: HTMLElement;
+  private loopBtn: HTMLButtonElement;
   private playBtn: HTMLButtonElement;
   private quality: HTMLSelectElement;
   private display: [number, number] = [0, 0];
@@ -54,6 +55,8 @@ export class PreviewView {
     this.quality = h('select', { class: 'quality', 'aria-label': 'Preview quality', title: 'Preview quality' },
       ...(['auto', 'full', 'half', 'quarter'] as const).map((q) => h('option', { value: q }, q === 'auto' ? 'Auto' : q === 'full' ? 'Full' : q === 'half' ? 'Half' : 'Quarter')));
     this.quality.addEventListener('change', () => app.setPref('previewQuality', this.quality.value as PreviewQuality));
+    this.loopBtn = iconButton('loop', 'Loop playback of the time selection (Q)', () => app.setLoopPlayback(!app.loopPlayback));
+    this.loopBtn.classList.add('toggle-btn');
     const transport = h('div', { class: 'transport' },
       iconButton('start', 'Go to start (Home)', () => app.seek(0)),
       iconButton('prev', 'Previous frame (Left)', () => app.step(-1)),
@@ -61,6 +64,7 @@ export class PreviewView {
       iconButton('stop', 'Stop and return to start', () => { app.player.pause(); app.seek(0); }),
       iconButton('next', 'Next frame (Right)', () => app.step(1)),
       iconButton('end', 'Go to end (End)', () => app.seek(projectEnd(app.project))),
+      this.loopBtn,
       this.timecode,
       h('span', { class: 'spacer' }),
       this.stats,
@@ -111,7 +115,12 @@ export class PreviewView {
     this.playBtn.setAttribute('aria-label', this.playBtn.title);
     this.quality.value = app.prefs.previewQuality;
     const scale = app.previewScale();
-    this.stats.textContent = `${Math.round(p.settings.width * scale)}×${Math.round(p.settings.height * scale)}  ${app.player.lastRenderMs.toFixed(1)} ms${playing && app.player.droppedFrames ? `  ${app.player.droppedFrames} dropped` : ''}`;
+    this.stats.textContent = `${Math.round(p.settings.width * scale)}×${Math.round(p.settings.height * scale)}  ${app.player.lastRenderMs.toFixed(1)} ms${playing && app.player.droppedFrames ? `  ${app.player.droppedFrames} dropped` : ''}${playing && app.player.audioMissing ? '  preparing audio…' : ''}`;
+    this.stats.title = playing && app.player.audioMissing ? 'Some audio is still being decoded or pitch-processed; that part plays silent until it is ready. Renders always wait for it.' : '';
+    const looping = app.loopPlayback;
+    this.loopBtn.classList.toggle('on', looping);
+    this.loopBtn.setAttribute('aria-pressed', String(looping));
+    this.loopBtn.title = app.timeSelection ? 'Loop playback of the time selection (Q)' : 'Loop playback (Q): make a time selection on the ruler first';
     this.drawOverlay();
   }
 

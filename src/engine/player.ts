@@ -9,6 +9,12 @@
  * each animation frame shows the video frame for the time currently reaching
  * the speakers. If drawing falls behind, the next draw jumps to the current
  * time instead of queueing late frames.
+ *
+ * Loop playback: output samples map to project samples that wrap from the
+ * loop's end to its start (`projectSample`), so the audio clock, the mix and
+ * the picture all follow the same wrapped time and stay in sync across the
+ * boundary. Playback that starts outside the loop starts at its beginning.
+ * Animation is evaluated at project time, so nothing restarts at the wrap.
  */
 
 import type { Project } from '../core/model.ts';
@@ -36,6 +42,8 @@ export interface PlayerDeps {
   compositor: Compositor;
   /** Render pixels per frame pixel for the preview. */
   scale: () => number;
+  /** The range to repeat, or null to play to the end. */
+  loop: () => [Ticks, Ticks] | null;
 }
 
 export class Player {
@@ -47,6 +55,8 @@ export class Player {
   /** Milliseconds the last frame took to build and draw. */
   lastRenderMs = 0;
   droppedFrames = 0;
+  /** Some needed audio (decoding or pitch processing) was not ready for the latest mixed block: it played silent. */
+  audioMissing = false;
 
   private output: AudioOutput | null = null;
   private deps: PlayerDeps;
@@ -55,7 +65,10 @@ export class Player {
   private generation = 0;
   private startSample = 0;
   private startFrame = 0;
+  /** Output samples mixed since playback started. */
   private scheduledTo = 0;
+  /** The loop in project samples while playing with loop playback, else null. */
+  private loopSamples: [number, number] | null = null;
   private drawing = false;
   private lastShown = -1;
   private drawEstimate = 0;
@@ -80,7 +93,31 @@ export class Player {
     if (!this.playing || !this.output) return this.position;
     const tps = sampleTicks(this.output.sampleRate);
     const played = Math.max(0, this.output.audibleFrame() - this.startFrame);
-    return Math.round((this.startSample + played) * tps);
+    return Math.round(this.projectSample(played) * tps);
+  }
+
+  /** The project sample heard `n` output samples after playback started (wrapping inside the loop). */
+  private projectSample(n: number): number {
+    const loop = this.loopSamples;
+    if (!loop) return this.startSample + n;
+    const first = loop[1] - this.startSample;
+    return n < first ? this.startSample + n : loop[0] + ((n - first) % (loop[1] - loop[0]));
+  }
+
+  /** Project time ranges covering the next `ticks` of playback from output sample `n`. */
+  private ahead(n: number, ticks: Ticks, tps: number): [Ticks, Ticks][] {
+    const t0 = this.projectSample(n) * tps;
+    const loop = this.loopSamples;
+    if (!loop || t0 + ticks <= loop[1] * tps) return [[t0, t0 + ticks]];
+    const rest = Math.min(ticks - (loop[1] * tps - t0), (loop[1] - loop[0]) * tps);
+    return [[t0, loop[1] * tps], [loop[0] * tps, loop[0] * tps + rest]];
+  }
+
+  /** The loop range or the time selection changed: playback continues from where it is with the new range. */
+  loopChanged(): void {
+    if (!this.playing) return;
+    this.position = this.time();
+    void this.restart();
   }
 
   // Paused preview
@@ -94,13 +131,17 @@ export class Player {
 
   private async renderStills(): Promise<void> {
     this.stillRunning = true;
-    while (this.stillPending && !this.playing) {
-      this.stillPending = false;
-      const p = this.deps.project();
-      const t = floorToFrame(this.position, p.settings.rate);
-      await this.draw(p, t, 'exact');
+    try {
+      while (this.stillPending && !this.playing) {
+        this.stillPending = false;
+        const p = this.deps.project();
+        const t = floorToFrame(this.position, p.settings.rate);
+        // A frame that fails to build is reported, and the next request draws again: one failure must not stop the preview.
+        try { await this.draw(p, t, 'exact'); } catch (e) { console.error('Preview frame failed', e); }
+      }
+    } finally {
+      this.stillRunning = false;
     }
-    this.stillRunning = false;
   }
 
   private async draw(p: Project, t: Ticks, mode: FetchMode): Promise<boolean> {
@@ -134,20 +175,31 @@ export class Player {
     const out = this.audio();
     await out.resume();
     const p = this.deps.project();
-    if (this.position >= projectEnd(p)) this.position = 0;
-    const generation = ++this.generation;
     const tps = sampleTicks(p.settings.sampleRate);
+    const loop = this.deps.loop();
+    if (loop) {
+      // Outside the loop, playback starts at its beginning.
+      if (this.position < loop[0] || this.position >= loop[1]) this.position = loop[0];
+      const ls = Math.round(loop[0] / tps);
+      this.loopSamples = [ls, Math.max(ls + 1, Math.round(loop[1] / tps))];
+    } else {
+      this.loopSamples = null;
+      if (this.position >= projectEnd(p)) this.position = 0;
+    }
+    const generation = ++this.generation;
     // Preroll: the first second of audio and the first picture, so both start together.
     const start = this.position;
-    const until = start + 1.0 * tps * p.settings.sampleRate;
-    const loads = neededAudio(p, this.deps.pcm, start, until).map((n) => this.deps.pcm.load(n.assetId, n.i0, n.i1));
-    // Pitched runs process from their start; a failure here only means that part plays silent.
-    loads.push(this.deps.pitch.prepare(p, start, until).catch(() => {}));
+    this.startSample = Math.round(start / tps);
+    const loads: Promise<unknown>[] = [];
+    for (const [a, b] of this.ahead(0, TICKS_PER_SECOND, tps)) {
+      loads.push(...neededAudio(p, this.deps.pcm, a, b).map((n) => this.deps.pcm.load(n.assetId, n.i0, n.i1)));
+      // Pitched runs process from their start; a failure here only means that part plays silent.
+      loads.push(this.deps.pitch.prepare(p, a, b).catch(() => {}));
+    }
     await Promise.race([Promise.all([...loads, this.draw(p, floorToFrame(start, p.settings.rate), 'sequential')]), new Promise((r) => setTimeout(r, 3000))]);
     if (generation !== this.generation) return;
-    this.startSample = Math.round(start / tps);
     this.startFrame = out.earliestStartFrame();
-    this.scheduledTo = this.startSample;
+    this.scheduledTo = 0;
     this.lastShown = -1;
     this.droppedFrames = 0;
     out.start(this.startFrame);
@@ -193,16 +245,25 @@ export class Player {
     const p = this.deps.project();
     const sr = out.sampleRate;
     const tps = sampleTicks(sr);
-    const audibleSample = this.startSample + Math.max(0, out.audibleFrame() - this.startFrame);
-    const target = audibleSample + Math.ceil(AHEAD_SECONDS * sr);
-    const now = audibleSample * tps;
-    for (const n of neededAudio(p, this.deps.pcm, now, now + PREFETCH_SECONDS * sr * tps)) void this.deps.pcm.load(n.assetId, n.i0, n.i1);
-    this.deps.pitch.prepare(p, now, now + PREFETCH_SECONDS * sr * tps).catch(() => {});
+    const audible = Math.max(0, out.audibleFrame() - this.startFrame);
+    const target = audible + Math.ceil(AHEAD_SECONDS * sr);
+    for (const [a, b] of this.ahead(audible, PREFETCH_SECONDS * TICKS_PER_SECOND, tps)) {
+      for (const n of neededAudio(p, this.deps.pcm, a, b)) void this.deps.pcm.load(n.assetId, n.i0, n.i1);
+      this.deps.pitch.prepare(p, a, b).catch(() => {});
+    }
     while (this.scheduledTo < target) {
       const l = new Float32Array(BLOCK);
       const r = new Float32Array(BLOCK);
-      mixInto(p, this.deps.pcm, this.scheduledTo, BLOCK, l, r, this.deps.pitch);
-      out.push(this.startFrame + (this.scheduledTo - this.startSample), l, r);
+      // A block that crosses the loop's end is mixed in two parts.
+      let missing = false;
+      for (let i = 0; i < BLOCK;) {
+        const s = this.projectSample(this.scheduledTo + i);
+        const n = this.loopSamples ? Math.min(BLOCK - i, this.loopSamples[1] - s) : BLOCK - i;
+        missing = mixInto(p, this.deps.pcm, s, n, l.subarray(i, i + n), r.subarray(i, i + n), this.deps.pitch) || missing;
+        i += n;
+      }
+      this.audioMissing = missing;
+      out.push(this.startFrame + this.scheduledTo, l, r);
       this.scheduledTo += BLOCK;
     }
   }
@@ -211,8 +272,9 @@ export class Player {
     if (!this.playing) return;
     const p = this.deps.project();
     const t = this.time();
-    const end = projectEnd(p);
-    if (t >= end) {
+    const loop = this.loopSamples ? this.deps.loop() : null;
+    const end = loop ? loop[1] : projectEnd(p);
+    if (!loop && t >= end) {
       this.position = end;
       this.stopTransport();
       this.onState?.(false);
@@ -223,7 +285,9 @@ export class Player {
     this.onTime?.(t);
     // A frame appears about one draw time after it is requested; aim for that moment.
     this.drawEstimate = this.drawEstimate * 0.8 + this.lastRenderMs * 0.2;
-    const ft = floorToFrame(Math.min(end - 1, t + Math.min(250, this.drawEstimate) * (TICKS_PER_SECOND / 1000)), p.settings.rate);
+    let aim = t + Math.min(250, this.drawEstimate) * (TICKS_PER_SECOND / 1000);
+    if (loop && aim >= loop[1]) aim = loop[0] + ((aim - loop[1]) % (loop[1] - loop[0]));
+    const ft = floorToFrame(Math.min(end - 1, aim), p.settings.rate);
     if (!this.drawing && ft !== this.lastShown) {
       if (this.lastShown >= 0 && ft - this.lastShown > frameTicks(p.settings.rate)) this.droppedFrames += (ft - this.lastShown) / frameTicks(p.settings.rate) - 1;
       this.drawing = true;

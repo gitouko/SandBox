@@ -13,10 +13,13 @@
 import { History } from './core/history.ts';
 import type { Asset, Id, Project, TimelineEvent, Track } from './core/model.ts';
 import { assetMismatch, createProject, DEFAULT_SETTINGS, findEvent, projectEnd } from './core/model.ts';
-import { addAsset, addEffect, adjustPitch, copyEvents, deleteEvents, duplicateEvents, expandGroups, groupEvents, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, setAssetLoop, setPitch, splitEvents, ungroupEvents, type Clipboard, type ReplacementPlan } from './core/edit.ts';
-import { EFFECT_INFO, type EffectKind } from './core/effects.ts';
-import { parseProject, serializeProject } from './core/projectFile.ts';
-import { frameTicks, type Ticks } from './core/time.ts';
+import { addAsset, addEffect, adjustPitch, copyEvents, deleteEvents, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, setAssetLoop, setPitch, splitEvents, transitionSelection, ungroupEvents, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
+import { GENERATOR_INFO, type GeneratorKind } from './core/generators.ts';
+import type { Params } from './core/params.ts';
+import { FORMAT_VERSION, parseProjectFile, serializeProject, type SessionInfo } from './core/projectFile.ts';
+import { TRANSITION_INFO, type TransitionSpec } from './core/transitions.ts';
+import { TICKS_PER_SECOND, frameTicks, snapToFrame, type Ticks } from './core/time.ts';
 import { PcmCache } from './audio/pcm.ts';
 import { PitchCache, workerBackend } from './audio/pitch.ts';
 import { FrameProvider } from './media/frames.ts';
@@ -25,7 +28,7 @@ import { Compositor } from './render/compositor.ts';
 import { Player } from './engine/player.ts';
 import { store, requestPersistence } from './persist/store.ts';
 
-export const APP_VERSION = '0.1.2';
+export const APP_VERSION = '0.1.3';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -67,6 +70,16 @@ export class App {
   missingNotice: number | null = null;
   /** Display size of the preview canvas in device pixels, for 'auto' quality. */
   previewPixels: [number, number] = [960, 540];
+  /**
+   * The timeline's time selection [start, end) in ticks: editing-session
+   * information, independent of event selection; it never changes the
+   * project (no undo step) and is saved with it as session information.
+   */
+  timeSelection: [Ticks, Ticks] | null = null;
+  /** Playback repeats the time selection. */
+  loopPlayback = false;
+  /** Format version of the file the project was opened from (older files are not silently overwritten). */
+  openedVersion = FORMAT_VERSION;
   private listeners = new Set<() => void>();
   private pending = false;
   private autosaveTimer = 0;
@@ -87,6 +100,7 @@ export class App {
       pitch: this.pitchRuns,
       compositor: this.compositor,
       scale: () => this.previewScale(),
+      loop: () => (this.loopPlayback ? this.timeSelection : null),
     });
     this.savedProject = this.history.present;
     this.player.onTime = () => this.changed();
@@ -328,14 +342,14 @@ export class App {
    * never get video effects. Returns the event to show in Event FX and the
    * effect added to it.
    */
-  addEffect(kind: EffectKind, target?: Id): { eventId: Id; fxId: Id } | null {
+  addEffect(kind: EffectKind, target?: Id, params?: Partial<EffectParams>): { eventId: Id; fxId: Id } | null {
     const videoSelected = this.selectedEvents().filter((e) => e.type === 'video').map((e) => e.id);
     const alone = target !== undefined && !this.selection.has(target);
     const ids = alone ? [target] : videoSelected;
     if (!ids.length) { this.notify('Select one or more video events first.', 'warn'); return null; }
     let added = new Map<Id, Id>();
     this.edit(ids.length > 1 ? `Add ${EFFECT_INFO[kind].name} to ${ids.length} events` : `Add ${EFFECT_INFO[kind].name}`, (p) => {
-      const r = addEffect(p, ids, kind);
+      const r = addEffect(p, ids, kind, params);
       added = r.added;
       return r.project;
     });
@@ -343,6 +357,95 @@ export class App {
     const eventId = target && added.has(target) ? target : this.focusEvent()?.event.id ?? ids[0];
     const fxId = added.get(eventId);
     return fxId ? { eventId, fxId } : null;
+  }
+
+  /**
+   * Sets the pitch of audio events (the Pitch Shift entry of the Audio FX
+   * organizer): the events' own pitch property, so it never stacks with
+   * another pitch stage. Same targeting rule as `addEffect`.
+   */
+  applyPitch(cents: number, target?: Id): void {
+    const alone = target !== undefined && !this.selection.has(target);
+    const ids = alone ? [target] : this.selectedAudio();
+    if (!ids.length) { this.notify('Select one or more audio events to change their pitch.', 'warn'); return; }
+    this.edit(cents ? `Pitch ${formatPitch(cents)}` : 'Reset pitch', (p) => setPitch(p, ids, cents));
+    if (alone) this.select([target]);
+    this.notify(`${ids.length === 1 ? 'Pitch' : `Pitch of ${ids.length} events`}: ${formatPitch(cents)}`);
+  }
+
+  // Generated media and transitions
+
+  /** Places generated media at `at` on `trackId` (or the active video track); one undo step; selects it. */
+  insertGenerator(kind: GeneratorKind, params: Params, at: Ticks, trackId?: Id | null): Id | null {
+    let id: Id | null = null;
+    this.edit(`Insert ${GENERATOR_INFO[kind].name}`, (p) => {
+      const r = insertGenerator(p, kind, snapToFrame(Math.max(0, at), p.settings.rate), trackId ?? this.activeTrack, params);
+      id = r.id;
+      return r.project;
+    });
+    if (id) this.select([id]);
+    return id;
+  }
+
+  /** Default length of a transition made from a cut or an edge: one second, on the frame grid. */
+  transitionLength(): Ticks {
+    return snapToFrame(TICKS_PER_SECOND, this.project.settings.rate);
+  }
+
+  /** Applies a dropped transition (see `dropTransition`); returns where it went. */
+  dropTransition(spec: TransitionSpec, eventId: Id, t: Ticks): TransitionTarget | null {
+    let result: ReturnType<typeof dropTransition> | null = null;
+    this.edit(`${TRANSITION_INFO[spec.kind].name} transition`, (p) => {
+      result = dropTransition(p, eventId, t, spec, this.transitionLength());
+      return result.project;
+    });
+    const r = result as ReturnType<typeof dropTransition> | null;
+    if (r?.note) this.notify(r.note, r.target ? 'info' : 'warn');
+    return r?.target ?? null;
+  }
+
+  /** Sets the transition of every existing fade of the selected video events (one undo step). */
+  transitionSelected(spec: TransitionSpec): void {
+    const ids = this.selectedEvents().filter((e) => e.type === 'video').map((e) => e.id);
+    if (!ids.length) { this.notify('Select video events, or drag the transition onto an overlap, a cut or an event edge.', 'warn'); return; }
+    let count = 0;
+    this.edit(`${TRANSITION_INFO[spec.kind].name} transition`, (p) => {
+      const r = transitionSelection(p, ids, spec);
+      count = r.count;
+      return r.project;
+    });
+    if (!count) this.notify('The selected events have no crossfades or fades yet: drag the transition onto an overlap, a cut or an event edge.', 'warn');
+    else this.notify(`${TRANSITION_INFO[spec.kind].name} on ${count} transition${count === 1 ? '' : 's'}.`);
+  }
+
+  // Time selection and loop playback
+
+  /** Sets the time selection (snapped to frames; empty or reversed ranges clear it). Not an undo step. */
+  setTimeSelection(range: [Ticks, Ticks] | null): void {
+    let next: [Ticks, Ticks] | null = null;
+    if (range) {
+      const rate = this.project.settings.rate;
+      const a = snapToFrame(Math.max(0, Math.min(range[0], range[1])), rate);
+      const b = snapToFrame(Math.max(range[0], range[1]), rate);
+      if (b > a) next = [a, b];
+    }
+    const same = next === this.timeSelection || (next && this.timeSelection && next[0] === this.timeSelection[0] && next[1] === this.timeSelection[1]);
+    if (same) return;
+    this.timeSelection = next;
+    this.player.loopChanged();
+    this.scheduleAutosave();
+    this.changed();
+  }
+
+  setLoopPlayback(on: boolean): void {
+    if (this.loopPlayback === on) return;
+    this.loopPlayback = on;
+    this.player.loopChanged();
+    this.changed();
+  }
+
+  sessionInfo(): SessionInfo {
+    return this.timeSelection ? { timeSelection: this.timeSelection } : {};
   }
 
   // Pitch
@@ -554,6 +657,7 @@ export class App {
     this.library.clear();
     this.selection = new Set();
     this.activeTrack = null;
+    this.timeSelection = null;
     this.history.reset(project);
     this.savedProject = saved ? project : null;
     this.fileHandle = null;
@@ -564,13 +668,14 @@ export class App {
 
   newProject(): void {
     this.replaceProject(createProject(DEFAULT_SETTINGS), true);
+    this.openedVersion = FORMAT_VERSION;
     this.fileName = 'Untitled.sbx';
     this.offeredMatch = false;
     void store.clearAutosave().catch(() => {});
   }
 
   serialize(project: Project = this.project): string {
-    return serializeProject(project, APP_VERSION);
+    return serializeProject(project, APP_VERSION, this.sessionInfo());
   }
 
   /**
@@ -578,13 +683,15 @@ export class App {
    * marks recovered work that was never written to a file.
    */
   load(text: string, name: string, unsaved = false): void {
-    const project = parseProject(text);
-    this.replaceProject(project, !unsaved);
+    const file = parseProjectFile(text);
+    this.replaceProject(file.project, !unsaved);
     this.fileName = name;
     this.offeredMatch = true;
+    this.openedVersion = file.version;
+    if (file.session.timeSelection) this.setTimeSelection(file.session.timeSelection);
   }
 
-  private scheduleAutosave(): void {
+  scheduleAutosave(): void {
     clearTimeout(this.autosaveTimer);
     this.autosaveTimer = window.setTimeout(() => { this.autosaveTimer = 0; void this.autosave(); }, 1500);
   }

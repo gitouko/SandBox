@@ -1,10 +1,15 @@
-/** Modal dialogs: export, media relinking, project properties, shortcuts and about. */
+/** Modal dialogs: export, media relinking, project properties, transitions, time selection, shortcuts and about. */
 
 import { APP_VERSION, type App } from '../app.ts';
 import type { Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
-import { expandGroups, moveEvents, setPitch, slipEvents, trimEvents, updateEvent } from '../core/edit.ts';
-import { projectEnd, sourceLimit } from '../core/model.ts';
-import { PROJECT_RATES, TICKS_PER_SECOND, formatTimecode, frameTicks, parseTimecode, rateLabel } from '../core/time.ts';
+import { findEvent, projectEnd, sourceLimit } from '../core/model.ts';
+import { expandGroups, moveEvents, partialOverlap, setFade, setOverlap, setPitch, setTransition, slipEvents, trimEvents, updateEvent } from '../core/edit.ts';
+import { INTERPS, INTERP_LABELS, type Interp } from '../core/anim.ts';
+import { videoFades } from '../core/timeline.ts';
+import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, type TransitionKind, type TransitionSpec } from '../core/transitions.ts';
+import { PROJECT_RATES, TICKS_PER_SECOND, formatTimecode, frameTicks, parseTimecode, rateLabel, type Ticks } from '../core/time.ts';
+import { renderRange } from '../engine/export.ts';
+import { paramControl } from './params.ts';
 import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
 import { exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
@@ -30,7 +35,7 @@ export function modal(title: string, ...content: (Node | string)[]): { el: HTMLE
 
 const button = (label: string, run: () => void, cls = ''): HTMLButtonElement => h('button', { type: 'button', class: cls, onclick: run }, label);
 
-export function exportDialog(app: App): void {
+export function exportDialog(app: App, selectionOnly = false): void {
   if (app.exporting) return;
   const p = app.project;
   const end = projectEnd(p);
@@ -43,6 +48,12 @@ export function exportDialog(app: App): void {
   app.player.pause();
   app.exporting = true;
   const format = h('select', { 'aria-label': 'Format' }, h('option', { value: 'mp4' }, 'MP4 (H.264 video, AAC audio)'), h('option', { value: 'webm' }, 'WebM (VP9 video, Opus audio)'));
+  const sel = app.timeSelection;
+  const region = h('select', { 'aria-label': 'Range', title: 'Render the whole project or only the time selection (the selection is rendered in its original context: animation, transitions and pitched audio continue as in the full render)' },
+    h('option', { value: 'all' }, 'Entire project'),
+    h('option', { value: 'selection', disabled: !sel }, sel ? `Time selection (${formatTimecode(sel[0], p.settings.rate)} – ${formatTimecode(sel[1], p.settings.rate)})` : 'Time selection (none)'));
+  region.value = selectionOnly && sel ? 'selection' : 'all';
+  region.addEventListener('change', () => void describe());
   const info = h('div', { class: 'export-info' });
   const silenceBox = h('input', { type: 'checkbox' });
   const silence = h('label', { class: 'check', hidden: true }, silenceBox, h('span', {}, 'Render without sound'));
@@ -50,8 +61,10 @@ export function exportDialog(app: App): void {
   const status = h('div', { class: 'export-status', 'aria-live': 'polite' });
   const d = modal('Render As',
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Format'), format),
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Range'), region),
     info, silence, progress, status,
   );
+  const range = (): [Ticks, Ticks] | null => (region.value === 'selection' && app.timeSelection ? app.timeSelection : null);
   d.onClose = () => { app.exporting = false; };
   const audible = hasAudibleAudio(p);
   let plan: ExportPlan | null = null;
@@ -67,8 +80,9 @@ export function exportDialog(app: App): void {
       const next = await planExport(p, container);
       if (format.value !== container) return;
       plan = next;
+      const r = renderRange(p, range());
       info.replaceChildren(
-        h('div', {}, `${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps, ${formatSeconds(end / TICKS_PER_SECOND)}`),
+        h('div', {}, `${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)} (${r.frames} frames${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''})`),
         h('div', {}, `Video ${next.videoCodec.toUpperCase()} ${(next.videoBitrate / 1e6).toFixed(1)} Mb/s · Audio ${next.audioCodec ? `${next.audioCodec.toUpperCase()} ${next.audioBitrate / 1000} kb/s` : 'none'}`),
         ...next.notes.map((n) => h('div', { class: 'note' }, n)),
       );
@@ -90,7 +104,7 @@ export function exportDialog(app: App): void {
     d.el.dataset.busy = '1';
     updateStart();
     const container = format.value as Container;
-    const chosen: ExportPlan = { ...plan, acceptSilence: silenceBox.checked };
+    const chosen: ExportPlan = { ...plan, acceptSilence: silenceBox.checked, range: range() ?? undefined };
     const base = app.fileName.replace(/\.sbx$/i, '') || 'SandBox';
     let dest: ExportDestination | null = null;
     try {
@@ -105,6 +119,7 @@ export function exportDialog(app: App): void {
     const outName = dest?.handle.name ?? `${base}.${container}`;
     controller = new AbortController();
     format.disabled = true;
+    region.disabled = true;
     silenceBox.disabled = true;
     progress.hidden = false;
     status.textContent = '';
@@ -131,6 +146,7 @@ export function exportDialog(app: App): void {
       else status.replaceChildren(h('span', { class: 'note error' }, `${e instanceof RenderError ? e.message : `Render failed: ${(e as Error).message}`}${untouched}`));
       delete d.el.dataset.busy;
       format.disabled = false;
+      region.disabled = false;
       silenceBox.disabled = false;
       progress.hidden = true;
     } finally {
@@ -229,6 +245,9 @@ export const SHORTCUTS: [string, string][] = [
   ['S', 'Split at cursor'], ['Delete', 'Delete selected events'], ['Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste at cursor'],
   ['Ctrl+D', 'Duplicate'], ['Ctrl+Z / Ctrl+Y', 'Undo / redo'], ['Ctrl+A', 'Select all events'], ['G / U', 'Group / ungroup'],
   ['Alt+Enter', 'Event properties'],
+  ['Drag on the ruler', 'Time selection (drag its edges to resize, its bar to move; double-click the bar: whole project)'],
+  ['Shift+click on the ruler', 'Extend the time selection'],
+  ['Q', 'Loop playback of the time selection'],
   ['= / -', 'Audio selected: pitch up / down a semitone; otherwise zoom in / out'],
   ['Shift+= / Shift+-', 'Pitch up / down an octave (12 semitones)'],
   ['Ctrl+= / Ctrl+-', 'Pitch up / down a cent (0.01 semitone)'],
@@ -236,7 +255,10 @@ export const SHORTCUTS: [string, string][] = [
   ['Numpad + / -', 'Same as = / - (Shift: octave)'],
   ['\\', 'Fit project in timeline'], ['Ctrl+wheel', 'Zoom timeline'], ['Shift+wheel', 'Scroll timeline'],
   ['Ctrl+S / Ctrl+O', 'Save / open project'], ['Ctrl+I', 'Import media'], ['Ctrl+M', 'Render as…'], ['Esc', 'Cancel drag / close window'],
-  ['Keyframes: Ins / Del', 'Add / delete keyframes (in the keyframe lane)'], ['Keyframes: Page Up / Down', 'Previous / next keyframe'],
+  ['Keyframes: Ins / Del', 'Add / delete keyframes (in the keyframe view)'], ['Keyframes: Page Up / Down', 'Previous / next keyframe'],
+  ['Keyframes: Up / Down', 'Previous / next row'], ['Keyframes: wheel / Shift+wheel', 'Scroll rows / scroll in time'],
+  ['Event FX chain: Alt+Left / Right', 'Move the focused chain item earlier / later (Pan/Crop included)'],
+  ['Double-click a transition', 'Transition properties'],
 ];
 
 export function shortcutsDialog(): void {
@@ -417,5 +439,136 @@ export async function replaceMediaDialog(app: App, asset: Asset): Promise<void> 
   };
   d.footer.append(button('Cancel', () => d.close()), replaceBtn);
   update();
+}
+
+/**
+ * Properties of one transition: an event's fade-in (`in`: its crossfades and
+ * entrance fade) or its exit fade (`out`). Type, curve, parameters and
+ * duration; each change is one undo step and shows in the preview at once.
+ */
+export function transitionDialog(app: App, id: Id, edge: 'in' | 'out'): void {
+  const ev = () => { const r = findEvent(app.project, id); return r?.event.type === 'video' ? { e: r.event, track: r.track } : null; };
+  const spec = (): TransitionSpec => { const r = ev(); return (edge === 'in' ? r?.e.transition : r?.e.transitionOut) ?? createTransition('dissolve'); };
+  const set = (label: string, next: TransitionSpec) => app.edit(label, (p) => setTransition(p, id, edge, next));
+  const rate = () => app.project.settings.rate;
+  const ft = () => frameTicks(rate());
+  const kind = h('select', { 'aria-label': 'Transition' }, ...TRANSITION_KINDS.map((k) => h('option', { value: k }, TRANSITION_INFO[k].name)));
+  kind.addEventListener('change', () => { const s0 = spec(); set(`${TRANSITION_INFO[kind.value as TransitionKind].name} transition`, createTransition(kind.value as TransitionKind, undefined, s0.interp)); build(); });
+  const curve = h('select', { 'aria-label': 'Progress curve', title: 'How the transition progresses over its duration' }, ...INTERPS.map((i) => h('option', { value: i }, INTERP_LABELS[i])));
+  curve.addEventListener('change', () => set('Transition curve', { ...spec(), interp: curve.value as Interp }));
+  const params = h('div', { class: 'prop-section' });
+  const note = h('p', { class: 'hint' });
+  /** The partner of a crossfade: the earlier event the fade-in comes from with the longest overlap. */
+  const partner = () => {
+    const r = ev();
+    if (!r || edge !== 'in') return null;
+    let best: { id: Id; len: Ticks } | null = null;
+    for (const a of r.track.events) {
+      const len = partialOverlap(a, r.e);
+      if (len && r.e.crossfadeFrom?.includes(a.id) && (!best || len > best.len)) best = { id: a.id, len };
+    }
+    return best;
+  };
+  const duration = numberControl('Duration', 0, {
+    step: 1, digits: 0, integer: true, min: 1,
+    format: (frames) => formatTimecode(frames * ft(), rate()),
+    parse: (t) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
+    title: 'Length of the transition (timecode or seconds). A crossfade changes the overlap of its two events, centered on it, as far as their media allows',
+    onInput: (frames, final) => {
+      if (!final) return;
+      const len = frames * ft();
+      const pr = partner();
+      const r = ev();
+      if (!r) return;
+      if (pr) {
+        let made = 0;
+        let why: string | null = null;
+        app.edit('Transition duration', (p) => { const x = setOverlap(p, pr.id, id, len); made = x.length; why = x.note; return x.project; });
+        if (made !== len && why) app.notify(why, 'warn');
+      } else {
+        app.edit('Fade duration', (p) => setFade(p, id, edge, len));
+      }
+      refresh();
+    },
+  });
+  const controls: ((v: TransitionSpec) => void)[] = [];
+  const build = () => {
+    const s0 = spec();
+    const info = TRANSITION_INFO[s0.kind];
+    controls.length = 0;
+    params.replaceChildren(h('div', { class: 'section-label' }, info.name), ...(info.params.length ? info.params.map((d) => {
+      const c = paramControl(d, (v, final) => { if (final) set(`${info.name} ${d.label.toLowerCase()}`, { ...spec(), params: { ...spec().params, [d.id]: v } }); }, () => {}, info.defaults[d.id]);
+      controls.push((sp) => c.update(sp.params[d.id]));
+      return c.el;
+    }) : [h('p', { class: 'hint' }, 'No settings: the pictures blend by the progress curve.')]));
+    refresh();
+  };
+  const refresh = () => {
+    const r = ev();
+    if (!r) { d.close(); return; }
+    const s0 = spec();
+    kind.value = s0.kind;
+    curve.value = s0.interp;
+    for (const c of controls) c(s0);
+    const f = videoFades(r.track, r.e);
+    const len = edge === 'in' ? f.fadeIn : f.fadeOut;
+    duration.set(len / ft());
+    const pr = partner();
+    note.textContent = edge === 'out'
+      ? 'Exit fade: the event goes to what is below it on the track (transparency on the top track shows the tracks below).'
+      : pr ? `Crossfade from the earlier event over their overlap${(r.e.fadeIn ?? 0) > pr.len ? ' (an entrance fade is longer and sets the duration)' : ''}. The incoming event is the one shown on the right of the overlap.`
+        : 'Entrance fade: the event comes in over what is below it on the track.';
+  };
+  const d = modal(edge === 'in' ? 'Transition (fade in)' : 'Transition (fade out)',
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Transition'), kind),
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Curve'), curve),
+    duration.el,
+    params,
+    note,
+  );
+  d.el.classList.add('properties');
+  const remove = button(edge === 'in' && partner() ? 'Reset to Dissolve' : 'Remove fade', () => {
+    if (edge === 'in' && partner()) set('Dissolve transition', createTransition('dissolve'));
+    else app.edit(edge === 'in' ? 'Remove fade in' : 'Remove fade out', (p) => setTransition(setFade(p, id, edge, 0), id, edge, null));
+    d.close();
+  });
+  d.footer.append(remove, button('Close', () => d.close(), 'primary'));
+  const unsubscribe = app.subscribe(() => { if (!app.history.inTransaction) refresh(); });
+  d.onClose = () => unsubscribe();
+  build();
+}
+
+/** Precise start, end and length of the time selection, and loop playback. */
+export function timeSelectionDialog(app: App): void {
+  const rate = () => app.project.settings.rate;
+  const ft = () => frameTicks(rate());
+  const current = (): [Ticks, Ticks] => app.timeSelection ?? [app.time, app.time + ft() * Math.round(rate().num / rate().den)];
+  const timeOpts = (title: string, onTicks: (t: Ticks) => void) => ({
+    step: 1, digits: 0, integer: true, min: 0, title,
+    format: (frames: number) => formatTimecode(frames * ft(), rate()),
+    parse: (t: string) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
+    onInput: (frames: number, final: boolean) => { if (final) onTicks(frames * ft()); },
+  });
+  const start = numberControl('Start', 0, timeOpts('First frame of the selection', (t) => { const [, b] = current(); app.setTimeSelection([t, Math.max(b, t + ft())]); refresh(); }));
+  const end = numberControl('End', 0, timeOpts('End of the selection (the first frame after it)', (t) => { const [a] = current(); app.setTimeSelection([Math.min(a, t - ft()), t]); refresh(); }));
+  const length = numberControl('Length', 0, { ...timeOpts('Duration of the selection', (t) => { const [a] = current(); app.setTimeSelection([a, a + Math.max(ft(), t)]); refresh(); }), min: 1 });
+  const loop = checkControl('Loop playback', app.loopPlayback, (v) => app.setLoopPlayback(v), 'Playback repeats the selection (Q)');
+  const info = h('p', { class: 'hint' });
+  const refresh = () => {
+    const [a, b] = current();
+    start.set(a / ft());
+    end.set(b / ft());
+    length.set((b - a) / ft());
+    loop.set(app.loopPlayback);
+    info.textContent = app.timeSelection ? `${(b - a) / ft()} frames. Rendering the selection evaluates the project in place: what renders is exactly that part of the full render.` : 'No selection yet: typing a value creates one.';
+  };
+  const d = modal('Time Selection', start.el, end.el, length.el, loop.el, info);
+  d.el.classList.add('properties');
+  d.footer.append(
+    button('Whole Project', () => { app.setTimeSelection([0, projectEnd(app.project)]); refresh(); }),
+    button('Clear', () => { app.setTimeSelection(null); refresh(); }),
+    button('Close', () => d.close(), 'primary'),
+  );
+  refresh();
 }
 

@@ -4,6 +4,13 @@
  * mixer as playback. Output streams to a file when the browser allows it, so
  * long renders never accumulate in memory.
  *
+ * A render covers the whole project or a time range (`renderRange`). A range
+ * is evaluated in place: frame i of the project is rendered from project
+ * time i × frame, exactly as in a full render, and only the timestamps
+ * written to the file start at zero. Pitched audio is processed from the
+ * start of its runs as always, so the range sounds as that part of the full
+ * render does.
+ *
  * A render either completes or changes nothing: the destination file is
  * written through the File System Access API's pending copy and replaced only
  * after the output is finalized. Required media that is offline or cannot be
@@ -34,6 +41,45 @@ export interface ExportPlan {
   notes: string[];
   /** The user accepted a render without sound although the project has audio (no audio encoder). */
   acceptSilence?: boolean;
+  /** Render only this range of the timeline [start, end) in ticks (see `renderRange`). */
+  range?: [Ticks, Ticks];
+}
+
+export interface RenderRange {
+  /** Project time of the first rendered frame and the end of the last. */
+  start: Ticks;
+  end: Ticks;
+  /** Project frames [f0, f1) at the project's rate. */
+  f0: number;
+  f1: number;
+  frames: number;
+  /** Project audio samples [s0, s1) at the project's rate. */
+  s0: number;
+  s1: number;
+}
+
+/**
+ * What a render covers. The whole project: frames from 0 until the last
+ * event ends (the last frame may end after it) and audio samples until the
+ * last event's end. A range [a, b): the frames whose start lies nearest its
+ * ends, f0 = round(a / frame) up to f1 = round(b / frame), at least one
+ * frame, so a frame-aligned selection renders exactly its frames (1.000 s to
+ * 3.000 s at 60 fps: project frames 60 to 179, 120 frames); audio covers
+ * samples round(f0 × frame / sample) up to round(f1 × frame / sample), which
+ * at 48 kHz is the same duration exactly (off by under half a sample for
+ * rates whose frames are not whole samples, such as 29.97 fps).
+ */
+export function renderRange(p: Project, range: [Ticks, Ticks] | null | undefined): RenderRange {
+  const ft = frameTicks(p.settings.rate);
+  const tps = TICKS_PER_SECOND / p.settings.sampleRate;
+  if (!range) {
+    const end = projectEnd(p);
+    const f1 = Math.ceil(end / ft);
+    return { start: 0, end, f0: 0, f1, frames: f1, s0: 0, s1: Math.round(end / tps) };
+  }
+  const f0 = Math.max(0, Math.round(range[0] / ft));
+  const f1 = Math.max(f0 + 1, Math.round(range[1] / ft));
+  return { start: f0 * ft, end: f1 * ft, f0, f1, frames: f1 - f0, s0: Math.round((f0 * ft) / tps), s1: Math.round((f1 * ft) / tps) };
 }
 
 export class ExportError extends RenderError {}
@@ -85,9 +131,11 @@ export async function pickExportFile(container: Container, suggestedName: string
   return { handle, writable: await handle.createWritable(), previousSize };
 }
 
-/** True when some audible audio event would contribute to the render. */
-export function hasAudibleAudio(p: Project): boolean {
-  return audibleTracks(p, 'audio').some((t) => t.volume > 0 && t.events.some((e) => e.type === 'audio' && e.gain > 0));
+const inRange = (e: { start: Ticks; length: Ticks }, range?: [Ticks, Ticks] | null) => !range || (e.start < range[1] && e.start + e.length > range[0]);
+
+/** True when some audible audio event would contribute to the render (of `range`, when given). */
+export function hasAudibleAudio(p: Project, range?: [Ticks, Ticks] | null): boolean {
+  return audibleTracks(p, 'audio').some((t) => t.volume > 0 && t.events.some((e) => e.type === 'audio' && e.gain > 0 && inRange(e, range)));
 }
 
 /**
@@ -95,7 +143,7 @@ export function hasAudibleAudio(p: Project): boolean {
  * offline media and streams this browser cannot decode. Muted tracks and
  * silent events don't count.
  */
-export function exportProblems(p: Project, library: MediaLibrary): string[] {
+export function exportProblems(p: Project, library: MediaLibrary, range?: [Ticks, Ticks] | null): string[] {
   const problems = new Map<string, string>();
   const add = (assetId: string, what: string) => {
     const name = p.assets[assetId]?.name ?? assetId;
@@ -104,7 +152,7 @@ export function exportProblems(p: Project, library: MediaLibrary): string[] {
   for (const track of audibleTracks(p, 'video')) {
     if (track.volume <= 0) continue;
     for (const e of track.events) {
-      if (e.type !== 'video' || e.source.kind !== 'media') continue;
+      if (e.type !== 'video' || e.source.kind !== 'media' || !inRange(e, range)) continue;
       const m = library.get(e.source.assetId);
       if (!m) add(e.source.assetId, 'offline');
       else if (!m.image && !m.video) add(e.source.assetId, 'this browser cannot decode its video');
@@ -113,7 +161,7 @@ export function exportProblems(p: Project, library: MediaLibrary): string[] {
   for (const track of audibleTracks(p, 'audio')) {
     if (track.volume <= 0) continue;
     for (const e of track.events) {
-      if (e.type !== 'audio' || e.gain <= 0) continue;
+      if (e.type !== 'audio' || e.gain <= 0 || !inRange(e, range)) continue;
       const m = library.get(e.source.assetId);
       if (!m) add(e.source.assetId, 'offline');
       else if (!m.audio) add(e.source.assetId, 'this browser cannot decode its audio');
@@ -148,6 +196,7 @@ export async function runExport(
 ): Promise<Blob | null> {
   const { width, height, rate, sampleRate } = p.settings;
   const end = projectEnd(p);
+  const r = renderRange(p, plan.range);
   let compositor: Compositor | null = null;
   let frames: FrameProvider | null = null;
   let pcm: PcmCache | null = null;
@@ -155,11 +204,11 @@ export async function runExport(
   let output: Output | null = null;
   try {
     if (end <= 0) throw new ExportError('The timeline is empty.');
-    const problems = exportProblems(p, library);
+    if (plan.range && !(plan.range[1] > plan.range[0])) throw new ExportError('The time selection is empty; select a range on the timeline ruler first.');
+    const problems = exportProblems(p, library, plan.range);
     if (problems.length) throw new ExportError(`The render would not match the timeline: ${problems.join('; ')}.`);
-    if (!plan.audioCodec && hasAudibleAudio(p) && !plan.acceptSilence) throw new ExportError('This browser cannot encode audio; confirm rendering without sound first.');
+    if (!plan.audioCodec && hasAudibleAudio(p, plan.range) && !plan.acceptSilence) throw new ExportError('This browser cannot encode audio; confirm rendering without sound first.');
     const ft = frameTicks(rate);
-    const frameCount = Math.ceil(end / ft);
     const canvas = new OffscreenCanvas(width, height);
     compositor = new Compositor(canvas);
     frames = new FrameProvider(library);
@@ -176,8 +225,8 @@ export async function runExport(
     if (audio) output.addAudioTrack(audio);
 
     const started = performance.now();
-    let audioDone = 0; // project samples already encoded
-    const totalSamples = Math.round((end * sampleRate) / TICKS_PER_SECOND);
+    let audioDone = r.s0; // project samples already encoded
+    const totalSamples = r.s1;
     const mixPcm = pcm;
     const mixPitch = pitch;
     const addAudioUntil = async (tick: Ticks) => {
@@ -192,7 +241,8 @@ export async function runExport(
         await mixPitch.prepare(p, t0, t1, true).catch((e: Error) => { throw new ExportError(`${e.message} The render was stopped.`); });
         const data = new Float32Array(n * 2);
         if (mixInto(p, mixPcm, audioDone, n, data.subarray(0, n), data.subarray(n), mixPitch)) throw new ExportError('Some audio could not be decoded or processed for export.');
-        const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: audioDone / sampleRate });
+        // The file's timestamps start at zero; the project is evaluated at its own times.
+        const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: (audioDone - r.s0) / sampleRate });
         try {
           await audio.add(sample);
         } finally {
@@ -205,7 +255,7 @@ export async function runExport(
     const aborted = () => { if (signal.aborted) throw new DOMException('Export canceled', 'AbortError'); };
     aborted();
     await output.start();
-    for (let i = 0; i < frameCount; i++) {
+    for (let i = r.f0; i < r.f1; i++) {
       aborted();
       const t = i * ft;
       await addAudioUntil(t + TICKS_PER_SECOND);
@@ -216,11 +266,11 @@ export async function runExport(
         built.release();
       }
       if (compositor.lost) throw new ExportError('The graphics context was lost during export.');
-      await video.add(t / TICKS_PER_SECOND, ft / TICKS_PER_SECOND);
+      await video.add((t - r.start) / TICKS_PER_SECOND, ft / TICKS_PER_SECOND);
       frames.releaseLanes(0, new Set(videoLayers(p, t + ft).flatMap((x) => x.layers.map((l) => l.event.id))));
-      onProgress({ frame: i + 1, frames: frameCount, elapsedMs: performance.now() - started });
+      onProgress({ frame: i - r.f0 + 1, frames: r.frames, elapsedMs: performance.now() - started });
     }
-    await addAudioUntil(end);
+    await addAudioUntil(r.end);
     aborted();
     await output.finalize();
     if (file) {

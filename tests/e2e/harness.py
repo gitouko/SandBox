@@ -1,15 +1,15 @@
 """Shared helpers for SandBox browser checks: serves the built app plus test media
 and launches the system Chrome (real Chrome build with proprietary codecs)."""
-import functools, http.server, os, threading
+import functools, http.server, os, threading, urllib.parse
 from playwright.sync_api import sync_playwright
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(HERE, '..', '..', 'dist')
 MEDIA = os.path.join(HERE, 'media')
 CHROME = os.environ.get('CHROME', '/usr/bin/google-chrome')
-# The owner's private regression project: the 0.1.0 fixture when present, else the 0.1.1 one
-# (same media, same event ids for the events the checks use).
-OWNER_SBX = next((n for n in ('test.sbx', 'test 0.1.1.sbx') if os.path.exists(os.path.join(MEDIA, n))), 'test.sbx')
+# The owner's private regression project: the newest fixture present (0.1.2, then 0.1.1, then
+# 0.1.0); they use the same media and the same ids for the events the checks use.
+OWNER_SBX = next((n for n in ('test 0.1.2.sbx', 'test 0.1.1.sbx', 'test.sbx') if os.path.exists(os.path.join(MEDIA, n))), 'test.sbx')
 # Screenshots and rendered files go to out/.
 OUT = os.path.join(HERE, 'out')
 os.makedirs(OUT, exist_ok=True)
@@ -21,7 +21,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def translate_path(self, path):
-        p = path.split('?')[0]
+        p = urllib.parse.unquote(path.split('?')[0])
         if p.startswith('/test-media/'):
             return os.path.join(MEDIA, p[len('/test-media/'):])
         return os.path.join(DIST, p.lstrip('/'))
@@ -56,16 +56,56 @@ async (names) => {
 """
 
 
+EFFECT_PARAMS = {
+    'hsl': ['hue', 'saturation', 'lightness'],
+    'invert': ['amount'],
+    'vignette': ['outer', 'inner', 'aspect', 'center', 'rotation', 'feather', 'color', 'invert'],
+}
+
+
 def migrated(project):
-    """A format 1 project as SandBox 0.1.2 holds it: every event gets the crossfade flags the
-    project's automatic crossfade setting implied, audio events pitch 0. Nothing else changes."""
+    """A format 1 or 2 project as SandBox 0.1.3 holds it (format 3), computed independently of the
+    app's own migration: every partial overlap whose earlier event's crossfadeOut and later event's
+    crossfadeIn were set (format 1: the project's automatic crossfade setting) becomes an explicit
+    relationship on the later event; grouped effect keys become one channel per parameter with the
+    same times, curves and spans; the vignette's cx/cy become one center; text becomes the text
+    generator; audio pitch defaults to 0. Nothing else changes."""
     import copy
     p = copy.deepcopy(project)
     auto = p['settings']['autoCrossfade']
     for t in p['tracks']:
-        for e in t['events']:
-            e.setdefault('crossfadeIn', auto)
-            e.setdefault('crossfadeOut', auto)
+        flags = {e['id']: (e.pop('crossfadeIn', auto), e.pop('crossfadeOut', auto)) for e in t['events']}
+        evs = t['events']
+        for i, a in enumerate(evs):
+            a_end = a['start'] + a['length']
+            for b in evs[i + 1:]:
+                if b['start'] >= a_end:
+                    break
+                if b['start'] > a['start'] and b['start'] + b['length'] > a_end and flags[a['id']][1] and flags[b['id']][0]:
+                    b.setdefault('crossfadeFrom', []).append(a['id'])
+        for e in evs:
             if e['type'] == 'audio':
                 e.setdefault('pitch', 0)
+                continue
+            if e['source']['kind'] == 'text':
+                src = e['source']
+                e['source'] = {'kind': 'generated', 'generator': 'text', 'params': {k: src[k] for k in ('text', 'font', 'size', 'color', 'bold', 'italic', 'align')}}
+            for fx in e['effects']:
+                def up(params):
+                    if fx['kind'] == 'vignette' and 'cx' in params:
+                        params = dict(params)
+                        params['center'] = [params.pop('cx'), params.pop('cy')]
+                    return params
+                fx['params'] = up(fx['params'])
+                keys = fx.pop('keys', None)
+                if keys:
+                    anim = {}
+                    for pid in EFFECT_PARAMS[fx['kind']]:
+                        anim[pid] = []
+                        for k in keys:
+                            key = {'time': k['time'], 'interp': k['interp'], 'value': up(k['params'])[pid]}
+                            if 'span' in k:
+                                key['span'] = k['span']
+                            anim[pid].append(key)
+                    fx['anim'] = anim
     return p

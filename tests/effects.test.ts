@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyChain, applyHsl, applyInvert, createEffect, defaultParams, hslToRgb, rgbToHsl, sanitizeEffect, vignetteShare, type Effect, type RGB } from '../src/core/effects.ts';
+import { applyChain, applyHsl, applyInvert, createEffect, defaultParams, hslToRgb, rgbToHsl, sanitizeEffectParams, vignetteShare, type Effect, type RGB } from '../src/core/effects.ts';
 
 const near = (a: number[], b: number[], eps = 1e-6) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) <= eps, `${a} ≈ ${b}`));
 
@@ -54,6 +54,7 @@ test('effect order changes the result and bypass skips an effect', () => {
 });
 
 test('loaded effect parameters are clamped to their ranges', () => {
-  const e = sanitizeEffect({ id: 'x', kind: 'hsl', bypass: false, params: { hue: 5, saturation: -1, lightness: Number.NaN } } as unknown as Effect);
-  assert.deepEqual(e.params, { hue: 1, saturation: 0, lightness: 1 });
+  assert.deepEqual(sanitizeEffectParams('hsl', { hue: 5, saturation: -1, lightness: Number.NaN }), { hue: 1, saturation: 0, lightness: 1 });
+  assert.deepEqual(sanitizeEffectParams('vignette', { center: [2, -1], color: [1, 2, 0, 0.5], invert: 'yes' }), { ...defaultParams('vignette'), center: [1, 0], color: [1, 1, 0, 0.5] });
+  assert.deepEqual(createEffect('invert', { amount: 0.25 }).params, { amount: 0.25 });
 });

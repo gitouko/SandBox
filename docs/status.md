@@ -1,109 +1,130 @@
 # Status and continuation
 
-Updated: 2026-12-05, at the end of the Prototype 0.1.2 session.
+Updated: 2026-12-05, at the end of the Prototype 0.1.3 session.
 
 ## Where things stand
 
-- **Version:** 0.1.2 (`package.json`, About dialog, `.sbx` files record `SandBox 0.1.2`).
-- **Base:** GitHub `gitouko/SandBox` at `21b29a8` ("v0.1.1"). The 0.1.2 changes were delivered as files into the owner's working folder and are **not committed or pushed**.
-- **Project format 2.** 0.1.2 opens format 1 (0.1.0 and 0.1.1) projects and migrates them on load to exactly what they meant; it saves format 2, which 0.1.0 and 0.1.1 refuse with "saved by a newer SandBox (format 2)" (checked by running the 0.1.1 parser on a 0.1.2 file). Opening never rewrites a file.
-- **Dependencies:** npm unchanged (`mediabunny` 1.66.5; `typescript` 7.0.2, `vite` 8.4.1, `@types/node` 24.19.4). New, approved by the owner on 2026-12-05: Signalsmith Stretch (revision `88061fd`) and Signalsmith Linear 0.6.6, MIT, vendored unmodified in `third_party/` and compiled with SandBox's interface into `src/audio/stretch/stretch.wasm` (85 KB, committed) with Zig 0.17.1 (build-time only). See [third_party/README.md](../third_party/README.md). The built site ships `THIRD_PARTY_LICENSES.txt`.
-- **Design:** unchanged provisional palette, square corners; the approved 0.1.1 Pan/Crop window is kept and extended. The comprehensive design phase is still ahead.
+- **Version:** 0.1.3 (`package.json`, About dialog, `.sbx` files record `SandBox 0.1.3`).
+- **Base:** GitHub `gitouko/SandBox` at `2abc6cb` ("v0.1.2"). The 0.1.3 work is committed on a local branch `v0.1.3-work` in the agent's workspace and delivered as files into the owner's working folder. **Nothing was pushed, merged or published.**
+- **Project format 3.** 0.1.3 opens format 1 (0.1.0, 0.1.1) and format 2 (0.1.2) projects and migrates them on load to exactly what they meant; it saves format 3, which 0.1.2 refuses with "saved by a newer SandBox (format 3)" (checked by running the 0.1.2 parser on a 0.1.3 file). Opening never rewrites a file, and saving over a file opened in an older format asks first.
+- **Dependencies:** unchanged (`mediabunny` 1.66.5; `typescript` 7.0.2, `vite` 8.4.1, `@types/node` 24.19.4; vendored Signalsmith Stretch and Linear as in 0.1.2). No new or upgraded dependency.
+- **Design:** unchanged provisional palette, square corners; the approved Pan/Crop window is kept. New UI (organizers, chain bar, keyframe hierarchy, transition and time-selection dialogs) uses the existing tokens and controls.
+- **Roadmap** (0.1.4 compositing modes, 0.2.0 `.veg` import, 0.2.x FX expansion, scripting, custom effects): recorded in [roadmap.md](roadmap.md), nothing implemented.
 
-## What 0.1.2 changed
+## What 0.1.3 changed
 
-| Area | Before (confirmed in the 0.1.1 source) | 0.1.2 |
+| Area | Before (0.1.2) | 0.1.3 |
 |---|---|---|
-| Split keyframes | `splitEvents` kept the keys and moved the right half's offset; the key strip showed only keys inside the event, so the right half often showed only its last key while earlier keys still shaped it | The right half gets an editable key at its first frame holding exactly the animated value (Pan/Crop and animated effects), by exact subdivision: every frame renders identically before and after the cut (pixel-checked) |
-| Keyframe strip | Fixed-width percentage strip of the whole event; Linear/Hold only | Shared keyframe view: scroll, zoom to frames, ruler, multi-select, frame-snapped drags (one undo step, Esc cancels), copy/paste/duplicate, typed key times, interpolation menus, a curve of any value sampled from the renderer's evaluator, optional separate cursor |
-| Interpolation | Linear, Hold | Linear, Fast, Slow, Smooth, Sharp, Hold, with exact subdivision (`core/anim.ts`) |
-| Video FX | Static parameters | Every parameter of HSL Adjust, Invert and Vignette animatable (switches change at keys), same renderer path; preview, playback and export agree |
-| Multi-event FX | The panel's + added to all selected video events, but a drop added to the hovered event only and collapsed the selection, and Event FX "Add" added to one event | One rule everywhere (`App.addEffect`): a selected target or no target → every selected video event, each its own instance, one undo step, selection kept; an unselected drop target → that event alone |
-| Track order | Context menu only | Drag a track header (insertion line, autoscroll, Esc cancels, one undo step) |
-| Numbers | `Number('')` turned an empty field into 0; arrow keys stepped from the rounded display; committing on blur re-entered the rounded display; a slider clicked without moving left a transaction open, refusing every later edit; the project size field turned empty text into 16 px | Validated parsing, exact stepping, no re-commit of displayed text, Esc/cancel revert scrubs, track sliders always close their transaction; typed fields for track level/volume, Event Properties, key times, pitch |
-| Event Properties | — | `Alt+Enter`: position, length, source start (slip) for one event and its group; opacity, gain (dB), pitch (semitones, cents) for the selection; mixed values shown as such |
-| Crossfades | Derived from the global toggle, so toggling changed every existing overlap | Per-event flags set when an edit creates an overlap; the toggle affects only new overlaps; format 1 migrates to its old meaning |
-| Pitch | — | Duration-preserving, integer cents ±2400 per audio event; `=`/`-` semitone, Shift octave, Ctrl cent, Ctrl+Shift reset (with audio selected; otherwise zoom as before); indicators on events; worker processing; strict in export |
-| Replace Media | Refused by design (relink only) | Project Media → Replace Media…: one undo step, all event properties kept, Pan/Crop mapped through a reference size, missing streams refused, shorter files only with looping |
-| Looping | — | Per asset, exact tick-based wrap for picture, sound and pitch input; animation never wraps; loop marks on events |
+| Effect chain | Pan/Crop always first, effects after it in frame space | Pan/Crop is a chain item (`panCropIndex`): effects before it process the upright source in source pixels, effects after it the placed frame. Reorder by dragging (insertion line, Esc cancels) or Alt+Left/Right, one undo step; bypass, removal and reordering keep animation and position. Older projects keep Pan/Crop first and render identically |
+| Effect animation | One key list per effect holding every parameter | One channel per parameter (`anim[id]`), own times and curves; writing at the cursor touches only changed parameters; format 2 keys migrate to identical channels |
+| Keyframe view | One lane and one curve per open tab | A VEGAS-like hierarchy for the whole event: generator, Pan/Crop and each effect in chain order, expandable into parameters and components, each row with its keys, its curve from the renderer's evaluator, a typed value and an animation toggle; parent rows act on their children's keys; shared ruler, scroll and zoom, vertical scrolling |
+| Components | A Video FX list | Organizers for Video FX, Audio FX, Transitions and Media Generators (15 components with stable ids, categories, descriptions, presets with real previews, search, favorites kept by the browser); apply by double-click, Enter, Apply or drag-and-drop with the multi-event rules |
+| Pitch | `=`/`-` keys, Event Properties, event context menu | Context-menu entries removed (keys, Edit menu and Event Properties kept); Pitch Shift presets in Audio FX set the same `pitch` property (no second processing stage) |
+| Crossfades | Per-event flags (`crossfadeIn`/`crossfadeOut`), linear dissolve | One relationship per overlap (`crossfadeFrom` on the later event); deterministic ownership: each video event owns one fade-in (crossfades and entrance fade, from the track picture below) and one exit fade |
+| Transitions | — | Dissolve, Linear Wipe, Clock Wipe, Iris, Push, Slide, with parameters and one of the six curves; dropped on a fade, an overlap, a cut (converted to a centered overlap as far as media allows, linked audio follows) or a free edge (entrance/exit fade); properties dialog with typed duration; selection-wide application |
+| Generated media | Text events | Titles & Text, Solid Color, Color Gradient (linear/radial), Checkerboard, Shapes (rectangle/ellipse), animatable (text excepted), 5 s by default, independent when duplicated, cached textures, GPU and CPU reference |
+| Time selection | — | Ruler selection [start, end): drag to create, drag edges or the bar to change, Shift+click to extend, typed start/end/length, snapping, no undo entries, saved as session information; loop playback (Q, View menu, preview button) with picture and sound in sync and animation at project time |
+| Rendering | Whole project | Also the time selection alone, evaluated in its project context with output timestamps from zero; all render protections apply |
+| Format | 2 | 3, with migration from 1 and 2 and validation of every new field; still data only |
 
 ## Verification evidence
 
-Environment: Linux, headless **Chrome for Testing 158** with **software WebGL** (ANGLE on llvmpipe), 2 vCPUs, Node 22. Everything below was executed in this session against the final code.
+Environment: Linux, headless Chrome for Testing with **software WebGL** (SwiftShader), 2 vCPUs, Node 22. Everything below was executed in this session against the final code unless marked otherwise.
 
 | Check | Result |
 |---|---|
-| `npm test` | 107 unit tests pass (70 in 0.1.1): easings, exact subdivision (to 1e-9, down to one-tick segments, deletion restores keys), slope continuity, split exactness, effect animation, batch effects, pitch clamping and relative adjustment, crossfade creation rules, format 2 round trip, format 1 migration, validation of every new field, reference-size mapping, slip, replacement planning, number parsing, and pitch through the real WebAssembly (transposition, untouched split bit-identical, no leakage from outside an event, shared runs, determinism, missing audio reported, looping) |
+| `npm test` | 139 unit tests pass (107 in 0.1.2). New: parameter definitions and channels (sanitizing, independent keys, writes touching only changed parameters, exact grouped-key migration), chain order (moves, removal keeping Pan/Crop's place, legacy order), transitions (ownership in three-way overlaps, containment, entrance and exit fades, splits inside transitions, deletes, centered cut conversion limited by media with linked audio, typed durations, drop placement rules, selection-wide application, sanitizing), generators (reference pixels, defaults, sanitizing), selected-region frame and sample ranges (60 fps 1–3 s → frames 60–179, 96,000 samples; NTSC rounding), format 3 round trip and validation, format 1 and 2 migration including a three-way flag case |
 | `npm run check`, `npm run build` | clean |
-| `check_v012.py` (68 checks) | all pass: format 2 save/reopen; keyframe view zoom/scroll leave the project untouched; key drag by whole frames as one undo step; Esc revert; multi-select copy/paste keeping spacing; paste over keys refused; typed key time; interpolation menu; split keys with every tested frame pixel-identical; batch FX from the panel, a drop on a selected event, a drop on another event and Event FX "Add"; animated saturation (grey at the first key, identity halfway, last frame clamp, turning off keeps the cursor values); track drag (Esc, move to top, events untouched, compositing order follows); numeric fields; Event Properties (mixed, pitch, dB gain, linked position); pitch keys; crossfades kept when the toggle changes; Replace Media (refusal without a picture, aspect note, all properties kept, reference size, undo/redo exact, shorter file only with looping, looping saved); pitch in the worker during playback; renders: +7 st tone at 330.03 Hz (expected 329.63, +2.1 cents), duration and position kept, 90 notes of 33 ms at ±12 st none silent; a 1 s clip looped under 3 s: 90 frames repeating each second, 330 Hz sound in every repeat; keyframe view at 1.5× backing store; no rounded corners; no console errors |
-| `check_owner_project.py` with `test 0.1.1.sbx` (19 checks) | opens with only the format 2 defaults added, relinks, thumbnails and waveforms, scrubs 304 frames, plays, edits undo exactly and redo, saved copy (format 2) reopens identical; **render** 1920×1080 H.264 High 60 fps, 304 frames, 5.066667 s, stereo 48 kHz, decodes cleanly |
-| Owner render vs `baseline-test 0.1.1.mp4` (the owner's Windows render) | picture: per-frame mean absolute difference median 1.46/255, max 5.42/255 (0.1.1 code in this environment: 1.46 and 5.43); audio aligned at 0 samples, SNR 24.4 dB (owner AAC, here Opus) |
-| 0.1.2 vs 0.1.1 on the same machine | the preview compositor renders all 304 frames of the owner project **pixel-identically**; decoded audio of the two renders is **bit-identical**. The H.264 streams differ by up to 1.7/255 mean per frame because this software encoder does not reproduce byte-identical output from run to run |
-| `check_export.py` (12), `check_lifecycle.py` (16), `check_integrity.py` (19), `check_pancrop.py` (47, at 1× and 1.5×) | all pass with the 0.1.1 owner fixture |
-| `check_effects.py` (new runner for `tests/browser/effects.html`) | 13/13 within tolerance, including an animated vignette between keys (max 5/255 at the ill-conditioned HSL case, as before) |
-| `check_features`, `check_timeline`, `check_rotation`, `check_sync_scale` | all results true; the crossfade midpoint equals the average of the two clips within 0.5/255 (`check_features` now isolates each clip by clearing its crossfade flags, since the toggle no longer removes existing crossfades); A/V sync 0.0 ms; rotation vs ffmpeg ~8/255 as before |
+| `check_effects.py` (GPU vs CPU reference) | 39/39 cases within tolerance: effects as in 0.1.2 (max 5/255 at the ill-conditioned HSL case), effects after and before Pan/Crop and mixed (≤ 0.84/255), the two orders of a vignette differ as they should (222 levels), five generator cases (≤ 0.5/255), Dissolve and every wipe, push and slide variant as entrance and exit transitions (≤ 0.70/255) |
+| `check_v013.py` | 45 checks pass: format 3 save/reopen with the time selection; chain drag before Pan/Crop (Esc cancels, one undo step, keyframes kept, the frame changes by up to 132 levels after zooming the Pan/Crop, undo restores it exactly; with this event's near-full-frame Pan/Crop both orders agree within 2 levels), Alt+Right; the hierarchy rows; a typed value keys only its parameter; a parent-row drag moves all 8 channels in one undo step; collapse/expand; a split at a crossfade's start: every channel of the right half keyed at its first frame and 7 tested frames identical; organizer search, favorites (kept after reload), Pitch Shift twice still +12 st, a dragged preset on an unselected event; all five generators from presets, solid red exactly red, gradient 0→128→255, an edited duplicate green while the original stays red, save/reopen; a Linear Wipe dropped on a cut makes a centered 1 s overlap, a typed 2 s duration recenters it, halfway the hard wipe splits the frame exactly; a cut between clips becomes an overlap with linked audio following both edges; ruler selection (frame-snapped, no undo step), a click still moves the cursor, loop playback stays inside 1–3 s and wraps; region renders (below); no pitch commands in the event context menu, `=` still works; no console errors |
+| `check_v012.py` (0.1.2 features, updated for the 0.1.3 interface) | 68 checks pass after updating it for the new interface (organizer instead of the old FX list, hierarchy coordinates, effect channels, format 3, event ids of the 0.1.2 fixture): keyframe drag/Esc/copy/paste/typed time/interpolation, split keys with identical pixels, batch effects from every entry point, animated saturation (grey at the first key, identity halfway), track dragging, numeric fields, Event Properties, pitch keys, crossfade toggle, Replace Media (refusal, aspect note, reference size, undo/redo, looping, save), pitch through the worker and renders (330.03 Hz for an expected 329.63 Hz; 90 notes of 33 ms none silent), 1.5× keyframe view, no rounded corners, no console errors |
+| `check_legacy.py` (0.1.2 build vs 0.1.3 on the owner's projects) | all pass: the paused preview at full quality renders every one of the 304 frames **bit-identically** in 0.1.2 and 0.1.3 for `test 0.1.2.sbx`, for `test 0.1.1.sbx` (which is the same project saved by 0.1.2) and after replacing `fredcrazy.mp4` with `funny rage 2020 480p.mp4` through the Replace Media dialog; full renders decode to **bit-identical audio**, and pictures within the software encoder's run-to-run variation (median 0.41/255, max 1.85/255; two renders by the same build differ by up to 1.87/255); against the owner's 0.1.2 renders: median 1.61/255 (max 3.65) for the project and 1.04/255 (max 4.93) for the replaced-media render, audio aligned at 0 samples (SNR 20.4 and 27.8 dB: the owner's AAC against this browser's Opus) |
+| `check_format1.py` (format 1 projects made by the 0.1.1 build) | 14 checks pass: format 1 projects saved by 0.1.1 with the crossfade setting on and off open, relink, migrate to exactly the 5 partial overlaps (on) or none (off), and render the same: every 3rd preview frame of 12 s identical (120/120 each), decoded audio of the renders identical, pictures within encoder variation (max 1.30/255) |
+| `check_owner_project.py` with `test 0.1.2.sbx` | 17 checks pass: opens with only the format 3 representation changed, relinks, 4 tracks and 49 events (24 audio, 16 pitched) intact, thumbnails and waveforms, scrubs 304 frames, plays on the audio clock, edits undo exactly and redo, a saved format 3 copy reopens identical; **render** 1920×1080 H.264 High 60 fps, 304 frames, 5.066667 s, stereo 48 kHz (Opus here: this browser has no AAC encoder), decodes cleanly, matches the owner's render frame by frame and in audio |
+| `check_export.py`, `check_lifecycle.py`, `check_integrity.py`, `check_pancrop.py`, `check_features.py`, `check_timeline.py`, `check_rotation.py`, `check_sync_scale.py` | all pass: export 12, lifecycle 16, integrity 19 (after making one check wait for the title, which updates on the next animation frame), Pan/Crop 47 at 1× and 1.5×; features and timeline all true (crossfade midpoint the average of the two clips); rotation vs ffmpeg ~8/255 as before; A/V sync 0.0 ms; 10,000 events (below) |
 
-### Pitch measurements (`node tests/bench/pitch.ts`, Node on this VM)
+### Selected-region rendering
 
-| Measure | Result |
-|---|---|
-| Pitch error, sines 82 Hz–1.6 kHz, ±1 cent to ±2 octaves | mean 1.4 cents; worst 10.8 cents (349 Hz down 2 octaves); within ±1 octave the worst seen was 9 cents (82 Hz down an octave). Signalsmith's default configuration measured about 4 cents mean, 20 cents worst |
-| Duration and timing | output length always equals input; 150 ms latency compensated; burst onsets within 1 ms of the input |
-| Stereo | identical channels stay within −62 dB of each other |
-| Short notes vs an ideally shifted harmonic tone (spectral similarity, level) | one 60 fps frame 0.966, −0.6 dB; 33 ms 0.986, −0.4 dB; 100 ms 0.995; 500 ms 0.961 |
-| Owner's speech (fredcrazy.mp4, the project's own intervals) | spectral centroid moves by the expected ratio (×0.48–0.50 at −12 st, ×1.44–1.53 at +7 st, ×1.94–2.03 at +12 st); level 0.8–2 dB lower (phase vocoder) |
-| Cost | 30 s stereo in 1.5 s (20× real time); a 33 ms stereo note about 10 ms (the 150 ms latency dominates); results bit-identical on repeat |
+Owner project (60 fps), selection 1–3 s, rendered through the dialog's Range option: 120 frames, 2.000 s, first timestamp 0. Each frame matches frame 60 + i of a full render of the same project (mean absolute difference median 0.70/255, max 1.77/255: encoder differences only), and the region's audio, pitched events included, is the full render's 1–3 s (aligned at 0 samples, 30 dB SNR through two Opus encodes: this browser has no AAC encoder). A 29.97 fps project's 1 s selection renders 30 frames (1.001 s). The renderer hands the encoder exactly the region's samples (96,000 here, unit-tested); the Opus stream this browser writes decodes to 96,648 because of the encoder's 6.5 ms priming and final-frame padding, which the MP4 does not mark for trimming (the same in every render, before 0.1.3 too).
 
 ### Performance (this VM, software WebGL; says nothing about the RTX 4070)
 
-| Measurement | 0.1.1 | 0.1.2 |
+| Measurement | 0.1.2 | 0.1.3 |
 |---|---|---|
-| Render of the owner project (304 frames 1080p60) | 8.4 fps | 8.2–8.6 fps over two runs (same within noise) |
-| Mixing 10 simultaneous 44.1 kHz events, per 2048-sample block | 2.5–3.9 ms | 2.1–2.3 ms (same path for zero pitch) |
-| Pan/Crop evaluation per event per frame | 80–200 ns | 30–170 ns (up to 1,000 keys, all curves) |
-| Event FX refresh with keyframe view and curve, 500 keys | — | median 3.1 ms; p90 16–28 ms over two runs |
-| Timeline with 10,000 events: redraw median / p90 | 0.7 / 4 ms fitted, 0.2 / 0.6 ms zoomed | 0.8–0.9 / 2.7–8.6 ms fitted, 0.3 / 0.5–0.6 ms zoomed (two runs; the fitted p90 is noisy on this 2-vCPU VM) |
+| Render of the owner project (304 frames 1080p60), two runs each, alternating | 6.46, 6.51 fps | 6.49, 6.74 fps |
+| Paused preview of the owner project at full quality, CPU time per frame (median / p90, 152 frames) | 21.1 / 64.8 ms | 22.6 / 53.3 ms |
+| 1280×720 clip at full 1080p quality, per frame (median / p90): no effects; HSL+Invert+Vignette after Pan/Crop; the same before Pan/Crop; before, zoomed in 2×; before, shown at half size | — | 79.9 / 119.8; 64.2 / 119.3; 62.2 / 93.2; 69.7 / 101.3; 67.3 / 101.3 ms (no measurable cost of processing before Pan/Crop here; decode and upload dominate) |
+| Frame at full quality including GPU completion and a 1080p read-back (median): two generated pictures at a cut; inside a Dissolve; inside a Linear Wipe, Clock Wipe, Iris, Push, Slide | — | 80; 154; 214, 233, 219, 235, 236 ms (the read-back is about 75 ms of each; a wipe adds two full-frame passes, which software GL makes visible) |
+| Generators at full quality incl. GPU and read-back (median): static (cached); animated gradient, checkerboard, shapes (a new texture every frame) | — | 82; 105, 115, 109 ms |
+| Keyframe hierarchy with 500 keys over Pan/Crop and 8 vignette parameters, 23 rows: refresh + draw (median / p90) | — | 4.1 / 8.2 ms |
+| Timeline with 10,000 events: redraw median / p90 | 0.8–0.9 / 2.7–8.6 ms fitted, 0.3 / 0.5–0.6 ms zoomed | 0.8 / 3.5 ms fitted, 0.3 / 1.1 ms zoomed (edit one event 1.1 ms, split 5.1 ms, serialize 14.9 ms) |
+
+### Pitched audio deep in long events (investigation, `measure_pitch_seek.py`)
+
+One 180 s event at +700 cents; before each measurement the decoded and processed audio was dropped (a cold start, as after opening a project):
+
+| Playback started at | First processed audio after | Audio at the playhead after |
+|---|---|---|
+| 0 s, 10 s, 30 s | 3.0–3.1 s | 3.0–3.1 s |
+| 60 s | 3.0 s | 4.1 s |
+| 120 s | 3.0 s | 8.3 s |
+| 170 s | 3.1 s | 11.2 s |
+
+- Cause: a pitched run is processed from its start (that is what keeps splits bit-exact and playback equal to export), and before processing starts its whole source range is decoded (about 3 s here for 180 s of AAC). Processing then runs at about 13.6× real time in the worker on this VM, so the wait grows with the depth: roughly decode time + depth ÷ 13.6. The playhead plays the event silent until then (the preview says "preparing audio…"); export always waits.
+- Loop playback over 2 s deep inside the event reused the processed run: no run was created during 6 s of repeats, and no audio was reported missing.
+- Not changed in 0.1.3. A fix that keeps playback equal to export would process long runs in fixed chunks from the run start (each with a fixed pre-roll from the previous chunk, joined identically in playback and export) and decode only the chunks needed, so a deep seek would cost one chunk instead of everything before it. It changes the processed sound slightly at chunk joins (deterministically), so it is an owner decision; see Next actions.
+
+### Robustness fixes found by these measurements
+
+- A transition given with missing parameters (possible only through the app's programmatic interface, not the organizer) reached the renderer incomplete, threw, and left the paused preview frozen. Transitions are now sanitized wherever they enter a project (`setTransition`, unit-tested), and a failing preview frame is reported in the console without stopping later frames.
 
 ## Not verified
 
-- Anything on the owner's hardware (Dell G16, RTX 4070, Windows 11, Chrome and Edge): real-GPU playback and export speed, 1080p60, effects parity on the GPU, AAC encoding, 30-minute endurance (now including pitched audio).
-- **Pitch quality by ear.** All results above are measurements; nobody has listened. Short vocal and musical samples, percussion and extreme transpositions need listening on the owner's material.
-- Whether real Chrome/Edge let the page take Ctrl+= and Ctrl+- from browser zoom while audio events are selected (headless Chrome delivered and the page prevented them). Non-US keyboard layouts.
-- Real File System Access pickers and permission prompts for Replace Media (stubbed here).
-- Touch or pen input; screen readers.
+- Anything on the owner's hardware (Dell G16, RTX 4070, Windows 11, Chrome and Edge): real-GPU playback and export speed at 1080p60 with transitions, generators and effects before Pan/Crop; effect, transition and generator parity on that GPU (`tests/browser/effects.html` checks it there); 30-minute endurance.
+- AAC encoding (this browser has none; renders here used Opus) and the owner's browsers' handling of the audio encoder's priming and padding.
+- Listening: pitch quality, the Pitch Shift presets, crossfade audio around converted cuts.
+- VEGAS parity of the transitions (their look follows their descriptions; no numerical comparison with VEGAS output), of the organizer behaviour and of the keyframe hierarchy.
+- Real operating-system drag-and-drop between windows (the checks use the browser's HTML drag events), real File System Access pickers (stubbed), touch, screen readers.
+- A format 1 project from the owner: the owner's fixtures are format 2, so format 1 behaviour was checked with format 1 projects made by the 0.1.1 build from synthetic media.
 
 ## Decisions made without explicit owner guidance
 
-1. **Pitch configuration:** 150 ms blocks with an eighth-block hop instead of Signalsmith's 120 ms quarter-hop default (measured: less pitch error, same pre-echo, better short notes). Tonality limit 8 kHz as in Signalsmith's web release.
-2. **Gated pitch processing:** each run hears only its own audio (silence around it). Contiguous events with the same media, pitch and alignment form one run, so untouched splits are exact; anything else is processed on its own.
-3. **Long pitched events** are processed from their start in a worker; playback that starts deep inside one is silent for that event until processing reaches the playhead (export always waits). About two minutes of processed stereo are kept.
-4. **Curves** use BananaV's formulas for the six VEGAS interpolation types; no VEGAS parity is claimed.
-5. **Subdivision rules:** a new key never changes the motion; editing a key's values keeps the curve shapes on both sides; choosing an interpolation starts a whole curve.
-6. **Effect animation:** all parameters per key; "Animate" puts the first key at the event's start; turning it off asks for confirmation when there are keys and keeps the values at the cursor.
-7. **Keyframe editing:** paste and moves never overwrite keys (a paste onto keys is refused with a message); keys stay inside the event; the keyframe cursor edits the last frame when the timeline cursor is past the event.
-8. **Crossfade flags are per side** (like VEGAS's fade-in/fade-out per event). In three-way overlaps a new overlap's setting applies to that side of the event for its other overlaps too.
-9. **Replace Media:** the file becomes a new asset (undo switches back instantly); a different aspect ratio fits the new picture inside the old picture's area (bars where it does not fill); the replacement must have the streams in use; a shorter file only with looping; looping is per asset with the file's full duration as period.
-10. **Pitch keys** take `=`/`-` only while audio events are selected; otherwise they zoom as before, and Ctrl+=/- remain browser zoom.
-11. **Event Properties** timing applies to one event and its group at a time (several separate events would be ambiguous).
-12. **Track dragging** starts from the header area, never from its buttons, fields or slider.
+1. **Pitch commands** were removed from the event context menu only; `=`/`-`, the Edit menu and Event Properties keep them.
+2. **Transition ownership:** a video event's fade-in (its crossfades and entrance fade) mixes from the picture already on the track below it to the event, with the event's transition; its exit fade mixes from the event over that picture to the picture alone. When both are active, entrance first, then exit. So every window has exactly one owner, in three-way overlaps and containment too.
+3. **Crossfades are per pair** (`crossfadeFrom` on the later event) instead of per-side flags; formats 1 and 2 migrate to exactly what they rendered.
+4. **Splits and transitions:** both halves keep the crossfade relationships (references to the split event extend to its right half) and the transition styles; the entrance fade stays on the left half and the exit fade on the right half. A split outside a fade window changes nothing. A split *inside* a crossfade's overlap re-evaluates it by the same rules as 0.1.2: a half that now lies inside the other event is contained (drawn on top, no crossfade) and the remaining partial overlap crossfades over its shorter window, so the picture inside the former transition changes (deterministically; undo restores it).
+5. **Default transition length** is 1 s on the frame grid, centered on the cut; when one side has less media the other side takes the rest; when neither can, the drop is refused with the reason.
+6. **Organizer drops:** a dropped transition opens its properties unless Shift is held; adding an effect or generator opens the Event FX window.
+7. **Generated textures** are rendered at frame size × render scale (preview quality), never larger.
+8. **Effects before Pan/Crop** process the upright source at a power-of-two fraction of its size (at most 1/8) that keeps at least one processed pixel per output pixel.
+9. **Saving over an older-format file** asks first (Save As keeps the original).
+10. **Region rounding:** frames from round(start ÷ frame) to round(end ÷ frame), at least one; audio from the nearest samples of the same times.
+11. **Loop playback** started outside the selection starts at its beginning.
+12. **Text is not animatable** (its parameters are typed values); every other generator parameter is.
+13. **Transition endpoints are exact:** at 0 progress the result is the outgoing picture and at 1 the incoming one, for every kind and setting (Slide Out included).
+14. **Organizer search** matches names, categories and descriptions; favorites are kept by the browser, not in projects.
+15. **Pitch Shift** sets the pitch of the selected (or dropped-on) audio events; applying a preset twice does not stack.
+16. **Entrance and exit transitions are picture-only**; audio crossfades keep equal-power gains, and no audio fades were added.
 
 ## Known limitations
 
-- Pitch: phase-vocoder character (slight smearing of very short or percussive sounds, 0–2 dB level loss), up to about 10 cents error on very low notes shifted far, waveforms show the unshifted source, no pitch automation or formant control.
-- The keyframe curve shows one value at a time; there are no Bézier handles or motion paths.
-- Replaced media keeps the previous file attached for the session (for undo); its decoded frames and audio are dropped.
+- Pitch: as in 0.1.2 (phase-vocoder character, 0–2 dB level loss, up to about 10 cents error on very low notes shifted far), and the deep-seek wait measured above.
+- Keyframe curves are the six presets; no Bézier handles or motion paths.
+- No compositing (blend) modes, no audio effects besides Pitch Shift, no audio fades for entrance/exit transitions.
+- Effects before Pan/Crop see the source picture only (not other events); transitions mix whole track pictures, so an event's exit fade reveals everything below it on its track.
+- Replaced media keeps the previous file attached for the session (for undo).
 
 ## Next actions
 
-1. **Owner check (about 30 minutes).** In the project folder: `npm install`, `npm run dev`, open `http://localhost:5173` in Chrome, then in Edge:
-   - Open `test 0.1.1.sbx`, reconnect `fredcrazy.mp4`: everything as before; Save As writes a format 2 copy (keep the original).
-   - Double-click an animated event: scroll and zoom the keyframe view, drag keys, try every curve and watch the graph; split an animated event mid-motion and check the new half starts with a key and the motion is unchanged.
-   - Select several clips, add Invert from the Video FX tab; animate an effect.
-   - Drag a track header; press Alt+Enter on an event.
-   - **Pitch:** select audio events and press `=`, Shift+=, Ctrl+=, Ctrl+Shift+= (check the browser does not zoom); listen to short notes, speech and music at ±1, ±7, ±12, ±24 semitones; render and listen again.
-   - Replace `fredcrazy.mp4` with a clip of another size, and with a clip shorter than 2 s (looping); undo and redo.
-   - Render MP4 and compare with `test 0.1.1.mp4`.
-   - Open `/tests/browser/effects.html` and `/tests/browser/export.html` (after `sh tests/e2e/make_media.sh` in Git Bash or WSL).
-   - Leave a project with pitched audio playing in a loop for 30 minutes and watch the tab's memory (Shift+Esc).
+1. **Owner check (about 45 minutes).** In the project folder: `npm install`, `npm run dev`, open `http://localhost:5173` in Chrome, then in Edge:
+   - Open `test 0.1.2.sbx`, reconnect `fredcrazy.mp4`: everything looks and sounds as in 0.1.2; Save As writes a format 3 copy (keep the original).
+   - Double-click an event with an effect: drag the effect before Pan/Crop and back (watch the picture), expand the rows in the keyframe hierarchy, animate one parameter on its own, drag keys on a parent row.
+   - Organizers: search, star a favorite, drag a preset onto an event; select audio events and double-click a Pitch Shift preset.
+   - Drop a Clock Wipe on a cut between two clips, change its duration in the dialog, play through it; drop an Iris on a free edge.
+   - Insert each generator, animate a gradient's angle.
+   - Drag on the ruler to make a time selection, press Q and play: the loop repeats in sync; render the selection and compare with the same part of a full render.
+   - Open `/tests/browser/effects.html` (after `sh tests/e2e/make_media.sh` in Git Bash or WSL) and check every row passes on the RTX 4070.
+   - Performance on the RTX 4070: play the owner project at Full preview quality (the preview's stats show the draw time and dropped frames); render it (note the time shown); play a 1080p clip with three effects before Pan/Crop and through a Clock Wipe at Full quality; seek 2 minutes into a long pitched event and note how long "preparing audio…" shows.
 2. Review the decisions above.
-3. Then the separate design phase (palette, typography, icons, workspace layout) before any interface reconstruction.
+3. Decide on chunked pitch processing for long events (see the investigation), and on audio fades for entrance/exit transitions.
+4. Then 0.1.4 (compositing modes) per [roadmap.md](roadmap.md), and the separate design phase before any interface reconstruction.

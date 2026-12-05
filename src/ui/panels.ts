@@ -1,12 +1,11 @@
-/** Project Media and Video FX panels. */
+/** The Project Media panel. */
 
 import type { App } from '../app.ts';
-import type { Asset, Id } from '../core/model.ts';
-import { EFFECT_INFO, type EffectKind } from '../core/effects.ts';
+import type { Asset } from '../core/model.ts';
 import { TICKS_PER_SECOND } from '../core/time.ts';
-import { formatBytes, formatSeconds, h, icon, iconButton } from './dom.ts';
+import { formatBytes, formatSeconds, h, icon } from './dom.ts';
 import { showMenu } from './menu.ts';
-import { ASSET_MIME, FX_MIME } from './timeline.ts';
+import { ASSET_MIME } from './timeline.ts';
 
 export const MEDIA_ACCEPT = 'video/mp4,video/webm,video/quicktime,audio/*,image/png,image/jpeg,image/webp,.mp4,.m4v,.mov,.webm,.mkv,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac,.png,.jpg,.jpeg,.webp';
 
@@ -115,39 +114,5 @@ export class MediaPanel {
       ]);
     });
     return el;
-  }
-}
-
-const FX_TEXT: Record<EffectKind, string> = {
-  hsl: 'Turns hue and scales saturation and luminance in the HSL model.',
-  invert: 'Blends each color channel toward its opposite.',
-  vignette: 'Covers the frame edges with a feathered elliptical color.',
-};
-
-export class FxPanel {
-  readonly el: HTMLElement;
-  private readonly app: App;
-  onOpenEvent: ((id: Id, tab?: string) => void) | null = null;
-
-  constructor(app: App) {
-    this.app = app;
-    this.el = h('div', { class: 'fx-panel', role: 'list' },
-      ...(Object.keys(EFFECT_INFO) as EffectKind[]).map((k) => {
-        const item = h('div', { class: 'fx-item', role: 'listitem', draggable: 'true', tabindex: '0' },
-          h('div', { class: 'fx-icon' }, icon('fx', 20)),
-          h('div', { class: 'media-meta' }, h('div', { class: 'media-name' }, EFFECT_INFO[k].name), h('div', { class: 'media-info' }, FX_TEXT[k])),
-          iconButton('plus', `Add ${EFFECT_INFO[k].name} to the selected video events`, () => this.apply(k)),
-        );
-        item.addEventListener('dragstart', (e) => { e.dataTransfer!.setData(FX_MIME, k); e.dataTransfer!.effectAllowed = 'copy'; });
-        item.addEventListener('keydown', (e) => { if (e.key === 'Enter') this.apply(k); });
-        return item;
-      }),
-      h('p', { class: 'hint pad' }, 'Select video events and press +, or drag an effect onto an event: onto a selected event it goes to every selected video event, onto another event to that event alone.'),
-    );
-  }
-
-  private apply(kind: EffectKind): void {
-    const added = this.app.addEffect(kind);
-    if (added) this.onOpenEvent?.(added.eventId, added.fxId);
   }
 }

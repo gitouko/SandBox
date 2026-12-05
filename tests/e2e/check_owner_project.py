@@ -11,13 +11,13 @@ from playwright.sync_api import sync_playwright
 from harness import serve, launch, MEDIA, OUT, migrated
 
 # The newest owner fixture present: (project, render made by the version that saved it, fps, frames).
-FIXTURES = [('test 0.1.1.sbx', 'baseline-test 0.1.1.mp4', 60, 304), ('test.sbx', 'baseline-test.mp4', 30, 152)]
+FIXTURES = [('test 0.1.2.sbx', 'baseline-test 0.1.2.mp4', 60, 304), ('test 0.1.1.sbx', 'baseline-test 0.1.1.mp4', 60, 304), ('test.sbx', 'baseline-test.mp4', 30, 152)]
 SBX, BASELINE, FPS, FRAMES = next(f for f in FIXTURES if os.path.exists(os.path.join(MEDIA, f[0])))
 print(f'fixture: {SBX}')
 srv = serve()
 url = f'http://127.0.0.1:{srv.server_address[1]}/'
 sbx = open(os.path.join(MEDIA, SBX)).read()
-# A format 1 file is held (and saved) as format 2: the same project plus the defaults that keep its meaning.
+# An older file is held (and saved) as format 3: the same project in the representation that keeps its meaning.
 original = migrated(json.loads(sbx)['project'])
 failures = []
 
@@ -35,7 +35,7 @@ with sync_playwright() as p:
     page.goto(url)
     page.wait_for_function('window.sandbox')
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "test.sbx"); }', sbx)
-    check('1. opens with no content changes beyond the format 2 defaults (crossfade flags from the setting, pitch 0)', page.evaluate(PROJECT) == original)
+    check('1. opens with no content changes beyond the format 3 representation (crossfade relationships, parameter channels, text generator)', page.evaluate(PROJECT) == original)
     check('2. the original media relinks (fingerprint 5664a05d…)', page.evaluate(RELINK))
     proj = page.evaluate(PROJECT)
     check('3. 4 tracks and 49 events, timing, groups, transforms, effects, text and keyframes intact', proj == original and len(proj['tracks']) == 4 and sum(len(t['events']) for t in proj['tracks']) == 49)
@@ -75,7 +75,7 @@ with sync_playwright() as p:
       const h = await root.getFileHandle('test-copy.sbx', { create: true }); window.showSaveFilePicker = async () => h; }""")
     page.evaluate('() => window.sandbox.workspace.save(true)')
     copy = page.evaluate("async () => (await (await (await navigator.storage.getDirectory()).getFileHandle('test-copy.sbx')).getFile()).text()")
-    check('9. saved copy (format 2) holds the unmodified project', json.loads(copy)['project'] == original and json.loads(copy)['version'] == 2 and not page.evaluate('() => window.sandbox.app.dirty'))
+    check('9. saved copy (format 3) holds the unmodified project', json.loads(copy)['project'] == original and json.loads(copy)['version'] == 3 and not page.evaluate('() => window.sandbox.app.dirty'))
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "test-copy.sbx"); }', copy)
     page.evaluate(RELINK)
     t0 = time.time()

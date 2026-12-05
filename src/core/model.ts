@@ -11,6 +11,9 @@ import type { Rate, Ticks } from './time.ts';
 import { TICKS_PER_SECOND, frameTicks } from './time.ts';
 import type { Effect } from './effects.ts';
 import type { Interp, Span } from './anim.ts';
+import type { GeneratorKind } from './generators.ts';
+import type { Channels, Params } from './params.ts';
+import type { TransitionSpec } from './transitions.ts';
 
 export type { Interp, Span } from './anim.ts';
 
@@ -28,7 +31,7 @@ export interface ProjectSettings {
   /**
    * Overlaps created while this is on crossfade; overlaps created while it is
    * off do not. Changing it leaves existing overlaps as they are (see
-   * `crossfadeIn` and `crossfadeOut` on events).
+   * `crossfadeFrom` on events).
    */
   autoCrossfade: boolean;
 }
@@ -128,7 +131,21 @@ export interface TextStyle {
   align: 'left' | 'center' | 'right';
 }
 
-export type VideoSource = { kind: 'media'; assetId: Id } | ({ kind: 'text' } & TextStyle);
+/**
+ * Generated media: a built-in generator (`generators.ts`) with its parameters,
+ * some of which may be animated (`params.ts`). Text keeps `TextStyle` as its
+ * parameters and is not animated.
+ */
+export interface GeneratedSource {
+  kind: 'generated';
+  generator: GeneratorKind;
+  params: Params;
+  anim?: Channels;
+}
+
+export type VideoSource = { kind: 'media'; assetId: Id } | GeneratedSource;
+
+export const isText = (s: VideoSource): boolean => s.kind === 'generated' && s.generator === 'text';
 
 interface EventBase {
   id: Id;
@@ -142,22 +159,36 @@ interface EventBase {
   /** Events sharing a group id are selected and edited together (linked A/V). */
   groupId: Id | null;
   /**
-   * Whether this event crossfades where it partially overlaps an earlier
-   * (`crossfadeIn`) or a later (`crossfadeOut`) event on its track; an overlap
-   * crossfades when the earlier event's `crossfadeOut` and the later event's
-   * `crossfadeIn` are both set. Edits that create an overlap set both sides
-   * from the automatic crossfade setting at that moment.
+   * The earlier events on this track that this event crossfades in from,
+   * where they partially overlap it: one explicit relationship per overlap
+   * (see `timeline.ts`). An edit that creates an overlap records it here or
+   * not, from the automatic crossfade setting at that moment; existing
+   * overlaps keep their state. Ids of events that no longer partially overlap
+   * this one have no effect.
    */
-  crossfadeIn: boolean;
-  crossfadeOut: boolean;
+  crossfadeFrom?: Id[];
 }
 
 export interface VideoEvent extends EventBase {
   type: 'video';
   source: VideoSource;
   panCrop: PanCrop;
+  /**
+   * Where Pan/Crop sits in the effect chain: the first `panCropIndex`
+   * effects process the source picture (in its own pixels), the rest the
+   * placed frame. Absent means 0: Pan/Crop first.
+   */
+  panCropIndex?: number;
   effects: Effect[];
   opacity: number;
+  /** How the event fades in (its crossfades and entrance fade); absent: a linear dissolve. */
+  transition?: TransitionSpec;
+  /** How its exit fade fades out; absent: a linear dissolve. */
+  transitionOut?: TransitionSpec;
+  /** Entrance fade against what is below on the track, from the event's start. */
+  fadeIn?: Ticks;
+  /** Exit fade, ending at the event's end. */
+  fadeOut?: Ticks;
 }
 
 export interface AudioEvent extends EventBase {
@@ -212,7 +243,7 @@ export function minEventLength(project: Project): Ticks {
   return frameTicks(project.settings.rate);
 }
 
-/** Longest the event may extend from its offset; Infinity for stills, text and looping media. */
+/** Longest the event may extend from its offset; Infinity for stills, generated media and looping media. */
 export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
   if (e.source.kind !== 'media') return Infinity;
   const asset = project.assets[e.source.assetId];
@@ -227,7 +258,7 @@ export function mediaTime(asset: Asset | undefined, s: Ticks): Ticks {
   return r < 0 ? r + asset.duration : r;
 }
 
-/** Displayed source size in pixels for Pan/Crop; text uses the frame size. */
+/** Displayed source size in pixels for Pan/Crop; generated media uses the frame size. */
 export function sourceSize(project: Project, e: VideoEvent): [number, number] {
   if (e.source.kind === 'media') {
     const v = project.assets[e.source.assetId]?.video;
