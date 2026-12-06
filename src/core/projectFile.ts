@@ -6,6 +6,14 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 6 (SandBox 0.2.0) adds what importing native (VEGAS) projects
+ * needs: playback rates and reverse playback on events (`rate`, `reverse`,
+ * with the source clock `sourceStart`), unresolved assets that came from a
+ * native project (`unresolved`, `origin`: identity unknown until the file is
+ * located), and native records kept but not interpreted (`native` on
+ * events, tracks and the project: effects SandBox lacks, alternative takes,
+ * notes). Native records are bounded data; nothing in them is executed.
+ *
  * Version 5 (SandBox 0.1.5) adds: split chains (`continues` on the right half
  * of a split, so a split inside a transition keeps it; fades of a chain's
  * first and last members may therefore be longer than the member itself),
@@ -42,11 +50,11 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 5,
+ * version 2. They are never rewritten by opening. Saving writes version 6,
  * which older SandBox versions refuse rather than misread.
  */
 
-import type { Asset, AudioEvent, Crop, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
+import type { Asset, AudioEvent, Crop, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
 import { eventEnd, sortEvents } from './model.ts';
 import { AUDIO_EFFECT_INFO, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
@@ -56,10 +64,10 @@ import { EFFECT_INFO, channelsFromKeys, isEffectKind, sanitizeChannels, sanitize
 import { isGeneratorKind, sanitizeGeneratorChannels, sanitizeGeneratorParams } from './generators.ts';
 import type { Channels, ParamKey } from './params.ts';
 import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './transitions.ts';
-import { isExactRate, type Ticks } from './time.ts';
+import { rateProblem, type Ticks } from './time.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 5;
+export const FORMAT_VERSION = 6;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -170,7 +178,8 @@ function validateSettings(v: unknown, version: number): ProjectSettings {
   const s = obj(v, 'settings');
   const r = obj(s.rate, 'settings.rate');
   const rate = { num: int(r.num, 'settings.rate.num', 1, 1_000_000), den: int(r.den, 'settings.rate.den', 1, 1_000_000) };
-  if (!isExactRate(rate) || rate.num / rate.den > 240) fail('settings.rate', 'unsupported frame rate');
+  const problem = rateProblem(rate);
+  if (problem) fail('settings.rate', `unsupported frame rate (${problem})`);
   const out: ProjectSettings = {
     width: int(s.width, 'settings.width', 16, 8192),
     height: int(s.height, 'settings.height', 16, 8192),
@@ -240,6 +249,10 @@ function validateAsset(v: unknown, path: string, version: number): Asset {
   if (version >= 2 && a.loop !== undefined && bool(a.loop, `${path}.loop`)) {
     if (asset.kind === 'image' || asset.duration <= 0) fail(`${path}.loop`, 'only media with a duration can loop');
     asset.loop = true;
+  }
+  if (version >= 6) {
+    if (a.origin !== undefined) asset.origin = str(a.origin, `${path}.origin`, 4096);
+    if (a.unresolved !== undefined && bool(a.unresolved, `${path}.unresolved`)) asset.unresolved = true;
   }
   return asset;
 }
@@ -419,6 +432,95 @@ function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
 
 interface Flags { crossfadeIn: boolean; crossfadeOut: boolean }
 
+/** Playback rates an event may have (VEGAS allows 0.25–4 for events; velocity envelopes reach further). */
+export const MIN_RATE = 1 / 64;
+export const MAX_RATE = 64;
+/** Native records: at most this many per owner, and this many base64 characters of data each. */
+export const MAX_NATIVE_RECORDS = 256;
+export const MAX_NATIVE_DATA = 96 * 1024;
+
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function nativeData(v: unknown, path: string): string {
+  const s = str(v, path, MAX_NATIVE_DATA);
+  if (!BASE64.test(s)) fail(path, 'expected base64 data');
+  return s;
+}
+
+function validateNativeRecord(v: unknown, path: string): NativeRecord {
+  const o = obj(v, path);
+  const r: NativeRecord = { kind: str(o.kind, `${path}.kind`, 32), plugin: str(o.plugin, `${path}.plugin`, 256), name: str(o.name, `${path}.name`, 256) };
+  if (o.preset !== undefined) r.preset = str(o.preset, `${path}.preset`, 512);
+  if (o.bypass !== undefined) r.bypass = bool(o.bypass, `${path}.bypass`);
+  if (o.position !== undefined) r.position = int(o.position, `${path}.position`, 0, 4096);
+  if (o.layout !== undefined) r.layout = str(o.layout, `${path}.layout`, 32);
+  if (o.data !== undefined) r.data = nativeData(o.data, `${path}.data`);
+  if (o.keys !== undefined) {
+    const keys = arr(o.keys, `${path}.keys`);
+    if (keys.length > 4096) fail(`${path}.keys`, 'too many keys');
+    r.keys = keys.map((k, i) => {
+      const ko = obj(k, `${path}.keys[${i}]`);
+      return { time: int(ko.time, `${path}.keys[${i}].time`), curve: int(ko.curve, `${path}.keys[${i}].curve`, -1000, 1000), data: nativeData(ko.data, `${path}.keys[${i}].data`) };
+    });
+  }
+  if (o.params !== undefined) {
+    const po = obj(o.params, `${path}.params`);
+    const names = Object.keys(po);
+    if (names.length > 512) fail(`${path}.params`, 'too many parameters');
+    const params: Record<string, number | string | number[]> = {};
+    for (const n of names) {
+      if (n.length > 128) fail(`${path}.params`, 'parameter name too long');
+      const x = po[n];
+      if (typeof x === 'number' && Number.isFinite(x)) params[n] = x;
+      else if (typeof x === 'string' && x.length <= 4096) params[n] = x;
+      else if (Array.isArray(x) && x.length <= 64 && x.every((y) => typeof y === 'number' && Number.isFinite(y))) params[n] = x as number[];
+      else fail(`${path}.params.${n}`, 'expected a number, text or a list of numbers');
+    }
+    r.params = params;
+  }
+  return r;
+}
+
+function nativeRecords(v: unknown, path: string): NativeRecord[] {
+  const list = arr(v, path);
+  if (list.length > MAX_NATIVE_RECORDS) fail(path, 'too many native records');
+  return list.map((x, i) => validateNativeRecord(x, `${path}[${i}]`));
+}
+
+function nativeNotes(v: unknown, path: string): string[] {
+  const list = arr(v, path);
+  if (list.length > 64) fail(path, 'too many notes');
+  return list.map((x, i) => str(x, `${path}[${i}]`, 200));
+}
+
+function validateNativeEvent(v: unknown, path: string): NativeEventInfo {
+  const o = obj(v, path);
+  const out: NativeEventInfo = { id: str(o.id, `${path}.id`, 32) };
+  if (o.name !== undefined) out.name = str(o.name, `${path}.name`, 1024);
+  if (o.takes !== undefined) {
+    const takes = arr(o.takes, `${path}.takes`);
+    if (takes.length > 64) fail(`${path}.takes`, 'too many takes');
+    out.takes = takes.map((t, i) => {
+      const to = obj(t, `${path}.takes[${i}]`);
+      const take: { path: string; offset: number; name?: string } = { path: str(to.path, `${path}.takes[${i}].path`, 4096), offset: int(to.offset, `${path}.takes[${i}].offset`) };
+      if (to.name !== undefined) take.name = str(to.name, `${path}.takes[${i}].name`, 1024);
+      return take;
+    });
+  }
+  if (o.activeTake !== undefined) out.activeTake = int(o.activeTake, `${path}.activeTake`, -1, 64);
+  if (o.records !== undefined) out.records = nativeRecords(o.records, `${path}.records`);
+  if (o.notes !== undefined) out.notes = nativeNotes(o.notes, `${path}.notes`);
+  return out;
+}
+
+function validateNativeProject(v: unknown): NativeProjectInfo {
+  const o = obj(v, 'native');
+  const out: NativeProjectInfo = { format: oneOf(o.format, 'native.format', ['veg'] as const), file: str(o.file, 'native.file', 1024), version: int(o.version, 'native.version', 0, 0xffffffff), label: str(o.label, 'native.label', 200) };
+  if (o.records !== undefined) out.records = nativeRecords(o.records, 'native.records');
+  if (o.notes !== undefined) out.notes = nativeNotes(o.notes, 'native.notes');
+  return out;
+}
+
 function validateEvent(v: unknown, path: string, type: Track['type'], assets: Record<string, Asset>, settings: ProjectSettings, version: number, flags: Map<Id, Flags>): TimelineEvent {
   const e = obj(v, path);
   const base: Omit<VideoEvent, 'type' | 'source' | 'panCrop' | 'effects' | 'opacity'> = {
@@ -429,6 +531,16 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     groupId: e.groupId === null ? null : id(e.groupId, `${path}.groupId`),
   };
   if (version >= 5 && e.continues !== undefined && bool(e.continues, `${path}.continues`)) base.continues = true;
+  if (version >= 6) {
+    const rate = e.rate === undefined ? 1 : num(e.rate, `${path}.rate`, MIN_RATE, MAX_RATE);
+    const reverse = e.reverse !== undefined && bool(e.reverse, `${path}.reverse`);
+    if (rate !== 1 || reverse) {
+      base.sourceStart = int(e.sourceStart, `${path}.sourceStart`);
+      if (rate !== 1) base.rate = rate;
+      if (reverse) base.reverse = true;
+    }
+    if (e.native !== undefined) base.native = validateNativeEvent(e.native, `${path}.native`);
+  }
   // Fades of split-chain members may reach past their own event (version 5); before, they were limited to it.
   const fadeLength = (x: unknown, q: string) => (version >= 5 ? int(x, q, 0) : Math.min(base.length, int(x, q, 0)));
   if (version < 3) {
@@ -456,6 +568,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
       }
       for (const key of ['fadeInCurve', 'fadeOutCurve'] as const) if (e[key] !== undefined) audio[key] = oneOf(e[key], `${path}.${key}`, FADE_CURVES);
     }
+    if (version >= 6 && e.channels !== undefined) audio.channels = oneOf(e.channels, `${path}.channels`, ['left', 'right', 'combine', 'swap'] as const);
     return audio;
   }
   const source = validateSource(e.source, `${path}.source`, assets, version);
@@ -564,6 +677,13 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
         if (fx.length) track.audioEffects = fx;
       }
     }
+    if (version >= 6 && o.native !== undefined) {
+      const n = obj(o.native, `${path}.native`);
+      const native: NonNullable<Track['native']> = {};
+      if (n.records !== undefined) native.records = nativeRecords(n.records, `${path}.native.records`);
+      if (n.notes !== undefined) native.notes = nativeNotes(n.notes, `${path}.native.notes`);
+      track.native = native;
+    }
     return track;
   });
   const project: Project = { settings, assets, tracks: normalizeCompositing(tracks) };
@@ -577,5 +697,6 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
       if (markers.length) project.markers = markers;
     }
   }
+  if (version >= 6 && p.native !== undefined) project.native = validateNativeProject(p.native);
   return project;
 }

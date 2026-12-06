@@ -63,6 +63,12 @@ const PATHS: Record<string, string> = {
   camera: 'M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2.5 2.5 0 100 5 2.5 2.5 0 000-5z',
   monitor: 'M1.5 2.5h13v8.5h-13zM6 14h4M8 11v3',
   loop: 'M3 6.5A3.5 3.5 0 016.5 3h5L10 1.5M13 9.5A3.5 3.5 0 019.5 13h-5L6 14.5',
+  playStart: 'M3.5 3.5v9M6.5 3.5v9l6.5-4.5z',
+  trimStart: 'M7 2.5H5v11h2M9 8h5.5M11.5 5.5L9 8l2.5 2.5',
+  trimEnd: 'M9 2.5h2v11H9M7 8H1.5M4.5 5.5L7 8l-2.5 2.5',
+  ripple: 'M1.5 4.5h5v7h-5zM9 8h5.5M12 5.5L14.5 8 12 10.5',
+  ungroup: 'M2 2.5h5v5H2zM9 8.5h5v5H9zM2.5 13.5l11-11',
+  fxOff: 'M3 13l3-10h5M4.5 8h4M9 9l4 4M13 9l-4 4M1.5 1.5l13 13',
 };
 
 export function icon(name: keyof typeof PATHS | string, size = 16): SVGSVGElement {

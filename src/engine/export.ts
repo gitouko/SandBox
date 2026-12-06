@@ -17,7 +17,7 @@
  * decoded fails the render with a message naming it.
  */
 
-import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, Mp4OutputFormat, Output, StreamTarget, WebMOutputFormat, canEncodeAudio, canEncodeVideo, type StreamTargetChunk, type Target } from 'mediabunny';
+import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, FlacOutputFormat, Mp4OutputFormat, Output, StreamTarget, WavOutputFormat, WebMOutputFormat, canEncodeAudio, canEncodeVideo, type StreamTargetChunk, type Target } from 'mediabunny';
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { audibleTracks, videoLayers } from '../core/timeline.ts';
@@ -30,12 +30,23 @@ import type { MediaLibrary } from '../media/library.ts';
 import { Compositor } from '../render/compositor.ts';
 import { RenderError, buildFrame } from './frame.ts';
 
-export type Container = 'mp4' | 'webm';
+export type Container = 'mp4' | 'webm' | 'wav' | 'flac';
+
+/** Audio-only containers: no picture is rendered. */
+export const AUDIO_ONLY: ReadonlySet<Container> = new Set(['wav', 'flac']);
+
+const FILE_TYPES: Record<Container, { description: string; mime: string; ext: string }> = {
+  mp4: { description: 'MP4 video', mime: 'video/mp4', ext: '.mp4' },
+  webm: { description: 'WebM video', mime: 'video/webm', ext: '.webm' },
+  wav: { description: 'WAV audio', mime: 'audio/wav', ext: '.wav' },
+  flac: { description: 'FLAC audio', mime: 'audio/flac', ext: '.flac' },
+};
 
 export interface ExportPlan {
   container: Container;
-  videoCodec: 'avc' | 'vp9' | 'vp8';
-  audioCodec: 'aac' | 'opus' | null;
+  /** Null for audio-only formats. */
+  videoCodec: 'avc' | 'vp9' | 'vp8' | null;
+  audioCodec: 'aac' | 'opus' | 'pcm-s16' | 'flac' | null;
   videoBitrate: number;
   audioBitrate: number;
   notes: string[];
@@ -93,6 +104,11 @@ export async function planExport(p: Project, container: Container): Promise<Expo
   const notes: string[] = [];
   const video = { width, height, bitrate: videoBitrate };
   const audio = { numberOfChannels: 2, sampleRate, bitrate: audioBitrate };
+  if (container === 'wav') return { container, videoCodec: null, audioCodec: 'pcm-s16', videoBitrate: 0, audioBitrate: 0, notes };
+  if (container === 'flac') {
+    if (!(await canEncodeAudio('flac', { numberOfChannels: 2, sampleRate }))) throw new ExportError('This browser cannot encode FLAC audio. Render as WAV instead.');
+    return { container, videoCodec: null, audioCodec: 'flac', videoBitrate: 0, audioBitrate: 0, notes };
+  }
   const videoCandidates = container === 'mp4' ? (['avc'] as const) : (['vp9', 'vp8'] as const);
   let videoCodec: ExportPlan['videoCodec'] | null = null;
   for (const c of videoCandidates) if (await canEncodeVideo(c, video)) { videoCodec = c; break; }
@@ -123,10 +139,8 @@ export interface ExportDestination {
 export async function pickExportFile(container: Container, suggestedName: string): Promise<ExportDestination | null> {
   const picker = (window as unknown as { showSaveFilePicker?: (o: object) => Promise<FileSystemFileHandle> }).showSaveFilePicker;
   if (!picker) return null;
-  const handle = await picker({
-    suggestedName,
-    types: [{ description: container === 'mp4' ? 'MP4 video' : 'WebM video', accept: container === 'mp4' ? { 'video/mp4': ['.mp4'] } : { 'video/webm': ['.webm'] } }],
-  });
+  const type = FILE_TYPES[container];
+  const handle = await picker({ suggestedName, types: [{ description: type.description, accept: { [type.mime]: [type.ext] } }] });
   const previousSize = (await handle.getFile()).size;
   return { handle, writable: await handle.createWritable(), previousSize };
 }
@@ -209,19 +223,23 @@ export async function runExport(
     if (problems.length) throw new ExportError(`The render would not match the timeline: ${problems.join('; ')}.`);
     if (!plan.audioCodec && hasAudibleAudio(p, plan.range) && !plan.acceptSilence) throw new ExportError('This browser cannot encode audio; confirm rendering without sound first.');
     const ft = frameTicks(rate);
+    const pictures = plan.videoCodec !== null;
     const canvas = new OffscreenCanvas(width, height);
-    compositor = new Compositor(canvas);
-    frames = new FrameProvider(library);
+    if (pictures) {
+      compositor = new Compositor(canvas);
+      frames = new FrameProvider(library);
+    }
     pcm = new PcmCache(library);
     pitch = new PitchCache(library, pcm, workerBackend);
     const target: Target = file ? new StreamTarget(guardedStream(file), { chunked: true }) : new BufferTarget();
-    output = new Output({
-      format: plan.container === 'mp4' ? new Mp4OutputFormat({ fastStart: file ? false : 'in-memory' }) : new WebMOutputFormat(),
-      target,
-    });
-    const video = new CanvasSource(canvas, { codec: plan.videoCodec, bitrate: plan.videoBitrate, keyFrameInterval: 2 });
-    output.addVideoTrack(video, { frameRate: rateToFps(rate) });
-    const audio = plan.audioCodec ? new AudioSampleSource({ codec: plan.audioCodec, bitrate: plan.audioBitrate }) : null;
+    const format = plan.container === 'mp4' ? new Mp4OutputFormat({ fastStart: file ? false : 'in-memory' })
+      : plan.container === 'webm' ? new WebMOutputFormat()
+      : plan.container === 'wav' ? new WavOutputFormat({ large: false })
+      : new FlacOutputFormat();
+    output = new Output({ format, target });
+    const video = plan.videoCodec ? new CanvasSource(canvas, { codec: plan.videoCodec, bitrate: plan.videoBitrate, keyFrameInterval: 2 }) : null;
+    if (video) output.addVideoTrack(video, { frameRate: rateToFps(rate) });
+    const audio = plan.audioCodec ? new AudioSampleSource(plan.audioBitrate ? { codec: plan.audioCodec, bitrate: plan.audioBitrate } : { codec: plan.audioCodec }) : null;
     if (audio) output.addAudioTrack(audio);
 
     const started = performance.now();
@@ -255,7 +273,15 @@ export async function runExport(
     const aborted = () => { if (signal.aborted) throw new DOMException('Export canceled', 'AbortError'); };
     aborted();
     await output.start();
-    for (let i = r.f0; i < r.f1; i++) {
+    if (!video || !compositor || !frames) {
+      // Audio only: a second at a time, progress counted in frames of the same range.
+      for (let t = r.start; t < r.end; t += TICKS_PER_SECOND) {
+        aborted();
+        await addAudioUntil(Math.min(r.end, t + TICKS_PER_SECOND));
+        onProgress({ frame: Math.min(r.frames, Math.round((Math.min(r.end, t + TICKS_PER_SECOND) - r.start) / ft)), frames: r.frames, elapsedMs: performance.now() - started });
+      }
+    }
+    for (let i = r.f0; video && compositor && frames && i < r.f1; i++) {
       aborted();
       const t = i * ft;
       await addAudioUntil(t + TICKS_PER_SECOND);
@@ -277,7 +303,7 @@ export async function runExport(
       await file.close();
       return null;
     }
-    return new Blob([(target as BufferTarget).buffer!], { type: plan.container === 'mp4' ? 'video/mp4' : 'video/webm' });
+    return new Blob([(target as BufferTarget).buffer!], { type: FILE_TYPES[plan.container].mime });
   } catch (e) {
     if (output && output.state !== 'finalized' && output.state !== 'canceled') await output.cancel().catch(() => {});
     if (file) await file.abort().catch(() => {});

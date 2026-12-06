@@ -6,7 +6,7 @@
  */
 
 import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
-import { createTrack, eventEnd, minEventLength, newId, sortEvents, sourceLimit, sourceSize } from './model.ts';
+import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceLimit, sourceRange, sourceSize } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
 import { insertTrackAt, moveTrackFamily, normalizeCompositing, promoteChildren } from './compositing.ts';
@@ -46,8 +46,16 @@ function mapEvents(p: Project, ids: ReadonlySet<Id>, fn: (e: TimelineEvent, trac
   return changed ? withTracks(p, tracks) : p;
 }
 
+/**
+ * Options › Ignore Event Grouping (Ctrl+Shift+U): while set, every edit and
+ * selection acts on the events themselves, as if they were not grouped; the
+ * groups are kept. An editor-wide mode, not part of the project.
+ */
+export const grouping = { ignored: false };
+
 export function expandGroups(p: Project, ids: Iterable<Id>): Set<Id> {
   const out = new Set(ids);
+  if (grouping.ignored) return out;
   const groups = new Set<Id>();
   for (const t of p.tracks) for (const e of t.events) if (out.has(e.id) && e.groupId) groups.add(e.groupId);
   if (groups.size) for (const t of p.tracks) for (const e of t.events) if (e.groupId && groups.has(e.groupId)) out.add(e.id);
@@ -214,6 +222,23 @@ export function moveEvents(p: Project, ids: Iterable<Id>, delta: Ticks, trackShi
   })), set);
 }
 
+/**
+ * How far (in timeline ticks) an event's start may move left and its end
+ * right while it still reads inside its media: [maxLeft, maxRight], Infinity
+ * where its media does not limit it (stills, generated and looping media).
+ */
+export function contentRoom(p: Project, e: TimelineEvent): [number, number] {
+  const limit = sourceLimit(p, e);
+  if (!Number.isFinite(limit)) return [Infinity, Infinity];
+  if (!isRetimed(e)) return [e.offset, limit - e.offset - e.length];
+  const rate = e.rate ?? 1;
+  const [lo, hi] = sourceRange(e);
+  // Forward: the start reads the low end; reversed: the high end.
+  const before = e.reverse ? limit - hi : lo;
+  const after = e.reverse ? lo : limit - hi;
+  return [Math.max(0, Math.floor(before / rate)), Math.max(0, Math.floor(after / rate))];
+}
+
 // Trimming
 
 /**
@@ -229,21 +254,20 @@ export function trimEvents(p: Project, ids: Iterable<Id>, edge: 'start' | 'end',
   let lo = -Infinity;
   let hi = Infinity;
   for (const e of events) {
-    const limit = sourceLimit(p, e);
+    const [left, right] = contentRoom(p, e);
     if (edge === 'start') {
-      lo = Math.max(lo, -e.start);
-      if (Number.isFinite(limit)) lo = Math.max(lo, -e.offset);
+      lo = Math.max(lo, -e.start, -left);
       hi = Math.min(hi, e.length - min);
     } else {
       lo = Math.max(lo, min - e.length);
-      hi = Math.min(hi, limit - e.offset - e.length);
+      hi = Math.min(hi, right);
     }
   }
   if (lo > hi) return p;
   const d = Math.min(hi, Math.max(lo, delta));
   if (d === 0) return p;
   return stampCrossfades(p, mapEvents(p, set, (e) =>
-    edge === 'start' ? { ...e, start: e.start + d, offset: e.offset + d, length: e.length - d } : { ...e, length: e.length + d }), set);
+    edge === 'start' ? { ...advanceContent(e, d), start: e.start + d, length: e.length - d } : { ...e, length: e.length + d }), set);
 }
 
 /**
@@ -259,15 +283,16 @@ export function slipEvents(p: Project, ids: Iterable<Id>, delta: Ticks): { proje
   let lo = -Infinity;
   let hi = Infinity;
   for (const e of events) {
-    const limit = sourceLimit(p, e);
-    lo = Math.max(lo, -e.offset);
-    if (Number.isFinite(limit)) hi = Math.min(hi, limit - e.offset - e.length);
+    const [left, right] = contentRoom(p, e);
+    // A plain event never reads before its source's start, even from looping media (0.1.x behavior).
+    lo = Math.max(lo, isRetimed(e) ? -left : -e.offset);
+    hi = Math.min(hi, right);
   }
   if (lo > hi) return { project: p, applied: 0 };
   const d = Math.min(hi, Math.max(lo, delta));
   if (!d) return { project: p, applied: 0 };
   const media = new Set(events.map((e) => e.id));
-  return { project: mapEvents(p, media, (e) => ({ ...e, offset: e.offset + d })), applied: d };
+  return { project: mapEvents(p, media, (e) => advanceContent(e, d)), applied: d };
 }
 
 // Splitting
@@ -321,7 +346,7 @@ export function splitEvents(p: Project, ids: Iterable<Id> | null, at: Ticks): { 
       }
       // The right half continues the left (0.1.5): while they stay joined they crossfade and
       // fade as the one event they were, so the split changes nothing (see `timeline.ts`).
-      let right = cloneEffects({ ...e, id: newId(), start: at, length: e.length - cut, offset: e.offset + cut, groupId, continues: true });
+      let right = cloneEffects({ ...advanceContent(e, cut), id: newId(), start: at, length: e.length - cut, groupId, continues: true });
       let left: TimelineEvent = { ...e, length: cut };
       if (right.type === 'video' && left.type === 'video') {
         // The entrance fade stays with the first half, the exit fade with the last (each may reach
@@ -723,9 +748,9 @@ export function setOverlap(p: Project, aId: Id, bId: Id, length: Ticks): Overlap
   const room = (e: TimelineEvent, edge: 'start' | 'end') => {
     let r = Infinity;
     for (const x of allEvents(p, expandGroups(p, [e.id]))) {
-      const limit = sourceLimit(p, x);
-      if (edge === 'end') r = Math.min(r, limit - x.offset - x.length);
-      else r = Math.min(r, Number.isFinite(limit) ? x.offset : Infinity, x.start);
+      const [left, right] = contentRoom(p, x);
+      if (edge === 'end') r = Math.min(r, right);
+      else r = Math.min(r, left, x.start);
     }
     return Math.max(0, r);
   };
@@ -898,7 +923,7 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
   if (videos && nv?.rotation) notes.push(`${found.name} is turned ${nv.rotation}° by its metadata; Pan/Crop works on the upright picture.`);
   let tooShort: string | null = null;
   if (found.kind !== 'image' && using.length) {
-    const needs = Math.max(...using.map((e) => e.offset + e.length));
+    const needs = Math.max(...using.map((e) => sourceRange(e)[1]));
     // Container durations may differ from the stream ends by parser rounding; allow a millisecond.
     if (needs > found.duration + TICKS_PER_SECOND / 1000) {
       tooShort = `The events read the source up to ${seconds(needs)}, but ${found.name} is ${seconds(found.duration)} long. It can replace this media only by looping: each repeat lasts the file's full length, a stream that ends earlier holds its last frame or is silent until the next repeat.`;
@@ -939,12 +964,38 @@ export function replaceAsset(p: Project, id: Id, found: Asset, loop: boolean): P
   return project;
 }
 
+/**
+ * Gives an unresolved asset (from an imported native project) the identity
+ * of the file located for it, in place: every event keeps its asset, timing
+ * and settings. Pan/Crop keys stay in the native media size they were made
+ * in (`PanCrop.ref`) when the located picture has another size.
+ */
+export function resolveAsset(p: Project, id: Id, found: Asset): Project {
+  const old = p.assets[id];
+  if (!old) return p;
+  const asset: Asset = { ...found, id };
+  if (old.origin) asset.origin = old.origin;
+  if (old.loop && asset.kind !== 'image' && asset.duration > 0) asset.loop = true;
+  delete asset.unresolved;
+  const oldSize: [number, number] | null = old.video ? [old.video.width, old.video.height] : null;
+  const newSize: [number, number] | null = asset.video ? [asset.video.width, asset.video.height] : null;
+  const ids = new Set(p.tracks.flatMap((t) => t.events.filter((e) => e.type === 'video' && e.source.kind === 'media' && e.source.assetId === id).map((e) => e.id)));
+  const project = { ...p, assets: { ...p.assets, [id]: asset } };
+  if (!oldSize || !newSize) return project;
+  return mapEvents(project, ids, (e) => {
+    if (e.type !== 'video') return e;
+    const ref = e.panCrop.ref ?? oldSize;
+    const { ref: _r, ...pc } = e.panCrop;
+    return { ...e, panCrop: ref[0] === newSize[0] && ref[1] === newSize[1] ? pc : { ...pc, ref: [ref[0], ref[1]] } };
+  });
+}
+
 /** Turns looping on or off; off is refused (null) while events read past the end of the file. */
 export function setAssetLoop(p: Project, id: Id, loop: boolean): Project | null {
   const a = p.assets[id];
   if (!a || a.kind === 'image' || !!a.loop === loop) return p;
   if (!loop) {
-    const needs = Math.max(0, ...p.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === id).map((e) => e.offset + e.length));
+    const needs = Math.max(0, ...p.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === id).map((e) => sourceRange(e)[1]));
     if (needs > a.duration + TICKS_PER_SECOND / 1000) return null;
   }
   const next: Asset = { ...a };

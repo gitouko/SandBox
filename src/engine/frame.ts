@@ -12,7 +12,7 @@
 
 import type { VideoSample } from 'mediabunny';
 import type { GeneratedSource, Project, TextStyle, VideoEvent } from '../core/model.ts';
-import { animTime, mediaTime, sourceSize } from '../core/model.ts';
+import { REVERSE_FRAME_BIAS, animTime, mediaTime, sourceSize, sourceTime } from '../core/model.ts';
 import { effectAt, type Effect } from '../core/effects.ts';
 import { generatorParamsAt } from '../core/generators.ts';
 import type { Params } from '../core/params.ts';
@@ -115,7 +115,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       if (strict) throw new RenderError(`${name}: this browser cannot decode its video (needed at ${at()}).`);
       return null;
     }
-    const seconds = ticksToSeconds(mediaTime(asset, local));
+    const seconds = ticksToSeconds(mediaTime(asset, sourceTime(e, t) - (e.reverse ? REVERSE_FRAME_BIAS : 0)));
     let sample: VideoSample | null;
     try {
       const got = mode === 'exact' ? await frames.exact(asset.id, seconds, channel) : await frames.sequential(e.id, asset.id, seconds);

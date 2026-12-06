@@ -56,14 +56,30 @@ format 5, and a stability pass with seeded random-edit and random-interaction te
 - More audio effects on the segment mechanism (compressor, reverb), each with a reference and a
   block-independence test.
 
-## 0.2.0: VEGAS project (.veg) import
+## 0.2.0: native VEGAS interoperability foundations (done, partially)
 
-- Read-only import of the parts SandBox can represent: tracks, events, media references, trims,
-  Pan/Crop, fades and crossfades with their curves, the Video FX SandBox has, pitch, generated media,
-  compositing modes and depths, markers, the ruler.
-- Report everything that is not carried over, per event, instead of approximating silently.
-- Needs a clean-room description of the format: no code from other projects without verified
-  provenance and owner approval. Test fixtures must be the owner's own projects.
+Done: a defensive Wave64 reader for `.veg` files of VEGAS 8 to Pro 12 (by record size, never by
+guessing; damaged files refused without touching the open project), an intermediate VEGAS
+document, structural import (tracks, events, takes, groups, media and subclips, generated media,
+Pan/Crop, fades with their curves, compositing modes and depths, the mapped Video FX, pitch,
+markers, the ruler), exact timebase conversion, playback rates and reverse playback, located
+media standing in for native paths once per source, an aggregated and navigable compatibility
+report, preserved native records for what SandBox cannot render, a render warning listing them,
+format 6. Also: the Audio Track FX keyframe pane, nested Grid/Ruler menus, a VEGAS-style bottom
+timeline toolbar, Auto Ripple (three modes), Ignore Event Grouping, Bypass All Audio FX, Trim
+Start/End, event channel modes, custom frame rates (exact ones), WAV and FLAC renders. Evidence
+and limits: [status.md](status.md); format notes: [veg-format.md](veg-format.md).
+
+## 0.2.x: the rest of the 0.2.0 scope
+
+- Frame rates whose frames are not a whole number of ticks (23, 29 fps…): frame boundaries rounded
+  per frame (`round(n × 141120000 × den / num)`), which touches every frame computation.
+- Ordered Audio Event FX (processing the preserved chains), event envelopes, region import.
+- Time Stretch/Compress edit tool; track context menus as in VEGAS; Window Layouts; the expanded
+  Video Preview toolbar; an independent output frame rate in Render As.
+- MP3 render (needs the owner's approval of `@mediabunny/mp3-encoder`); WMV and AVI have no
+  browser writer and stay listed as unavailable.
+- More native effects mapped by identity (each needs a measured parameter correspondence).
 
 ## 0.2.x: more Video FX, transitions, generators and audio effects
 

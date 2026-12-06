@@ -146,3 +146,57 @@ export class FloatingWindow {
     });
   }
 }
+
+/** Smallest heights of the parameter area and of the keyframe pane, in CSS pixels. */
+const MIN_BODY = 90;
+const MIN_PANE = 110;
+
+/**
+ * A draggable divider between a window's parameter area and its keyframe
+ * pane (`pane`, the element after it). The pane's height is presentation
+ * state, remembered per window; it is limited so that neither part can
+ * collapse, also when the window is made smaller later.
+ */
+export function paneSplitter(win: HTMLElement, pane: HTMLElement, prefKey: string): HTMLElement {
+  const el = h('div', { class: 'pane-split', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0', title: 'Drag to divide the parameters and the keyframes' });
+  let wanted: number | null = null;
+  // The parameter area is the element before the divider; the window is the panes' offset parent.
+  const limit = (v: number) => {
+    const body = el.previousElementSibling as HTMLElement | null;
+    const available = win.clientHeight - (body?.offsetTop ?? 0) - el.offsetHeight - MIN_BODY;
+    return Math.round(Math.max(MIN_PANE, Math.min(v, available)));
+  };
+  const set = (v: number) => { wanted = v; pane.style.height = `${limit(v)}px`; };
+  const save = () => { if (wanted !== null) void store.savePref(prefKey, Math.round(wanted)).catch(() => {}); };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const y0 = e.clientY;
+    const h0 = pane.getBoundingClientRect().height;
+    el.setPointerCapture(e.pointerId);
+    const move = (ev: PointerEvent) => set(h0 - (ev.clientY - y0));
+    const done = () => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', done);
+      el.removeEventListener('pointercancel', done);
+      el.removeEventListener('lostpointercapture', done);
+      save();
+    };
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', done);
+    el.addEventListener('pointercancel', done);
+    el.addEventListener('lostpointercapture', done);
+  });
+  el.addEventListener('keydown', (e) => {
+    const d = e.key === 'ArrowUp' ? 20 : e.key === 'ArrowDown' ? -20 : 0;
+    if (!d) return;
+    e.preventDefault();
+    e.stopPropagation();
+    set(pane.getBoundingClientRect().height + d);
+    save();
+  });
+  new ResizeObserver(() => { if (wanted !== null && !win.hidden) pane.style.height = `${limit(wanted)}px`; }).observe(win);
+  void store.loadPref<number>(prefKey).then((v) => { if (typeof v === 'number' && Number.isFinite(v)) set(v); }).catch(() => {});
+  return el;
+}
+

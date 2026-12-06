@@ -1,20 +1,21 @@
 /** Modal dialogs: export, media relinking, project properties, event properties, paste repeat, time selection, shortcuts and about. */
 
 import { APP_VERSION, type App } from '../app.ts';
-import type { Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
-import { projectEnd, sourceLimit } from '../core/model.ts';
+import type { AudioChannels, Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
+import { AUDIO_CHANNELS, projectEnd, sourceLimit } from '../core/model.ts';
 import { MAX_PASTED_EVENTS, clipSpan, expandGroups, moveEvents, pasteRepeat, setAudioFade, setPitch, slipEvents, trimEvents, updateEvent } from '../core/edit.ts';
 import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, unitTicks, wholeCount } from '../core/timing.ts';
 import type { FadeCurve, GridUnit, Project, RulerFormat, RulerSettings } from '../core/model.ts';
 import { DEFAULT_GRID, DEFAULT_RULER } from '../core/model.ts';
 import { BEAT_NOTES, SAMPLE_RATES } from '../core/projectFile.ts';
 import { previewToggle } from './toolWindow.ts';
-import { PROJECT_RATES, TICKS_PER_SECOND, formatTimecode, frameTicks, parseTimecode, rateLabel, type Ticks } from '../core/time.ts';
+import { PROJECT_RATES, TICKS_PER_SECOND, formatTimecode, frameTicks, parseTimecode, rateLabel, rateProblem, reduceRate, type Ticks } from '../core/time.ts';
 import { renderRange } from '../engine/export.ts';
 import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
 import { exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
 import { checkControl, dbField, formatSeconds, h, icon, numberControl } from './dom.ts';
+import { importReportDialog, nativeSummary } from './importReport.ts';
 
 /**
  * A modal dialog. `clear` keeps the workspace undimmed behind it, for dialogs
@@ -43,7 +44,8 @@ const button = (label: string, run: () => void, cls = ''): HTMLButtonElement => 
 
 export function exportDialog(app: App, selectionOnly = false): void {
   if (app.exporting) return;
-  const p = app.project;
+  // Bypass All Audio FX holds for renders too: what is rendered is what plays.
+  const p = app.playProject(app.project);
   const end = projectEnd(p);
   if (end <= 0) { app.notify('The timeline is empty; add media before rendering.', 'warn'); return; }
   const problems = exportProblems(p, app.library);
@@ -53,7 +55,14 @@ export function exportDialog(app: App, selectionOnly = false): void {
   }
   app.player.pause();
   app.exporting = true;
-  const format = h('select', { 'aria-label': 'Format' }, h('option', { value: 'mp4' }, 'MP4 (H.264 video, AAC audio)'), h('option', { value: 'webm' }, 'WebM (VP9 video, Opus audio)'));
+  // The Render As formats. Those SandBox cannot write are listed, disabled, with the reason; none is faked.
+  const format = h('select', { 'aria-label': 'Format' },
+    h('option', { value: 'mp4' }, 'MP4 (H.264 video, AAC audio)'),
+    h('option', { value: 'wav' }, 'WAV (PCM 16-bit stereo audio)'),
+    h('option', { value: 'flac' }, 'FLAC (lossless audio)'),
+    h('option', { value: 'mp3', disabled: true, title: 'Needs the MP3 encoder extension (@mediabunny/mp3-encoder), which is not installed' }, 'MP3 (needs the MP3 encoder extension: not installed)'),
+    h('option', { value: 'wmv', disabled: true, title: 'No Windows Media writer or encoder is available in the browser' }, 'WMV (not available in the browser)'),
+    h('option', { value: 'avi', disabled: true, title: 'No AVI writer is available to SandBox' }, 'AVI (not available in the browser)'));
   const sel = app.timeSelection;
   const region = h('select', { 'aria-label': 'Range', title: 'Render the whole project or only the time selection (the selection is rendered in its original context: animation, transitions and pitched audio continue as in the full render)' },
     h('option', { value: 'all' }, 'Entire project'),
@@ -65,18 +74,29 @@ export function exportDialog(app: App, selectionOnly = false): void {
   const silence = h('label', { class: 'check', hidden: true }, silenceBox, h('span', {}, 'Render without sound'));
   const progress = h('progress', { max: '1', value: '0', class: 'export-progress', hidden: true });
   const status = h('div', { class: 'export-status', 'aria-live': 'polite' });
+  // An imported VEGAS project can hold native features SandBox keeps but does not render: say so before rendering.
+  const kept = nativeSummary(p);
+  const ackBox = h('input', { type: 'checkbox' });
+  const disclosure = kept.length ? h('div', { class: 'export-native', role: 'note' },
+    h('div', {}, `This project came from VEGAS Pro and keeps ${kept.reduce((n, k) => n + k.count, 0)} native item${kept.length === 1 && kept[0].count === 1 ? '' : 's'} SandBox does not render. The render will not include:`),
+    h('ul', {}, ...kept.slice(0, 6).map((k) => h('li', {}, `${k.name}${k.count > 1 ? ` (${k.count})` : ''}`)), kept.length > 6 ? h('li', {}, `and ${kept.length - 6} more kind${kept.length - 6 === 1 ? '' : 's'}`) : ''),
+    h('div', { class: 'export-native-actions' },
+      h('label', { class: 'check' }, ackBox, h('span', {}, 'Render without them')),
+      app.importReport ? button('Review Import Report…', () => importReportDialog(app, app.importReport!)) : ''),
+  ) : '';
   const d = modal('Render As',
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Format'), format),
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Range'), region),
-    info, silence, progress, status,
+    info, disclosure, silence, progress, status,
   );
   const range = (): [Ticks, Ticks] | null => (region.value === 'selection' && app.timeSelection ? app.timeSelection : null);
   d.onClose = () => { app.exporting = false; };
   const audible = hasAudibleAudio(p);
   let plan: ExportPlan | null = null;
   let running = false;
-  const updateStart = () => { start.disabled = running || !plan || (!plan.audioCodec && audible && !silenceBox.checked); };
+  const updateStart = () => { start.disabled = running || !plan || (!plan.audioCodec && audible && !silenceBox.checked) || (kept.length > 0 && !ackBox.checked); };
   silenceBox.addEventListener('change', updateStart);
+  ackBox.addEventListener('change', updateStart);
   const describe = async () => {
     plan = null;
     updateStart();
@@ -88,9 +108,14 @@ export function exportDialog(app: App, selectionOnly = false): void {
       plan = next;
       const r = renderRange(p, range());
       info.replaceChildren(
-        h('div', {}, `${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)} (${r.frames} frames${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''})`),
-        h('div', {}, `Video ${next.videoCodec.toUpperCase()} ${(next.videoBitrate / 1e6).toFixed(1)} Mb/s · Audio ${next.audioCodec ? `${next.audioCodec.toUpperCase()} ${next.audioBitrate / 1000} kb/s` : 'none'}`),
+        next.videoCodec
+          ? h('div', {}, `${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)} (${r.frames} frames${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''})`)
+          : h('div', {}, `Audio only: ${p.settings.sampleRate} Hz stereo, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)}${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''}`),
+        h('div', {}, next.videoCodec
+          ? `Video ${next.videoCodec.toUpperCase()} ${(next.videoBitrate / 1e6).toFixed(1)} Mb/s · Audio ${next.audioCodec ? `${next.audioCodec.toUpperCase()} ${next.audioBitrate / 1000} kb/s` : 'none'}`
+          : next.audioCodec === 'flac' ? 'FLAC, lossless' : 'PCM, 16-bit'),
         ...next.notes.map((n) => h('div', { class: 'note' }, n)),
+        app.prefs.bypassAudioFx ? h('div', { class: 'note' }, 'Bypass All Audio FX is on: the render leaves out track audio effects (Options › Bypass All Audio FX).') : '',
       );
       silence.hidden = !!next.audioCodec || !audible;
     } catch (e) {
@@ -127,6 +152,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
     format.disabled = true;
     region.disabled = true;
     silenceBox.disabled = true;
+    ackBox.disabled = true;
     progress.hidden = false;
     status.textContent = '';
     const t0 = performance.now();
@@ -154,6 +180,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
       format.disabled = false;
       region.disabled = false;
       silenceBox.disabled = false;
+      ackBox.disabled = false;
       progress.hidden = true;
     } finally {
       controller = null;
@@ -166,14 +193,18 @@ export function exportDialog(app: App, selectionOnly = false): void {
 
 export function relinkDialog(app: App, only?: Asset): void {
   const list = h('div', { class: 'relink-list' });
-  const d = modal('Locate Missing Media', h('p', {}, 'SandBox references your media files where they are; it never copies or uploads them. Point it to each file again, or to a folder that contains them.'), list);
+  const native = app.missingAssets().some((a) => a.unresolved);
+  const d = modal('Locate Missing Media', h('p', {}, 'SandBox references your media files where they are; it never copies or uploads them. Point it to each file again, or to a folder that contains them.'),
+    native ? h('p', { class: 'hint' }, 'Media of an imported VEGAS project: choose the original file, or any file to use in its place. Each file is located once for all the events that use it, which keep their timing, offsets, rates, Pan/Crop and effects. Replace Media (Project Media) swaps it again later.') : '',
+    list);
   const render = () => {
     const missing = only ? [only].filter((a) => !app.library.has(a.id)) : app.missingAssets();
     if (!missing.length) { d.close(); app.notify('All media is connected.'); return; }
+    const uses = (id: string) => app.project.tracks.reduce((n, t) => n + t.events.filter((e) => e.source.kind === 'media' && e.source.assetId === id).length, 0);
     list.replaceChildren(...missing.map((a) => h('div', { class: 'relink-item' },
       icon(a.kind === 'audio' ? 'wave' : 'film', 18),
-      h('span', { class: 'media-name' }, a.name),
-      h('span', { class: 'hint' }, `${(a.size / 1024 / 1024).toFixed(1)} MB`),
+      h('span', { class: 'media-name', title: a.origin ?? a.name }, a.name, a.origin ? h('span', { class: 'hint relink-origin' }, a.origin) : ''),
+      h('span', { class: 'hint' }, a.unresolved ? `${uses(a.id)} event${uses(a.id) === 1 ? '' : 's'}` : `${(a.size / 1024 / 1024).toFixed(1)} MB`),
       button('Locate…', () => void pickOne(a)),
     )));
   };
@@ -199,11 +230,12 @@ export function relinkDialog(app: App, only?: Asset): void {
       for await (const entry of (d2 as unknown as { values(): AsyncIterable<FileSystemHandle> }).values()) {
         if (entry.kind === 'directory' && depth < 3) await walk(entry as FileSystemDirectoryHandle, depth + 1);
         else if (entry.kind === 'file') {
-          const asset = missing.find((a) => a.name === entry.name && !app.library.has(a.id));
+          // Native projects' media are matched by name alone (their size is not known).
+          const asset = missing.find((a) => (a.unresolved ? a.name.toLowerCase() === entry.name.toLowerCase() : a.name === entry.name) && !app.library.has(a.id));
           if (!asset) continue;
           const fh = entry as FileSystemFileHandle;
           const file = await fh.getFile();
-          if (file.size === asset.size && (await app.relink(asset, file, fh, true))) found++;
+          if ((asset.unresolved || file.size === asset.size) && (await app.relink(app.project.assets[asset.id] ?? asset, file, fh, true))) found++;
         }
       }
     };
@@ -265,8 +297,25 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
   const even = (v: number) => Math.max(16, Math.min(8192, Math.round(v / 2) * 2));
   const width = numberControl('Width', base.width, { step: 2, min: 16, max: 8192, digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) change({ width: even(v) }); } });
   const height = numberControl('Height', base.height, { step: 2, min: 16, max: 8192, digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) change({ height: even(v) }); } });
-  const rate = h('select', { 'aria-label': 'Frame rate' }, ...PROJECT_RATES.map((r, i) => h('option', { value: String(i) }, `${rateLabel(r)} fps${r.den === 1001 ? ' (NTSC)' : ''}`)));
-  rate.addEventListener('change', () => change({ rate: { ...PROJECT_RATES[Number(rate.value)] } }));
+  const rate = h('select', { 'aria-label': 'Frame rate' }, ...PROJECT_RATES.map((r, i) => h('option', { value: String(i) }, `${rateLabel(r)} fps${r.den === 1001 ? ' (NTSC)' : ''}`)), h('option', { value: 'custom' }, 'Custom…'));
+  // A custom rate: a fraction typed as numerator and denominator (e.g. 60000/1001), up to 240 fps.
+  const rateNote = h('span', { class: 'hint' });
+  let customRate = { ...base.rate };
+  const tryRate = (r: { num: number; den: number }) => {
+    customRate = r;
+    const problem = rateProblem(r);
+    rateNote.textContent = problem ?? `${(r.num / r.den).toFixed(3)} fps`;
+    rateNote.classList.toggle('note', !!problem);
+    if (!problem) change({ rate: reduceRate(r) });
+  };
+  const rateNum = numberControl('Rate', base.rate.num, { step: 1, min: 1, max: 1_000_000, digits: 0, integer: true, title: 'Frames (numerator of the rate)', onInput: (v, f) => { if (f) tryRate({ num: v, den: customRate.den }); } });
+  const rateDen = numberControl('/', base.rate.den, { step: 1, min: 1, max: 1_000_000, digits: 0, integer: true, title: 'Seconds (denominator of the rate): 1001 for NTSC rates', onInput: (v, f) => { if (f) tryRate({ num: customRate.num, den: v }); } });
+  const customRow = h('div', { class: 'button-row custom-rate' }, rateNum.el, rateDen.el, rateNote);
+  customRow.hidden = PROJECT_RATES.some((r) => r.num === base.rate.num && r.den === base.rate.den);
+  rate.addEventListener('change', () => {
+    if (rate.value === 'custom') { customRow.hidden = false; tryRate({ ...next.rate }); return; }
+    change({ rate: { ...PROJECT_RATES[Number(rate.value)] } });
+  });
   const quality = h('select', { 'aria-label': 'Full-resolution rendering quality' }, h('option', { value: 'good' }, 'Good (bilinear)'), h('option', { value: 'best' }, 'Best (filtered when scaling down)'));
   quality.addEventListener('change', () => change({ quality: quality.value === 'good' ? undefined : 'best' }));
   const resample = h('select', { 'aria-label': 'Resample mode' }, h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'));
@@ -276,6 +325,7 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Template'), template),
     h('div', { class: 'panel-grid' }, width.el, height.el),
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Frame rate'), rate),
+    customRow,
     h('label', { class: 'field wide', title: 'Good samples scaled pictures bilinearly; Best also filters over several source pixels where a picture is scaled down (sharper renders of large stills, more work)' }, h('span', { class: 'field-label' }, 'Rendering quality'), quality),
     h('label', { class: 'field wide', title: 'For media with fewer frames per second than the project: Disable shows each source frame until the next; Frame blend mixes the two neighbouring frames by how far between them each project frame falls. No optical flow.' }, h('span', { class: 'field-label' }, 'Resample mode'), resample),
     h('p', { class: 'hint' }, 'Fixed in SandBox: square pixels (1.0), progressive scan, no output rotation, 8-bit full-range values composited at video gamma (2.222, as VEGAS\'s 8-bit modes) in 16-bit floating-point intermediates where the GPU allows. VEGAS\'s Smart resample is not reproduced.'),
@@ -332,7 +382,12 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
     template.value = t >= 0 ? String(t) : '';
     width.set(next.width);
     height.set(next.height);
-    rate.value = String(PROJECT_RATES.findIndex((r) => r.num === next.rate.num && r.den === next.rate.den));
+    const listed = PROJECT_RATES.findIndex((r) => r.num === next.rate.num && r.den === next.rate.den);
+    rate.value = listed >= 0 && customRow.hidden ? String(listed) : 'custom';
+    if (listed < 0) customRow.hidden = false;
+    rateNum.set(next.rate.num);
+    rateDen.set(next.rate.den);
+    if (!rateProblem(next.rate) && rate.value === 'custom') rateNote.textContent = `${(next.rate.num / next.rate.den).toFixed(3)} fps`;
     quality.value = next.quality ?? 'good';
     resample.value = next.resample ?? 'disable';
     sr.value = String(next.sampleRate);
@@ -429,7 +484,7 @@ export function eventPropertiesDialog(app: App): void {
   const focusId: Id = (app.focusEvent()?.event ?? first).id;
   const owner = {};
   /** Pending changes per field, applied in this order to the committed project. */
-  const ORDER = ['position', 'length', 'offset', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve'] as const;
+  const ORDER = ['position', 'length', 'offset', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'channels'] as const;
   type Field = (typeof ORDER)[number];
   const pending = new Map<Field, (p: Project) => Project>();
   const rate = () => app.project.settings.rate;
@@ -483,6 +538,12 @@ export function eventPropertiesDialog(app: App): void {
   };
   const fadeInCurve = curveSel('in');
   const fadeOutCurve = curveSel('out');
+  const channels = h('select', { 'aria-label': 'Channels', title: 'Event › Channels: which source channels reach each side (Combine plays the halved sum on both)' },
+    ...AUDIO_CHANNELS.map((c) => h('option', { value: c.value }, c.label)));
+  channels.addEventListener('change', () => set('channels', each<AudioEvent>('audio', (e) => {
+    const { channels: _old, ...rest } = e;
+    return channels.value === 'both' ? rest as AudioEvent : { ...rest, channels: channels.value as AudioChannels };
+  })));
   const info = h('div', { class: 'export-info' });
   const timingNote = h('p', { class: 'hint' });
   const status = h('p', { class: 'hint' });
@@ -491,7 +552,8 @@ export function eventPropertiesDialog(app: App): void {
   const audioRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Audio'), gain.el,
     h('div', { class: 'button-row' }, pitch.el, pitchCents, h('button', { type: 'button', onclick: () => { pitch.set(0); set('pitch', (p) => setPitch(p, audioIds(p), 0)); } }, 'Reset')),
     h('div', { class: 'button-row' }, fadeIn.el, fadeInCurve),
-    h('div', { class: 'button-row' }, fadeOut.el, fadeOutCurve));
+    h('div', { class: 'button-row' }, fadeOut.el, fadeOutCurve),
+    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Channels'), channels));
   const d = modal('Event Properties',
     info,
     h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Timing'), position.el, length.el, offset.el, timingNote),
@@ -534,6 +596,8 @@ export function eventPropertiesDialog(app: App): void {
     const curves = (k: 'fadeInCurve' | 'fadeOutCurve') => [...new Set(audios.map((x) => x[k] ?? 'linear'))];
     fadeInCurve.value = curves('fadeInCurve').length === 1 ? curves('fadeInCurve')[0] : '';
     fadeOutCurve.value = curves('fadeOutCurve').length === 1 ? curves('fadeOutCurve')[0] : '';
+    const routes = [...new Set(audios.map((x) => x.channels ?? 'both'))];
+    channels.value = routes.length === 1 ? routes[0] : '';
     const pitches = [...new Set(audios.map((x) => x.pitch))];
     pitchCents.textContent = pitches.length === 1 ? `${pitches[0]} cents` : `${pitches.length} values`;
     const names = [...new Set(sel.map((x: TimelineEvent) => (x.source.kind === 'media' ? app.project.assets[x.source.assetId]?.name ?? '' : 'Generated media')))];

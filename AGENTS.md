@@ -64,6 +64,9 @@ Browser checks:
 - **Every user-adjustable number has a typed field** next to any slider or handle (owner rule since 0.1.2): use `numberControl`/`dbField` from `ui/dom.ts`, with real units, validated parsing (empty or malformed text is no value), stepping from the exact value, Esc and pointer-cancel reverting a scrub, and one undo step per change. Categorical choices and text need no number.
 - **The Pan/Crop window as approved in 0.1.1 stays**: resizable/maximizable window, large workspace with its own camera, eight handles and a rotation handle, flip-aware orientation mark, typed properties, the current source frame. Extend it; don't redesign it.
 
+- **Native `.veg` files are read-only data.** Never write to them, never execute or load anything they name (plug-ins, scripts, paths), never make a network request from them. Choose a record's layout by its own size field, never by guessing; turn a structure that does not fit into a report finding, not an exception. Map an effect by its plug-in id or class GUID only, never by its preset name. Whatever SandBox cannot render is kept as a native record and reported, never approximated silently. Format facts from outside sources are noted with their source in `docs/veg-format.md`; their code is not copied.
+- **Private corpus stays private.** The owner's `.veg` projects and media live in the git-ignored `tests/e2e/media/`; unit tests that use them skip when they are absent.
+
 ## Conventions
 
 - TypeScript with `strict`, `erasableSyntaxOnly` (no enums, namespaces or parameter properties) and `.ts` import extensions. No framework: the UI is plain DOM and canvas (`src/ui/dom.ts` has the helpers).
@@ -75,17 +78,18 @@ Browser checks:
 ## Map
 
 ```
-src/core      model, time, timing (rulers, grid, musical time), anim (keyframes), params (definitions, channels), edit, history, pancrop,
-              timeline (crossfades, transitions, layers, compositing tree), compositing, effects, audioEffects, transitions, generators,
-              components (catalog), projectFile
+src/core      model, time, timing (rulers, grid, musical time), anim (keyframes), params (definitions, channels), edit, ripple, history,
+              pancrop, timeline (crossfades, transitions, layers, compositing tree), compositing, effects, audioEffects, transitions,
+              generators, components (catalog), projectFile
+src/core/veg  native VEGAS import: riff (Wave64), read (records → document), document, catalog (identities), import (→ project + report)
 src/media     library (probe, thumbnails, peaks), frames (decode lanes, exact access)
 src/audio     pcm (chunk cache), mixer, metronome, output (AudioWorklet clock), pitch (runs, worker), stretch (+ stretch/ wasm)
 src/render    compositor (WebGL 2), shaders, text
 src/engine    frame (layer assembly), player, export
 src/persist   store (IndexedDB)
-src/ui        workspace, timeline, preview, externalPreview, organizer, eventWindow, chainWindow (Track/Output FX), transitionWindow,
+src/ui        workspace, timeline, timelineBar (bottom toolbar), importReport, preview, externalPreview, organizer, eventWindow, chainWindow (Track/Output FX), transitionWindow,
               toolWindow, panCropEditor, effectEditor, keyframes (hierarchy), params (controls, rows), panels, dialogs, menu, dom
 third_party   vendored Signalsmith Stretch and Linear (MIT), built into src/audio/stretch/stretch.wasm
 tests         unit tests (*.test.ts), browser/ checks, e2e/ checks, bench/ measurements
-docs          architecture, status, roadmap
+docs          architecture, status, roadmap, veg-format (native format notes and their evidence)
 ```

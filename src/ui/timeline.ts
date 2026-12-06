@@ -6,8 +6,9 @@
 
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
-import { eventEnd, findEvent, projectEnd, sourceLimit } from '../core/model.ts';
-import { addTrack, expandGroups, insertText, moveEvents, moveTrack, removeTrack, setAudioFade, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
+import { AUDIO_CHANNELS, eventEnd, findEvent, projectEnd, sourceLimit } from '../core/model.ts';
+import { rippleMove, rippleTrim } from '../core/ripple.ts';
+import { updateEvent, addTrack, expandGroups, insertText, moveEvents, moveTrack, removeTrack, setAudioFade, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
 import { chainOf, crossfadePartner, explicitFades, fadeShape, fadeSpecs } from '../core/timeline.ts';
 import { formatRuler, gridLines, gridOf, measureTicks, beatTicks, nearestGrid, rulerOf, spacingTicks } from '../core/timing.ts';
 import { isEffectKind } from '../core/effects.ts';
@@ -116,6 +117,8 @@ type Drag =
   | { kind: 'range'; mode: 'new' | 'start' | 'end' | 'move'; x0: number; anchor: Ticks; started: boolean; base: [Ticks, Ticks] | null };
 
 export class TimelineView {
+  /** Zoom controls, shown by the timeline toolbar under the track headers. */
+  readonly zoomBar: HTMLElement;
   readonly el: HTMLElement;
   private headers: HTMLElement;
   private canvas: HTMLCanvasElement;
@@ -163,7 +166,7 @@ export class TimelineView {
       onInput: (v, final) => { if (final) this.setVisible(v); },
     });
     this.viewField.el.classList.add('tl-view-field');
-    const zoomBar = h('div', { class: 'timeline-zoom' },
+    this.zoomBar = h('div', { class: 'timeline-zoom' },
       iconButton('zoomOut', 'Zoom out (-)', () => this.zoom(1 / 1.5)),
       iconButton('zoomIn', 'Zoom in (=)', () => this.zoom(1.5)),
       iconButton('fit', 'Fit the project (\\)', () => this.fit()),
@@ -175,7 +178,7 @@ export class TimelineView {
       h('div', { class: 'timeline-left' }, corner, this.headers),
       h('div', { class: 'timeline-right' }, this.canvas),
       this.vTrack,
-      zoomBar,
+      h('div', { class: 'tl-corner-fill' }),
       this.hTrack,
     );
     new ResizeObserver(() => this.draw()).observe(this.canvas);
@@ -596,7 +599,8 @@ export class TimelineView {
       const exclude = new Set(d.ids);
       const edgeT = d.edge === 'start' ? d.anchor.start : eventEnd(d.anchor);
       const target = this.snap(edgeT + (x - d.x0) / this.pxPerTick, exclude, { video: d.video, trackIds: this.tracksOf(d.base, d.ids) });
-      this.app.update(trimEvents(d.base, d.ids, d.edge, target - edgeT));
+      const scope = this.app.ripple;
+      this.app.update(scope ? rippleTrim(d.base, d.ids, d.edge, target - edgeT, scope) : trimEvents(d.base, d.ids, d.edge, target - edgeT));
     } else if (d.kind === 'move') {
       if (!d.started) {
         if (Math.abs(x - d.x0) < 4 && Math.abs(y - d.y0) < 4) return;
@@ -625,7 +629,8 @@ export class TimelineView {
       const typed = d.base.tracks.filter((t) => t.type === d.type);
       const over = row && row.track.type === d.type ? typed.findIndex((t) => t.id === row.track.id) : -1;
       const shift = over >= 0 ? over - d.startTrack : 0;
-      this.app.update(moveEvents(d.base, d.ids, delta, shift, d.type));
+      const scope = this.app.ripple;
+      this.app.update(scope ? rippleMove(d.base, d.ids, delta, scope, shift, d.type) : moveEvents(d.base, d.ids, delta, shift, d.type));
     }
     this.draw();
   }
@@ -878,6 +883,18 @@ export class TimelineView {
         { label: 'Add Fade In', run: () => app.edit('Add fade in', (p) => setFade(p, hit.event.id, 'in', Math.min(app.transitionLength(), Math.floor(hit.event.length / 2)))), disabled: !!(hit.event as VideoEvent).fadeIn },
         { label: 'Add Fade Out', run: () => app.edit('Add fade out', (p) => setFade(p, hit.event.id, 'out', Math.min(app.transitionLength(), Math.floor(hit.event.length / 2)))), disabled: !!(hit.event as VideoEvent).fadeOut },
       ] : [];
+      const audios = app.selectedEvents().filter((x): x is AudioEvent => x.type === 'audio');
+      const route = (x: AudioEvent) => x.channels ?? 'both';
+      const channelItems: (MenuItem | null)[] = !video && audios.length ? [{
+        label: 'Channels', run: () => {},
+        items: AUDIO_CHANNELS.map((c) => ({
+          label: c.label, checked: audios.every((x) => route(x) === c.value),
+          run: () => void app.edit(`Channels: ${c.label}`, (p) => audios.reduce((q, x) => updateEvent<AudioEvent>(q, x.id, (ev) => {
+            const { channels: _old, ...rest } = ev;
+            return c.value === 'both' ? rest as AudioEvent : { ...rest, channels: c.value };
+          }), p)),
+        })),
+      }, null] : [];
       showMenu(e.clientX, e.clientY, [
         { label: 'Split at Cursor', key: 'S', run: () => app.split() },
         { label: 'Copy', key: 'Ctrl+C', run: () => app.copy() },
@@ -889,6 +906,7 @@ export class TimelineView {
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selectedEvents().some((ev) => ev.groupId) },
         null,
         ...(fadeItems.length ? [...fadeItems, null] : []),
+        ...channelItems,
         { label: 'Event FX and Pan/Crop…', run: () => this.onOpenEvent?.(hit.event.id), disabled: !video },
         { label: 'Properties…', key: 'Alt+Enter', run: () => this.onProperties?.() },
       ]);

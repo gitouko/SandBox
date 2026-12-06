@@ -21,7 +21,7 @@ import { componentsOf } from '../core/components.ts';
 import { TICKS_PER_SECOND } from '../core/time.ts';
 import { h, icon, iconButton } from './dom.ts';
 import { EffectEditor, type ChainHost } from './effectEditor.ts';
-import { FloatingWindow } from './floatingWindow.ts';
+import { FloatingWindow, paneSplitter } from './floatingWindow.ts';
 import { KeyframeView, type Row } from './keyframes.ts';
 import { showMenu } from './menu.ts';
 import { paramRows, type ParamAccess } from './params.ts';
@@ -56,7 +56,8 @@ export class ChainWindow {
     this.body = h('div', { class: 'window-body effect-body' });
     this.keys = new KeyframeView(app, () => this.event(), (label, fn, final) => this.edit(label, fn, final), () => this.cancelEdit());
     this.keys.onCursor = () => this.editor?.update();
-    this.el = h('section', { class: 'floating-window chain-window', role: 'dialog', 'aria-label': 'Track FX', hidden: true }, title, this.chainBar, this.body, this.keys.el);
+    this.el = h('section', { class: 'floating-window chain-window', role: 'dialog', 'aria-label': 'Track FX', hidden: true }, title, this.chainBar, this.body);
+    this.el.append(paneSplitter(this.el, this.keys.el, 'chainWindow.keys'), this.keys.el);
     this.win = new FloatingWindow(this.el, title, 'chainWindow', [480, 380], () => {
       const width = Math.min(900, window.innerWidth - 32);
       const height = Math.min(640, window.innerHeight - 56);

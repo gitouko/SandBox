@@ -24,11 +24,12 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
+import { isRetimed, sourceTime } from '../core/model.ts';
 import { audibleTracks, audioFadeGain, audioFadeWindows, audioParts, eventFades, eventsInRange, type Fades } from '../core/timeline.ts';
 import { activeChain, applyAudioChain, statefulChain } from '../core/audioEffects.ts';
 import { TICKS_PER_SECOND, sampleTicks, type Ticks } from '../core/time.ts';
 import type { PcmCache } from './pcm.ts';
-import { runReady, runReadyEnd, type PitchCache } from './pitch.ts';
+import { needsRun, runReady, runReadyEnd, type PitchCache } from './pitch.ts';
 
 /** Peaks above this level (−1 dBFS) are softly limited toward full scale. */
 const CLIP_KNEE = 0.891;
@@ -107,10 +108,11 @@ export function neededAudio(p: Project, pcm: PcmCache, t0: Ticks, t1: Ticks): Ne
   ];
   for (const { event: e } of parts) {
     const rate = pcm.rateOf(e.source.assetId);
-    if (!rate || e.pitch) continue;
+    if (!rate || needsRun(e)) continue;
     const stateful = statefulChain(parts.find((x) => x.event === e)!.track.audioEffects);
-    let s0 = e.offset + (Math.max(stateful ? ext0 : t0, e.start) - e.start);
-    let s1 = e.offset + (Math.min(stateful ? ext1 : t1, e.start + e.length) - e.start);
+    const a = sourceTime(e, Math.max(stateful ? ext0 : t0, e.start));
+    const b = sourceTime(e, Math.min(stateful ? ext1 : t1, e.start + e.length));
+    let [s0, s1] = a <= b ? [a, b] : [b, a + 1];
     const asset = p.assets[e.source.assetId];
     if (asset?.loop && asset.duration > 0) {
       const d = asset.duration;
@@ -128,19 +130,19 @@ export function neededAudio(p: Project, pcm: PcmCache, t0: Ticks, t1: Ticks): Ne
  * band-limited interpolator at the file's own rate (exact at whole samples).
  * Returns false when a needed chunk is not resident.
  */
-export function sourceSampleAt(pcm: PcmCache, assetId: Id, rate: number, pos: number, out: [number, number]): boolean {
+export function sourceSampleAt(pcm: PcmCache, assetId: Id, rate: number, pos: number, out: [number, number], cutoff = 0.5): boolean {
   let k = Math.floor(pos);
   let phase = Math.round((pos - k) * PHASES);
   if (phase === PHASES) { k++; phase = 0; }
   const read = (i: number) => (i < 0 ? null : pcm.chunkAt(assetId, i, rate));
-  if (phase === 0) {
+  if (phase === 0 && cutoff === 0.5) {
     const c = read(k);
     if (k >= 0 && !c) return false;
     out[0] = c ? c.chunk.l[k - c.base] : 0;
     out[1] = c ? c.chunk.r[k - c.base] : 0;
     return true;
   }
-  const table = kernel(0.5);
+  const table = kernel(cutoff);
   let sl = 0;
   let sr = 0;
   for (let j = 0; j < TAPS; j++) {
@@ -178,8 +180,11 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Tr
   const table = kernel(sameRate ? 0.5 : CUTOFF * Math.min(1, sr / rate));
   // A pitched event reads its processed run: one buffer indexed from the run's first
   // sample, zero outside the run and missing where processing has not arrived yet.
-  const run = e.pitch ? pitch?.lookup(p, track, e) ?? null : null;
-  if (e.pitch && !run) return true;
+  const processed = needsRun(e);
+  const run = processed ? pitch?.lookup(p, track, e) ?? null : null;
+  if (processed && !run) return true;
+  // A run of a retimed event is indexed in timeline time; other retimed events read their source line directly.
+  const retimed = isRetimed(e);
   const asset = p.assets[assetId];
   const loop = !run && asset?.loop ? asset.duration : 0;
   const shift = run ? run.i0 : 0;
@@ -196,9 +201,19 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Tr
     if (!c) { missing = true; return 0; }
     return (ch === 0 ? c.chunk.l : c.chunk.r)[i - c.base];
   };
+  // Event › Channels: 0 both, 1 left only, 2 right only, 3 combine, 4 swap.
+  const route = e.channels === 'left' ? 1 : e.channels === 'right' ? 2 : e.channels === 'combine' ? 3 : e.channels === 'swap' ? 4 : 0;
+  const put = (i: number, a: number, b: number, g: number) => {
+    if (route === 1) b = a;
+    else if (route === 2) a = b;
+    else if (route === 3) a = b = (a + b) / 2;
+    else if (route === 4) { const x = a; a = b; b = x; }
+    L[i] += a * g;
+    R[i] += b * g;
+  };
   for (let i = i0; i < i1; i++) {
     const t = t0 + i * tps;
-    let s = e.offset + (t - e.start);
+    let s = run && retimed ? t : retimed ? sourceTime(e, t) : e.offset + (t - e.start);
     if (loop) s = ((s % loop) + loop) % loop;
     const pos = s / nativeTicks - shift;
     let k = Math.floor(pos);
@@ -207,8 +222,8 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Tr
     let g = gain;
     if (t < fadeInEnd || t >= fadeOutStart) g *= audioFadeGain(e, fades, t);
     if (sameRate && phase === 0) {
-      L[i] += at(0, k) * g;
-      R[i] += at(1, k) * g;
+      if (route) put(i, at(0, k), at(1, k), g);
+      else { L[i] += at(0, k) * g; R[i] += at(1, k) * g; }
       continue;
     }
     const first = k - HALF_TAPS + 1;
@@ -233,8 +248,8 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Tr
         sr2 += at(1, first + j) * c;
       }
     }
-    L[i] += sl * g;
-    R[i] += sr2 * g;
+    if (route) put(i, sl, sr2, g);
+    else { L[i] += sl * g; R[i] += sr2 * g; }
   }
   return missing;
 }

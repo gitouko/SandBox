@@ -51,6 +51,8 @@ export interface PlayerDeps {
 
 export class Player {
   playing = false;
+  /** Where the last playback started (Stop returns there). */
+  startedAt: Ticks = 0;
   /** Paused position, or the position playback started from. */
   position: Ticks = 0;
   onTime: ((t: Ticks) => void) | null = null;
@@ -192,6 +194,7 @@ export class Player {
     const generation = ++this.generation;
     // Preroll: the first second of audio and the first picture, so both start together.
     const start = this.position;
+    this.startedAt = start;
     this.startSample = Math.round(start / tps);
     const loads: Promise<unknown>[] = [];
     for (const [a, b] of this.ahead(0, TICKS_PER_SECOND, tps)) {

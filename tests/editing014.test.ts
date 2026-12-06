@@ -174,7 +174,7 @@ test('format 5: chains, the Parametric EQ and Difference Squared round-trip; old
   project = splitEvents(project, null, 3 * S).project;
   project = { ...project, tracks: project.tracks.map((t) => (t.type === 'audio' ? { ...t, audioEffects: [createAudioEffect('eq', { b2gain: 6 })] } : { ...t, compositeMode: 'difference-squared' as const })) };
   const text = serializeProject(project, 'test');
-  assert.equal(JSON.parse(text).version, 5);
+  assert.equal(JSON.parse(text).version, FORMAT_VERSION);
   assert.deepEqual(parseProject(text), JSON.parse(JSON.stringify(project)));
   const v4 = JSON.parse(text);
   v4.version = 4;

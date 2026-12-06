@@ -5,8 +5,12 @@ import { addTrack } from '../core/edit.ts';
 import { projectEnd } from '../core/model.ts';
 import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
+import { TimelineBar } from './timelineBar.ts';
+import { RIPPLE_SCOPES } from '../core/ripple.ts';
 import { aboutDialog, eventPropertiesDialog, exportDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
 import { ChainWindow } from './chainWindow.ts';
+import { importReportDialog } from './importReport.ts';
+import { VegFormatError } from '../core/veg/riff.ts';
 import { ExternalPreview } from './externalPreview.ts';
 import { transitionWindow } from './transitionWindow.ts';
 import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, gridOf, rulerOf } from '../core/timing.ts';
@@ -31,6 +35,7 @@ const MAX_RECENT = 15;
 export class Workspace {
   readonly el: HTMLElement;
   private timeline: TimelineView;
+  private bar: TimelineBar;
   private preview: PreviewView;
   private media: MediaPanel;
   private organizers: Record<ComponentType, Organizer>;
@@ -39,7 +44,7 @@ export class Workspace {
   readonly external: ExternalPreview;
   private notices: HTMLElement;
   private titleEl: HTMLElement;
-  private toggles: { snap: HTMLButtonElement; quantize: HTMLButtonElement; metronome: HTMLButtonElement; xfade: HTMLButtonElement; undo: HTMLButtonElement; redo: HTMLButtonElement };
+  private toggles: { quantize: HTMLButtonElement; metronome: HTMLButtonElement; undo: HTMLButtonElement; redo: HTMLButtonElement };
   private tabs: Record<'media' | ComponentType, HTMLButtonElement>;
   private readonly app: App;
 
@@ -80,6 +85,7 @@ export class Workspace {
       ['File', () => [
         { label: 'New Project', key: 'Ctrl+Alt+N', run: () => this.newProject() },
         { label: 'Open Project…', key: 'Ctrl+O', run: () => void this.open() },
+        { label: 'Import VEGAS Project (.veg)…', run: () => void this.open(true), title: 'Open a VEGAS Pro project as a new SandBox project; the .veg file is only read' },
         { label: 'Save', key: 'Ctrl+S', run: () => void this.save(false) },
         { label: 'Save As…', key: 'Ctrl+Shift+S', run: () => void this.save(true) },
         { label: 'Rename Project…', run: () => this.renameDialog() },
@@ -88,6 +94,7 @@ export class Workspace {
         null,
         { label: 'Import Media…', key: 'Ctrl+I', run: () => void this.importMedia() },
         { label: 'Locate Missing Media…', run: () => relinkDialog(app), disabled: !app.missingAssets().length },
+        { label: 'Native Import Report…', run: () => { if (app.importReport) importReportDialog(app, app.importReport); }, disabled: !app.importReport },
         null,
         { label: 'Render As…', key: 'Ctrl+M', run: () => exportDialog(app) },
         { label: 'Render Time Selection…', run: () => exportDialog(app, true), disabled: !app.timeSelection },
@@ -109,6 +116,8 @@ export class Workspace {
         { label: 'Delete', key: 'Del', run: () => app.deleteSelection(), disabled: !app.selection.size },
         null,
         { label: 'Split', key: 'S', run: () => app.split() },
+        { label: 'Trim Start', key: 'Alt+[', run: () => app.trimToCursor('start'), disabled: !app.selection.size },
+        { label: 'Trim End', key: 'Alt+]', run: () => app.trimToCursor('end'), disabled: !app.selection.size },
         { label: 'Select All', key: 'Ctrl+A', run: () => app.selectAll() },
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selection.size },
@@ -156,22 +165,39 @@ export class Workspace {
           { label: 'Snap to Markers', key: 'Shift+F8', checked: pr.snapMarkers, run: flip('snapMarkers') },
           { label: 'Snap to All Events', key: 'Ctrl+Shift+F8', checked: pr.snapAllEvents, run: flip('snapAllEvents') },
           null,
-          ...(['ruler', 'measure', 'beat', 'quarter', 'eighth', 'sixteenth', 'triplet-eighth', 'frame', 'second'] as GridUnit[]).map((u) => ({
-            label: `Grid: ${GRID_UNITS.find((x) => x.value === u)!.label}`, checked: grid.unit === u && (u === 'ruler' || grid.count === 1),
-            run: () => app.edit('Grid spacing', (p) => ({ ...p, settings: { ...p.settings, grid: u === 'ruler' ? undefined : { unit: u, count: 1 } } })),
-          })),
+          {
+            label: `Grid: ${grid.unit === 'ruler' ? 'Ruler marks' : `${grid.count > 1 ? `${grid.count} × ` : ''}${GRID_UNITS.find((x) => x.value === grid.unit)?.label ?? grid.unit}`}`, run: () => {},
+            items: [
+              ...(['ruler', 'measure', 'beat', 'quarter', 'eighth', 'sixteenth', 'triplet-eighth', 'frame', 'second'] as GridUnit[]).map((u) => ({
+                label: GRID_UNITS.find((x) => x.value === u)!.label, checked: grid.unit === u && (u === 'ruler' || grid.count === 1),
+                run: () => app.edit('Grid spacing', (p) => ({ ...p, settings: { ...p.settings, grid: u === 'ruler' ? undefined : { unit: u, count: 1 } } })),
+              })),
+            ],
+          },
+          {
+            label: `Ruler: ${RULER_FORMATS.find((f) => f.value === ruler.format)?.label ?? ruler.format}`, run: () => {},
+            items: [
+              ...RULER_FORMATS.map((f) => ({
+                label: f.label, checked: ruler.format === f.value, disabled: f.value === 'smpte-drop' && !dropFramesPerMinute(s.rate),
+                run: () => app.edit('Ruler format', (p) => ({ ...p, settings: { ...p.settings, ruler: { ...rulerOf(p.settings), format: f.value as RulerFormat } } })),
+              })),
+            ],
+          },
           { label: 'Grid Spacing and Ruler…', run: () => settingsDialog(app, 'ruler') },
-          null,
-          ...RULER_FORMATS.map((f) => ({
-            label: `Ruler: ${f.label}`, checked: ruler.format === f.value, disabled: f.value === 'smpte-drop' && !dropFramesPerMinute(s.rate),
-            run: () => app.edit('Ruler format', (p) => ({ ...p, settings: { ...p.settings, ruler: { ...rulerOf(p.settings), format: f.value as RulerFormat } } })),
-          })),
           null,
           { label: 'Metronome', checked: pr.metronome, run: flip('metronome') },
           { label: 'Metronome Volume and Accent…', run: () => this.metronomeDialog() },
           null,
           { label: 'Live Preview of Proposed Changes', checked: pr.livePreview, run: flip('livePreview') },
           { label: 'Automatic Crossfades (new overlaps)', checked: app.project.settings.autoCrossfade, run: () => this.toggleCrossfades() },
+          null,
+          { label: 'Auto Ripple', key: 'Ctrl+L', checked: pr.autoRipple, run: () => app.setPref('autoRipple', !pr.autoRipple) },
+          {
+            label: `Auto Ripple Mode: ${RIPPLE_SCOPES.find((r) => r.value === pr.rippleScope)?.label}`, run: () => {},
+            items: RIPPLE_SCOPES.map((r) => ({ label: r.label, checked: pr.rippleScope === r.value, run: () => app.setPref('rippleScope', r.value) })),
+          },
+          { label: 'Ignore Event Grouping', key: 'Ctrl+Shift+U', checked: pr.ignoreGrouping, run: () => app.setPref('ignoreGrouping', !pr.ignoreGrouping) },
+          { label: 'Bypass All Audio FX', checked: pr.bypassAudioFx, run: () => app.setPref('bypassAudioFx', !pr.bypassAudioFx), title: 'Leave track audio effects out of playback and renders until turned off' },
         ];
       }],
       ['Help', () => [
@@ -194,10 +220,8 @@ export class Workspace {
     this.toggles = {
       undo: iconButton('undo', 'Undo (Ctrl+Z)', () => app.undo()),
       redo: iconButton('redo', 'Redo (Ctrl+Y)', () => app.redo()),
-      snap: toggle('magnet', 'Enable Snapping (F8); Shift while dragging inverts it', () => app.setPref('snapping', !app.prefs.snapping)),
       quantize: toggle('frames', 'Quantize to Frames (Alt+F8)', () => app.setPref('quantize', !app.prefs.quantize)),
       metronome: toggle('metronome', 'Metronome (playback only)', () => app.setPref('metronome', !app.prefs.metronome)),
-      xfade: toggle('xfade', 'Automatic crossfades for overlaps created from now on (existing overlaps stay as they are)', () => this.toggleCrossfades()),
     };
     this.titleEl = h('span', { class: 'doc-title' });
     const toolbar = h('div', { class: 'toolbar', role: 'toolbar', 'aria-label': 'Main toolbar' },
@@ -213,7 +237,8 @@ export class Workspace {
       iconButton('text', 'Insert text at cursor', () => this.timeline.insertTextAt(app.time)),
       iconButton('marker', 'Insert marker at cursor (M)', () => app.insertMarker()),
       h('span', { class: 'sep' }),
-      this.toggles.snap, this.toggles.quantize, this.toggles.xfade, this.toggles.metronome,
+      // Snapping and automatic crossfades are on the timeline toolbar, as in VEGAS.
+      this.toggles.quantize, this.toggles.metronome,
       h('span', { class: 'sep' }),
       h('button', { class: 'render-btn', type: 'button', title: 'Render the project to a video file (Ctrl+M)', onclick: () => exportDialog(app) }, icon('render', 16), 'Render'),
     );
@@ -234,7 +259,8 @@ export class Workspace {
     const vSplit = h('div', { class: 'splitter vertical', role: 'separator', 'aria-orientation': 'vertical', tabindex: '0', title: 'Drag to resize' });
     const hSplit = h('div', { class: 'splitter horizontal', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0', title: 'Drag to resize' });
     const upper = h('div', { class: 'upper' }, left, vSplit, this.preview.el);
-    const timelineSection = h('section', { class: 'timeline-panel panel', 'aria-label': 'Timeline' }, this.timeline.el);
+    this.bar = new TimelineBar(app, this.timeline.zoomBar, { toggleCrossfades: () => this.toggleCrossfades(), trim: (edge) => app.trimToCursor(edge) });
+    const timelineSection = h('section', { class: 'timeline-panel panel', 'aria-label': 'Timeline' }, this.timeline.el, this.bar.el);
     this.el = h('div', { class: 'workspace' },
       h('header', { class: 'topbar' }, h('span', { class: 'brand' }, h('span', { class: 'brand-mark' }), 'SandBox'), menubar, toolbar, h('span', { class: 'spacer' }), this.titleEl),
       upper, hSplit, timelineSection,
@@ -299,18 +325,17 @@ export class Workspace {
   render(): void {
     const app = this.app;
     this.timeline.render();
+    this.bar.render();
     this.preview.render();
     this.media.render();
     this.eventWindow.render();
     this.chainWindow.render();
     this.toggles.undo.disabled = !app.history.canUndo;
     this.toggles.redo.disabled = !app.history.canRedo;
-    for (const [btn, on] of [[this.toggles.snap, app.prefs.snapping], [this.toggles.quantize, app.prefs.quantize], [this.toggles.metronome, app.prefs.metronome]] as const) {
+    for (const [btn, on] of [[this.toggles.quantize, app.prefs.quantize], [this.toggles.metronome, app.prefs.metronome]] as const) {
       btn.classList.toggle('on', on);
       btn.setAttribute('aria-pressed', String(on));
     }
-    this.toggles.xfade.classList.toggle('on', app.project.settings.autoCrossfade);
-    this.toggles.xfade.setAttribute('aria-pressed', String(app.project.settings.autoCrossfade));
     const title = `${app.dirty ? '• ' : ''}${app.fileName}`;
     this.titleEl.textContent = title;
     document.title = `${title} - SandBox`;
@@ -393,23 +418,49 @@ export class Workspace {
     }
   }
 
-  async open(): Promise<void> {
+  /** Opens a SandBox project, or (with `native`, or when the chosen file is one) imports a VEGAS project. */
+  async open(native = false): Promise<void> {
     const app = this.app;
     if (app.dirty && !confirm('Open another project? Unsaved changes in this one will be lost.')) return;
     type Picker = (o: object) => Promise<FileSystemFileHandle[]>;
     const picker = (window as unknown as { showOpenFilePicker?: Picker }).showOpenFilePicker;
+    const types = native
+      ? [{ description: 'VEGAS project', accept: { 'application/x-vegas-project': ['.veg'] } }]
+      : [{ description: 'SandBox or VEGAS project', accept: { 'application/x-sandbox-project': ['.sbx', '.veg'] } }];
     let file: File | null = null;
     let handle: FileSystemFileHandle | null = null;
     try {
       if (picker) {
-        [handle] = await picker({ types: [{ description: 'SandBox project', accept: { 'application/x-sandbox-project': ['.sbx'] } }] });
+        [handle] = await picker({ types });
         file = await handle.getFile();
       } else {
-        file = await new Promise<File | null>((res) => { const i = h('input', { type: 'file', accept: '.sbx' }); i.addEventListener('change', () => res(i.files?.[0] ?? null)); i.click(); });
+        file = await new Promise<File | null>((res) => { const i = h('input', { type: 'file', accept: native ? '.veg' : '.sbx,.veg' }); i.addEventListener('change', () => res(i.files?.[0] ?? null)); i.click(); });
       }
     } catch { return; }
     if (!file) return;
+    if (/\.veg$/i.test(file.name)) { await this.importNative(file); return; }
     await this.openText(await file.text(), file.name, handle);
+  }
+
+  /** Imports a VEGAS project; a file that cannot be read leaves the current project as it is. */
+  async importNative(file: File): Promise<void> {
+    const app = this.app;
+    const notice = app.notify(`Reading ${file.name}…`);
+    let report;
+    try {
+      // The file is only read: nothing is ever written to it.
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      report = app.importNative(bytes, file.name);
+    } catch (e) {
+      app.dismiss(notice);
+      const msg = e instanceof VegFormatError || e instanceof ProjectFileError ? e.message : `${(e as Error).message || (e as Error).name}`;
+      app.notify(`Could not import ${file.name}: ${msg} The current project was not changed.`, 'error');
+      return;
+    }
+    app.dismiss(notice);
+    this.timeline.fit();
+    app.player.requestRender();
+    importReportDialog(app, report);
   }
 
   async openText(text: string, name: string, handle: FileSystemFileHandle | null = null, unsaved = false): Promise<void> {
@@ -702,6 +753,9 @@ export class Workspace {
       else run(() => app.setPref('snapping', !app.prefs.snapping));
       return;
     }
+    if (e.altKey && !ctrl && (e.code === 'BracketLeft' || e.code === 'BracketRight')) { run(() => app.trimToCursor(e.code === 'BracketLeft' ? 'start' : 'end')); return; }
+    if (ctrl && e.shiftKey && e.code === 'KeyU') { run(() => { app.setPref('ignoreGrouping', !app.prefs.ignoreGrouping); app.notify(app.prefs.ignoreGrouping ? 'Ignore Event Grouping is on: edits act on events alone.' : 'Ignore Event Grouping is off.'); }); return; }
+    if (ctrl && !e.shiftKey && e.code === 'KeyL') { run(() => app.setPref('autoRipple', !app.prefs.autoRipple)); return; }
     if (e.altKey && k === 'Enter') { run(() => (app.selection.size ? eventPropertiesDialog(app) : settingsDialog(app))); return; }
     if (ctrl && (k === 'ArrowLeft' || k === 'ArrowRight')) { run(() => this.jumpMarker(k === 'ArrowLeft' ? -1 : 1)); return; }
     if (ctrl) {

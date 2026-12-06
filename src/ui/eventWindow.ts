@@ -32,7 +32,7 @@ import type { Ticks } from '../core/time.ts';
 import { availableFonts } from '../render/text.ts';
 import { checkbox, h, icon, iconButton, numberControl, numberField } from './dom.ts';
 import { EffectEditor, GeneratorEditor } from './effectEditor.ts';
-import { FloatingWindow } from './floatingWindow.ts';
+import { FloatingWindow, paneSplitter } from './floatingWindow.ts';
 import { KeyframeView, type KeyTrack, type Row } from './keyframes.ts';
 import { showMenu } from './menu.ts';
 import { PanCropEditor } from './panCropEditor.ts';
@@ -71,7 +71,8 @@ export class EventWindow {
     this.body = h('div', { class: 'window-body' });
     this.keys = new KeyframeView(app, () => this.event(), (label, fn, final) => this.edit(label, fn, final), () => this.cancelEdit());
     this.keys.onCursor = () => this.editor?.update();
-    this.el = h('section', { class: 'floating-window event-window', role: 'dialog', 'aria-label': 'Event FX', hidden: true }, title, this.chain, this.body, this.keys.el);
+    this.el = h('section', { class: 'floating-window event-window', role: 'dialog', 'aria-label': 'Event FX', hidden: true }, title, this.chain, this.body);
+    this.el.append(paneSplitter(this.el, this.keys.el, 'eventWindow.keys'), this.keys.el);
     this.win = new FloatingWindow(this.el, title, 'eventWindow', [560, 460], () => {
       const width = Math.min(1040, window.innerWidth - 32);
       const height = Math.min(780, window.innerHeight - 56);

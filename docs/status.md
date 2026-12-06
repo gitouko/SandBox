@@ -1,106 +1,107 @@
 # Status and continuation
 
-Updated: 2026-12-06, at the end of the Prototype 0.1.5 session.
+Updated: 2026-12-06, at the end of the Prototype 0.2.0 session.
 
 ## Where things stand
 
-- **Version:** 0.1.5 (`package.json`, About dialog, `.sbx` files record `SandBox 0.1.5`).
-- **Base:** GitHub `gitouko/SandBox` at `45d5025` ("v0.1.3"); 0.1.4 is the local commit `7ac443f` on `v0.1.4-work`. 0.1.5 is committed on top of it on a local branch `v0.1.5-work` in the agent's workspace and delivered as files into the owner's working folder. **Nothing was pushed, merged or published.** Private owner media stays in the git-ignored `tests/e2e/media/`.
-- **Built before the owner's hardware testing of 0.1.4**, at the owner's request, so that one round of testing covers both releases (see *Next actions*).
-- **Project format 5.** 0.1.5 opens formats 1–4 unchanged in meaning and saves format 5, which 0.1.4 refuses with its "newer SandBox" message. Opening never rewrites a file; saving over an older-format file asks first, and declining saves a copy.
-- **Dependencies:** unchanged (`mediabunny` 1.66.5; `typescript` 7.0.2, `vite` 8.4.1, `@types/node` 24.19.4; vendored Signalsmith Stretch and Linear). No new or upgraded dependency and no copied third-party code. The EQ filters use the published coefficient formulas of R. Bristow-Johnson's *Audio EQ Cookbook*, written as SandBox's own code.
+- **Version:** 0.2.0 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.0`).
+- **Base:** GitHub `gitouko/SandBox` at `b46263d` ("v0.1.5"). 0.2.0 is uncommitted work on a local branch `v0.2.0-work` in the agent's workspace, delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/` (`veg/` for the projects).
+- **Project format 6.** 0.2.0 opens formats 1–5 unchanged in meaning (events play at rate 1) and saves format 6, which 0.1.5 refuses with its "newer SandBox" message. Opening never rewrites a file; saving over an older-format file asks first.
+- **Dependencies:** unchanged (`mediabunny` 1.66.5 — its built-in WAV and FLAC writers are used, no extension; `typescript` 7.0.2, `vite` 8.4.1, `@types/node` 24.19.4; vendored Signalsmith Stretch and Linear). No new or upgraded dependency. **No third-party code copied**: BananaV (revision `b90f413…`) was consulted for format facts only, each marked in [veg-format.md](veg-format.md).
 - **Mission and release strategy:** [roadmap.md](roadmap.md).
 
-## What 0.1.5 changed
+## What 0.2.0 changed
 
-| Area | 0.1.4 | 0.1.5 |
+| Area | 0.1.5 | 0.2.0 |
 |---|---|---|
-| Splits inside transitions | The halves were evaluated as separate events: a split inside a crossfade made the picture jump and could play both events at full gain; a split inside a fade restarted or compressed it | **Split chains**: the right half of a split is marked as continuing the left; while the halves stay joined (adjacent, same source, continuous source time) they are evaluated as the one event they were. Splitting anywhere, inside crossfades, entrance/exit fades, transitions or audio fades, changes no frame and no sample. Moving a half apart ends the chain; moving it back exactly joins it again |
-| Long pitched events | A seek deep into a long pitched event waited for everything before it to be processed (13.6 s at 170 s into a 180 s event on this VM) | **Bounded processing** in 8 s chunks, starting at the chunk that is needed: about 3.0 s wait at any depth on this VM. Events up to 8 s are processed exactly as before (bit-identical) |
-| Audio Track FX | Gain, Stereo Pan/Balance | + **Parametric EQ**: four bands (low shelf, two peaks, high shelf), each on/off, frequency, gain, width, animatable; playback equals export |
-| Compositing | 14 modes (Soft Light, no Difference Squared) | 15: **Difference Squared** added after Difference; Soft Light kept |
-| Stability | — | Seeded random-edit test of the core (every reachable state must save and reopen exactly, normalized hierarchy, exact undo) and a seeded random-interaction ("monkey") check through the real interface (no errors, every save reopens exactly, undo/redo all the way) |
-| Format | 4 | 5 (split chains, fades of chain members longer than the member, the EQ, Difference Squared) |
+| VEGAS projects | — | **Import of `.veg` files** (File › Import VEGAS Project, or Open): a defensive Wave64 reader (layouts by record size; damaged files refused with a message, the open project untouched), an intermediate VEGAS document, and a mapping to SandBox (below). The source file is only read |
+| Import report | — | Aggregated findings (Verified, Implemented, Partial, Inferred, Preserved, Unsupported, Unreadable) by kind with counts, filters, **step-through to each place** (selects the event, moves the cursor), Copy as Text; reopened from File › Native Import Report |
+| Native media | — | Native paths become offline assets; **Locate** one file once for all its events (or any file in its place): same asset, timing, rates, Pan/Crop (native size kept as reference) and effects; the native path stays as origin |
+| Retiming | — | **Playback rates and reverse playback** on events (source clock separate from animation), with splits, trims, slips and extension room in source time; rated audio keeps its pitch |
+| Rendering native features | — | What SandBox cannot render is kept as native records (saved) and **listed before rendering**; Render needs a tick to proceed |
+| Audio Track FX window | The keyframe pane squeezed the configuration area | A **splitter** between them (persisted, keyboard-movable, minimums on both sides); same for the Event FX window |
+| Menus | Grid and ruler as long flat lists | **Nested Grid and Ruler submenus** (keyboard: arrows open and close) |
+| Timeline toolbar | Zoom controls crammed in 208 px (the zoom field showed "V 2.57") | A **bottom toolbar** as in VEGAS: transport, Delete, Trim Start/End, Split, Insert Marker, snapping, automatic crossfades (both moved here from the top toolbar), Auto Ripple with its mode, Ignore Event Grouping, Bypass All Audio FX, and **typed Cursor, Start, End and Length fields**; zoom under the track headers, nothing clipped |
+| Editing modes | — | **Auto Ripple** (Ctrl+L; Affected Tracks / with Markers / All Tracks), **Ignore Event Grouping** (Ctrl+Shift+U), **Bypass All Audio FX**, **Trim Start/End** (Alt+[ / Alt+]); all persisted as preferences |
+| Audio events | — | **Channels**: Both, Left Only, Right Only, Combine (halved sum), Swap (Event Properties and right-click) |
+| Frame rates | The listed rates | **Custom rates** typed as a fraction, 1–240 fps, wherever frames last a whole number of ticks (e.g. 60000/1001, 120, 240000/1001) |
+| Render As | MP4, WebM | **MP4, WAV (16-bit PCM), FLAC** (where the browser can encode it); MP3, WMV and AVI listed as unavailable with the reason; WebM kept in the engine, not listed |
+| Format | 5 | 6 |
+
+### What the import maps
+
+Tracks (order, names, video/audio), events (start, length, offset, takes with the active one, groups), media and subclips (reversed ones play backward), generated Solid Color and Text, Pan/Crop (position, size, rotation, flips, keep aspect, keys with curves), fades and crossfades with their curves, event level and normalize gain, opacity, pitch, playback rate, compositing mode, level and parent/child depth, audio track volume and pan, HSL Adjust and Invert (OFX) and the legacy Invert (inferred), markers, tempo and meter, project size, rate and sample rate. Kept and reported but not rendered: other Video FX, Audio Event and Track FX chains, envelopes, masks, Track Motion, regions, the Test Pattern generator.
 
 ## Verification evidence
 
-Environment: Linux VM, headless Chrome with **software WebGL** (SwiftShader), 2 vCPUs, Node 22. Every result below comes from one final run of every suite against the final code. Two checks read internals that 0.1.5 renamed or relabelled builds and were updated: `check_v012.py`'s pitch-worker check (runs now report per-chunk completion; it failed on the old field name, passes on the new one) and `check_format1.py`'s labels; both were run again after the change.
+Environment: Linux VM, headless Chrome with **software WebGL** (SwiftShader), 2 vCPUs, Node 22.
 
 | Check | Result |
 |---|---|
-| `npm test` | 194 unit tests pass (167 in 0.1.4). New: split continuity (every split position in a scene with crossfades, transitions, entrance/exit fades and audio fades of every curve: identical video layers and audio gains before and after; chains through further splits, moves apart and back, saving), 12 seeded random-edit sequences by default (300 seeds also run once: all pass), the Parametric EQ (peaks reach their gain at their center and none far away, shelves on their side; at 0 dB the sound is exactly unchanged; bit-identical mixing for any block partition, from 3 samples to almost a whole segment, and for region starts mid-segment; joins within 1·10⁻⁴ of one continuous filter run; a split chain on an EQ'd track changes nothing), bounded pitch (chunk joins, results independent of the order chunks are processed in, a one-chunk run equal to 0.1.4's processing, a deep seek), Difference Squared against its formula, format 5 round trip and refusal of format 5 features in older formats |
+| `npm test` | **221 unit tests pass** (194 in 0.1.5). New: the Wave64 reader against non-RIFF input, every truncation, oversize chunks, nesting depth and 400 random byte corruptions (only clean refusals or reported issues); VEGAS 8 and Pro 11 layouts written field by field; native effect records of both layouts with keys; exact time conversion and frame alignment; import of rates, pitch, groups and the legacy Invert with an exact format 6 round trip; **the owner's four projects** (SHA-256 checked; skipped when absent): version, tracks, events, rated events, Pan/Crop count, every effect record consumed exactly, no reader issue, nothing skipped, exact save/reopen; retimed events (source clock, splits at any rate and direction within 1 tick, trims, slips, room, located media, format 6 validation, audio at ×0.5 and ×2 keeping 440 Hz within 5 cents, one processing run across a split); Auto Ripple in all scopes and edits; Ignore Event Grouping; event channels against their definitions |
 | `npm run check`, `npm run build` | clean |
-| `check_effects.py` (GPU vs CPU reference) | all cases pass; the 15 compositing modes at 80 % Level ≤ 1.9/255 except Dodge 4.4/255 (Difference Squared 1.10/255) |
-| `check_v015.py` part A: 0.1.4 → 0.1.5 | a project made and saved by the 0.1.4 build opens unchanged; **40/40 preview frames identical RGB** in 0.1.4 and 0.1.5; saved as format 5 it reopens to exactly itself |
-| `check_v015.py` part B: the 0.1.5 features through the interface | **five splits** inside crossfades, fades and transitions (31 right halves continuing, 39 events): **80/80 preview frames identical RGB and an identical mix** before and after, also after saving and reopening; right-clicking the crossfade over a half opens the whole transition (6.800 s); Difference Squared listed after Difference and giving its defined pixels; the Parametric EQ offered for audio tracks, typed band values stored, **+12 dB peak at a 220 Hz tone raises it by 12.00 dB**, an EQ'd stretch of the mix equals the same stretch of a longer mix; no console errors |
-| `check_v014.py` part A (owner's `test 0.1.3.sbx`, 0.1.3 build vs 0.1.5) | **all 304 preview frames identical RGB**; full and region renders: decoded audio identical to the 0.1.3 build, pictures within encoder run-to-run variation (median 0.40/255 full, 0.31 region); against the owner's 0.1.3 renders median 1.46/255 (max 3.82) and 1.78 (max 2.81), audio aligned at 0 samples |
-| `check_v014.py` part B (the 0.1.4 workflow through the interface) | all pass (71 checks with part A): the format 3 file protected, its copy now format 5; generator states never black; Pitch field; Live Preview; compositing menu, groups, Track FX and Output FX; Gain, Pan and fades in renders; selection; Project Properties and the ruler; markers; metronome; Paste Repeat; scroll and zoom; External Video Preview; snapshots; Recent Projects and Rename; autosave; no console errors |
-| `check_v013.py`, `check_v012.py`, `check_owner_project.py`, `check_format1.py` | all pass: 46, 68, 17 and 11 checks. `check_owner_project.py` with `test 0.1.2.sbx`: the render matches the owner's 0.1.2 render frame by frame and in audio. `check_format1.py`: both crossfade settings migrate exactly; every 3rd preview frame of 12 s identical to the 0.1.1 build (120/120 each); rendered audio identical; pictures within encoder variation (max 1.30/255) |
-| `check_export.py`, `check_lifecycle.py`, `check_integrity.py`, `check_pancrop.py`, `check_features.py`, `check_timeline.py`, `check_rotation.py`, `check_sync_scale.py` | all pass: export 12, lifecycle 16, integrity 19, Pan/Crop 47; features and timeline all true, no console errors; rotation vs ffmpeg ~8/255 as before; A/V offset 0.0 ms |
-| `monkey.py` (random interaction) | seeds 11, 12, 13 × 300 steps: no page or console errors, every periodic save reopens to exactly itself, undoing every step returns the starting project and redoing returns the final one |
+| `check_v020.py` (new) | **52/52**: A — the four projects through the interface: counts equal the reader's, report shown, save and reopen identical, `.veg` files byte-identical afterwards. B — `X Goes Crazy.veg` located with `fredcrazy.mp4`: same asset id, origin kept, one undo step, 628 events unchanged, Pan/Crop reference 480×360, rated events kept, 6/6 frames render, the mix and a rated event play. C — synthetic frame-index video: plain, rate 2, split of a rated event, reverse (counts down 99, 98, 89, 49); a 220 Hz tone at rate 0.5 stays 220 Hz and lasts 6 s. D — three damaged files refused with a message, project unchanged. E — the bottom toolbar (no clipped field), Ctrl+L, a rippled delete on linked tracks, Ctrl+Shift+U, typed cursor and selection, Bypass All Audio FX, the render warning and consent. F — Render As list; a WAV render is 16-bit PCM stereo at the project rate, exactly 2 s, and **equals the project mix to 1 LSB** |
+| `check_v014.py` against the **0.1.3 build** (built from `45d5025`) | **71/71**: the owner's `test 0.1.3.sbx` (5 tracks, 52 events, 18 pitched) opens unchanged; **all 304 preview frames identical RGB** in 0.1.3 and 0.2.0; full and region renders: decoded audio identical to the 0.1.3 build, pictures within encoder run-to-run variation (median 0.36/255, max 1.57); against the owner's 0.1.3 render median 1.47 (max 3.83), audio aligned at 0 samples; the 0.1.4 workflow through the interface |
+| `check_v015.py` against the **0.1.5 build** (built from `b46263d`; the suite expects a 0.1.4 build, unavailable here) | 17/18: **40/40 preview frames identical RGB** in 0.1.5 and 0.2.0, the 0.1.5 project opens unchanged, saves as format 6 and reopens to itself, part B (seamless splits, EQ, Difference Squared) all pass. The one failure is its first check, which requires the old build to write format 4 (0.1.5 writes 5) |
+| `check_v013.py`, `check_v012.py`, `check_features.py`, `check_timeline.py`, `check_effects.py`, `check_export.py` | all pass: 46, 68, all 12 feature flags true, timeline all true, every GPU-vs-reference row, 12 export cases |
+| `check_pancrop.py`, `check_integrity.py`, `check_lifecycle.py`, `check_format1.py` (0.1.1 build from `21b29a8`), `check_rotation.py`, `check_sync_scale.py`, `check_owner_project.py` | no failures |
+| `check_legacy.py` | not run to completion: its replacement media (`funny rage 2020 480p.mp4`) is not in this workspace |
+| `monkey.py` (random interaction) | seeds 21, 22, 23 × 300 steps: no page or console errors, every periodic save reopens exactly, undo all the way returns the start and redo the end. Seed 23 skipped 38 of its 300 actions (clicks that timed out, the harness's tolerated case; 3 and 10 for the others) |
 
-### Measurements (this VM, software WebGL; says nothing about the RTX 4070)
+### Measurements (this VM; Node, median of 5)
 
-| Measurement | 0.1.4 | 0.1.5 |
-|---|---|---|
-| Seek into a 180 s event at +700 cents, wait until audio is ready at the playhead, depth 0 / 10 / 30 / 60 / 120 / 170 s (`measure_pitch_seek.py`) | 3.13 / 3.04 / 3.05 / 4.75 / 9.62 / 13.64 s | 3.16 / 3.03 / 3.04 / 3.05 / 3.02 / 3.03 s |
-| Pitch processing speed (decoded audio cached) | 12.8× real time | 10.5× real time (pre-roll and lookahead: about 9 % more audio processed per chunk) |
-| A 2 s loop inside a long pitched event, repeated for 6 s | no new runs; audio was still missing during the repeats (the run was not finished) | no new runs; no audio missing |
-| Parametric EQ, one track | — | about 109× real time; mixing a new 4 s segment takes about 30 ms (playback keeps 0.4 s scheduled) |
+| Project | Size | Read | Map to SandBox | Save + reopen | Report |
+|---|---|---|---|---|---|
+| `scan.veg` (VEGAS 8.0, 24 tracks, 7,943 events, 6,119 rated) | 5.8 MB | 299 ms | 121 ms | 107 ms | 22 kinds, 14,725 findings |
+| `THE EPICNESS OF FLIPPY VEG FILE.veg` (Pro 11.1) | 2.9 MB | 96 ms | 114 ms | 39 ms | 78 kinds, 3,881 findings |
+| `X Goes Crazy.veg` (Pro 11.1) | 0.7 MB | 15 ms | 30 ms | 8 ms | 41 kinds, 717 findings |
+| `CoolVEGReplace.veg` (Pro 12.0) | 0.55 MB | 19 ms | 17 ms | 9 ms | 26 kinds, 540 findings |
 
-### Stability pass
+### The owner's projects (what the report says)
 
-- The random-edit test drives inserts, splits, moves, trims, slips, deletions, duplicates, groups, copy/paste and Paste Repeat, pitch, crossfade lengths and toggles, entrance/exit fades and transitions (set and dropped), audio fades, effects, track FX and Output FX, compositing hierarchy and modes, mute/solo, track moves and removal, markers and undo on a project with video, audio and generators, checking after every step that saving and reopening gives exactly the same project. During development the new tests found two problems in the new chain code, both fixed before the final run: fades of chain members longer than the member were shortened when reopened (hence format 5 storing them as they are), and a split half could draw above an event that started after its chain (chain members now stack at their chain's start).
-- The monkey check runs seeded random clicks, drags, context menus, menu items, track buttons and shortcuts on the real interface. Seeds 2–7 at 400 steps were run during development and seeds 11–13 at 300 steps in the final run (above).
-- Older suites were made version-agnostic (they read the format and app version from the sources) so they can keep checking each release.
+- **CoolVEGReplace.veg** (Pro 12, 7 tracks, 774 events, 640×360 24 fps): 5 kinds implemented, 19 preserved (track Noise Gate/EQ/Compressor, Pitch Shift and ExpressFX Distortion plug-ins…), 1 partial, 1 unsupported.
+- **THE EPICNESS OF FLIPPY VEG FILE.veg** (Pro 11.1, 7 tracks, 1,455 events, 3 rated, 1080p 29.97): 6 implemented, 69 preserved (1,230 Distortion, 649 Pitch Shift plug-in instances…), 1 inferred (the legacy Invert, 87 places), 2 unsupported.
+- **X Goes Crazy.veg** (Pro 11.1, 2 tracks, 628 events, 2 rated): 5 implemented, 34 preserved (313 Distortion, Mirror, Radial Pixelate, Color Curves, Swirl…), 2 inferred.
+- **scan.veg** (VEGAS 8.0, 24 tracks, 7,943 events, 6,119 rated): 6 implemented, 10 preserved, 3 inferred (rated audio stretch methods 2 and 3, the legacy Invert), 1 partial, 2 unsupported.
 
 ## Not verified
 
-- Anything on the owner's hardware (Dell G16, RTX 4070, Windows 11, Chrome and Edge), for 0.1.4 and 0.1.5 alike: GPU parity of the compositing modes (`tests/browser/effects.html`), real-GPU playback and render speed, the External Video Preview on a real second display, real clipboard and save pickers, Rename on a real disk folder, pitch and EQ processing speed on that CPU.
-- Listening: the EQ, the pitch chunk joins on real material, metronome, pan laws, fades, Gain automation. Pitch joins were measured on synthetic material (no sample step beyond the signal's own; level through a join within −4…+2 dB of its surroundings).
-- VEGAS parity: Difference Squared and the EQ follow the VEGAS manual's descriptions and published formulas; no numerical comparison with VEGAS output.
-- AAC encoding (none in this browser; renders used Opus).
+- Anything on the owner's hardware (RTX 4070, Windows 11, Chrome and Edge): GPU parity, real-GPU playback and render speed, real file pickers.
+- **Against VEGAS itself:** no imported project was compared with a VEGAS render. In particular: the shapes of the native fade and keyframe curves, the legacy Invert, the rated-audio stretch (pitch kept, inferred from the method field), the audio pan law, Text sizes, Pan/Crop smoothness. The event channel values other than Both (from research; no corpus project uses them).
+- Projects from VEGAS 13 and later (none in the corpus).
+- FLAC rendering (this headless Chrome has no FLAC encoder; the option says so). Listening to WAV renders.
+- Frame rates such as 23 or 29 fps (refused).
 
 ## Decisions made without explicit owner guidance
 
-The 0.1.4 decisions stand (1–21 in the 0.1.4 status, kept in git history), except 4 (Difference Squared is now added beside Soft Light) and 21 (fades now continue across a split while the halves stay joined). New in 0.1.5:
-
-1. **What forms a chain:** only halves made by a split in 0.1.5 or later (the `continues` mark). Adjacent continuous events from older files are not joined, so older projects sound and look exactly as before.
-2. **Ending a chain:** moving, trimming or slipping a half so it no longer continues the other ends the chain; moving it back exactly rejoins it. Setting a fade length at a cut inside a chain separates the halves there (the user asked for a fade at the cut); choosing a transition type on any member sets it at the chain's edge.
-3. **Chain edges:** a chain's entrance (fade, transition, audio curve) comes from its first member and its exit from its last; crossfade windows are those of the whole chains. A member's fade may be longer than the member (up to the chain).
-4. **Pitch chunks:** 8 s, 0.5 s pre-roll, 0.25 s lookahead, 30 ms equal-power joins; processing starts at the needed chunk, continues forward, then fills earlier chunks. **This changes the sound of pitched events longer than 8 s slightly around each join** compared with 0.1.4 (inaudible on the test material, but not bit-identical). Events up to 8 s are unchanged (the owner's projects: identical audio).
-5. **EQ design:** four bands like VEGAS's Track EQ (low shelf 100 Hz, peaks 400 Hz and 2.5 kHz, high shelf 8 kHz), each on with 0 dB by default (inserting it changes nothing until a gain is set); frequency 20 Hz–20 kHz, gain ±24 dB, width 0.1–4 octaves. Mixed in fixed 4 s segments from the project start with 1 s pre-roll and 20 ms crossfades, so playback, region and full renders agree exactly. It runs in its place in the track's FX chain, between the Gain and Pan stages before and after it.
-6. **Difference Squared** sits after Difference in the menu; Soft Light stays (W3C definition).
-7. **Format 5** is written for every save; files using none of the 0.1.5 features are still format 5 (0.1.4 refuses them), as with earlier format steps.
+1. **Located media keeps the native identity.** A file located for a native path becomes that asset in place (same id), any file is accepted, and a different picture size is absorbed by keeping the native size as the Pan/Crop reference.
+2. **Times are not snapped** except within one 100 ns unit of a frame boundary (VEGAS's own rounding); everything else keeps its exact value.
+3. **Unsupported project rates** fall back to the nearest listed rate and are reported (no silent retiming of events).
+4. **Rated audio keeps its pitch** (the corpus's stretch-method values read as pitch-preserving); reported as inferred.
+5. **Reversed pictures** show the frame covering the instant just before each time (so the first reversed frame is the one before the start).
+6. **Auto Ripple, start trims:** the event stays where it began (content trimmed) and what follows moves. Moves ripple the events from the moved events' first start on their own tracks. In All Tracks mode, events that started inside a deleted span stay.
+7. **Ignore Event Grouping** is an editor-wide mode stored as a preference, not in the project.
+8. **Bypass All Audio FX** applies to playback and renders (what you render is what you hear); the Render dialog says when it is on.
+9. **Render As list** follows the specification: MP4, WAV, FLAC, MP3, WMV, AVI, with the three unavailable ones disabled and explained; WebM is no longer listed (still in the engine; can be re-listed).
+10. **Snapping and automatic crossfades** moved from the top toolbar to the bottom timeline toolbar (as in VEGAS); quantize and metronome stay on top.
+11. **Effect identity** is never taken from a preset name; the one native GUID mapped without an OFX id (legacy Invert) is reported as inferred.
 
 ## Known limitations
 
-- A chain ends as soon as its halves are moved apart; their transition then changes as in 0.1.4.
-- Pitch: phase-vocoder character and small level loss as before; joins every 8 s on long events; about a 3 s wait to start a pitched event on this VM.
-- EQ: four bands, no graphic EQ, no analyzer display; an EQ track is processed in 4 s segments (a little more CPU on seeks).
-- Compositing is 2D; no 3D track motion, no post-compositing Track FX.
-- The External Video Preview needs a click for full screen; display choice needs the Window Management API.
+- Import: only HSL Adjust and Invert are rendered; other native effects, Audio Event/Track FX chains, envelopes, masks, Track Motion and regions are preserved and reported. VEGAS 8 to Pro 12 only.
+- Rates whose frames are not a whole number of ticks (rounded frame boundaries) are not implemented yet.
+- Not done from the 0.2.0 scope: ordered Audio Event FX processing, the Time Stretch/Compress tool, VEGAS-style track context menus, Window Layouts, the expanded Video Preview toolbar, an output frame rate independent of the project's, MP3 (needs approval of `@mediabunny/mp3-encoder`). See [roadmap.md](roadmap.md).
 
 ## Next actions
 
-1. **Owner check (about 1½ hours)** in Chrome, then Edge, on the RTX 4070: `npm install`, `npm run dev`, open `http://localhost:5173`. Work on copies of project files.
-
-   *0.1.4 features*
-   - Open `test 0.1.3.sbx`, reconnect `fredcrazy.mp4`, play and render: it should look and sound as in 0.1.3. Save: SandBox asks before converting; Cancel writes a copy.
-   - Insert a Color Gradient and a Checkerboard, drag their sliders for a while: the preview must never go black. Open Event Properties on an audio event: the Pitch field shows `-23.99` in full; change a value and watch the preview before Apply (Live Preview), then Cancel.
-   - Put a generator above a clip, hover over every compositing mode, pick some; make the clip a child of the generator and change the parent composite mode; add Track FX and Output FX.
-   - Audio Track FX: Gain and Pan on a track; drag fades on an audio event and listen to each curve.
-   - Project Properties › Ruler: 140 BPM, Measures & Beats, grid in eighths; turn on the metronome and play; snap events to the grid (Ctrl+F8) and to markers (M, Shift+F8).
-   - Copy an event, Ctrl+B, 8 copies; watch the preview before OK.
-   - Selection: Shift-click, Ctrl+Shift-click, marquee, Ctrl+A, Esc. Timeline scroll bars and zoom buttons.
-   - View › External Video Preview: move it to the second display (Choose display…), full screen, play.
-   - Copy and Save Snapshot; File › Recent Projects after reopening the browser; Rename Project.
-
-   *0.1.5 features*
-   - Make two clips crossfade (and an audio crossfade), give one an entrance fade and a transition, play it; then press S at several points inside the crossfade and the fades: nothing should change in picture or sound. Right-click the crossfade over a half: the transition window shows the whole crossfade. Drag a half away and back.
-   - Put a long event (a minute or more) on an audio track, set Pitch to e.g. +7 semitones, click deep into it and play: audio should start within a few seconds wherever you click. Listen for anything odd every 8 s.
-   - Audio track › Track FX › Parametric EQ: boost a band (+12 dB) and sweep its frequency while playing; render a region and compare with playback.
-   - Compositing menu: Difference Squared after Difference.
-   - Open `/tests/browser/effects.html` (after `sh tests/e2e/make_media.sh`) and check every row passes on the RTX 4070.
-2. Review the decisions above, especially 2, 4 and 5, and the 0.1.4 decisions 2, 3, 7 and 13.
-3. Report anything found; further 0.1.x releases are for those fixes. 0.2.0 (VEGAS project import) follows the owner's go-ahead.
+1. **Owner check** in Chrome, then Edge: `npm install`, `npm run dev`, `http://localhost:5173`. Work on copies.
+   - File › Import VEGAS Project: open each of your four `.veg` files. Read the report, filter it, step through a few findings with ‹ ›. Use Locate Media to point each at its media (or any file) and play.
+   - In `X Goes Crazy.veg`, compare a few moments with VEGAS (rated events at 9 s, Pan/Crop events, inverted events).
+   - Render one imported project: the dialog lists what will not render; tick and render.
+   - Timeline toolbar: Ctrl+L and delete/trim/move an event in a row; the ▾ next to Auto Ripple for the modes. Ctrl+Shift+U and move a grouped event alone.
+   - Event Properties on a stereo audio event: Channels › Swap, Left Only, Combine.
+   - Project Properties › Frame rate › Custom…: 120/1, then 60000/1001.
+   - Render As › WAV; check FLAC on your browser.
+   - The Audio Track FX window: drag the splitter above the keyframes.
+2. Review the decisions above, especially 4, 6, 8, 9 and 10.
+3. Approvals needed: `@mediabunny/mp3-encoder` for MP3 renders (optional).

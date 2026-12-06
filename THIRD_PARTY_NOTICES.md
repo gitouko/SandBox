@@ -27,6 +27,6 @@ The build tools (TypeScript, Vite and their dependencies, and Zig 0.17.1 for reb
 - <https://github.com/acasoq-web/BananaV>, studied at revision `b90f41337eba58b8db03ee62f15e49c3faadf15e` (version 0.4.0)
 - License: GPL-3.0-or-later
 
-SandBox's time representation, Pan/Crop model and effect formulas were informed by BananaV's design and by its documentation of how VEGAS Pro's effects behave. SandBox is an independent TypeScript implementation and contains no BananaV source code. [docs/architecture.md](docs/architecture.md) describes where SandBox deliberately differs.
+SandBox's time representation, Pan/Crop model and effect formulas were informed by BananaV's design and by its documentation of how VEGAS Pro's effects behave. For the 0.2.0 `.veg` importer, BananaV (same revision) was consulted for format facts only: names of chunk GUIDs, the class GUIDs and names of VEGAS's audio plug-ins and generators, and the event channel values; [docs/veg-format.md](docs/veg-format.md) marks each such fact as "research". SandBox is an independent TypeScript implementation and contains no BananaV source code, translated or otherwise. [docs/architecture.md](docs/architecture.md) describes where SandBox deliberately differs.
 
-VEGAS Pro is a trademark of its owner. SandBox is not affiliated with it and does not claim compatibility with its projects or exact equivalence with its output.
+VEGAS Pro is a trademark of its owner. SandBox is not affiliated with it. Its import of VEGAS projects is partial and is described, with its limits, in the import report and in [docs/veg-format.md](docs/veg-format.md); SandBox does not claim exact equivalence with VEGAS's output.

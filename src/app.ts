@@ -20,8 +20,8 @@
 
 import { History } from './core/history.ts';
 import type { Asset, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
-import { assetMismatch, createProject, DEFAULT_SETTINGS, findEvent, projectEnd } from './core/model.ts';
-import { addAsset, addEffect, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, setAssetLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { assetMismatch, createProject, DEFAULT_SETTINGS, findEvent, projectEnd, sourceRange } from './core/model.ts';
+import { grouping, trimEvents, addAsset, addEffect, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, resolveAsset, setAssetLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
 import { makeCompositingChild, makeCompositingParent, type CompositeMode, COMPOSITE_LABELS } from './core/compositing.ts';
 import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
 import { GENERATOR_INFO, type GeneratorKind } from './core/generators.ts';
@@ -37,8 +37,11 @@ import { Compositor } from './render/compositor.ts';
 import { buildFrame } from './engine/frame.ts';
 import { Player } from './engine/player.ts';
 import { store, requestPersistence } from './persist/store.ts';
+import { RIPPLE_SCOPES, rippleDelete, rippleInsert, rippleTrim, type RippleScope } from './core/ripple.ts';
+import { readVeg } from './core/veg/read.ts';
+import { importVeg, type ImportReport } from './core/veg/import.ts';
 
-export const APP_VERSION = '0.1.5';
+export const APP_VERSION = '0.2.0';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -65,13 +68,50 @@ export interface Prefs {
   metronomeVolume: number;
   /** Accent on the first beat of each measure. */
   metronomeAccent: boolean;
+  /** Options › Ignore Event Grouping (Ctrl+Shift+U): edits act on events alone; groups are kept. */
+  ignoreGrouping: boolean;
+  /** Auto Ripple (Ctrl+L): deletes, cuts, pastes, inserts, trims and moves ripple what follows. */
+  autoRipple: boolean;
+  rippleScope: RippleScope;
+  /** Bypass All Audio FX: track audio effects are left out of playback and renders until turned off. */
+  bypassAudioFx: boolean;
 }
 
 export const DEFAULT_PREFS: Prefs = {
   snapping: true, previewQuality: 'auto', lockAspect: true,
   quantize: true, audioOnlyFree: true, snapGrid: false, snapMarkers: true, snapAllEvents: true,
   livePreview: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
+  ignoreGrouping: false, autoRipple: false, rippleScope: 'tracks', bypassAudioFx: false,
 };
+
+const RIPPLE_VALUES = new Set<string>(RIPPLE_SCOPES.map((r) => r.value));
+
+/** Stored preferences, kept only where each value has the expected type (a damaged store falls back to defaults). */
+function validPrefs(stored: unknown): Partial<Prefs> {
+  if (!stored || typeof stored !== 'object') return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
+    const d = (DEFAULT_PREFS as unknown as Record<string, unknown>)[k];
+    if (d === undefined || typeof v !== typeof d) continue;
+    if (typeof v === 'number' && !Number.isFinite(v)) continue;
+    if (k === 'rippleScope' && !RIPPLE_VALUES.has(v as string)) continue;
+    if (k === 'previewQuality' && !['auto', 'full', 'half', 'quarter'].includes(v as string)) continue;
+    out[k] = v;
+  }
+  return out as Partial<Prefs>;
+}
+
+const bypassed = new WeakMap<Project, Project>();
+
+/** `p` with every audio track's effects bypassed (cached per project). */
+function withoutAudioFx(p: Project): Project {
+  let out = bypassed.get(p);
+  if (!out) {
+    out = { ...p, tracks: p.tracks.map((t) => (t.audioEffects?.some((fx) => !fx.bypass) ? { ...t, audioEffects: t.audioEffects.map((fx) => ({ ...fx, bypass: true })) } : t)) };
+    bypassed.set(p, out);
+  }
+  return out;
+}
 
 /** A change a window proposes before it is applied: a function of the committed project. */
 export interface Proposal {
@@ -142,7 +182,7 @@ export class App {
     this.compositor.onLost = () => this.notify('The graphics context was lost; waiting for the browser to restore it.', 'warn');
     this.compositor.onRestored = () => { this.notify('Graphics restored.'); this.player.requestRender(); };
     this.player = new Player({
-      project: () => this.viewProject,
+      project: () => this.playProject(this.viewProject),
       metronome: () => (this.prefs.metronome ? { volume: this.prefs.metronomeVolume, accent: this.prefs.metronomeAccent } : null),
       library: this.library,
       frames: this.frames,
@@ -156,7 +196,13 @@ export class App {
     this.player.onTime = () => this.changed();
     this.player.onState = () => this.changed();
     this.library.onChange = () => this.changed();
-    void store.loadPref<Prefs>('prefs').then((p) => { if (p) { this.prefs = { ...this.prefs, ...p }; this.changed(); } }).catch(() => {});
+    void store.loadPref<Prefs>('prefs').then((p) => {
+      if (!p) return;
+      this.prefs = { ...this.prefs, ...validPrefs(p) };
+      grouping.ignored = this.prefs.ignoreGrouping;
+      this.player.requestRender();
+      this.changed();
+    }).catch(() => {});
     void store.loadPref<ProjectSettings>('newProjectSettings').then((s) => {
       // Only settings that pass the project file's own validation.
       try { if (s) this.newSettings = validateProject({ settings: s, assets: {}, tracks: [] }).settings; } catch { /* ignore stale preferences */ }
@@ -165,6 +211,11 @@ export class App {
 
   get project(): Project {
     return this.history.present;
+  }
+
+  /** What playback and renders hear: `p`, without its audio effects while Bypass All Audio FX is on. */
+  playProject(p: Project): Project {
+    return this.prefs.bypassAudioFx ? withoutAudioFx(p) : p;
   }
 
   /**
@@ -273,7 +324,8 @@ export class App {
   setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
     this.prefs = { ...this.prefs, [key]: value };
     void store.savePref('prefs', this.prefs).catch(() => {});
-    if (key === 'previewQuality' || key === 'livePreview') this.player.requestRender();
+    if (key === 'ignoreGrouping') grouping.ignored = !!value;
+    if (key === 'previewQuality' || key === 'livePreview' || key === 'bypassAudioFx') this.player.requestRender();
     this.changed();
   }
 
@@ -399,9 +451,33 @@ export class App {
     if (right.length && ids) this.select(right);
   }
 
+  /** The ripple scope while Auto Ripple is on, else null. */
+  get ripple(): RippleScope | null {
+    return this.prefs.autoRipple ? this.prefs.rippleScope : null;
+  }
+
   deleteSelection(): void {
     if (!this.selection.size) return;
-    this.edit('Delete', (p) => deleteEvents(p, this.selection));
+    const scope = this.ripple;
+    this.edit(scope ? 'Delete (ripple)' : 'Delete', (p) => (scope ? rippleDelete(p, this.selection, scope) : deleteEvents(p, this.selection)));
+  }
+
+  /** Trim Start / Trim End (Alt+[ / Alt+]): the selected events under the cursor start or end there. */
+  trimToCursor(edge: 'start' | 'end'): void {
+    const t = this.time;
+    const hit = this.selectedEvents().filter((e) => e.start < t && t < e.start + e.length);
+    if (!hit.length) { this.notify(this.selection.size ? 'The cursor is not inside a selected event.' : 'Select the events to trim first.', 'warn'); return; }
+    const scope = this.ripple;
+    this.edit(edge === 'start' ? 'Trim start' : 'Trim end', (p) => {
+      let q = p;
+      for (const e of hit) {
+        const cur = findEvent(q, e.id)?.event;
+        if (!cur) continue;
+        const d = edge === 'start' ? t - cur.start : t - (cur.start + cur.length);
+        if (d) q = scope ? rippleTrim(q, [cur.id], edge, d, scope) : trimEvents(q, [cur.id], edge, d);
+      }
+      return q;
+    });
   }
 
   copy(): void {
@@ -411,17 +487,19 @@ export class App {
 
   cut(): void {
     this.copy();
-    this.edit('Cut', (p) => deleteEvents(p, this.selection));
+    const scope = this.ripple;
+    this.edit(scope ? 'Cut (ripple)' : 'Cut', (p) => (scope ? rippleDelete(p, this.selection, scope) : deleteEvents(p, this.selection)));
   }
 
   paste(): void {
     const clip = this.clipboard;
     if (!clip) return;
     let ids: Id[] = [];
-    this.edit('Paste', (p) => {
+    const scope = this.ripple;
+    this.edit(scope ? 'Paste (ripple)' : 'Paste', (p) => {
       const r = pasteEvents(p, clip, this.time);
       ids = r.ids;
-      return r.project;
+      return scope ? rippleInsert(r.project, ids, scope) : r.project;
     });
     this.select(ids);
   }
@@ -725,10 +803,11 @@ export class App {
 
   insertAsset(assetId: Id, at: Ticks, videoTrack?: Id | null, audioTrack?: Id | null): void {
     let ids: Id[] = [];
+    const scope = this.ripple;
     this.edit('Add to timeline', (p) => {
       const r = insertMedia(p, assetId, at, videoTrack, audioTrack);
       ids = r.ids;
-      return r.project;
+      return scope ? rippleInsert(r.project, ids, scope) : r.project;
     });
     this.select(ids);
   }
@@ -755,6 +834,7 @@ export class App {
     const { asset: found, media } = probed;
     const recorded = this.project.assets[asset.id];
     if (session !== this.session || !recorded || recorded.fingerprint !== asset.fingerprint) { discard(media); return false; }
+    if (recorded.unresolved) return this.resolve(recorded, found, media, handle ?? null, quiet);
     const mismatch = assetMismatch(recorded, found);
     if (mismatch) {
       discard(media);
@@ -765,6 +845,32 @@ export class App {
     if (handle) void store.saveHandle(asset.id, handle).catch(() => {});
     if (recorded.kind !== 'image' && recorded.video && !media.video) this.notify(`${recorded.name}: this browser cannot decode its video, so its picture will be missing.`, 'warn');
     if (recorded.audio && !media.audio) this.notify(`${recorded.name}: this browser cannot decode its audio, so it will be silent.`, 'warn');
+    return true;
+  }
+
+  /**
+   * Adopts a located file for an unresolved asset of an imported native
+   * project (one undo step). Its identity was unknown, so any file is
+   * accepted that has the streams its events use.
+   */
+  private resolve(recorded: Asset, found: Asset, media: LoadedMedia, handle: FileSystemFileHandle | null, quiet: boolean): boolean {
+    const using = this.project.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === recorded.id);
+    const needPicture = using.some((e) => e.type === 'video');
+    const needSound = using.some((e) => e.type === 'audio');
+    const refuse = (why: string) => { discard(media); if (!quiet) this.notify(`${found.name} cannot stand for ${recorded.name}: ${why}.`, 'error'); return false; };
+    if (needPicture && !found.video) return refuse('its events need a picture and it has none');
+    if (needSound && !found.audio) return refuse('its events need sound and it has none');
+    if (!this.edit(`Locate ${recorded.name}`, (p) => resolveAsset(p, recorded.id, found))) { discard(media); return false; }
+    this.attachMedia(recorded.id, media);
+    if (handle) void store.saveHandle(recorded.id, handle).catch(() => {});
+    const needs = Math.max(0, ...using.map((e) => sourceRange(e)[1]));
+    const asset = this.project.assets[recorded.id];
+    if (asset.kind !== 'image' && !asset.loop && needs > asset.duration + TICKS_PER_SECOND / 1000 && !quiet) {
+      this.notify(`${asset.name} is ${(asset.duration / TICKS_PER_SECOND).toFixed(2)} s long, but its events read up to ${(needs / TICKS_PER_SECOND).toFixed(2)} s. Past its end a picture holds its last frame and sound is silent.`, 'warn', [
+        { label: 'Loop the file', run: () => this.setLoop(recorded.id, true) },
+      ]);
+    }
+    if (found.name.toLowerCase() !== recorded.name.toLowerCase() && !quiet) this.notify(`${found.name} now stands for ${recorded.name} in every event that used it.`);
     return true;
   }
 
@@ -890,6 +996,27 @@ export class App {
     return serializeProject(project, APP_VERSION, this.sessionInfo());
   }
 
+  /** The report of the last native project imported in this session (null after opening anything else). */
+  importReport: ImportReport | null = null;
+
+  /**
+   * Imports a native VEGAS project (`.veg`) as a new, unsaved SandBox
+   * project. The file is only read: it is never written. Throws (leaving the
+   * current project as it is) when the file cannot be read as a project.
+   */
+  importNative(bytes: Uint8Array, name: string): ImportReport {
+    const doc = readVeg(bytes);
+    const { project, report } = importVeg(doc, name);
+    // The imported project must be one SandBox can save and reopen exactly.
+    const checked = validateProject(JSON.parse(JSON.stringify(project)));
+    this.replaceProject(checked, false);
+    this.fileName = name.replace(/\.veg$/i, '') + '.sbx';
+    this.offeredMatch = true;
+    this.openedVersion = FORMAT_VERSION;
+    this.importReport = report;
+    return report;
+  }
+
   /**
    * Loads project text; media must then be relinked or reconnected. `unsaved`
    * marks recovered work that was never written to a file.
@@ -897,6 +1024,7 @@ export class App {
   load(text: string, name: string, unsaved = false): void {
     const file = parseProjectFile(text);
     this.replaceProject(file.project, !unsaved);
+    this.importReport = null;
     this.fileName = name;
     this.offeredMatch = true;
     this.openedVersion = file.version;

@@ -126,6 +126,18 @@ export interface Asset {
    * shorter file.
    */
   loop?: boolean;
+  /**
+   * Where an imported native project (VEGAS) found this media: a description
+   * of another computer's file, never opened or followed by SandBox.
+   */
+  origin?: string;
+  /**
+   * The identity (size, fingerprint, stream details) is not known yet: the
+   * asset came from an imported native project and its file has not been
+   * located. Locating adopts the located file's identity; until then the
+   * asset is offline and its size and duration are what the project uses.
+   */
+  unresolved?: boolean;
 }
 
 /** Crop as fractions of the source size: left, top, right, bottom. */
@@ -220,6 +232,59 @@ interface EventBase {
    * separated the flag has no effect (see `timeline.ts`).
    */
   continues?: boolean;
+  /**
+   * Playback rate (absent: 1): source time advances `rate` ticks per
+   * timeline tick. Animation (keyframes) keeps running at the timeline's
+   * pace from `offset`; the source is read from `sourceStart`.
+   */
+  rate?: number;
+  /** The source plays backward from `sourceStart` (VEGAS reversed subclips). */
+  reverse?: boolean;
+  /**
+   * Source time at the event's start when `rate` or `reverse` is set (else
+   * the source starts at `offset`, which is then both clocks at once).
+   */
+  sourceStart?: Ticks;
+  /** What an imported native project held for this event that SandBox keeps but does not interpret. */
+  native?: NativeEventInfo;
+}
+
+/**
+ * A native project's record kept on import (an effect SandBox does not have,
+ * an unreadable chain, an alternative take): descriptive data with its native
+ * identity, never executed. `data` is the record's bytes in base64.
+ */
+export interface NativeRecord {
+  /** 'video-fx' | 'audio-fx' | 'generator' | 'take' | 'note'. */
+  kind: string;
+  /** Plug-in id or class GUID as the native file names it. */
+  plugin: string;
+  /** Display name: the plug-in's name, or its known name, or the GUID. */
+  name: string;
+  preset?: string;
+  bypass?: boolean;
+  /** Position in the native chain (Pan/Crop counted for event chains). */
+  position?: number;
+  /** Record layout and native data, for later interpretation. */
+  layout?: string;
+  data?: string;
+  /** Native keyframes: time in ticks from the event's start, the native curve number, the record at that key. */
+  keys?: { time: Ticks; curve: number; data: string }[];
+  /** Named parameters the native file states (OFX plug-ins). */
+  params?: Record<string, number | string | number[]>;
+}
+
+export interface NativeEventInfo {
+  /** The native event id (decimal). */
+  id: string;
+  name?: string;
+  /** Takes other than the one SandBox plays, and which one was active. */
+  takes?: { path: string; offset: Ticks; name?: string }[];
+  activeTake?: number;
+  /** Preserved, not rendered: effects, audio plug-ins, an unsupported generator (the event then shows nothing). */
+  records?: NativeRecord[];
+  /** Short codes of native properties SandBox could not represent (see the import report). */
+  notes?: string[];
 }
 
 export interface VideoEvent extends EventBase {
@@ -260,7 +325,20 @@ export interface AudioEvent extends EventBase {
   fadeOutCurve?: FadeCurve;
   /** Duration-preserving transposition in cents (100 per semitone), an integer in ±2400. */
   pitch: number;
+  /** Event › Channels (absent: Both). */
+  channels?: AudioChannels;
 }
+
+/**
+ * How an audio event's channels reach its track: Left Only and Right Only
+ * play that channel on both sides, Combine plays (left + right) / 2 on both
+ * (the sum halved, as VEGAS does), Swap exchanges the sides.
+ */
+export type AudioChannels = 'left' | 'right' | 'combine' | 'swap';
+export const AUDIO_CHANNELS: { value: AudioChannels | 'both'; label: string }[] = [
+  { value: 'both', label: 'Both' }, { value: 'left', label: 'Left Only' }, { value: 'right', label: 'Right Only' },
+  { value: 'combine', label: 'Combine' }, { value: 'swap', label: 'Swap' },
+];
 
 /** Audio fade shapes: the keyframe curves without Hold, rising from 0 to 1 (a fade-out runs them backward). */
 export type FadeCurve = 'linear' | 'fast' | 'slow' | 'smooth' | 'sharp';
@@ -288,6 +366,8 @@ export interface Track {
   videoEffects?: Effect[];
   /** Audio Track FX: effects on the track's sound before its volume, animated in project time. */
   audioEffects?: AudioEffect[];
+  /** Native records kept from an imported project (unsupported track FX and plug-ins). */
+  native?: { records?: NativeRecord[]; notes?: string[] };
 }
 
 /** A named point on the timeline: an annotation and a snap target. */
@@ -306,6 +386,19 @@ export interface Project {
   outputEffects?: Effect[];
   /** Timeline markers, sorted by time (equal times keep their order). */
   markers?: Marker[];
+  /** Provenance of a project imported from a native project file, and what it kept that SandBox does not interpret. */
+  native?: NativeProjectInfo;
+}
+
+export interface NativeProjectInfo {
+  /** 'veg'. */
+  format: string;
+  /** The native project's file name and format version. */
+  file: string;
+  version: number;
+  label: string;
+  records?: NativeRecord[];
+  notes?: string[];
 }
 
 export function createProject(settings: ProjectSettings = DEFAULT_SETTINGS): Project {
@@ -325,11 +418,57 @@ export const eventEnd = (e: TimelineEvent): Ticks => e.start + e.length;
 /** Animation time at timeline time `t`: keyframes stay attached to the content through splits and trims. */
 export const animTime = (e: TimelineEvent, t: Ticks): Ticks => e.offset + (t - e.start);
 
+/** Whether the event reads its source at a playback rate or backward (its source clock is `sourceStart`). */
+export const isRetimed = (e: TimelineEvent): boolean => e.sourceStart !== undefined && ((e.rate !== undefined && e.rate !== 1) || !!e.reverse);
+
+/** Source ticks advanced over `d` timeline ticks (signed: negative for reversed events). */
+export function sourceDelta(e: TimelineEvent, d: Ticks): Ticks {
+  if (!isRetimed(e)) return d;
+  const v = Math.round(d * (e.rate ?? 1));
+  return e.reverse ? -v : v;
+}
+
+/**
+ * Source time read at timeline time `t`: a plain event reads it from its
+ * offset at the timeline's pace, a retimed one from `sourceStart` at its
+ * rate, backward when reversed.
+ */
+export function sourceTime(e: TimelineEvent, t: Ticks): Ticks {
+  if (!isRetimed(e)) return e.offset + (t - e.start);
+  return e.sourceStart! + sourceDelta(e, t - e.start);
+}
+
+/**
+ * Played backward, a picture at source time s is the frame covering the
+ * instant just before s (so every frame lasts its full time, and the first
+ * frame shown is the one before `sourceStart`). Frame lookups tolerate
+ * 0.1 µs, so the step back is 2 µs: far below any frame or sample.
+ */
+export const REVERSE_FRAME_BIAS: Ticks = 282;
+
+/** The source range [lo, hi) the event reads. */
+export function sourceRange(e: TimelineEvent): [Ticks, Ticks] {
+  if (!isRetimed(e)) return [e.offset, e.offset + e.length];
+  const a = e.sourceStart!;
+  const b = a + sourceDelta(e, e.length);
+  return a <= b ? [a, b] : [b, a];
+}
+
+/**
+ * The event with its content moved by `d` timeline ticks (a trimmed start,
+ * a slip, a split's right half): animation and source clocks advance
+ * together.
+ */
+export function advanceContent<E extends TimelineEvent>(e: E, d: Ticks): E {
+  if (!isRetimed(e)) return { ...e, offset: e.offset + d };
+  return { ...e, offset: e.offset + d, sourceStart: e.sourceStart! + sourceDelta(e, d) };
+}
+
 export function minEventLength(project: Project): Ticks {
   return frameTicks(project.settings.rate);
 }
 
-/** Longest the event may extend from its offset; Infinity for stills, generated media and looping media. */
+/** Longest the event may extend from its offset; Infinity for stills, generated media and looping media. (Retimed events are limited through `sourceRange` by the editing code.) */
 export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
   if (e.source.kind !== 'media') return Infinity;
   const asset = project.assets[e.source.assetId];
