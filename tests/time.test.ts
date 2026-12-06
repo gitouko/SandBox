@@ -48,7 +48,7 @@ test('second conversions recover exact ticks of frame and sample boundaries', ()
 
 test('timecode labels count frames', () => {
   const r = { num: 30, den: 1 };
-  assert.equal(formatTimecode(frameStart(30 * 61 + 7, r), r), '00:01:01;07');
+  assert.equal(formatTimecode(frameStart(30 * 61 + 7, r), r), '00:01:01:07');
 });
 
 test('typed times parse as timecode, clock time or seconds and land on frames', async () => {
@@ -62,6 +62,9 @@ test('typed times parse as timecode, clock time or seconds and land on frames', 
   assert.equal(parseTimecode('0:01.5', r30), 1.5 * TPS);
   assert.equal(parseTimecode('0.01', r30), 0, 'rounded to the nearest frame');
   assert.equal(parseTimecode('0;07', ntsc), 7 * ft(ntsc));
-  for (const bad of ['', ' ', 'abc', '1;xx', '1::2', '-1', '1:2:3:4', '1.5;03', '00:00:01;30']) assert.equal(parseTimecode(bad, r30), null, bad);
+  for (const bad of ['', ' ', 'abc', '1;xx', '1::2', '-1', '1:2:3:4:5', '1.5;03', '00:00:01;30', '00:00:01:30']) assert.equal(parseTimecode(bad, r30), null, bad);
+  // Non-drop timecode with colons (as formatTimecode writes it); the 0.1.3 semicolon form still reads.
+  assert.equal(parseTimecode('00:00:01:15', r30), 1.5 * TPS);
+  assert.equal(parseTimecode('1:2:3:4', r30), (3723 + 4 / 30) * TPS);
   for (const t of [0, 7 * ft(r30), 3661 * TPS + 12 * ft(r30)]) assert.equal(parseTimecode(formatTimecode(t, r30), r30), t);
 });

@@ -120,8 +120,19 @@ progress::-webkit-progress-value { background: var(--accent); }
 
 /* Timeline */
 .timeline-panel { border-top: 1px solid var(--line); }
-.timeline { display: grid; grid-template-columns: 208px 1fr; height: 100%; min-height: 0; }
-.timeline-left { display: grid; grid-template-rows: 28px 1fr; min-height: 0; border-right: 1px solid var(--line); background: var(--panel); }
+.timeline { display: grid; grid-template-columns: 208px 1fr 12px; grid-template-rows: minmax(0, 1fr) 18px; height: 100%; min-height: 0; }
+.timeline-left { display: grid; grid-template-rows: 44px 1fr; min-height: 0; border-right: 1px solid var(--line); background: var(--panel); }
+.timeline-zoom { display: flex; align-items: center; gap: 2px; padding: 0 4px; border-top: 1px solid var(--line); border-right: 1px solid var(--line); background: var(--panel); min-width: 0; overflow: hidden; }
+.timeline-zoom .icon-btn, .timeline-zoom button { height: 16px; min-width: 16px; padding: 0 2px; }
+.timeline-zoom .tl-view-field input[type='text'] { height: 16px; font-size: 10px; padding: 0 3px; }
+.timeline-zoom .tl-view-field .field-label { min-width: 0; font-size: 10px; }
+.tl-scroll { position: relative; background: #16181b; border-top: 1px solid var(--line); }
+.tl-scroll.v { border-top: none; border-left: 1px solid var(--line); grid-row: 1; grid-column: 3; }
+.tl-scroll.h { grid-row: 2; grid-column: 2 / span 2; }
+.tl-thumb { position: absolute; background: #3a4048; }
+.tl-scroll.h .tl-thumb { top: 3px; bottom: 3px; }
+.tl-scroll.v .tl-thumb { left: 2px; right: 2px; }
+.tl-thumb:hover { background: #4b535d; }
 .timeline-corner { border-bottom: 1px solid var(--line); display: flex; align-items: center; padding: 0 8px; }
 .track-headers { overflow: hidden; position: relative; }
 .track-grip { color: #5b636e; display: flex; cursor: grab; margin-right: -2px; }
@@ -135,7 +146,13 @@ progress::-webkit-progress-value { background: var(--accent); }
 .track-header { user-select: none; border-bottom: 1px solid var(--line); padding: 5px 6px 4px 0; display: flex; flex-direction: column; justify-content: space-between; border-left: 3px solid #46699e; }
 .track-header.audio { border-left-color: #3e7668; }
 .track-header.active { background: #2a2f35; }
-.track-top, .track-bottom { display: flex; align-items: center; gap: 4px; padding-left: 5px; }
+.track-top, .track-bottom, .track-tools { display: flex; align-items: center; gap: 4px; padding-left: 5px; }
+.track-header.child { box-shadow: inset 2px 0 0 #2f3a4a; }
+.composite-btn { height: 18px; padding: 0 5px; font-size: 10px; background: var(--input); color: var(--dim); max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composite-btn.on { color: var(--accent); border-color: rgba(118, 157, 220, 0.5); }
+.toggle.fx { display: inline-flex; align-items: center; }
+.toggle.fx.on { color: var(--accent); border-color: rgba(118, 157, 220, 0.5); }
+.toggle:disabled { opacity: 0.35; }
 .track-icon { color: var(--dim); display: flex; }
 .track-num { color: var(--dim); font: 10px var(--mono); width: 14px; }
 .track-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
@@ -269,6 +286,7 @@ progress::-webkit-progress-value { background: var(--accent); }
 .replace-notes { display: flex; flex-direction: column; gap: 6px; }
 
 .backdrop { position: fixed; inset: 0; z-index: 200; background: rgba(8, 10, 12, 0.6); display: flex; align-items: center; justify-content: center; }
+.backdrop.clear { background: transparent; align-items: flex-start; justify-content: flex-end; padding: 64px 24px; }
 .dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(100vh - 64px); background: var(--panel); border: 1px solid var(--line); display: flex; flex-direction: column; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); }
 .dialog .window-title { cursor: default; }
 .dialog-body { padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
@@ -294,3 +312,8 @@ kbd { font: 11px var(--mono); background: var(--input); border: 1px solid var(--
 .notice.error { border-left-color: var(--danger); }
 
 .unsupported { max-width: 520px; margin: 15vh auto; padding: 24px; background: var(--panel); border: 1px solid var(--line); font-size: 14px; }
+
+.marker-rename { position: absolute; top: 0; width: 160px; height: 16px !important; font-size: 11px; z-index: 5; }
+.timeline-right { position: relative; }
+.preview-title { display: flex; align-items: center; gap: 2px; }
+.preview-title .icon-btn { height: 20px; width: 22px; }

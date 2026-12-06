@@ -13,12 +13,12 @@
 import type { VideoSample } from 'mediabunny';
 import type { GeneratedSource, Project, TextStyle, VideoEvent } from '../core/model.ts';
 import { animTime, mediaTime, sourceSize } from '../core/model.ts';
-import { effectAt } from '../core/effects.ts';
+import { effectAt, type Effect } from '../core/effects.ts';
 import { generatorParamsAt } from '../core/generators.ts';
 import type { Params } from '../core/params.ts';
 import { panAt, placement } from '../core/pancrop.ts';
-import { videoLayers } from '../core/timeline.ts';
-import { formatTimecode, ticksToSeconds, type Ticks } from '../core/time.ts';
+import { videoTree, type TrackLayers, type VideoLayer } from '../core/timeline.ts';
+import { formatTimecode, rateToFps, ticksToSeconds, type Ticks } from '../core/time.ts';
 import { SUPERSEDED, type FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import type { Generated, LayerInput, TrackInput } from '../render/compositor.ts';
@@ -52,6 +52,8 @@ export class RenderError extends Error {}
 
 export interface BuiltFrame {
   tracks: TrackInput[];
+  /** Video Output FX at the frame's time (bypassed ones included; the compositor skips them). */
+  output: Effect[];
   /** False when an exact request was superseded; the frame should be dropped. */
   current: boolean;
   /** Closes the decoded frames once the compositor has drawn them. */
@@ -60,94 +62,139 @@ export interface BuiltFrame {
 
 const EPS = 1e-7;
 
-export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, frames: FrameProvider, mode: FetchMode, strict = false): Promise<BuiltFrame> {
+export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, frames: FrameProvider, mode: FetchMode, strict = false, channel = 'preview'): Promise<BuiltFrame> {
   const frame: [number, number] = [p.settings.width, p.settings.height];
   const owned: { close(): void }[] = [];
   let current = true;
-  // allSettled: when one layer fails, wait for the others so every decoded frame can be closed.
-  const settled = await Promise.allSettled(videoLayers(p, t).map(async ({ track, layers }): Promise<TrackInput> => {
-    const results = await Promise.allSettled(layers.map(async ({ event, mode: blend, weight, steps }): Promise<LayerInput | null> => {
-      const e = event as VideoEvent;
-      const src = sourceSize(p, e);
-      // Animation time never wraps; only reading looping media does.
-      const local = animTime(e, t);
-      const effects = e.effects.map((fx) => effectAt(fx, local));
-      const split = Math.min(effects.length, e.panCropIndex ?? 0);
-      const base = {
-        srcSize: src,
-        placement: placement(panAt(e.panCrop, local, src), src, frame, e.panCrop.keepAspect),
-        pre: effects.slice(0, split),
-        effects: effects.slice(split),
-        opacity: e.opacity,
-        mode: blend,
-        weight,
-        steps,
-      };
-      if (e.source.kind === 'generated') {
-        const gen = e.source;
-        if (gen.generator === 'text') {
-          const style = gen.params as unknown as TextStyle;
-          return { ...base, key: textKey(style, frame[0], frame[1]), version: 'static', orientation: 0, source: () => rasterizeText(style, frame[0], frame[1]) };
-        }
-        const q = generatorParamsAt(gen.params, gen.anim, local);
-        const sig = JSON.stringify(q);
-        // Static generators with equal parameters share one texture; animated ones redraw theirs.
-        return { ...base, key: gen.anim ? `gen:${e.id}` : `gen:${gen.generator}:${sig}`, version: sig, orientation: 0, source: () => null, generate: generatedUniforms(gen.generator, q, frame) };
+  const projectFps = rateToFps(p.settings.rate);
+  const blendFrames = p.settings.resample === 'frame-blend';
+
+  const layerInput = async ({ event, mode: blend, weight, steps }: VideoLayer): Promise<LayerInput | null> => {
+    const e = event as VideoEvent;
+    const src = sourceSize(p, e);
+    // Animation time never wraps; only reading looping media does.
+    const local = animTime(e, t);
+    const effects = e.effects.map((fx) => effectAt(fx, local));
+    const split = Math.min(effects.length, e.panCropIndex ?? 0);
+    const base = {
+      srcSize: src,
+      placement: placement(panAt(e.panCrop, local, src), src, frame, e.panCrop.keepAspect),
+      pre: effects.slice(0, split),
+      effects: effects.slice(split),
+      opacity: e.opacity,
+      mode: blend,
+      weight,
+      steps,
+    };
+    if (e.source.kind === 'generated') {
+      const gen = e.source;
+      if (gen.generator === 'text') {
+        const style = gen.params as unknown as TextStyle;
+        return { ...base, key: textKey(style, frame[0], frame[1]), version: 'static', orientation: 0, source: () => rasterizeText(style, frame[0], frame[1]) };
       }
-      const asset = p.assets[e.source.assetId];
-      const media = library.get(e.source.assetId);
-      const name = asset?.name ?? e.source.assetId;
-      const at = () => formatTimecode(t, p.settings.rate);
-      if (!asset || !media) {
-        if (strict) throw new RenderError(`${name} is offline (needed at ${at()}).`);
-        return null;
-      }
-      // Media identity is part of the texture version, so relinked media never shows an old upload.
-      const generation = library.generation(asset.id);
-      if (media.image) {
-        const image = media.image;
-        return { ...base, key: `img:${asset.id}`, version: `g${generation}`, orientation: 0, source: () => image };
-      }
-      if (!media.video) {
-        if (strict) throw new RenderError(`${name}: this browser cannot decode its video (needed at ${at()}).`);
-        return null;
-      }
-      const seconds = ticksToSeconds(mediaTime(asset, local));
-      let sample: VideoSample | null;
+      const q = generatorParamsAt(gen.params, gen.anim, local);
+      const sig = JSON.stringify(q);
+      // Static generators with equal parameters share one texture; animated ones redraw theirs.
+      return { ...base, key: gen.anim ? `gen:${e.id}` : `gen:${gen.generator}:${sig}`, version: sig, orientation: 0, source: () => null, generate: generatedUniforms(gen.generator, q, frame) };
+    }
+    const asset = p.assets[e.source.assetId];
+    const media = library.get(e.source.assetId);
+    const name = asset?.name ?? e.source.assetId;
+    const at = () => formatTimecode(t, p.settings.rate);
+    if (!asset || !media) {
+      if (strict) throw new RenderError(`${name} is offline (needed at ${at()}).`);
+      return null;
+    }
+    // Media identity is part of the texture version, so relinked media never shows an old upload.
+    const generation = library.generation(asset.id);
+    if (media.image) {
+      const image = media.image;
+      return { ...base, key: `img:${asset.id}`, version: `g${generation}`, orientation: 0, source: () => image };
+    }
+    if (!media.video) {
+      if (strict) throw new RenderError(`${name}: this browser cannot decode its video (needed at ${at()}).`);
+      return null;
+    }
+    const seconds = ticksToSeconds(mediaTime(asset, local));
+    let sample: VideoSample | null;
+    try {
+      const got = mode === 'exact' ? await frames.exact(asset.id, seconds, channel) : await frames.sequential(e.id, asset.id, seconds);
+      if (got === SUPERSEDED) { current = false; return null; }
+      sample = got;
+    } catch (err) {
+      if (strict) throw new RenderError(`${name} could not be decoded at ${at()} (${(err as Error).message || (err as Error).name}).`);
+      console.warn('Frame fetch failed', err);
+      sample = null;
+    }
+    if (!sample) {
+      if (strict && seconds + EPS >= (media.videoStart ?? 0)) throw new RenderError(`${name} returned no picture at ${at()}.`);
+      return null;
+    }
+    owned.push(sample);
+    const s = sample;
+    const input: LayerInput = {
+      ...base,
+      key: `ev:${e.id}`,
+      version: `${asset.id}#${generation}@${s.timestamp}`,
+      orientation: asset.video?.rotation ?? 0,
+      source: () => {
+        const vf = s.toVideoFrame();
+        owned.push(vf);
+        return vf;
+      },
+    };
+    // Frame Blend: a source with fewer frames per second than the project shows, between two of
+    // its frames, both mixed by how far the time is from the first to the second (their actual
+    // timestamps, so variable frame rates blend correctly). Never across the end of the file or a loop.
+    const fps = asset.video?.fps ?? 0;
+    if (blendFrames && fps > 0 && fps < projectFps - 1e-3 && seconds > s.timestamp + EPS) {
+      let next: VideoSample | null = null;
       try {
-        const got = mode === 'exact' ? await frames.exact(asset.id, seconds) : await frames.sequential(e.id, asset.id, seconds);
-        if (got === SUPERSEDED) { current = false; return null; }
-        sample = got;
-      } catch (err) {
-        if (strict) throw new RenderError(`${name} could not be decoded at ${at()} (${(err as Error).message || (err as Error).name}).`);
-        console.warn('Frame fetch failed', err);
-        sample = null;
+        if (mode === 'sequential') next = frames.sequentialNext(e.id);
+        else {
+          const got = await frames.exact(asset.id, s.timestamp + Math.max(s.duration, 1e-6) + EPS, `${channel}-blend`);
+          next = got === SUPERSEDED ? null : got;
+        }
+      } catch { next = null; }
+      if (next) {
+        owned.push(next);
+        const gap = next.timestamp - s.timestamp;
+        const w = gap > EPS ? (seconds - s.timestamp) / gap : 0;
+        if (w > 0 && w < 1) {
+          const n = next;
+          input.next = { key: `evb:${e.id}`, version: `${asset.id}#${generation}@${n.timestamp}`, weight: w, source: () => { const vf = n.toVideoFrame(); owned.push(vf); return vf; } };
+        }
       }
-      if (!sample) {
-        if (strict && seconds + EPS >= (media.videoStart ?? 0)) throw new RenderError(`${name} returned no picture at ${at()}.`);
-        return null;
-      }
-      owned.push(sample);
-      const s = sample;
-      return {
-        ...base,
-        key: `ev:${e.id}`,
-        version: `${asset.id}#${generation}@${s.timestamp}`,
-        orientation: asset.video?.rotation ?? 0,
-        source: () => {
-          const vf = s.toVideoFrame();
-          owned.push(vf);
-          return vf;
-        },
-      };
-    }));
+    }
+    return input;
+  };
+
+  // allSettled: when one layer fails, wait for the others so every decoded frame can be closed.
+  const trackInput = async (node: TrackLayers): Promise<TrackInput> => {
+    const [layers, children] = await Promise.all([
+      Promise.allSettled(node.layers.map(layerInput)),
+      Promise.allSettled(node.children.map(trackInput)),
+    ]);
     const inputs: LayerInput[] = [];
-    for (const r of results) {
+    for (const r of layers) {
       if (r.status === 'rejected') throw r.reason;
       if (r.value) inputs.push(r.value);
     }
-    return { opacity: track.volume, layers: inputs };
-  }));
+    const kids: TrackInput[] = [];
+    for (const r of children) {
+      if (r.status === 'rejected') throw r.reason;
+      kids.push(r.value);
+    }
+    const track = node.track;
+    const out: TrackInput = { opacity: track.volume, layers: inputs };
+    if (track.compositeMode) out.mode = track.compositeMode;
+    if (kids.length) { out.children = kids; if (track.parentMode) out.parentMode = track.parentMode; }
+    // Track FX are animated in project time: moving events does not move them.
+    if (track.videoEffects?.length) out.effects = track.videoEffects.map((fx) => effectAt(fx, t));
+    return out;
+  };
+
+  const settled = await Promise.allSettled(videoTree(p, t).map(trackInput));
   const tracks: TrackInput[] = [];
   for (const r of settled) {
     if (r.status === 'rejected') {
@@ -158,6 +205,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
   }
   return {
     tracks,
+    output: (p.outputEffects ?? []).map((fx) => effectAt(fx, t)),
     current,
     release: () => { for (const o of owned) o.close(); },
   };

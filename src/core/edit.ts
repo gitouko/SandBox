@@ -5,13 +5,14 @@
  * aligned.
  */
 
-import type { Asset, AudioEvent, GeneratedSource, Id, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
+import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
 import { createTrack, eventEnd, minEventLength, newId, sortEvents, sourceLimit, sourceSize } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
+import { insertTrackAt, moveTrackFamily, normalizeCompositing, promoteChildren } from './compositing.ts';
 import { GENERATOR_INFO, generatorDefaults, sanitizeGeneratorParams, type GeneratorKind } from './generators.ts';
 import { keyAllAt, type Params } from './params.ts';
-import { eventsInRange, videoFades } from './timeline.ts';
+import { chainOf, eventsInRange, videoFades } from './timeline.ts';
 import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './transitions.ts';
 import type { Ticks } from './time.ts';
 import { TICKS_PER_SECOND } from './time.ts';
@@ -61,30 +62,39 @@ function allEvents(p: Project, ids: ReadonlySet<Id>): TimelineEvent[] {
 
 // Tracks
 
+/** A new track at `index`; a video track joins the compositing siblings of the track it is placed above. */
 export function addTrack(p: Project, type: TrackType, index = p.tracks.length): { project: Project; trackId: Id } {
   const n = p.tracks.filter((t) => t.type === type).length + 1;
   const track = createTrack(type, `${type === 'video' ? 'Video' : 'Audio'} ${n}`);
-  const tracks = p.tracks.slice();
-  tracks.splice(Math.max(0, Math.min(index, tracks.length)), 0, track);
-  return { project: withTracks(p, tracks), trackId: track.id };
+  return { project: withTracks(p, insertTrackAt(p.tracks, track, index)), trackId: track.id };
 }
 
+/** Removes a track; its compositing children move one level out, staying one group under its own parent. */
 export function removeTrack(p: Project, id: Id): Project {
-  const tracks = p.tracks.filter((t) => t.id !== id);
-  return tracks.length === p.tracks.length ? p : withTracks(p, tracks);
+  if (!p.tracks.some((t) => t.id === id)) return p;
+  return withTracks(p, normalizeCompositing(promoteChildren(p.tracks, id).filter((t) => t.id !== id)));
 }
 
+/**
+ * Moves a track to `toIndex` (its index once taken out of the list); a
+ * compositing parent moves with its children (`moveTrackFamily`).
+ */
 export function moveTrack(p: Project, id: Id, toIndex: number): Project {
-  const from = p.tracks.findIndex((t) => t.id === id);
-  if (from < 0) return p;
-  const tracks = p.tracks.slice();
-  const [track] = tracks.splice(from, 1);
-  tracks.splice(Math.max(0, Math.min(toIndex, tracks.length)), 0, track);
-  return withTracks(p, tracks);
+  const tracks = moveTrackFamily(p.tracks, id, toIndex);
+  return tracks === p.tracks ? p : withTracks(p, tracks);
 }
 
-export function setTrack(p: Project, id: Id, patch: Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume'>>): Project {
-  return withTracks(p, p.tracks.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+export function setTrack(p: Project, id: Id, patch: Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume' | 'compositeMode' | 'parentMode' | 'videoEffects' | 'audioEffects'>>): Project {
+  return withTracks(p, p.tracks.map((t) => {
+    if (t.id !== id) return t;
+    const next: Track = { ...t, ...patch };
+    // Defaults are not stored: Source Alpha, empty chains.
+    if (next.compositeMode === 'source-alpha') delete next.compositeMode;
+    if (next.parentMode === 'source-alpha') delete next.parentMode;
+    if (next.videoEffects && !next.videoEffects.length) delete next.videoEffects;
+    if (next.audioEffects && !next.audioEffects.length) delete next.audioEffects;
+    return next;
+  }));
 }
 
 // Assets and insertion
@@ -309,12 +319,20 @@ export function splitEvents(p: Project, ids: Iterable<Id> | null, at: Ticks): { 
         groupId = groupMap.get(e.groupId) ?? newId();
         groupMap.set(e.groupId, groupId);
       }
-      let right = cloneEffects({ ...e, id: newId(), start: at, length: e.length - cut, offset: e.offset + cut, groupId });
+      // The right half continues the left (0.1.5): while they stay joined they crossfade and
+      // fade as the one event they were, so the split changes nothing (see `timeline.ts`).
+      let right = cloneEffects({ ...e, id: newId(), start: at, length: e.length - cut, offset: e.offset + cut, groupId, continues: true });
       let left: TimelineEvent = { ...e, length: cut };
       if (right.type === 'video' && left.type === 'video') {
-        // The entrance fade stays at the start, the exit fade at the end; transition styles go to both halves.
+        // The entrance fade stays with the first half, the exit fade with the last (each may reach
+        // past the cut: the chain's window); transition styles go to both halves.
         const { fadeIn: _in, ...r } = startKeys(right, right.offset);
         const { fadeOut: _out, ...l } = left;
+        right = r;
+        left = l;
+      } else if (right.type === 'audio' && left.type === 'audio') {
+        const { fadeIn: _in, fadeInCurve: _inc, ...r } = right;
+        const { fadeOut: _out, fadeOutCurve: _outc, ...l } = left;
         right = r;
         left = l;
       }
@@ -367,27 +385,81 @@ export function copyEvents(p: Project, ids: Iterable<Id>): Clipboard | null {
  * Copies are independent: new ids, new groups.
  */
 export function pasteEvents(p: Project, clip: Clipboard, at: Ticks): { project: Project; ids: Id[] } {
-  const groupMap = new Map<Id, Id>();
+  return pasteCopies(p, clip, [at]);
+}
+
+/** Length of the clipboard's arrangement: from its first start to its last end. */
+export function clipSpan(clip: Clipboard): Ticks {
+  return Math.max(...clip.items.map((i) => eventEnd(i.event))) - clip.base;
+}
+
+/** Most events one paste may create (Paste Repeat counts all repetitions). */
+export const MAX_PASTED_EVENTS = 50_000;
+
+/**
+ * One copy of the clipboard at each start in `starts`, in one edit. Each copy
+ * is independent (new ids; each copy's linked groups get new group ids of
+ * their own) and keeps everything else of its events: source offsets,
+ * lengths, pitch, Pan/Crop, effects and their keys, generator parameters,
+ * gain, opacity, fades and transitions. Crossfades inside the copied
+ * arrangement are carried over to the copies' own events; references to
+ * events outside it are not. Overlaps the copies create with other events
+ * (other copies included) follow the automatic crossfade setting.
+ */
+export function pasteCopies(p: Project, clip: Clipboard, starts: readonly Ticks[]): { project: Project; ids: Id[] } {
   const byTrack = new Map<Id, TimelineEvent[]>();
   let project = p;
   const ids: Id[] = [];
-  for (const item of clip.items) {
-    const src = item.event;
-    if (src.source.kind === 'media' && !project.assets[src.source.assetId]) continue;
+  const internal: { id: Id; from: Id[] }[] = [];
+  const targets = clip.items.map((item) => {
     const same = project.tracks[item.trackIndex];
     const r = same?.type === item.trackType ? { project, trackId: same.id } : trackOfType(project, item.trackType);
     project = r.project;
-    let groupId: Id | null = null;
-    if (src.groupId) {
-      groupId = groupMap.get(src.groupId) ?? newId();
-      groupMap.set(src.groupId, groupId);
-    }
-    const copy = cloneEffects({ ...structuredClone(src), id: newId(), start: at + (src.start - clip.base), groupId });
-    byTrack.set(r.trackId, [...(byTrack.get(r.trackId) ?? []), copy]);
-    ids.push(copy.id);
+    return r.trackId;
+  });
+  for (const at of starts) {
+    const groupMap = new Map<Id, Id>();
+    const idMap = new Map<Id, Id>();
+    for (const item of clip.items) idMap.set(item.event.id, newId());
+    clip.items.forEach((item, i) => {
+      const src = item.event;
+      if (src.source.kind === 'media' && !project.assets[src.source.assetId]) return;
+      let groupId: Id | null = null;
+      if (src.groupId) {
+        groupId = groupMap.get(src.groupId) ?? newId();
+        groupMap.set(src.groupId, groupId);
+      }
+      const copy = withFrom(cloneEffects({ ...structuredClone(src), id: idMap.get(src.id)!, start: at + (src.start - clip.base), groupId }), []);
+      const from = (src.crossfadeFrom ?? []).flatMap((x) => (idMap.has(x) ? [idMap.get(x)!] : []));
+      if (from.length) internal.push({ id: copy.id, from });
+      byTrack.set(targets[i], [...(byTrack.get(targets[i]) ?? []), copy]);
+      ids.push(copy.id);
+    });
   }
   for (const [trackId, events] of byTrack) project = insertInto(project, trackId, events);
-  return { project: stampCrossfades(p, project, ids), ids };
+  project = stampCrossfades(p, project, ids);
+  if (internal.length) {
+    const add = new Map(internal.map((x) => [x.id, x.from]));
+    project = mapEvents(project, new Set(add.keys()), (e) => withFrom(e, [...new Set([...(e.crossfadeFrom ?? []), ...add.get(e.id)!])]));
+  }
+  return { project, ids };
+}
+
+/**
+ * Paste Repeat: `count` copies of the clipboard, the k-th starting at
+ * `place(at + k × interval)` (k from 0). `interval` is the spacing between
+ * the starts of successive copies (End to End: the clipboard's span) and may
+ * be a fraction of a tick (musical values); each start is computed from the
+ * anchor, never accumulated, then placed by `place` (frame or sample
+ * quantization), so many repetitions never drift. A smaller interval than the
+ * span overlaps copies; a larger one leaves gaps.
+ */
+export function pasteRepeat(p: Project, clip: Clipboard, at: Ticks, count: number, interval: number, place: (t: Ticks) => Ticks = (t) => t): { project: Project; ids: Id[]; starts: Ticks[] } {
+  const n = Math.max(0, Math.floor(count));
+  if (!n || n * clip.items.length > MAX_PASTED_EVENTS) return { project: p, ids: [], starts: [] };
+  const starts: Ticks[] = [];
+  for (let k = 0; k < n; k++) starts.push(Math.max(0, place(at + Math.round(k * interval))));
+  return { ...pasteCopies(p, clip, starts), starts };
 }
 
 /** Copies the events (and their groups) to just after the end of the selection. */
@@ -562,6 +634,9 @@ export function removeEffect(p: Project, id: Id, fxId: Id): Project {
 /** Sets (or with null resets to a linear dissolve) the transition of an event's fade-in or exit fade. */
 export function setTransition(p: Project, id: Id, edge: 'in' | 'out', spec: TransitionSpec | null): Project {
   const key = edge === 'in' ? 'transition' : 'transitionOut';
+  // Within a split chain the fade-in belongs to its first member and the exit fade to its last.
+  const chain = chainOfEvent(p, id);
+  if (chain) id = edge === 'in' ? chain.first.id : chain.last.id;
   return updateEvent<VideoEvent>(p, id, (e) => {
     if (e.type !== 'video') return e;
     const { [key]: _old, ...rest } = e;
@@ -571,25 +646,43 @@ export function setTransition(p: Project, id: Id, edge: 'in' | 'out', spec: Tran
   });
 }
 
-/** Sets the length of an event's entrance (`in`) or exit (`out`) fade; 0 removes it. Clamped to the event. */
+/**
+ * Sets the length of an event's entrance (`in`) or exit (`out`) fade; 0 removes it. Clamped to the
+ * event (for the first or last member of a split chain, to the chain). A fade set at a cut inside a
+ * split chain separates the halves there.
+ */
 export function setFade(p: Project, id: Id, edge: 'in' | 'out', length: Ticks): Project {
   const key = edge === 'in' ? 'fadeIn' : 'fadeOut';
+  if (length > 0) p = breakChainAt(p, id, edge);
   return updateEvent<VideoEvent>(p, id, (e) => {
     if (e.type !== 'video') return e;
-    const v = Math.max(0, Math.min(e.length, Math.round(length)));
+    const v = Math.max(0, Math.min(fadeLimit(p, e, edge), Math.round(length)));
     if ((e[key] ?? 0) === v) return e;
     const { [key]: _old, ...rest } = e;
     return v ? { ...rest, [key]: v } : (rest as VideoEvent);
   });
 }
 
-/** Turns the crossfade of one overlap on or off: `laterId` crossfades in from `earlierId` (one relationship, nothing else changes). */
+/**
+ * Turns the crossfade of one overlap on or off: `laterId` crossfades in from `earlierId` (one
+ * relationship, nothing else changes). For split chains the relationship is between the chains:
+ * turning it off removes it from every member.
+ */
 export function setCrossfade(p: Project, earlierId: Id, laterId: Id, on: boolean): Project {
-  return updateEvent(p, laterId, (e) => {
-    const from = e.crossfadeFrom ?? [];
-    if (from.includes(earlierId) === on) return e;
-    return withFrom(e, on ? [...from, earlierId] : from.filter((x) => x !== earlierId));
-  });
+  const earlier = chainOfEvent(p, earlierId)?.members.map((e) => e.id) ?? [earlierId];
+  const later = chainOfEvent(p, laterId)?.members.map((e) => e.id) ?? [laterId];
+  if (!on) {
+    const drop = new Set(earlier);
+    return mapEvents(p, new Set(later), (e) => (e.crossfadeFrom?.some((x) => drop.has(x)) ? withFrom(e, e.crossfadeFrom.filter((x) => !drop.has(x))) : e));
+  }
+  const linked = later.some((id) => findEventIn(p, id)?.crossfadeFrom?.some((x) => earlier.includes(x)));
+  if (linked) return p;
+  return updateEvent(p, laterId, (e) => withFrom(e, [...(e.crossfadeFrom ?? []), earlierId]));
+}
+
+function findEventIn(p: Project, id: Id): TimelineEvent | undefined {
+  for (const t of p.tracks) for (const e of t.events) if (e.id === id) return e;
+  return undefined;
 }
 
 /** The overlap between two events on one track, when `b` partially overlaps `a` from the right. */
@@ -615,12 +708,17 @@ export interface OverlapResult {
  * transition durations.
  */
 export function setOverlap(p: Project, aId: Id, bId: Id, length: Ticks): OverlapResult {
+  // Split chains overlap as wholes: the earlier chain's last member and the later chain's first member move.
+  const ca = chainOfEvent(p, aId);
+  const cb = chainOfEvent(p, bId);
+  if (ca) aId = ca.last.id;
+  if (cb) bId = cb.first.id;
   const a = allEvents(p, new Set([aId]))[0];
   const b = allEvents(p, new Set([bId]))[0];
-  if (!a || !b || a.start >= b.start) return { project: p, length: 0, note: 'The events are not in order on one track.' };
+  if (!a || !b || (ca?.start ?? a.start) >= b.start) return { project: p, length: 0, note: 'The events are not in order on one track.' };
   const current = eventEnd(a) - b.start;
   const want = Math.max(minEventLength(p), Math.round(length));
-  if (eventEnd(b) <= eventEnd(a)) return { project: p, length: 0, note: 'One event contains the other, so they cannot transition.' };
+  if ((cb?.end ?? eventEnd(b)) <= eventEnd(a)) return { project: p, length: 0, note: 'One event contains the other, so they cannot transition.' };
   // How far a's end may move right (its media) and b's start may move left (its media), for both groups.
   const room = (e: TimelineEvent, edge: 'start' | 'end') => {
     let r = Infinity;
@@ -651,8 +749,10 @@ export function setOverlap(p: Project, aId: Id, bId: Id, length: Ticks): Overlap
   project = trimEvents(project, [bId], 'start', -db);
   const bAfter = allEvents(project, new Set([bId]))[0];
   const made = Math.max(0, eventEnd(aAfter) - bAfter.start);
-  if (made > 0 && partialOverlap(aAfter, bAfter)) project = setCrossfade(project, aId, bId, true);
-  const short = made < want ? (made === current ? 'The media has no more frames beyond these events, so the overlap could not change.' : 'The media ends before the full length, so the overlap is shorter.') : null;
+  const span = (q: Project, id: Id, e: TimelineEvent): TimelineEvent => { const c = chainOfEvent(q, id); return c ? { ...e, start: c.start, length: c.end - c.start } : e; };
+  if (made > 0 && partialOverlap(span(project, aId, aAfter), span(project, bId, bAfter))) project = setCrossfade(project, aId, bId, true);
+  const short = made < want ? (made === current ? 'The media has no more frames beyond these events, so the overlap could not change.' : 'The media ends before the full length, so the overlap is shorter.')
+    : made > want ? 'The events (or the halves of a split inside the transition) are too short for it to become that short.' : null;
   return { project, length: made, note: short };
 }
 
@@ -685,8 +785,10 @@ export function dropTransition(p: Project, id: Id, t: Ticks, spec: TransitionSpe
   const e = track?.events.find((x) => x.id === id) as VideoEvent | undefined;
   if (!track || !e) return { project: p, target: null, note: 'Drop transitions on video events.' };
   const f = videoFades(track, e);
-  if (t < e.start + f.fadeIn) return { project: setTransition(p, id, 'in', spec), target: { id, edge: 'in' }, note: null };
-  if (f.fadeOut && t >= eventEnd(e) - f.fadeOut) return { project: setTransition(p, id, 'out', spec), target: { id, edge: 'out' }, note: null };
+  // A split chain's windows are anchored to the chain; its fade-in belongs to its first member, its exit fade to its last.
+  const [s0, s1] = f.span ? [f.span.start, f.span.end] : [e.start, eventEnd(e)];
+  if (t < s0 + f.fadeIn) { const tid = f.span?.first.id ?? id; return { project: setTransition(p, tid, 'in', spec), target: { id: tid, edge: 'in' }, note: null }; }
+  if (f.fadeOut && t >= s1 - f.fadeOut) { const tid = f.span?.last.id ?? id; return { project: setTransition(p, tid, 'out', spec), target: { id: tid, edge: 'out' }, note: null }; }
   // A partial overlap that does not crossfade yet.
   for (const o of eventsInRange(track, t, t + 1)) {
     if (o === e) continue;
@@ -716,13 +818,17 @@ export function dropTransition(p: Project, id: Id, t: Ticks, spec: TransitionSpe
 export function transitionSelection(p: Project, ids: Iterable<Id>, spec: TransitionSpec): { project: Project; count: number } {
   let project = p;
   let count = 0;
+  const done = new Set<string>();
   for (const track of p.tracks) {
     if (track.type !== 'video') continue;
     for (const e of track.events as VideoEvent[]) {
       if (![...ids].includes(e.id)) continue;
       const f = videoFades(track, e);
-      if (f.fadeIn) { project = setTransition(project, e.id, 'in', spec); count++; }
-      if (f.fadeOut) { project = setTransition(project, e.id, 'out', spec); count++; }
+      // Members of a split chain share its fades: each fade is counted once.
+      const inId = f.span?.first.id ?? e.id;
+      const outId = f.span?.last.id ?? e.id;
+      if (f.fadeIn && !done.has(`${inId}:in`)) { done.add(`${inId}:in`); project = setTransition(project, inId, 'in', spec); count++; }
+      if (f.fadeOut && !done.has(`${outId}:out`)) { done.add(`${outId}:out`); project = setTransition(project, outId, 'out', spec); count++; }
     }
   }
   return { project, count };
@@ -845,4 +951,119 @@ export function setAssetLoop(p: Project, id: Id, loop: boolean): Project | null 
   if (loop) next.loop = true;
   else delete next.loop;
   return { ...p, assets: { ...p.assets, [id]: next } };
+}
+
+// Audio fades
+
+/**
+ * Sets the fade-in or fade-out of audio events (length 0 removes it; lengths
+ * are limited to each event), and optionally its curve. Video events are
+ * left alone: their fades are transitions (`setFade`).
+ */
+export function setAudioFade(p: Project, ids: Iterable<Id>, edge: 'in' | 'out', length: Ticks | null, curve?: FadeCurve): Project {
+  const set = new Set(ids);
+  // A fade set at a cut inside a split chain separates the halves there.
+  if (length !== null && length > 0) for (const id of set) p = breakChainAt(p, id, edge);
+  const base = p;
+  return mapEvents(p, set, (e) => {
+    if (e.type !== 'audio') return e;
+    const lenKey = edge === 'in' ? 'fadeIn' : 'fadeOut';
+    const curveKey = edge === 'in' ? 'fadeInCurve' : 'fadeOutCurve';
+    const next: AudioEvent = { ...e };
+    if (length !== null) {
+      const len = Math.max(0, Math.min(fadeLimit(base, e, edge), Math.round(length)));
+      if (len) next[lenKey] = len; else delete next[lenKey];
+    }
+    if (curve !== undefined) {
+      if (curve === 'linear') delete next[curveKey]; else next[curveKey] = curve;
+    }
+    return next[lenKey] === e[lenKey] && next[curveKey] === e[curveKey] ? e : next;
+  });
+}
+
+// Split chains
+
+/** The split chain `id` belongs to, or null. */
+function chainOfEvent(p: Project, id: Id) {
+  const track = p.tracks.find((t) => t.events.some((e) => e.id === id));
+  return track ? chainOf(track, id) : null;
+}
+
+/**
+ * The longest fade an edge can have: the event, or for the fade-in of a split chain's first member
+ * (the fade-out of its last) the whole chain.
+ */
+function fadeLimit(p: Project, e: TimelineEvent, edge: 'in' | 'out'): Ticks {
+  const c = chainOfEvent(p, e.id);
+  if (c && edge === 'in' && c.first.id === e.id) return c.end - e.start;
+  if (c && edge === 'out' && c.last.id === e.id) return eventEnd(e) - c.start;
+  return e.length;
+}
+
+/** Separates a split chain at `id`'s `edge` when that edge is a cut inside the chain (a fade is being set there). */
+function breakChainAt(p: Project, id: Id, edge: 'in' | 'out'): Project {
+  const track = p.tracks.find((t) => t.events.some((e) => e.id === id));
+  const c = track ? chainOf(track, id) : null;
+  if (!track || !c) return p;
+  const e = track.events.find((x) => x.id === id)!;
+  const right = edge === 'in'
+    ? (c.first.id === id ? null : e)
+    : (c.last.id === id ? null : track.events.find((x) => x.continues && x.start === eventEnd(e) && chainOf(track, x.id) === c) ?? null);
+  if (!right?.continues) return p;
+  return updateEvent(p, right.id, (x) => { const { continues: _c, ...rest } = x; return rest as typeof x; });
+}
+
+// Markers
+
+/** Markers sorted by time; markers at the same time keep their order (a newly placed one goes last among them). */
+function sortMarkers(markers: Marker[]): Marker[] {
+  return markers.slice().sort((a, b) => a.time - b.time);
+}
+
+function withMarkers(p: Project, markers: Marker[]): Project {
+  if (markers.length) return { ...p, markers };
+  const { markers: _m, ...rest } = p;
+  return rest;
+}
+
+export function addMarker(p: Project, time: Ticks, name = ''): { project: Project; id: Id } {
+  const m: Marker = { id: newId(), time: Math.max(0, Math.round(time)), name };
+  const before = (p.markers ?? []).filter((x) => x.time <= m.time);
+  const after = (p.markers ?? []).filter((x) => x.time > m.time);
+  return { project: withMarkers(p, [...before, m, ...after]), id: m.id };
+}
+
+/** Renames or moves markers; a moved marker goes after others already at its new time. */
+export function updateMarkers(p: Project, patch: ReadonlyMap<Id, Partial<Pick<Marker, 'time' | 'name'>>>): Project {
+  const list = p.markers ?? [];
+  if (!list.some((m) => patch.has(m.id))) return p;
+  const moved: Marker[] = [];
+  const kept: Marker[] = [];
+  for (const m of list) {
+    const q = patch.get(m.id);
+    if (!q) { kept.push(m); continue; }
+    const next = { ...m, ...q, time: Math.max(0, Math.round(q.time ?? m.time)) };
+    if (next.time !== m.time) moved.push(next); else kept.push(next);
+  }
+  return withMarkers(p, sortMarkers([...kept, ...moved]));
+}
+
+export function deleteMarkers(p: Project, ids: Iterable<Id>): Project {
+  const set = new Set(ids);
+  const list = p.markers ?? [];
+  if (!list.some((m) => set.has(m.id))) return p;
+  return withMarkers(p, list.filter((m) => !set.has(m.id)));
+}
+
+// Track and Output FX
+
+/** Replaces a video track's effect chain (an empty chain is not stored). */
+export function setTrackVideoEffects(p: Project, trackId: Id, effects: Effect[]): Project {
+  return setTrack(p, trackId, { videoEffects: effects });
+}
+
+export function setOutputEffects(p: Project, effects: Effect[]): Project {
+  if (effects.length) return { ...p, outputEffects: effects };
+  const { outputEffects: _o, ...rest } = p;
+  return rest;
 }

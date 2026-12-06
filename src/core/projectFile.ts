@@ -6,6 +6,24 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 5 (SandBox 0.1.5) adds: split chains (`continues` on the right half
+ * of a split, so a split inside a transition keeps it; fades of a chain's
+ * first and last members may therefore be longer than the member itself),
+ * the Parametric EQ audio effect and the Difference Squared compositing mode.
+ * Older files have no chains: their fades are limited to their events, as
+ * those versions rendered them.
+ *
+ * Version 4 (SandBox 0.1.4) adds: track compositing (`compositeMode`,
+ * `parentMode`, `compositeDepth`), Video Track FX (`videoEffects`) and Audio
+ * Track FX (`audioEffects`) animated in project time, Video Output FX
+ * (`outputEffects`), timeline markers, audio event fades with curves, and
+ * project settings for the ruler (format, start offset, tempo and meter), the
+ * grid spacing, video resampling and rendering quality. All of them are
+ * optional: a project that uses none of them is written exactly as before,
+ * apart from the version number, and older files migrate to Source Alpha,
+ * no hierarchy, empty chains, no markers and the default settings, which is
+ * what they rendered.
+ *
  * Version 3 (SandBox 0.1.3) adds: the position of Pan/Crop in the effect
  * chain (`panCropIndex`), effect parameters animated independently (`anim`,
  * one channel per parameter, instead of keys holding every parameter), the
@@ -24,12 +42,15 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 3,
+ * version 2. They are never rewritten by opening. Saving writes version 5,
  * which older SandBox versions refuse rather than misread.
  */
 
-import type { Asset, AudioEvent, Crop, GeneratedSource, Id, PanCrop, PanKey, Project, ProjectSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
+import type { Asset, AudioEvent, Crop, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
 import { eventEnd, sortEvents } from './model.ts';
+import { AUDIO_EFFECT_INFO, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
+import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
+import { isGridUnit, isRulerFormat, wholeCount } from './timing.ts';
 import { INTERPS, type Interp, type KeyBase } from './anim.ts';
 import { EFFECT_INFO, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, upgradeParams, type Effect } from './effects.ts';
 import { isGeneratorKind, sanitizeGeneratorChannels, sanitizeGeneratorParams } from './generators.ts';
@@ -38,7 +59,7 @@ import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './tra
 import { isExactRate, type Ticks } from './time.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 3;
+export const FORMAT_VERSION = 5;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -140,20 +161,49 @@ const id = (v: unknown, path: string) => {
   return s;
 };
 
-const SAMPLE_RATES = [44100, 48000] as const;
+export const SAMPLE_RATES = [44100, 48000] as const;
+export const BEAT_NOTES = [1, 2, 4, 8, 16, 32] as const;
+/** Largest number of markers a project may hold. */
+export const MAX_MARKERS = 10_000;
 
-function validateSettings(v: unknown): ProjectSettings {
+function validateSettings(v: unknown, version: number): ProjectSettings {
   const s = obj(v, 'settings');
   const r = obj(s.rate, 'settings.rate');
   const rate = { num: int(r.num, 'settings.rate.num', 1, 1_000_000), den: int(r.den, 'settings.rate.den', 1, 1_000_000) };
   if (!isExactRate(rate) || rate.num / rate.den > 240) fail('settings.rate', 'unsupported frame rate');
-  return {
+  const out: ProjectSettings = {
     width: int(s.width, 'settings.width', 16, 8192),
     height: int(s.height, 'settings.height', 16, 8192),
     rate,
     sampleRate: SAMPLE_RATES.includes(s.sampleRate as 48000) ? (s.sampleRate as number) : fail('settings.sampleRate', 'expected 44100 or 48000'),
     autoCrossfade: bool(s.autoCrossfade, 'settings.autoCrossfade'),
   };
+  if (version < 4) return out;
+  if (s.ruler !== undefined) out.ruler = validateRuler(s.ruler);
+  if (s.grid !== undefined) out.grid = validateGrid(s.grid, 'settings.grid');
+  if (s.resample !== undefined) out.resample = oneOf(s.resample, 'settings.resample', ['disable', 'frame-blend'] as const);
+  if (s.quality !== undefined) out.quality = oneOf(s.quality, 'settings.quality', ['good', 'best'] as const);
+  return out;
+}
+
+function validateRuler(v: unknown): RulerSettings {
+  const r = obj(v, 'settings.ruler');
+  const format = isRulerFormat(r.format) ? r.format : fail('settings.ruler.format', 'unknown ruler format');
+  return {
+    format,
+    start: int(r.start, 'settings.ruler.start', 0, 100 * 3600 * 141_120_000),
+    bpm: num(r.bpm, 'settings.ruler.bpm', 1, 1000),
+    beatsPerMeasure: int(r.beatsPerMeasure, 'settings.ruler.beatsPerMeasure', 1, 64),
+    beatNote: BEAT_NOTES.includes(r.beatNote as 4) ? (r.beatNote as RulerSettings['beatNote']) : fail('settings.ruler.beatNote', 'expected 1, 2, 4, 8, 16 or 32'),
+  };
+}
+
+export function validateGrid(v: unknown, path: string): GridSpacing {
+  const g = obj(v, path);
+  const unit = isGridUnit(g.unit) ? g.unit : fail(`${path}.unit`, 'unknown grid unit');
+  const count = num(g.count, `${path}.count`, 1e-6, 1e9);
+  if (wholeCount(unit) && !Number.isInteger(count)) fail(`${path}.count`, 'expected a whole number');
+  return { unit, count };
 }
 
 function validateAsset(v: unknown, path: string, version: number): Asset {
@@ -312,6 +362,42 @@ function validateEffect(v: unknown, path: string, version: number): Effect {
   return fx;
 }
 
+function validateAudioEffect(v: unknown, path: string, version: number): AudioEffect {
+  const f = obj(v, path);
+  // The Parametric EQ is a format 5 effect.
+  const kind = isAudioEffectKind(f.kind) && (version >= 5 || f.kind !== 'eq') ? f.kind : fail(`${path}.kind`, `expected one of ${Object.keys(AUDIO_EFFECT_INFO).filter((k) => version >= 5 || k !== 'eq').join(', ')}`);
+  const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params: sanitizeAudioEffectParams(kind, obj(f.params, `${path}.params`)) } as AudioEffect;
+  if (f.anim !== undefined) {
+    const anim = sanitizeAudioChannels(kind, validateChannels(f.anim, `${path}.anim`, version));
+    if (anim) fx.anim = anim;
+  }
+  return fx;
+}
+
+/** A Track FX or Output FX chain: at most 64 effects. */
+function chain<T>(v: unknown, path: string, item: (x: unknown, p: string) => T): T[] {
+  const list = arr(v, path);
+  if (list.length > 64) fail(path, 'too many effects');
+  return list.map((x, i) => item(x, `${path}[${i}]`));
+}
+
+function validateMarkers(v: unknown): Marker[] {
+  const list = arr(v, 'markers');
+  if (list.length > MAX_MARKERS) fail('markers', 'too many markers');
+  const seen = new Set<string>();
+  const out = list.map((x, i): Marker => {
+    const m = obj(x, `markers[${i}]`);
+    const mid = id(m.id, `markers[${i}].id`);
+    if (seen.has(mid)) fail(`markers[${i}].id`, 'duplicate identifier');
+    seen.add(mid);
+    return { id: mid, time: int(m.time, `markers[${i}].time`, 0), name: str(m.name, `markers[${i}].name`, 500) };
+  });
+  // Stable: markers at the same time keep their order.
+  return out.sort((a, b) => a.time - b.time);
+}
+
+const FADE_CURVES: readonly FadeCurve[] = ['linear', 'fast', 'slow', 'smooth', 'sharp'];
+
 function validateTransition(v: unknown, path: string): TransitionSpec {
   const o = obj(v, path);
   if (!isTransitionKind(o.kind)) fail(`${path}.kind`, 'unknown transition');
@@ -342,6 +428,9 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     offset: int(e.offset, `${path}.offset`),
     groupId: e.groupId === null ? null : id(e.groupId, `${path}.groupId`),
   };
+  if (version >= 5 && e.continues !== undefined && bool(e.continues, `${path}.continues`)) base.continues = true;
+  // Fades of split-chain members may reach past their own event (version 5); before, they were limited to it.
+  const fadeLength = (x: unknown, q: string) => (version >= 5 ? int(x, q, 0) : Math.min(base.length, int(x, q, 0)));
   if (version < 3) {
     // Version 1 crossfaded every overlap exactly when the project setting was on; version 2 per side.
     flags.set(base.id, {
@@ -358,7 +447,16 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     const source = validateSource(e.source, `${path}.source`, assets, version);
     if (source.kind !== 'media' || !assets[source.assetId].audio) fail(`${path}.source`, 'audio events need media with sound');
     const pitch = version >= 2 ? int(e.pitch, `${path}.pitch`, -2400, 2400) : 0;
-    return { ...base, type: 'audio', source, gain: num(e.gain, `${path}.gain`, 0, 16), pitch } satisfies AudioEvent;
+    const audio: AudioEvent = { ...base, type: 'audio', source, gain: num(e.gain, `${path}.gain`, 0, 16), pitch };
+    if (version >= 4) {
+      for (const key of ['fadeIn', 'fadeOut'] as const) {
+        if (e[key] === undefined) continue;
+        const len = fadeLength(e[key], `${path}.${key}`);
+        if (len) audio[key] = len;
+      }
+      for (const key of ['fadeInCurve', 'fadeOutCurve'] as const) if (e[key] !== undefined) audio[key] = oneOf(e[key], `${path}.${key}`, FADE_CURVES);
+    }
+    return audio;
   }
   const source = validateSource(e.source, `${path}.source`, assets, version);
   if (source.kind === 'media' && !assets[source.assetId].video) fail(`${path}.source`, 'video events need media with a picture');
@@ -380,7 +478,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     if (e.transitionOut !== undefined) out.transitionOut = validateTransition(e.transitionOut, `${path}.transitionOut`);
     for (const key of ['fadeIn', 'fadeOut'] as const) {
       if (e[key] === undefined) continue;
-      const len = Math.min(base.length, int(e[key], `${path}.${key}`, 0));
+      const len = fadeLength(e[key], `${path}.${key}`);
       if (len) out[key] = len;
     }
   }
@@ -407,7 +505,7 @@ function migrateCrossfades(events: TimelineEvent[], flags: Map<Id, Flags>): Time
 
 export function validateProject(v: unknown, version: number = FORMAT_VERSION): Project {
   const p = obj(v, 'project');
-  const settings = validateSettings(p.settings);
+  const settings = validateSettings(p.settings, version);
   const assetsIn = obj(p.assets, 'assets');
   const assets: Record<string, Asset> = {};
   for (const [key, a] of Object.entries(assetsIn)) {
@@ -432,7 +530,7 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
       return ev;
     }));
     if (version < 3) events = migrateCrossfades(events, flags);
-    return {
+    const track: Track = {
       id: unique(id(o.id, `${path}.id`), `${path}.id`),
       type,
       name: str(o.name, `${path}.name`, 200),
@@ -441,6 +539,43 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
       volume: num(o.volume, `${path}.volume`, 0, 16),
       events,
     };
+    if (version >= 4) {
+      if (type === 'video') {
+        // Difference Squared is a format 5 mode: an older file holding it was not written by SandBox.
+        const mode = (x: unknown, q: string) => (isCompositeMode(x) && (version >= 5 || !V5_COMPOSITE_MODES.includes(x)) ? x : fail(q, 'unknown compositing mode'));
+        if (o.compositeMode !== undefined) {
+          const m = mode(o.compositeMode, `${path}.compositeMode`);
+          if (m !== 'source-alpha') track.compositeMode = m;
+        }
+        if (o.parentMode !== undefined) {
+          const m = mode(o.parentMode, `${path}.parentMode`);
+          if (m !== 'source-alpha') track.parentMode = m;
+        }
+        if (o.compositeDepth !== undefined) {
+          const d = int(o.compositeDepth, `${path}.compositeDepth`, 0, MAX_COMPOSITE_DEPTH);
+          if (d) track.compositeDepth = d;
+        }
+        if (o.videoEffects !== undefined) {
+          const fx = chain(o.videoEffects, `${path}.videoEffects`, (x, q) => validateEffect(x, q, version));
+          if (fx.length) track.videoEffects = fx;
+        }
+      } else if (o.audioEffects !== undefined) {
+        const fx = chain(o.audioEffects, `${path}.audioEffects`, (x, q) => validateAudioEffect(x, q, version));
+        if (fx.length) track.audioEffects = fx;
+      }
+    }
+    return track;
   });
-  return { settings, assets, tracks };
+  const project: Project = { settings, assets, tracks: normalizeCompositing(tracks) };
+  if (version >= 4) {
+    if (p.outputEffects !== undefined) {
+      const fx = chain(p.outputEffects, 'outputEffects', (x, q) => validateEffect(x, q, version));
+      if (fx.length) project.outputEffects = fx;
+    }
+    if (p.markers !== undefined) {
+      const markers = validateMarkers(p.markers);
+      if (markers.length) project.markers = markers;
+    }
+  }
+  return project;
 }

@@ -261,7 +261,7 @@ export async function runExport(
       await addAudioUntil(t + TICKS_PER_SECOND);
       const built = await buildFrame(p, t, library, frames, 'sequential', true);
       try {
-        compositor.render(built.tracks, [width, height], 1);
+        compositor.render(built.tracks, [width, height], 1, { output: built.output, quality: p.settings.quality });
       } finally {
         built.release();
       }

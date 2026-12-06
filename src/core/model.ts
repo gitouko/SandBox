@@ -14,6 +14,8 @@ import type { Interp, Span } from './anim.ts';
 import type { GeneratorKind } from './generators.ts';
 import type { Channels, Params } from './params.ts';
 import type { TransitionSpec } from './transitions.ts';
+import type { CompositeMode } from './compositing.ts';
+import type { AudioEffect } from './audioEffects.ts';
 
 export type { Interp, Span } from './anim.ts';
 
@@ -34,7 +36,49 @@ export interface ProjectSettings {
    * `crossfadeFrom` on events).
    */
   autoCrossfade: boolean;
+  /** Ruler and musical timing (Project Properties › Ruler); absent: `DEFAULT_RULER`. */
+  ruler?: RulerSettings;
+  /** Spacing of the timeline grid (and Snap to Grid); absent: `DEFAULT_GRID`. */
+  grid?: GridSpacing;
+  /** How sources whose frame rate is below the project's are resampled; absent: 'disable' (each frame held). */
+  resample?: ResampleMode;
+  /** Full-resolution rendering quality: 'best' also filters scaled-down sources over several texels; absent: 'good'. */
+  quality?: RenderQuality;
 }
+
+export type ResampleMode = 'disable' | 'frame-blend';
+export type RenderQuality = 'good' | 'best';
+
+/** How the ruler and typed times show positions (see `timing.ts`). */
+export type RulerFormat = 'time-frames' | 'frames' | 'time' | 'seconds' | 'milliseconds' | 'microseconds' | 'samples' | 'measures-beats' | 'smpte-drop';
+
+export interface RulerSettings {
+  format: RulerFormat;
+  /** Ruler time shown at project time 0 (an offset for display only). */
+  start: Ticks;
+  /** Beats per minute; the beat is the note `beatNote`. */
+  bpm: number;
+  beatsPerMeasure: number;
+  /** The note that gets one beat: 1 whole, 2 half, 4 quarter, 8 eighth, 16 sixteenth. */
+  beatNote: 1 | 2 | 4 | 8 | 16 | 32;
+}
+
+export const DEFAULT_RULER: RulerSettings = { format: 'time-frames', start: 0, bpm: 120, beatsPerMeasure: 4, beatNote: 4 };
+
+/** A grid interval: a musical note value, beats, measures, or a time unit with a count. See `timing.ts`. */
+export interface GridSpacing {
+  unit: GridUnit;
+  /** Multiples of the unit (whole numbers for frames and samples). */
+  count: number;
+}
+
+export type GridUnit = 'whole' | 'half' | 'quarter' | 'eighth' | 'sixteenth' | 'thirty-second' | 'sixty-fourth'
+  | 'dotted-half' | 'dotted-quarter' | 'dotted-eighth' | 'dotted-sixteenth'
+  | 'triplet-half' | 'triplet-quarter' | 'triplet-eighth' | 'triplet-sixteenth'
+  | 'beat' | 'measure' | 'frame' | 'sample' | 'second' | 'millisecond' | 'microsecond' | 'ruler';
+
+/** 'ruler': the grid follows the ruler's own marks (the 0.1.3 behavior). */
+export const DEFAULT_GRID: GridSpacing = { unit: 'ruler', count: 1 };
 
 export const DEFAULT_SETTINGS: ProjectSettings = {
   width: 1920,
@@ -167,6 +211,15 @@ interface EventBase {
    * this one have no effect.
    */
   crossfadeFrom?: Id[];
+  /**
+   * The right half of a split (0.1.5): while it still continues the event it
+   * was split from (on the same track, starting exactly where that one ends,
+   * with the same source continuing at the same source time), both are
+   * evaluated as one event for crossfades and fades, so a split inside a
+   * transition changes nothing in picture or sound. Once the halves are
+   * separated the flag has no effect (see `timeline.ts`).
+   */
+  continues?: boolean;
 }
 
 export interface VideoEvent extends EventBase {
@@ -196,9 +249,21 @@ export interface AudioEvent extends EventBase {
   source: { kind: 'media'; assetId: Id };
   /** Linear event gain. */
   gain: number;
+  /**
+   * Fade-in from the event's start and fade-out to its end, with their curves
+   * (see `timeline.ts`, `audioFadeGain`). An edge with a crossfade uses the
+   * longer of its crossfade and its fade.
+   */
+  fadeIn?: Ticks;
+  fadeOut?: Ticks;
+  fadeInCurve?: FadeCurve;
+  fadeOutCurve?: FadeCurve;
   /** Duration-preserving transposition in cents (100 per semitone), an integer in ±2400. */
   pitch: number;
 }
+
+/** Audio fade shapes: the keyframe curves without Hold, rising from 0 to 1 (a fade-out runs them backward). */
+export type FadeCurve = 'linear' | 'fast' | 'slow' | 'smooth' | 'sharp';
 
 export type TimelineEvent = VideoEvent | AudioEvent;
 export type TrackType = 'video' | 'audio';
@@ -209,10 +274,27 @@ export interface Track {
   name: string;
   mute: boolean;
   solo: boolean;
-  /** Linear gain for audio tracks; opacity for video tracks. */
+  /** Linear gain for audio tracks; opacity (Level) for video tracks. */
   volume: number;
   /** Sorted by start (stable). For equal starts, later entries draw on top. */
   events: TimelineEvent[];
+  /** Video: how the track's picture combines with what is below it (`compositing.ts`); absent: Source Alpha. */
+  compositeMode?: CompositeMode;
+  /** Video, with compositing children: how its group combines with what is below the group; absent: Source Alpha. */
+  parentMode?: CompositeMode;
+  /** Video: compositing depth; a track is a child of the nearest video track above with a smaller depth. Absent: 0. */
+  compositeDepth?: number;
+  /** Video Track FX: effects on the track's picture before it composites, animated in project time. */
+  videoEffects?: Effect[];
+  /** Audio Track FX: effects on the track's sound before its volume, animated in project time. */
+  audioEffects?: AudioEffect[];
+}
+
+/** A named point on the timeline: an annotation and a snap target. */
+export interface Marker {
+  id: Id;
+  time: Ticks;
+  name: string;
 }
 
 /** Tracks are listed top to bottom; upper video tracks draw in front of lower ones. */
@@ -220,6 +302,10 @@ export interface Project {
   settings: ProjectSettings;
   assets: Readonly<Record<Id, Asset>>;
   tracks: Track[];
+  /** Video Output FX: effects on the finished frame, animated in project time. */
+  outputEffects?: Effect[];
+  /** Timeline markers, sorted by time (equal times keep their order). */
+  markers?: Marker[];
 }
 
 export function createProject(settings: ProjectSettings = DEFAULT_SETTINGS): Project {

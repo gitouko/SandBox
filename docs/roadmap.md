@@ -1,37 +1,77 @@
 # Roadmap
 
-Recorded at the end of Prototype 0.1.3 (2026-12-05). These are directions, not commitments; nothing
-here is implemented. Each item gets its own specification and owner approval before work starts,
-and the standing rules still apply (local-first, no new dependencies without approval, GPL-3.0-or-later,
-no executable content in project files).
+Updated at the end of Prototype 0.1.5 (2026-12-06). Items past 0.1.4 are directions, not
+commitments: each gets its own specification and owner approval before work starts.
 
-## 0.1.4: compositing modes
+## Product mission
 
-- Blend modes per track (and possibly per event), applied in the compositor's premultiplied linear
-  pipeline, with CPU reference math for each, like the effects.
-- Decide the interaction with transitions (a transition mixes two pictures before or after the track's
-  blend) and with track opacity.
-- Groundwork in 0.1.3: tracks are composited in order into their own targets (`render/compositor.ts`),
-  and transitions already work on whole track pictures.
+SandBox is a free, open-source (GPL-3.0-or-later), browser-based video editor for YouTube Poops,
+YTPMVs and any other creative editing, with the editing model VEGAS users know (events, tracks,
+Pan/Crop, FX chains, compositing, keyframes) and no installation. These hold for every release:
+
+- **Local-first.** Media is read from the user's disk and never uploaded or copied; rendering
+  happens on the user's machine. No mandatory accounts, no telemetry or tracking, no network
+  requests beyond loading SandBox's own files.
+- **Projects are data.** `.sbx` files never contain executable content; opening an older project
+  never rewrites it.
+- **What you see is what you render.** Preview, playback and export share one picture path and one
+  mix; changes are previewed live before they are applied (Live Preview, mandatory since 0.1.4).
+- **Owner control.** New or upgraded dependencies, third-party code, design-system changes and
+  public releases need the owner's approval.
+
+## Release strategy
+
+1. **Prototypes 0.1.x** build the editing core feature by feature, each verified against the
+   owner's own projects for legacy parity (older projects open and render as before).
+2. **0.1.5**: stabilization and the items 0.1.4 left for the owner to decide (built at the owner's
+   request before the owner's hardware testing of 0.1.4; that testing now covers both).
+   Further 0.1.x releases only for fixes the owner's testing finds.
+3. **0.2.0**: VEGAS project (`.veg`) import.
+4. **0.2.x**: more Video FX, transitions, generators and audio effects.
+5. **Design phase**: the owner approves a design system before any interface reconstruction.
+6. **Public launch**: after owner acceptance on the supported browsers and hardware, with the
+   distribution reviewed (one README, licenses and notices, no private test media).
+
+## 0.1.4: compositing, track processing and precision editing (done)
+
+Compositing modes and parent/child groups, Track FX, Video Output FX, Audio Track FX (Gain,
+Stereo Pan/Balance), audio fades, Live Preview, Project Properties with a musical ruler and grid,
+snapping and quantizing options, markers, metronome, Paste Repeat, selection improvements,
+External Video Preview, snapshots, Recent Projects, Rename Project, format 4. See
+[status.md](status.md) for the evidence and the decisions taken.
+
+## 0.1.5: stabilization and seamless editing (done)
+
+Splits inside crossfades and fades change nothing (split chains), bounded pitch processing for
+long events, a four-band Parametric EQ (block-independent), Difference Squared beside Soft Light,
+format 5, and a stability pass with seeded random-edit and random-interaction tests. See
+[status.md](status.md).
+
+## Later 0.1.x / 0.2.x candidates
+
+- Post-compositing Track FX (VEGAS offers both pre- and post-compositing); 3D track motion: not
+  planned yet.
+- Pitch automation and formant control; a region render that processes only the pitch chunks it
+  needs.
+- More audio effects on the segment mechanism (compressor, reverb), each with a reference and a
+  block-independence test.
 
 ## 0.2.0: VEGAS project (.veg) import
 
 - Read-only import of the parts SandBox can represent: tracks, events, media references, trims,
-  Pan/Crop, fades and crossfades with their curves, the Video FX SandBox has, pitch, generated media.
+  Pan/Crop, fades and crossfades with their curves, the Video FX SandBox has, pitch, generated media,
+  compositing modes and depths, markers, the ruler.
 - Report everything that is not carried over, per event, instead of approximating silently.
 - Needs a clean-room description of the format: no code from other projects without verified
   provenance and owner approval. Test fixtures must be the owner's own projects.
-- Groundwork in 0.1.3: stable component ids separate from display names (`core/components.ts`), the
-  Pan/Crop position in the chain, per-parameter animation channels, the six VEGAS curve types,
-  per-edge transitions and fades.
 
-## 0.2.x: more Video FX, transitions and generators
+## 0.2.x: more Video FX, transitions, generators and audio effects
 
 - Each new component is a definition in `core/components.ts` plus its parameter list, CPU reference,
   GPU shader, presets and a GPU-vs-reference check. Candidates: blur, sharpen, levels/curves, color
   correction, chroma key, mirror, mosaic, glow, distortion; more wipes; noise and pattern generators.
-- Audio effects beyond Pitch Shift need a decision on the audio chain (a second processing stage was
-  deliberately not added in 0.1.3).
+- Audio effects build on the Audio Track FX chain (0.1.4); stateful ones follow the block-independence
+  rule in AGENTS.md.
 
 ## Later: scripting
 

@@ -116,6 +116,15 @@ export class FrameProvider {
     return l.current.clone();
   }
 
+  /**
+   * The frame after the one the lane `key` last returned (Frame Blend), or
+   * null at the end of the file. Call right after `sequential` for the same key.
+   */
+  sequentialNext(key: string): VideoSample | null {
+    const l = this.lanes.get(key);
+    return l?.next ? l.next.clone() : null;
+  }
+
   private async advance(l: Lane, t: number): Promise<void> {
     if (!l.current) {
       const r = await l.iter.next();

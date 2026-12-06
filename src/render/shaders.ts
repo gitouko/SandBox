@@ -25,6 +25,8 @@ uniform vec2 u_src;         // displayed source size
 uniform int u_orient;       // container rotation in quarter turns clockwise
 uniform float u_srcPerPx;   // source px per render px, for edge antialiasing
 uniform float u_alpha;
+uniform sampler2D u_tex2;   // Frame Blend: the next source frame
+uniform float u_mix;        // its weight; 0 samples u_tex alone
 out vec4 o;
 void main() {
   vec2 p = gl_FragCoord.xy / u_scale;
@@ -37,7 +39,9 @@ void main() {
   if (u_orient == 1) uv = vec2(uv.y, 1.0 - uv.x);
   else if (u_orient == 2) uv = 1.0 - uv;
   else if (u_orient == 3) uv = vec2(1.0 - uv.y, uv.x);
-  o = texture(u_tex, uv) * (cov * u_alpha);
+  vec4 c = texture(u_tex, uv);
+  if (u_mix > 0.0) c = mix(c, texture(u_tex2, uv), u_mix);
+  o = c * (cov * u_alpha);
 }`;
 
 export const EFFECT = `#version 300 es
@@ -256,6 +260,63 @@ void main() {
   o = outgoing(x) * (1.0 - m) + sb(x) * m;
 }`;
 
+/**
+ * Track compositing modes (core/compositing.ts, `compositePixel`): u_top (the
+ * track's picture or a parent's group, scaled by u_level) combined with
+ * u_under. Both are premultiplied and the same size. Mode indices follow
+ * COMPOSITE_MODES.
+ */
+export const COMPOSITE = `#version 300 es
+precision highp float;
+uniform sampler2D u_under;
+uniform sampler2D u_top;
+uniform float u_level;
+uniform int u_mode;         // 0 source alpha, 1 cut, 2 multiply (mask), 3 darken, 4 burn, 5 add, 6 screen, 7 lighten, 8 dodge, 9 overlay, 10 hard light, 11 soft light, 12 difference, 13 subtract, 14 difference squared
+out vec4 o;
+float scr(float b, float s) { return b + s - b * s; }
+float hard(float b, float s) { return s <= 0.5 ? b * 2.0 * s : scr(b, 2.0 * s - 1.0); }
+float blendc(float b, float s) {
+  if (u_mode == 6) return scr(b, s);
+  if (u_mode == 9) return hard(s, b);
+  if (u_mode == 10) return hard(b, s);
+  if (u_mode == 11) {
+    if (s <= 0.5) return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+    float d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(b);
+    return b + (2.0 * s - 1.0) * (d - b);
+  }
+  if (u_mode == 8) return b <= 0.0 ? 0.0 : (s >= 1.0 ? 1.0 : min(1.0, b / (1.0 - s)));
+  if (u_mode == 4) return b >= 1.0 ? 1.0 : (s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - b) / s));
+  if (u_mode == 3) return min(b, s);
+  if (u_mode == 7) return max(b, s);
+  if (u_mode == 12) return abs(b - s);
+  if (u_mode == 14) return (b - s) * (b - s);
+  return s;
+}
+void main() {
+  ivec2 px = ivec2(gl_FragCoord.xy);
+  vec4 d = texelFetch(u_under, px, 0);
+  vec4 s = texelFetch(u_top, px, 0) * u_level;
+  float sa = clamp(s.a, 0.0, 1.0);
+  float da = clamp(d.a, 0.0, 1.0);
+  vec4 r;
+  if (u_mode == 0) r = vec4(s.rgb + d.rgb * (1.0 - sa), sa + da * (1.0 - sa));
+  else if (u_mode == 5) r = vec4(s.rgb + d.rgb, min(1.0, sa + da));
+  else if (u_mode == 13) r = vec4(max(vec3(0.0), d.rgb - s.rgb), da);
+  else if (u_mode == 1) r = d * (1.0 - sa);
+  else if (u_mode == 2) {
+    float k = 1.0 - sa;
+    float luma = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
+    r = vec4(d.rgb * (vec3(k) + s.rgb), da * clamp(k + luma, 0.0, 1.0));
+  } else {
+    vec3 cs = sa > 0.0 ? clamp(s.rgb / sa, 0.0, 1.0) : vec3(0.0);
+    vec3 cb = da > 0.0 ? clamp(d.rgb / da, 0.0, 1.0) : vec3(0.0);
+    vec3 b = vec3(blendc(cb.r, cs.r), blendc(cb.g, cs.g), blendc(cb.b, cs.b));
+    r = vec4(s.rgb * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * b, sa + da * (1.0 - sa));
+  }
+  float a = clamp(r.a, 0.0, 1.0);
+  o = vec4(min(vec3(a), max(vec3(0.0), r.rgb)), a);
+}`;
+
 /** Copies a same-size layer, scaled by an opacity. */
 export const COPY = `#version 300 es
 precision highp float;
@@ -264,14 +325,19 @@ uniform float u_alpha;
 out vec4 o;
 void main() { o = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0) * u_alpha; }`;
 
-/** Draws the finished frame to the canvas over black, flipping rows. */
+/**
+ * Draws the finished frame to the canvas, flipping rows: over black, or with
+ * its alpha kept (u_keepAlpha, for transparent snapshots; the canvas then
+ * holds premultiplied color).
+ */
 export const PRESENT = `#version 300 es
 precision highp float;
 uniform sampler2D u_tex;
 uniform vec2 u_size;
+uniform int u_keepAlpha;
 out vec4 o;
 void main() {
   vec2 uv = gl_FragCoord.xy / u_size;
   vec4 c = texture(u_tex, vec2(uv.x, 1.0 - uv.y));
-  o = vec4(c.rgb, 1.0);
+  o = u_keepAlpha == 1 ? c : vec4(c.rgb, 1.0);
 }`;

@@ -2,14 +2,19 @@
 
 SandBox is a free, open-source video editor that runs in your browser. It is made for YouTube Poops, YTPMVs and any other creative editing. You don't install anything or create an account. Your media is never uploaded: SandBox reads files straight from your computer and renders on your own machine.
 
-**Status: prototype (0.1.3).** It is a working editor, but some areas are still unfinished; see [Known limitations](#known-limitations). 0.1.3 adds an effect chain where Pan/Crop has its own place, an expandable keyframe hierarchy with every parameter animated on its own, organizers for Video FX, Audio FX, Transitions and Media Generators with presets and previews, six transitions, five media generators, a time selection with loop playback, and rendering of the selection only. 0.1.2 added six keyframe curves, animated Video FX, pitch shifting, Replace Media with looping, track dragging, Event Properties and typed values for every number.
+**Status: prototype (0.1.5).** It is a working editor, but some areas are still unfinished; see [Known limitations](#known-limitations). 0.1.5 makes splits inside transitions seamless, adds a Parametric EQ for audio tracks and the Difference Squared compositing mode, makes deep seeks into long pitched events fast, and keeps every saved project exactly as it was in memory (checked by new random-editing tests). 0.1.4 added track compositing modes with parent/child groups, Track FX, Video Output FX, Audio Track FX (gain and pan), audio fades, live preview of changes before you apply them, musical rulers and grids, markers, a metronome, Paste Repeat, finer snapping control, an external preview window for a second monitor, snapshots, recent projects and renaming. 0.1.3 added an effect chain where Pan/Crop has its own place, an expandable keyframe hierarchy with every parameter animated on its own, organizers for Video FX, Audio FX, Transitions and Media Generators with presets and previews, six transitions, five media generators, a time selection with loop playback, and rendering of the selection only. 0.1.2 added six keyframe curves, animated Video FX, pitch shifting, Replace Media with looping, track dragging, Event Properties and typed values for every number.
 
 ## Features
 
 - **Project Media:** import video (MP4/H.264, WebM/VP9, MOV), audio (MP3, WAV, AAC, Opus, FLAC) and images (PNG, JPEG, WebP), with thumbnails and stream details.
-- **Multitrack timeline:** as many video and audio tracks as you need, with mute, solo and track volume or opacity. Split (`S`), trim, move between tracks, copy/paste, duplicate, group/ungroup, snapping, zoom and undo/redo.
+- **Multitrack timeline:** as many video and audio tracks as you need, with mute, solo and track volume or opacity. Split (`S`), trim, move between tracks, copy/paste, Paste Repeat (`Ctrl+B`), duplicate, group/ungroup, zoom and scroll bars, undo/redo. Select with click, Shift-click (a range from the last click), Ctrl+Shift-click, a rectangle dragged from empty space, or `Ctrl+A`; `Esc` clears.
+- **Compositing:** each video track combines with the tracks below by one of 15 modes (Source Alpha, Cut, Multiply (Mask), Darken, Burn, Add, Screen, Lighten, Dodge, Overlay, Hard Light, Soft Light, Difference, Difference Squared, Subtract); hover a mode to preview it. Make a track a compositing child of the one above to build groups, each with its own parent composite mode.
+- **Track FX and Video Output FX:** Video FX on a whole track (before it composites) or on the finished picture, animatable like Event FX. Audio tracks get Gain, Stereo Pan/Balance and a four-band Parametric EQ.
+- **Snapping, grid and markers:** Quantize to Frames (`Alt+F8`), snapping (`F8`) to the grid (`Ctrl+F8`), markers (`Shift+F8`) and events (`Ctrl+Shift+F8`); hold Shift while dragging to invert it. Rulers in time, frames, samples, SMPTE drop frame or measures and beats with a tempo and meter, a musical grid, and a metronome during playback. Press `M` to drop a marker (also while playing), double-click it to name it, `Ctrl+Left/Right` to jump between markers.
 - **Linked audio and video:** a video with sound creates a linked pair of events that edit together.
 - **Automatic crossfades:** overlap two events on a track to crossfade them (a dissolve unless you choose another transition, equal-power audio). The toolbar toggle decides for overlaps you create from then on; existing crossfades stay as they are.
+- **Audio fades:** drag the top corner of an audio event to fade it in or out, with any of the five curves.
+- **Seamless splits:** splitting an event anywhere, even inside a crossfade or a fade, changes nothing you see or hear; the halves keep sharing the transition until you move one away.
 - **Transitions:** Dissolve, Linear Wipe, Clock Wipe, Iris, Push and Slide, with their own settings and curve. Drop one on a crossfade, on a cut (it becomes an overlap, as far as the media allows, and linked audio follows) or on an event's edge (a fade in or out against what is below). Double-click its badge to change the kind, settings or duration.
 - **Media generators:** Titles & Text, Solid Color, Color Gradient (linear or radial), Checkerboard and Shapes, placed and animated like any other picture.
 - **Organizers:** Video FX, Audio FX, Transitions and Media Generators tabs with search, categories, favorites, presets with previews and descriptions; apply by double-click or by dragging onto the timeline.
@@ -19,10 +24,12 @@ SandBox is a free, open-source video editor that runs in your browser. It is mad
 - **Pitch:** transpose audio events by semitones and cents (±2 octaves) without changing their length: `=`/`-` a semitone, with Shift an octave, with Ctrl a cent; Ctrl+Shift resets. Each selected event moves from its own pitch. The Pitch Shift presets in the Audio FX tab set the same pitch.
 - **Time selection:** drag on the ruler to select a range (drag its edges to change it, or type exact times), press `Q` to loop playback over it, and render only the selection.
 - **Replace Media:** swap the file behind every event that uses it, keeping timing, offsets, Pan/Crop, effects and pitch; a shorter file can loop.
-- **Event Properties** (`Alt+Enter`): exact position, length, source start, opacity, gain and pitch. Every number in SandBox can be typed.
+- **Event Properties** (`Alt+Enter`): exact position, length, source start, opacity, gain, pitch and audio fades. Every number in SandBox can be typed.
+- **Live preview:** changes in Event Properties, transition properties, Project Properties and Paste Repeat are shown (and heard) before you apply them; Apply makes them one undo step, Cancel discards them. Turn it off in Options › Live Preview.
+- **Project Properties** (`Alt+Enter` with nothing selected): Video (size, frame rate, rendering quality, frame blending), Audio (sample rate) and Ruler (format, tempo, meter, grid) tabs.
 - **Tracks:** drag a track header to reorder tracks.
-- **Playback:** audio-clocked preview with synchronized sound, frame stepping and scrubbing.
-- **Projects:** `.sbx` project files, automatic local autosave with recovery after a reload, and relinking of moved or renamed media (checked by content, so a different file is never linked by mistake).
+- **Playback:** audio-clocked preview with synchronized sound, frame stepping and scrubbing. **External Video Preview** shows the picture in its own window for a second display; **Copy/Save Snapshot** captures the current frame at project size (PNG with transparency, or JPEG).
+- **Projects:** `.sbx` project files, File › Recent Projects, Rename Project, automatic local autosave with recovery after a reload, and relinking of moved or renamed media (checked by content, so a different file is never linked by mistake).
 - **Render:** MP4 (H.264 with AAC, or Opus where the browser has no AAC encoder) or WebM (VP9 with Opus), written directly to disk. A render that fails or is canceled leaves the chosen file as it was.
 
 ## Using SandBox
@@ -61,10 +68,11 @@ With `npm run dev` running, open `/tests/browser/effects.html` to compare your G
 ## Known limitations
 
 - The prototype targets desktop Chrome and Edge. Touch and mobile layouts are not designed yet.
-- Projects saved by 0.1.3 use project format 3, which older versions refuse to open (they say so); 0.1.3 opens older projects and asks before saving over them.
-- Pitch shifting uses a phase vocoder: very short or percussive sounds smear somewhat, sounds lose up to about 1–2 dB, and very low notes shifted far can be up to about 10 cents off. Long pitched events are processed from their start, so playback that starts deep inside one stays silent for that event until processing catches up (export always waits). Pitch is per event (no pitch automation or formant control yet).
+- Projects saved by 0.1.5 use project format 5, which older versions refuse to open (they say so); 0.1.5 opens older projects and asks before saving over them.
+- Pitch shifting uses a phase vocoder: very short or percussive sounds smear somewhat, sounds lose up to about 1–2 dB, and very low notes shifted far can be up to about 10 cents off. Pitched events longer than 8 s are processed in 8 s pieces starting where you play, so a deep seek waits about as long as a short event does; the pieces are joined with 30 ms crossfades (export always waits for every piece). Pitch is per event (no pitch automation or formant control yet).
 - Keyframe curves are the six presets; there are no hand-drawn Bézier handles or motion paths.
-- Transitions are picture transitions; there are no audio fades for entrance and exit transitions yet, and no compositing (blend) modes.
+- Compositing is 2D only (no 3D track motion), and Track FX apply before compositing only. Audio Track FX are Gain, Pan/Balance and Parametric EQ.
+- The External Video Preview is a browser window: putting it full screen on another display needs a click in it, and choosing the display needs a browser that offers the Window Management API (Chrome and Edge do).
 - Decoded audio is cached in about 3 minutes of chunks; audio that is playing is never evicted, so very many simultaneous long sources use more memory rather than dropping sound.
 - Edits made during playback reach the sound after about 0.4 s (the mixing lead).
 - No performance figures have been measured on real GPU hardware yet; see [docs/status.md](docs/status.md) for the checks to run.

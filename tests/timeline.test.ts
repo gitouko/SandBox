@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { insertMedia, moveEvents, setTrack, splitEvents, trimEvents } from '../src/core/edit.ts';
-import type { Project } from '../src/core/model.ts';
-import { activeEvents, audioParts, crossfadeGain, eventFades, eventsInRange, videoLayers } from '../src/core/timeline.ts';
+import type { Project, TimelineEvent, Track } from '../src/core/model.ts';
+import { activeEvents, audioParts, chainOf, crossfadeGain, eventFades, eventsInRange, videoLayers } from '../src/core/timeline.ts';
 import { S, events, sampleProject } from './helpers.ts';
 
 function twoClips(gap: number): Project {
@@ -123,13 +123,18 @@ test('upper tracks draw over lower ones; mute and solo decide visibility', () =>
   assert.deepEqual(videoLayers(setTrack(p, 'bottom', { solo: true }), S).map((x) => x.track.id), ['bottom']);
 });
 
+/** Stacking order: by start, split-chain members at their chain's start (0.1.5), stable. */
+function byStacking(track: Track, list: TimelineEvent[]): TimelineEvent[] {
+  return list.map((e, i) => ({ e, i, k: chainOf(track, e.id)?.start ?? e.start })).sort((x, y) => x.k - y.k || x.i - y.i).map((x) => x.e);
+}
+
 test('active-event lookup matches a linear scan on a large track', () => {
   let { project } = insertMedia(sampleProject(), 'av', 0);
   for (let i = 0; i < 200; i++) project = splitEvents(project, null, (i + 1) * (S / 25)).project;
   ({ project } = insertMedia(project, 'img', S / 3));
   const track = project.tracks[0];
   for (const t of [0, S / 7, S / 3, 2 * S, 9.99 * S, 10 * S]) {
-    const expected = track.events.filter((e) => e.start <= t && t < e.start + e.length).map((e) => e.id);
+    const expected = byStacking(track, track.events.filter((e) => e.start <= t && t < e.start + e.length)).map((e) => e.id);
     assert.deepEqual(activeEvents(track, t).map((e) => e.id), expected);
   }
   assert.ok(events(project).length > 400);
@@ -141,7 +146,7 @@ test('range lookup matches a linear scan', () => {
   ({ project } = insertMedia(project, 'img', S / 2));
   const track = project.tracks[0];
   for (const [a, b] of [[0, S / 10], [S / 3, 2 * S], [9 * S, 20 * S], [11 * S, 12 * S]]) {
-    const expected = track.events.filter((e) => e.start < b && e.start + e.length > a).map((e) => e.id);
+    const expected = byStacking(track, track.events.filter((e) => e.start < b && e.start + e.length > a)).map((e) => e.id);
     assert.deepEqual(eventsInRange(track, a, b).map((e) => e.id), expected);
   }
 });

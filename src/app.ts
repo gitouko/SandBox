@@ -6,36 +6,78 @@
  *
  * Unsaved work is tracked by identity: projects are immutable, so the work is
  * saved exactly when the current project is the object last written to a file.
+ *
+ * Live preview: a configuration window with changes not yet applied proposes
+ * them (`propose`). The preview, playback and the timeline show the proposed
+ * project (`viewProject`) while the Live Preview preference is on; the
+ * committed project stays what is saved, autosaved, undone, rendered and
+ * captured. A proposal is a function of the committed project, so an edit
+ * made meanwhile (or an undo) is reconciled by applying it again; one that no
+ * longer applies is withdrawn. Applying commits it as one undo step.
  * Asynchronous work (imports, relinks, saves) records the project session it
  * started in and is discarded if another project was opened meanwhile.
  */
 
 import { History } from './core/history.ts';
-import type { Asset, Id, Project, TimelineEvent, Track } from './core/model.ts';
+import type { Asset, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
 import { assetMismatch, createProject, DEFAULT_SETTINGS, findEvent, projectEnd } from './core/model.ts';
-import { addAsset, addEffect, adjustPitch, copyEvents, deleteEvents, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, setAssetLoop, setPitch, splitEvents, transitionSelection, ungroupEvents, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { addAsset, addEffect, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, setAssetLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { makeCompositingChild, makeCompositingParent, type CompositeMode, COMPOSITE_LABELS } from './core/compositing.ts';
 import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
 import { GENERATOR_INFO, type GeneratorKind } from './core/generators.ts';
 import type { Params } from './core/params.ts';
-import { FORMAT_VERSION, parseProjectFile, serializeProject, type SessionInfo } from './core/projectFile.ts';
+import { FORMAT_VERSION, parseProjectFile, serializeProject, validateProject, type SessionInfo } from './core/projectFile.ts';
 import { TRANSITION_INFO, type TransitionSpec } from './core/transitions.ts';
-import { TICKS_PER_SECOND, frameTicks, snapToFrame, type Ticks } from './core/time.ts';
+import { TICKS_PER_SECOND, floorToFrame, frameTicks, snapToFrame, type Ticks } from './core/time.ts';
 import { PcmCache } from './audio/pcm.ts';
 import { PitchCache, workerBackend } from './audio/pitch.ts';
 import { FrameProvider } from './media/frames.ts';
 import { MediaLibrary, probeFile, ImportError, type LoadedMedia } from './media/library.ts';
 import { Compositor } from './render/compositor.ts';
+import { buildFrame } from './engine/frame.ts';
 import { Player } from './engine/player.ts';
 import { store, requestPersistence } from './persist/store.ts';
 
-export const APP_VERSION = '0.1.3';
+export const APP_VERSION = '0.1.5';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
 export interface Prefs {
+  /** Options › Enable Snapping (F8): magnetic alignment to snap targets. */
   snapping: boolean;
   previewQuality: PreviewQuality;
   lockAspect: boolean;
+  /** Options › Quantize to Frames (Alt+F8): edits land on frame boundaries (independent of snapping). */
+  quantize: boolean;
+  /** Audio-only edits land on samples even with Quantize to Frames (VEGAS: "Do not quantize to frames for audio-only edits"). */
+  audioOnlyFree: boolean;
+  /** Snap to Grid (Ctrl+F8). */
+  snapGrid: boolean;
+  /** Snap to Markers (Shift+F8). */
+  snapMarkers: boolean;
+  /** Snap to All Events (Ctrl+Shift+F8): event edges on every track, not only the edited event's own track. */
+  snapAllEvents: boolean;
+  /** Live preview of proposed changes in configuration windows. */
+  livePreview: boolean;
+  /** Metronome during playback (never rendered). */
+  metronome: boolean;
+  /** Metronome level, linear. */
+  metronomeVolume: number;
+  /** Accent on the first beat of each measure. */
+  metronomeAccent: boolean;
+}
+
+export const DEFAULT_PREFS: Prefs = {
+  snapping: true, previewQuality: 'auto', lockAspect: true,
+  quantize: true, audioOnlyFree: true, snapGrid: false, snapMarkers: true, snapAllEvents: true,
+  livePreview: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
+};
+
+/** A change a window proposes before it is applied: a function of the committed project. */
+export interface Proposal {
+  owner: object;
+  label: string;
+  apply: (p: Project) => Project;
 }
 
 export interface Notice {
@@ -55,10 +97,12 @@ export class App {
   readonly compositor: Compositor;
   readonly player: Player;
   selection = new Set<Id>();
+  /** Where Shift+click ranges start: the track and time span of the last clicked event (selection-only state). */
+  selectionAnchor: { trackIndex: number; start: Ticks; end: Ticks } | null = null;
   /** Track that receives pastes and inserts. */
   activeTrack: Id | null = null;
   clipboard: Clipboard | null = null;
-  prefs: Prefs = { snapping: true, previewQuality: 'auto', lockAspect: true };
+  prefs: Prefs = { ...DEFAULT_PREFS };
   fileName = 'Untitled.sbx';
   fileHandle: FileSystemFileHandle | null = null;
   /** Increments whenever another project replaces this one. */
@@ -70,6 +114,8 @@ export class App {
   missingNotice: number | null = null;
   /** Display size of the preview canvas in device pixels, for 'auto' quality. */
   previewPixels: [number, number] = [960, 540];
+  /** Display size of the External Video Preview, when it is open (Auto quality serves the larger of the two). */
+  externalPixels: () => [number, number] | null = () => null;
   /**
    * The timeline's time selection [start, end) in ticks: editing-session
    * information, independent of event selection; it never changes the
@@ -80,6 +126,9 @@ export class App {
   loopPlayback = false;
   /** Format version of the file the project was opened from (older files are not silently overwritten). */
   openedVersion = FORMAT_VERSION;
+  private proposal: Proposal | null = null;
+  /** The proposal applied to the committed project it was computed from. */
+  private proposed: { base: Project; result: Project } | null = null;
   private listeners = new Set<() => void>();
   private pending = false;
   private autosaveTimer = 0;
@@ -93,7 +142,8 @@ export class App {
     this.compositor.onLost = () => this.notify('The graphics context was lost; waiting for the browser to restore it.', 'warn');
     this.compositor.onRestored = () => { this.notify('Graphics restored.'); this.player.requestRender(); };
     this.player = new Player({
-      project: () => this.project,
+      project: () => this.viewProject,
+      metronome: () => (this.prefs.metronome ? { volume: this.prefs.metronomeVolume, accent: this.prefs.metronomeAccent } : null),
       library: this.library,
       frames: this.frames,
       pcm: this.pcm,
@@ -107,10 +157,72 @@ export class App {
     this.player.onState = () => this.changed();
     this.library.onChange = () => this.changed();
     void store.loadPref<Prefs>('prefs').then((p) => { if (p) { this.prefs = { ...this.prefs, ...p }; this.changed(); } }).catch(() => {});
+    void store.loadPref<ProjectSettings>('newProjectSettings').then((s) => {
+      // Only settings that pass the project file's own validation.
+      try { if (s) this.newSettings = validateProject({ settings: s, assets: {}, tracks: [] }).settings; } catch { /* ignore stale preferences */ }
+    }).catch(() => {});
   }
 
   get project(): Project {
     return this.history.present;
+  }
+
+  /**
+   * What the preview, playback and timeline show: the committed project, or
+   * the proposal applied to it while Live Preview is on. Saving, autosave,
+   * undo, rendering and snapshots use `project`.
+   */
+  get viewProject(): Project {
+    const pr = this.proposal;
+    if (!pr || !this.prefs.livePreview) return this.project;
+    if (this.proposed?.base !== this.project) {
+      try {
+        this.proposed = { base: this.project, result: pr.apply(this.project) };
+      } catch (e) {
+        // The proposal no longer applies to the project as it is now (e.g. its event was deleted).
+        console.warn('Proposal withdrawn', e);
+        this.proposal = null;
+        this.proposed = null;
+        return this.project;
+      }
+    }
+    return this.proposed.result;
+  }
+
+  /** Whether `owner` has a proposal showing (or pending while Live Preview is off). */
+  hasProposal(owner?: object): boolean {
+    return !!this.proposal && (!owner || this.proposal.owner === owner);
+  }
+
+  /** Shows a proposed change (replacing any other proposal) without committing it. */
+  propose(owner: object, label: string, apply: (p: Project) => Project): void {
+    this.proposal = { owner, label, apply };
+    this.proposed = null;
+    this.player.requestRender();
+    this.changed();
+  }
+
+  /** Discards `owner`'s proposal (Cancel, Esc, closing a window). */
+  withdraw(owner: object): void {
+    if (this.proposal?.owner !== owner) return;
+    this.proposal = null;
+    this.proposed = null;
+    this.player.requestRender();
+    this.changed();
+  }
+
+  /** Commits `owner`'s proposal as one undo step; true when it changed the project. */
+  applyProposal(owner: object): boolean {
+    const pr = this.proposal;
+    if (!pr || pr.owner !== owner) return false;
+    this.proposal = null;
+    this.proposed = null;
+    let failed = false;
+    const changed = this.edit(pr.label, (p) => {
+      try { return pr.apply(p); } catch (e) { failed = true; this.notify(`${pr.label} could not be applied: ${(e as Error).message}`, 'error'); return p; }
+    });
+    if (!changed && !failed) { this.player.requestRender(); this.changed(); }
+    return changed;
   }
 
   get time(): Ticks {
@@ -147,19 +259,21 @@ export class App {
   }
 
   previewScale(): number {
-    const { width, height } = this.project.settings;
+    const { width, height } = this.viewProject.settings;
     const q = this.prefs.previewQuality;
     if (q === 'full') return 1;
     if (q === 'half') return 0.5;
     if (q === 'quarter') return 0.25;
-    const fit = Math.min(this.previewPixels[0] / width, this.previewPixels[1] / height);
+    const ext = this.externalPixels();
+    const px = ext ? [Math.max(ext[0], this.previewPixels[0]), Math.max(ext[1], this.previewPixels[1])] : this.previewPixels;
+    const fit = Math.min(px[0] / width, px[1] / height);
     return Math.min(1, Math.max(0.25, fit));
   }
 
   setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
     this.prefs = { ...this.prefs, [key]: value };
     void store.savePref('prefs', this.prefs).catch(() => {});
-    if (key === 'previewQuality') this.player.requestRender();
+    if (key === 'previewQuality' || key === 'livePreview') this.player.requestRender();
     this.changed();
   }
 
@@ -418,15 +532,101 @@ export class App {
     else this.notify(`${TRANSITION_INFO[spec.kind].name} on ${count} transition${count === 1 ? '' : 's'}.`);
   }
 
+  // Track compositing
+
+  setCompositeMode(trackId: Id, mode: CompositeMode, parent = false): void {
+    this.edit(`${parent ? 'Parent composite mode' : 'Compositing mode'}: ${COMPOSITE_LABELS[mode]}`, (p) => setTrack(p, trackId, parent ? { parentMode: mode } : { compositeMode: mode }));
+  }
+
+  makeChild(trackId: Id, family = false): void {
+    this.edit('Make compositing child', (p) => makeCompositingChild(p, trackId, family));
+  }
+
+  makeParent(trackId: Id): void {
+    this.edit('Make compositing parent', (p) => makeCompositingParent(p, trackId));
+  }
+
+  // Markers
+
+  /** Inserts a marker at `t` (the cursor by default); returns its id. */
+  insertMarker(t: Ticks = this.time, name = ''): Id {
+    let id = '';
+    this.edit('Insert marker', (p) => { const r = addMarker(p, this.place(t), name); id = r.id; return r.project; });
+    return id;
+  }
+
+  renameMarker(id: Id, name: string): void {
+    this.edit('Rename marker', (p) => updateMarkers(p, new Map([[id, { name }]])));
+  }
+
+  moveMarker(id: Id, time: Ticks): void {
+    this.edit('Move marker', (p) => updateMarkers(p, new Map([[id, { time: Math.max(0, time) }]])));
+  }
+
+  deleteMarker(...ids: Id[]): void {
+    this.edit(ids.length > 1 ? 'Delete markers' : 'Delete marker', (p) => deleteMarkers(p, ids));
+  }
+
+  /**
+   * A time placed by Quantize to Frames: on the nearest frame boundary when
+   * it is on, except for audio-only edits (`video` false) while Free Audio-Only
+   * Edits is on; otherwise on the nearest project sample.
+   */
+  place(t: Ticks, video = true): Ticks {
+    const s = this.project.settings;
+    if (this.prefs.quantize && (video || !this.prefs.audioOnlyFree)) return snapToFrame(t, s.rate);
+    const st = TICKS_PER_SECOND / s.sampleRate;
+    return Math.round(t / st) * st;
+  }
+
+  // Snapshots
+
+  /**
+   * The rendered frame at the cursor, as the committed project renders it
+   * (pending previews are not captured): every effect, transition, generator,
+   * compositing mode and Output FX, no editing overlays. `scale` 1 is the
+   * project's full resolution; `transparent` keeps the frame's alpha instead
+   * of black. Returns straight (unpremultiplied) RGBA, top row first.
+   */
+  async captureFrame(scale: number, transparent: boolean): Promise<ImageData> {
+    const p = this.project;
+    const t = floorToFrame(this.time, p.settings.rate);
+    const w = Math.max(1, Math.round(p.settings.width * scale));
+    const h = Math.max(1, Math.round(p.settings.height * scale));
+    const comp = new Compositor(new OffscreenCanvas(w, h));
+    try {
+      const built = await buildFrame(p, t, this.library, this.frames, 'exact', false, 'snapshot');
+      try {
+        comp.render(built.tracks, [p.settings.width, p.settings.height], scale, { output: built.output, quality: p.settings.quality, transparent, capture: true });
+      } finally {
+        built.release();
+      }
+      const cap = comp.captured;
+      if (!cap) throw new Error('the graphics context could not render the frame');
+      const out = new Uint8ClampedArray(cap.data.length);
+      for (let i = 0; i < cap.data.length; i += 4) {
+        const a = transparent ? cap.data[i + 3] : 255;
+        const k = transparent ? (a ? 255 / a : 0) : 1;
+        out[i] = Math.min(255, Math.round(cap.data[i] * k));
+        out[i + 1] = Math.min(255, Math.round(cap.data[i + 1] * k));
+        out[i + 2] = Math.min(255, Math.round(cap.data[i + 2] * k));
+        out[i + 3] = a;
+      }
+      return new ImageData(out, cap.width, cap.height);
+    } finally {
+      comp.dispose();
+    }
+  }
+
   // Time selection and loop playback
 
   /** Sets the time selection (snapped to frames; empty or reversed ranges clear it). Not an undo step. */
   setTimeSelection(range: [Ticks, Ticks] | null): void {
     let next: [Ticks, Ticks] | null = null;
     if (range) {
-      const rate = this.project.settings.rate;
-      const a = snapToFrame(Math.max(0, Math.min(range[0], range[1])), rate);
-      const b = snapToFrame(Math.max(range[0], range[1]), rate);
+      // On frames with Quantize to Frames (as VEGAS places selections), else on samples.
+      const a = this.place(Math.max(0, Math.min(range[0], range[1])));
+      const b = this.place(Math.max(range[0], range[1]));
       if (b > a) next = [a, b];
     }
     const same = next === this.timeSelection || (next && this.timeSelection && next[0] === this.timeSelection[0] && next[1] === this.timeSelection[1]);
@@ -656,8 +856,11 @@ export class App {
     this.pitchRuns.clear();
     this.library.clear();
     this.selection = new Set();
+    this.selectionAnchor = null;
     this.activeTrack = null;
     this.timeSelection = null;
+    this.proposal = null;
+    this.proposed = null;
     this.history.reset(project);
     this.savedProject = saved ? project : null;
     this.fileHandle = null;
@@ -666,8 +869,17 @@ export class App {
     this.changed();
   }
 
+  /** Settings new projects start with (Project Properties › Start all new projects with these settings). */
+  private newSettings: ProjectSettings | null = null;
+
+  setNewProjectSettings(s: ProjectSettings): void {
+    this.newSettings = structuredClone(s);
+    void store.savePref('newProjectSettings', this.newSettings).catch(() => {});
+    this.notify('New projects will start with these settings.');
+  }
+
   newProject(): void {
-    this.replaceProject(createProject(DEFAULT_SETTINGS), true);
+    this.replaceProject(createProject(this.newSettings ?? DEFAULT_SETTINGS), true);
     this.openedVersion = FORMAT_VERSION;
     this.fileName = 'Untitled.sbx';
     this.offeredMatch = false;

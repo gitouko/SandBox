@@ -161,3 +161,94 @@ test('the gated shifter keeps duration and timing for every supported transposit
     assert.ok(at > SR / 2 - 2400 && at < SR / 2 + 4800, `energy stays where the burst is (${cents} c: peak at ${at})`);
   }
 });
+
+// Bounded processing (0.1.5)
+
+/** A 25 s A/V-free event of a melody with vibrato and a little noise, pitched up a fifth. */
+function longProject(cents = 700): { p: Project; pcm: PcmCache } {
+  let p = createProject();
+  p = addAsset(p, asset('m', 'audio', 25, { video: undefined, audio: { sampleRate: SR, channels: 1, codec: 'pcm' } }));
+  p = insertMedia(p, 'm', 0).project;
+  p = setPitch(p, audioIds(p), cents);
+  const notes = [220, 247, 262, 294, 330, 349, 392];
+  let ph = 0;
+  let seed = 3;
+  const melody = new Float32Array(SR * 25);
+  for (let i = 0; i < melody.length; i++) {
+    const f = notes[Math.floor(i / (0.75 * SR)) % notes.length] * (1 + 0.01 * Math.sin((2 * Math.PI * 5 * i) / SR));
+    ph += (2 * Math.PI * f) / SR;
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    melody[i] = 0.3 * Math.sin(ph) + 0.15 * Math.sin(2 * ph) + 0.08 * Math.sin(3 * ph) + 0.02 * (seed / 0x7fffffff - 0.5);
+  }
+  return { p, pcm: fakePcm({ m: (i) => melody[i] }, 25) };
+}
+
+test('long runs are processed in chunks: joins are smooth, and the result does not depend on where processing started', async () => {
+  const { p, pcm } = longProject();
+  const track = p.tracks.find((t) => t.type === 'audio')!;
+  const e = track.events[0] as AudioEvent;
+  // From the start (export), and from deep inside (a seek at 17.3 s, then the rest).
+  const a = new PitchCache(library, pcm, () => inThreadBackend(load));
+  await a.prepare(p, 0, 25 * S, true);
+  const b = new PitchCache(library, pcm, () => inThreadBackend(load));
+  // Which chunks were complete when the chunk of the seek position (17.3 s: chunk 2) completed.
+  let atSeek: number[] | null = null;
+  b.onProgress = () => { const r = b.lookup(p, track, e); if (r && r.complete[2] && !atSeek) atSeek = [...r.complete]; };
+  await b.prepare(p, 17.3 * S, 18 * S, true);
+  const runB = b.lookup(p, track, e)!;
+  assert.deepEqual(atSeek, [0, 0, 1, 0], 'the chunk of the seek position is processed first');
+  await b.prepare(p, 0, 25 * S, true);
+  const runA = a.lookup(p, track, e)!;
+  assert.equal(runA.complete.length, 4);
+  assert.deepEqual(runB.l, runA.l, 'the same samples whichever chunk came first');
+  // Smooth joins: around each boundary, no sample step larger than the signal's own steps elsewhere.
+  let typical = 0;
+  for (let i = SR; i < 7 * SR; i++) typical = Math.max(typical, Math.abs(runA.l[i] - runA.l[i - 1]));
+  for (const c of [1, 2, 3]) {
+    const k = c * runA.chunk;
+    let step = 0;
+    for (let i = k - 2 * runA.xf; i < k + runA.xf; i++) step = Math.max(step, Math.abs(runA.l[i] - runA.l[i - 1]));
+    assert.ok(step <= typical * 1.1, `boundary ${c}: step ${step} vs ${typical}`);
+    // The level through the join stays close to its surroundings (an equal-power crossfade of settled outputs).
+    const rms = (x0: number, x1: number) => Math.sqrt(runA.l.subarray(x0, x1).reduce((s, v) => s + v * v, 0) / (x1 - x0));
+    const db = 20 * Math.log10(rms(k - runA.xf, k) / rms(k - 10 * runA.xf, k + 10 * runA.xf));
+    assert.ok(db > -4 && db < 2, `boundary ${c}: ${db.toFixed(2)} dB`);
+  }
+});
+
+test('a run of one chunk is processed exactly as one gated segment (as before 0.1.5)', async () => {
+  const { pcm } = longProject();
+  let p = createProject();
+  p = addAsset(p, asset('m', 'audio', 25, { video: undefined, audio: { sampleRate: SR, channels: 1, codec: 'pcm' } }));
+  p = insertMedia(p, 'm', 0).project;
+  const id = audioIds(p)[0];
+  p = { ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((x) => (x.id === id ? { ...x, offset: 2 * S, length: 7.5 * S } : x)) })) };
+  p = setPitch(p, [id], -500);
+  const cache = new PitchCache(library, pcm, () => inThreadBackend(load));
+  await cache.prepare(p, 0, 8 * S, true);
+  const track = p.tracks.find((t) => t.type === 'audio')!;
+  const run = cache.lookup(p, track, track.events[0] as AudioEvent)!;
+  assert.equal(run.complete.length, 1);
+  const input = new Float32Array(run.n);
+  for (let k = 0; k < run.n; k++) input[k] = pcm.chunkAt('m', run.i0 + k, SR)!.chunk.l[run.i0 + k];
+  const whole = shiftSegment(await load(), [input, input], SR, -500);
+  assert.deepEqual(run.l, whole[0]);
+});
+
+test('a seek deep into a long pitched event waits for one chunk, not for everything before it', async () => {
+  const { p, pcm } = longProject();
+  const track = p.tracks.find((t) => t.type === 'audio')!;
+  const e = track.events[0] as AudioEvent;
+  let pieces = 0;
+  const counting = () => { const be = inThreadBackend(load); return Object.assign((...args: Parameters<typeof be>) => { pieces++; return be(...args); }, {}); };
+  const cache = new PitchCache(library, pcm, counting);
+  await cache.prepare(p, 23 * S, 23.5 * S, true).catch(() => {});
+  const run = cache.lookup(p, track, e)!;
+  // The last chunk is ready to play at 23 s; how many chunks were processed by the time it was.
+  const n23 = Math.floor((23 * SR) / run.chunk);
+  assert.equal(run.complete[n23], 1);
+  assert.ok(pieces >= 1);
+  const l = new Float32Array(SR / 2);
+  const r = new Float32Array(SR / 2);
+  assert.equal(mixInto(p, pcm, 23 * SR, l.length, l, r, cache), false, 'the audio at the seek is ready');
+});

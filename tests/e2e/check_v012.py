@@ -7,6 +7,7 @@ every entry point, animated effects, pointer track reordering, numeric fields, E
 Properties, pitch shortcuts, Replace Media with and without looping, and crossfade state."""
 import base64, json, os, subprocess, sys, time
 import numpy as np
+import harness
 from playwright.sync_api import sync_playwright
 from harness import serve, launch, MEDIA, OUT, OWNER_SBX, IMPORT_JS, migrated
 
@@ -63,7 +64,7 @@ with sync_playwright() as p:
       const h = await root.getFileHandle('v2.sbx', { create: true }); window.showSaveFilePicker = async () => h; }""")
     page.evaluate('() => window.sandbox.workspace.save(true)')
     saved = page.evaluate("async () => (await (await (await navigator.storage.getDirectory()).getFileHandle('v2.sbx')).getFile()).text()")
-    check('1. saves the current format (3)', json.loads(saved)['version'] == 3 and json.loads(saved)['app'].endswith('0.1.3'), json.loads(saved)['app'])
+    check(f'1. saves the current format ({harness.FORMAT_VERSION})', json.loads(saved)['version'] == harness.FORMAT_VERSION and json.loads(saved)['app'].endswith(harness.APP_VERSION), json.loads(saved)['app'])
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "v2.sbx"); }', saved)
     page.evaluate(OPEN.replace("await workspace.openText(t, 'owner.sbx');", ''), '')
     check('1. the saved project reopens identical', page.evaluate(PROJECT) == original)
@@ -82,7 +83,7 @@ with sync_playwright() as p:
     page.mouse.wheel(0, 300)
     time.sleep(0.3)
     check('2. zooming and scrolling the keyframe view never changes the project', page.evaluate(HIST) == h0 and page.evaluate(EV, ev) == e0)
-    page.locator('.key-tools button[title^="Fit"]').click()
+    page.locator('.event-window .key-tools button[title^="Fit"]').click()
     # The wheel above also scrolled the rows (0.1.3's hierarchy); bring the Pan/Crop row back into view.
     page.evaluate("() => { const kv = window.sandbox.workspace.eventWindow.keys; kv.labels.scrollTop = 0; kv.labels.dispatchEvent(new Event('scroll')); }")
     time.sleep(0.3)
@@ -121,12 +122,12 @@ with sync_playwright() as p:
     page.evaluate('() => window.sandbox.app.undo()')
     # Typed key time and interpolation.
     page.mouse.click(xk(26), yk)
-    field = page.locator('.key-tools input[aria-label="Key time"]')
+    field = page.locator('.event-window .key-tools input[aria-label="Key time"]')
     field.fill('00:00:00;12'); field.press('Enter')
     time.sleep(0.2)
     e3 = page.evaluate(EV, ev)
     check('2. typing a time moves the selected keyframe there', e0['offset'] + 12 * F in [k['time'] for k in e3['panCrop']['keys']])
-    page.locator('.key-tools select[aria-label^="Interpolation"]').select_option('smooth')
+    page.locator('.event-window .key-tools select[aria-label^="Interpolation"]').select_option('smooth')
     time.sleep(0.2)
     e4 = page.evaluate(EV, ev)
     check('2. the interpolation menu sets the selected keyframe\'s curve', next(k['interp'] for k in e4['panCrop']['keys'] if k['time'] == e0['offset'] + 12 * F) == 'smooth')
@@ -300,9 +301,11 @@ with sync_playwright() as p:
     pf = page.locator('.dialog.properties input[aria-label="Pitch"]')
     check('8. Event Properties shows differing pitches as mixed', pf.input_value() == '' and pf.get_attribute('placeholder') == 'mixed')
     pf.fill('7.25'); pf.press('Enter')
+    page.locator('.dialog.properties button', has_text='Apply').click()  # 0.1.4: changes are previewed until applied
     check('8. typing a pitch sets it on every selected audio event (integer cents)', pitches() == [725, 725, 725])
     gf = page.locator('.dialog.properties input[aria-label="Gain"]')
     gf.fill('-6'); gf.press('Enter')
+    page.locator('.dialog.properties button', has_text='Apply').click()  # 0.1.4: changes are previewed until applied
     g = [page.evaluate(EV, i)['gain'] for i in audio]
     check('8. gain is typed in decibels', all(abs(x - 10 ** (-6 / 20)) < 1e-12 for x in g), str(g))
     check('8. timing is disabled for several separate events', page.locator('.dialog.properties input[aria-label="Position"]').is_disabled())
@@ -312,7 +315,8 @@ with sync_playwright() as p:
     pos = page.locator('.dialog.properties input[aria-label="Position"]')
     linked = page.evaluate(EV, audio[1])
     partner = page.evaluate(f"() => window.sandbox.app.project.tracks.flatMap(t => t.events).find(e => e.groupId === '{linked['groupId']}' && e.type === 'video')")
-    pos.fill('00:00:02;00'); pos.press('Enter')
+    pos.fill('00:00:02:00'); pos.press('Enter')
+    page.locator('.dialog.properties button', has_text='Apply').click()  # 0.1.4: changes are previewed until applied
     moved_a = page.evaluate(EV, audio[1])
     moved_v = page.evaluate(EV, partner['id'])
     check('8. typing a position moves the event with its linked video', moved_a['start'] == 2 * TPS and moved_v['start'] == 2 * TPS and moved_v['offset'] == partner['offset'])
@@ -395,7 +399,7 @@ with sync_playwright() as p:
     check('12. seven presses of = make +7 semitones', page.evaluate(EV, aid)['pitch'] == 700)
     page.evaluate('() => { const a = window.sandbox.app; a.seek(0); a.player.play(); }')
     time.sleep(2.0)
-    run = page.evaluate("() => { const a = window.sandbox.app; a.player.pause(); return [...a.pitchRuns.runs.values()].map(r => ({ n: r.n, ready: r.ready, cents: r.cents, error: r.error && r.error.message })); }")
+    run = page.evaluate("() => { const a = window.sandbox.app; a.player.pause(); return [...a.pitchRuns.runs.values()].map(r => ({ n: r.n, ready: r.complete ? (r.complete.every(c => c) ? r.n : null) : r.ready, cents: r.cents, error: r.error && r.error.message })); }")
     check('12. playback processes the pitched audio in the worker', any(r['cents'] == 700 and r['ready'] == r['n'] and not r['error'] for r in run), json.dumps(run))
 
     def render(name):

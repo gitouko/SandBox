@@ -1,0 +1,190 @@
+/**
+ * Random edit sequences (seeded, reproducible) against the core editing
+ * functions. After every step the project must be exactly what saving and
+ * reopening gives (so every state the editor can reach is a valid file), the
+ * compositing hierarchy must be normalized, and undoing must restore the
+ * earlier project. A failure prints the seed and the step list.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as E from '../src/core/edit.ts';
+import { normalizeCompositing, makeCompositingChild, makeCompositingParent, COMPOSITE_MODES } from '../src/core/compositing.ts';
+import { parseProject, serializeProject } from '../src/core/projectFile.ts';
+import { createEffect } from '../src/core/effects.ts';
+import { createAudioEffect } from '../src/core/audioEffects.ts';
+import { createTransition, TRANSITION_KINDS } from '../src/core/transitions.ts';
+import type { FadeCurve, Project, TimelineEvent } from '../src/core/model.ts';
+const FADE_CURVES: FadeCurve[] = ['linear', 'fast', 'slow', 'smooth', 'sharp'];
+import { videoLayers, audioParts, audioFadeGain } from '../src/core/timeline.ts';
+import type { AudioEvent } from '../src/core/model.ts';
+import { S, sampleProject } from './helpers.ts';
+
+const F = S / 30;
+
+function rng(seed: number) {
+  let s = seed >>> 0 || 1;
+  const next = () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 0x100000000; };
+  return {
+    next,
+    int: (n: number) => Math.floor(next() * n),
+    pick: <T,>(a: readonly T[]): T => a[Math.floor(next() * a.length)],
+    chance: (p: number) => next() < p,
+  };
+}
+
+const allEvents = (p: Project): TimelineEvent[] => p.tracks.flatMap((t) => t.events);
+
+function step(p: Project, r: ReturnType<typeof rng>, clip: { c: E.Clipboard | null }): { project: Project; op: string } {
+  const evs = allEvents(p);
+  const ids = () => {
+    const n = 1 + r.int(3);
+    return Array.from({ length: n }, () => r.pick(evs).id);
+  };
+  const t = () => (r.chance(0.7) ? r.int(40 * 30) * F : r.int(40 * S));
+  const ops: [string, () => Project][] = [
+    ['insert av', () => E.insertMedia(p, 'av', t()).project],
+    ['insert snd', () => E.insertMedia(p, 'snd', t()).project],
+    ['insert img', () => E.insertMedia(p, 'img', t()).project],
+    ['insert generator', () => E.insertGenerator(p, 'solid-color', t()).project],
+    ['add video track', () => E.addTrack(p, 'video', r.int(p.tracks.length + 1)).project],
+    ['add audio track', () => E.addTrack(p, 'audio', r.int(p.tracks.length + 1)).project],
+  ];
+  if (evs.length) {
+    ops.push(
+      ['split', () => E.splitEvents(p, r.chance(0.5) ? ids() : null, t()).project],
+      ['move', () => E.moveEvents(p, ids(), (r.int(200) - 100) * F, r.int(3) - 1, r.pick(['video', 'audio'] as const))],
+      ['move off-frame', () => E.moveEvents(p, ids(), r.int(S) - S / 2)],
+      ['trim start', () => E.trimEvents(p, ids(), 'start', (r.int(120) - 60) * F)],
+      ['trim end', () => E.trimEvents(p, ids(), 'end', (r.int(120) - 60) * F)],
+      ['slip', () => E.slipEvents(p, ids(), (r.int(60) - 30) * F).project],
+      ['delete', () => E.deleteEvents(p, ids())],
+      ['duplicate', () => E.duplicateEvents(p, ids()).project],
+      ['group', () => E.groupEvents(p, ids())],
+      ['ungroup', () => E.ungroupEvents(p, ids())],
+      ['copy', () => { clip.c = E.copyEvents(p, ids()); return p; }],
+      ['pitch', () => E.setPitch(p, ids(), r.int(4800) - 2400)],
+      ['audio fade', () => E.setAudioFade(p, ids(), r.pick(['in', 'out'] as const), r.chance(0.2) ? 0 : r.int(4 * S), r.pick(FADE_CURVES))],
+      ['video fade', () => { const e = r.pick(evs); return E.setFade(p, e.id, r.pick(['in', 'out'] as const), r.int(3 * S)); }],
+      ['transition', () => { const e = r.pick(evs); return E.setTransition(p, e.id, r.pick(['in', 'out'] as const), r.chance(0.2) ? null : createTransition(r.pick(TRANSITION_KINDS))); }],
+      ['drop transition', () => { const e = r.pick(evs); return E.dropTransition(p, e.id, e.start + r.int(Math.max(1, e.length)), createTransition(r.pick(TRANSITION_KINDS)), S).project; }],
+      ['effect', () => E.addEffect(p, ids(), 'hsl').project],
+    );
+    const pairs: [TimelineEvent, TimelineEvent][] = [];
+    for (const tr of p.tracks) for (let i = 1; i < tr.events.length; i++) pairs.push([tr.events[i - 1], tr.events[i]]);
+    if (pairs.length) {
+      ops.push(
+        ['set overlap', () => { const [a, b] = r.pick(pairs); return E.setOverlap(p, a.id, b.id, r.int(3 * S)).project; }],
+        ['crossfade toggle', () => { const [a, b] = r.pick(pairs); return E.setCrossfade(p, a.id, b.id, r.chance(0.5)); }],
+      );
+    }
+  }
+  if (clip.c) {
+    const c = clip.c;
+    ops.push(
+      ['paste', () => E.pasteEvents(p, c, t()).project],
+      ['paste repeat', () => E.pasteRepeat(p, c, t(), 1 + r.int(4), r.chance(0.5) ? E.clipSpan(c) : r.int(3 * S) + 1, (x) => Math.round(x / F) * F).project],
+    );
+  }
+  const video = p.tracks.filter((x) => x.type === 'video');
+  if (p.tracks.length > 1) {
+    ops.push(
+      ['remove track', () => E.removeTrack(p, r.pick(p.tracks).id)],
+      ['move track', () => E.moveTrack(p, r.pick(p.tracks).id, r.int(p.tracks.length + 1))],
+    );
+  }
+  if (video.length) {
+    ops.push(
+      ['make child', () => makeCompositingChild(p, r.pick(video).id, r.chance(0.5))],
+      ['make parent', () => makeCompositingParent(p, r.pick(video).id, r.chance(0.5))],
+      ['composite mode', () => E.setTrack(p, r.pick(video).id, r.chance(0.5) ? { compositeMode: r.pick(COMPOSITE_MODES) } : { parentMode: r.pick(COMPOSITE_MODES) })],
+      ['track fx', () => E.setTrack(p, r.pick(video).id, { videoEffects: r.chance(0.3) ? [] : [createEffect('invert')] })],
+      ['mute', () => { const x = r.pick(p.tracks); return E.setTrack(p, x.id, { mute: !x.mute }); }],
+      ['solo', () => { const x = r.pick(p.tracks); return E.setTrack(p, x.id, { solo: !x.solo }); }],
+    );
+  }
+  const audio = p.tracks.filter((x) => x.type === 'audio');
+  if (audio.length) ops.push(['audio fx', () => E.setTrack(p, r.pick(audio).id, { audioEffects: r.chance(0.3) ? [] : [createAudioEffect('gain', { gain: -6 }), createAudioEffect('pan', { pan: r.next() * 2 - 1 })] })]);
+  ops.push(
+    ['add marker', () => E.addMarker(p, t(), r.chance(0.5) ? 'm' : '').project],
+    ['output fx', () => E.setOutputEffects(p, r.chance(0.3) ? [] : [createEffect('vignette')])],
+  );
+  if (p.markers?.length) {
+    const m = p.markers;
+    ops.push(
+      ['move marker', () => E.updateMarkers(p, new Map([[r.pick(m).id, { time: t() }]]))],
+      ['delete marker', () => E.deleteMarkers(p, [r.pick(m).id])],
+    );
+  }
+  const [op, fn] = r.pick(ops);
+  return { project: fn(), op };
+}
+
+/** The first path where two JSON values differ, for readable failures. */
+const canon = (v: unknown): string => JSON.stringify(v, (_k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
+function firstDiff(a: unknown, b: unknown, path = ''): string | null {
+  if (canon(a) === canon(b)) return null;
+  if (a && b && typeof a === 'object' && typeof b === 'object') {
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    for (const k of keys) {
+      const d = firstDiff((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], `${path}.${k}`);
+      if (d) return d;
+    }
+  }
+  return `${path}: saved ${canon(a)?.slice(0, 400)} / in memory ${canon(b)?.slice(0, 400)}`;
+}
+
+function invariants(p: Project, where: string): void {
+  const text = serializeProject(p, 'fuzz');
+  const reopened = parseProject(text);
+  const mem = JSON.parse(JSON.stringify(p));
+  const d = firstDiff(reopened, mem);
+  assert.ok(!d, `${where}: the project is not what saving and reopening gives at ${d}`);
+  assert.deepEqual(normalizeCompositing(p.tracks), p.tracks, `${where}: compositing depths not normalized`);
+  for (const tr of p.tracks) {
+    for (let i = 1; i < tr.events.length; i++) assert.ok(tr.events[i - 1].start <= tr.events[i].start, `${where}: events out of order on ${tr.name}`);
+    for (const e of tr.events) assert.ok(e.length > 0, `${where}: empty event`);
+  }
+  // Evaluation never throws and stays finite.
+  for (const at of [0, 3 * S, 11 * S + 7, 25 * S]) {
+    for (const tl of videoLayers(p, at)) for (const l of tl.layers) assert.ok(Number.isFinite(l.weight ?? 1), `${where}: layer weight`);
+    for (const part of audioParts(p, at, at + S)) assert.ok(Number.isFinite(part.fades.fadeIn) && Number.isFinite(part.fades.fadeOut), `${where}: audio part`);
+  }
+}
+
+/** What is seen and heard at t: per track, each layer's source position, mode, weight and transition steps; each sound's source position and gain. */
+function perceived(p: Project, t: number): string {
+  const v = videoLayers(p, t).map((x) => x.layers.map((l) => [l.event.type, JSON.stringify(l.event.source), l.event.offset + t - l.event.start, l.mode, +l.weight.toFixed(9), l.steps?.map((st) => [st.spec.kind, +st.p.toFixed(9), st.exit])]));
+  const a = audioParts(p, t, t + 1).filter(({ event: e }) => e.start <= t && t < e.start + e.length)
+    .map(({ event: e, track, fades }) => [track.id, e.source.assetId, e.offset + t - e.start, +audioFadeGain(e as AudioEvent, fades, t).toFixed(9)]).sort((x, y) => JSON.stringify(x) < JSON.stringify(y) ? -1 : 1);
+  return JSON.stringify([v, a]);
+}
+
+for (const seed of Array.from({ length: Number(process.env.FUZZ_SEEDS ?? 12) }, (_, i) => i + 1)) {
+  test(`fuzz: 120 random edits (seed ${seed}) keep every state a valid, normalized, reopenable project`, () => {
+    const r = rng(seed);
+    let p = sampleProject();
+    const history: [Project, string][] = [[p, JSON.stringify(p)]];
+    const ops: string[] = [];
+    const clip = { c: null as E.Clipboard | null };
+    for (let i = 0; i < 120; i++) {
+      const res = step(p, r, clip);
+      ops.push(res.op);
+      try {
+        invariants(res.project, `seed ${seed} step ${i} (${res.op})`);
+        // 0.1.5: a split changes nothing that is seen or heard.
+        if (res.op === 'split') {
+          for (let k = 0; k < 60; k++) {
+            const t = Math.round(r.next() * 45 * S);
+            assert.equal(perceived(res.project, t), perceived(p, t), `seed ${seed} step ${i}: a split changed what is seen or heard at ${t / S} s`);
+          }
+        }
+      } catch (e) {
+        throw new Error(`${(e as Error).message}\nsteps: ${ops.join(', ')}`);
+      }
+      p = res.project;
+      history.push([p, JSON.stringify(p)]);
+    }
+    // Immutability: no later edit changed an earlier state (undo restores exactly).
+    history.forEach(([h, json], i) => assert.equal(JSON.stringify(h), json, `seed ${seed}: state ${i} was changed by a later edit`));
+  });
+}

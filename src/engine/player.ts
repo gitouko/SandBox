@@ -21,6 +21,7 @@ import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { TICKS_PER_SECOND, floorToFrame, frameTicks, sampleTicks, type Ticks } from '../core/time.ts';
 import { mixInto, neededAudio } from '../audio/mixer.ts';
+import { addClicks, type MetronomeOptions } from '../audio/metronome.ts';
 import { AudioOutput } from '../audio/output.ts';
 import type { PcmCache } from '../audio/pcm.ts';
 import type { PitchCache } from '../audio/pitch.ts';
@@ -44,6 +45,8 @@ export interface PlayerDeps {
   scale: () => number;
   /** The range to repeat, or null to play to the end. */
   loop: () => [Ticks, Ticks] | null;
+  /** Metronome settings while it is on (playback only; renders never include it). */
+  metronome?: () => MetronomeOptions | null;
 }
 
 export class Player {
@@ -150,7 +153,7 @@ export class Player {
     try {
       if (!built.current) return false;
       if (mode === 'exact' && this.playing) return false;
-      this.deps.compositor.render(built.tracks, [p.settings.width, p.settings.height], this.deps.scale());
+      this.deps.compositor.render(built.tracks, [p.settings.width, p.settings.height], this.deps.scale(), { output: built.output, quality: p.settings.quality });
       this.lastRenderMs = performance.now() - t0;
       return true;
     } finally {
@@ -260,6 +263,8 @@ export class Player {
         const s = this.projectSample(this.scheduledTo + i);
         const n = this.loopSamples ? Math.min(BLOCK - i, this.loopSamples[1] - s) : BLOCK - i;
         missing = mixInto(p, this.deps.pcm, s, n, l.subarray(i, i + n), r.subarray(i, i + n), this.deps.pitch) || missing;
+        const click = this.deps.metronome?.();
+        if (click) addClicks(p.settings, s, n, l.subarray(i, i + n), r.subarray(i, i + n), click, this.loopSamples ? this.loopSamples[0] : -Infinity);
         i += n;
       }
       this.audioMissing = missing;

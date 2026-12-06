@@ -8,6 +8,15 @@ export interface MenuItem {
   key?: string;
   disabled?: boolean;
   checked?: boolean;
+  /** Called while the item is hovered or focused: a live preview of choosing it. */
+  preview?: () => void;
+  /** Hover help. */
+  title?: string;
+}
+
+export interface MenuOptions {
+  /** Called when the menu closes, before a chosen item runs (withdraws hover previews). */
+  onClose?: () => void;
 }
 
 let open: { el: HTMLElement; close: () => void } | null = null;
@@ -16,17 +25,21 @@ export function closeMenu(): void {
   open?.close();
 }
 
-export function showMenu(x: number, y: number, items: (MenuItem | null)[], owner?: HTMLElement): void {
+export function showMenu(x: number, y: number, items: (MenuItem | null)[], owner?: HTMLElement, opts: MenuOptions = {}): void {
   closeMenu();
   const buttons: HTMLButtonElement[] = [];
   const el = h('div', { class: 'menu', role: 'menu' }, ...items.map((item) => {
     if (!item) return h('div', { class: 'menu-sep', role: 'separator' });
-    const b = h('button', { class: 'menu-item', role: 'menuitem', type: 'button', disabled: item.disabled },
+    const b = h('button', { class: 'menu-item', role: 'menuitem', type: 'button', disabled: item.disabled, title: item.title },
       h('span', { class: 'menu-check' }, item.checked ? '✓' : ''),
       h('span', { class: 'menu-label' }, item.label),
       h('span', { class: 'menu-key' }, item.key ?? ''),
     );
     b.addEventListener('click', () => { closeMenu(); item.run(); });
+    if (item.preview) {
+      b.addEventListener('pointerenter', item.preview);
+      b.addEventListener('focus', item.preview);
+    }
     buttons.push(b);
     return b;
   }));
@@ -46,6 +59,7 @@ export function showMenu(x: number, y: number, items: (MenuItem | null)[], owner
   };
   const onDown = (e: PointerEvent) => { if (!el.contains(e.target as Node) && e.target !== owner) closeMenu(); };
   const close = () => {
+    opts.onClose?.();
     el.remove();
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('pointerdown', onDown, true);

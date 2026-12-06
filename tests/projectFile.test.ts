@@ -6,7 +6,7 @@ import { evaluate } from '../src/core/anim.ts';
 import { createTransition } from '../src/core/transitions.ts';
 import type { VideoEvent } from '../src/core/model.ts';
 import { addKey, setKeyInterp } from '../src/core/pancrop.ts';
-import { ProjectFileError, parseProject, parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
+import { FORMAT_VERSION, ProjectFileError, parseProject, parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
 import { S, sampleProject } from './helpers.ts';
 
 function richProject() {
@@ -57,7 +57,7 @@ test('unknown fields are dropped and effect values are clamped', () => {
   assert.equal((e.effects[0].params as { saturation: number }).saturation, 2);
 });
 
-test('version 3 round-trips chain order, channels, transitions, fades, generators and crossfade relationships', () => {
+test('the current format round-trips chain order, channels, transitions, fades, generators and crossfade relationships', () => {
   let p = richProject();
   const vid = p.tracks[0].events[0] as VideoEvent;
   p = updateEvent<VideoEvent>(p, vid.id, (e) => {
@@ -72,7 +72,7 @@ test('version 3 round-trips chain order, channels, transitions, fades, generator
   p = { ...p, assets: { ...p.assets, snd: { ...p.assets.snd, loop: true } } };
   ({ project: p } = insertGenerator(p, 'checkerboard', 4 * S, null, { rotation: 30 }));
   const text = serializeProject(p, 'test', { timeSelection: [S, 3 * S] });
-  assert.equal(JSON.parse(text).version, 3);
+  assert.equal(JSON.parse(text).version, FORMAT_VERSION);
   const file = parseProjectFile(text);
   assert.deepEqual(file.project, JSON.parse(text).project);
   assert.deepEqual(file.session, { timeSelection: [S, 3 * S] });
@@ -174,7 +174,7 @@ test('version 3 values are validated', () => {
   bad((d) => { v0(d).crossfadeFrom = ['<x>']; }, /identifier/);
   bad((d) => { v0(d).fadeIn = -1; }, /fadeIn/);
   bad((d) => { d.project.assets.img.loop = true; }, /loop/);
-  bad((d) => { d.version = 4; }, /newer SandBox/);
+  bad((d) => { d.version = FORMAT_VERSION + 1; }, /newer SandBox/);
   bad((d) => { d.project.tracks.find((t: any) => t.events.some((e: any) => e.source.kind === 'generated')).events.find((e: any) => e.source.kind === 'generated').source.generator = 'plasma'; }, /generator/);
   // Values are clamped like static ones; unknown parameters are dropped.
   const d = structuredClone(doc);

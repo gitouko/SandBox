@@ -16,6 +16,7 @@
 import { newId } from './model.ts';
 import { type Channels, type ParamDef, type Params, animatable, animateParam, channelsFromGrouped, isAnimatedIn, keyAllAt, paramsAt, sanitizeParams, sanitizeValue, stopParam, writeParamsAt } from './params.ts';
 import type { KeyBase } from './anim.ts';
+import { AUDIO_EFFECT_INFO } from './audioEffects.ts';
 import type { Ticks } from './time.ts';
 
 export type HslParams = { hue: number; saturation: number; lightness: number };
@@ -84,6 +85,15 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
 };
 
 export const isEffectKind = (k: unknown): k is EffectKind => typeof k === 'string' && Object.hasOwn(EFFECT_INFO, k);
+
+/**
+ * Definitions of a video effect or an audio track effect: chain editors and
+ * the keyframe view handle both the same way (they share the parameter
+ * machinery); the renderer and the mixer each read only their own kinds.
+ */
+export function effectInfo(kind: string): EffectInfo {
+  return (EFFECT_INFO as Record<string, EffectInfo>)[kind] ?? (AUDIO_EFFECT_INFO as Record<string, EffectInfo>)[kind];
+}
 
 export function defaultParams<K extends EffectKind>(kind: K): Extract<Effect, { kind: K }>['params'] {
   return structuredClone(EFFECT_INFO[kind].defaults) as never;
@@ -165,7 +175,7 @@ function withAnim(fx: Effect, anim: Channels | undefined): Effect {
 /** Animates every animatable parameter that is still static, each with one key at `t` holding its value. */
 export function animateEffect(fx: Effect, t: Ticks): Effect {
   let anim = fx.anim;
-  for (const d of EFFECT_INFO[fx.kind].params) if (animatable(d)) anim = animateParam(fx.params as Params, anim, d.id, t);
+  for (const d of effectInfo(fx.kind).params) if (animatable(d)) anim = animateParam(fx.params as Params, anim, d.id, t);
   return withAnim(fx, anim);
 }
 

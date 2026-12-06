@@ -3,7 +3,7 @@ so this check makes format 1 projects with the 0.1.1 build itself, from syntheti
 events on one video track with partial overlaps (a three-way case), linked audio, a text event,
 static HSL, Invert and Vignette (format 1's cx/cy center), animated Pan/Crop with Linear and Hold
 keys, and the project's automatic crossfade setting on (every overlap crossfades) and off (none
-does). Each is rendered by 0.1.1 and by this build after migration to format 3; the paused
+does). Each is rendered by 0.1.1 and by this build after migration; the paused
 preview is compared exactly every 3rd frame, and the decoded renders (pictures and audio).
 
 Usage: check_format1.py [0.1.1 build, default /tmp/baseline/dist011]
@@ -33,7 +33,7 @@ def server(root):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return f'http://127.0.0.1:{srv.server_address[1]}/'
 
-URLS = {'0.1.1': server(OLD), '0.1.3': server(harness.DIST)}
+URLS = {'0.1.1': server(OLD), 'this build': server(harness.DIST)}
 FRAME = """async () => { const px = window.sandbox.app.compositor.readPixels();
   const d = new Uint8Array(await crypto.subtle.digest('SHA-256', px)); let hex = ''; for (const b of d) hex += b.toString(16).padStart(2, '0');
   const s = []; for (let i = 0; i < px.length; i += 4 * 211) s.push(px[i], px[i + 1], px[i + 2], px[i + 3]);
@@ -99,7 +99,7 @@ names = ['clipA.mp4', 'clipB.webm', 'still.png']
 CACHE = os.path.join(OUT, 'format1-0.1.1-cache.json')
 with sync_playwright() as p:
     texts, res = {}, {}
-    builds = ('0.1.1', '0.1.3')
+    builds = ('0.1.1', 'this build')
     if os.path.exists(CACHE):
         # The 0.1.1 side does not change between runs of this build's check: reuse it.
         c = json.load(open(CACHE))
@@ -107,7 +107,7 @@ with sync_playwright() as p:
             texts[auto] = open(os.path.join(OUT, f'format1-auto-{auto}.sbx')).read()
             res[('0.1.1', auto, 'frames')] = c[str(auto)]
             res[('0.1.1', auto, 'render')] = decode(os.path.join(OUT, f'format1-0.1.1-{auto}.mp4'))
-        builds = ('0.1.3',)
+        builds = ('this build',)
         print('0.1.1 results reused from', CACHE)
     for build in builds:
         b, page, logs = launch(p, 1600, 1000)
@@ -123,7 +123,7 @@ with sync_playwright() as p:
                 open(os.path.join(OUT, f'format1-auto-{auto}.sbx'), 'w').write(texts[auto])
             else:
                 n = page.evaluate(RELINK, texts[auto])
-                check(f'0.1.3 opens the format 1 project and relinks its media (crossfade setting {auto})', n == 3)
+                check(f'this build opens the format 1 project and relinks its media (crossfade setting {auto})', n == 3)
                 proj = json.loads(page.evaluate('() => window.sandbox.app.serialize()'))['project']
                 vt = max((t for t in proj['tracks'] if t['type'] == 'video'), key=lambda t: len(t['events']))
                 got = {(a, e['id']) for e in vt['events'] for a in e.get('crossfadeFrom', [])}
@@ -132,7 +132,7 @@ with sync_playwright() as p:
                 check(f'migration: every partial overlap crossfades exactly when the setting was on ({auto})', got == (partial if auto else set()) and len(partial) == 5, f'{len(got)} relationships, {len(partial)} partial overlaps (text inside clip A overlaps the still and clip B partially)')
             page.evaluate("() => window.sandbox.app.player.pause()")
             res[(build, auto, 'frames')] = frames(page, 360)
-            res[(build, auto, 'render')] = render(page, f'format1-{build}-{auto}.mp4')
+            res[(build, auto, 'render')] = render(page, f"format1-{build.replace(' ', '-')}-{auto}.mp4")
         errs = [l for l in logs if l.startswith('pageerror') or l.startswith('error')]
         check(f'{build}: no console errors', not errs, '; '.join(errs[:3]))
         b.close()
@@ -140,11 +140,11 @@ with sync_playwright() as p:
             json.dump({str(a): res[('0.1.1', a, 'frames')] for a in (True, False)}, open(CACHE, 'w'))
 
 for auto in (True, False):
-    a, c = res[('0.1.1', auto, 'frames')], res[('0.1.3', auto, 'frames')]
+    a, c = res[('0.1.1', auto, 'frames')], res[('this build', auto, 'frames')]
     same = sum(1 for x, y in zip(a, c) if x['hash'] == y['hash'])
     worst = max(max(abs(p - q) for p, q in zip(x['sample'], y['sample'])) for x, y in zip(a, c))
-    check(f'crossfade setting {auto}: every 3rd preview frame of 12 s identical in 0.1.1 and 0.1.3', same == len(a), f'{same}/{len(a)} identical, largest sampled difference {worst}')
-    (v0, a0), (v1, a1) = res[('0.1.1', auto, 'render')], res[('0.1.3', auto, 'render')]
+    check(f'crossfade setting {auto}: every 3rd preview frame of 12 s identical in 0.1.1 and this build', same == len(a), f'{same}/{len(a)} identical, largest sampled difference {worst}')
+    (v0, a0), (v1, a1) = res[('0.1.1', auto, 'render')], res[('this build', auto, 'render')]
     d = [float(np.abs(x.astype(np.int16) - y).mean()) for x, y in zip(v0, v1)]
     check(f'crossfade setting {auto}: renders match (pictures within encoder differences)', len(v0) == len(v1) and max(d) < 2, f'{len(v0)} / {len(v1)} frames, mean abs difference max {max(d):.2f}')
     check(f'crossfade setting {auto}: rendered audio identical', a0.shape == a1.shape and float(np.abs(a0 - a1).max()) == 0, f'{a0.shape} / {a1.shape}, largest difference {float(np.abs(a0 - a1).max()) if a0.shape == a1.shape else "n/a"}')

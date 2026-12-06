@@ -11,7 +11,8 @@ import { animTime, eventEnd, findEvent, projectEnd, sourceSize } from '../core/m
 import { updateEvent } from '../core/edit.ts';
 import { fromObject, mapToFrame, mapToSource, panAt, placement, toObject, writePanAt, type ObjectTransform } from '../core/pancrop.ts';
 import { videoLayers } from '../core/timeline.ts';
-import { formatTimecode, rateLabel } from '../core/time.ts';
+import { rateLabel } from '../core/time.ts';
+import { formatRuler } from '../core/timing.ts';
 import { h, icon, iconButton } from './dom.ts';
 
 const HANDLE = 5;
@@ -41,9 +42,21 @@ export class PreviewView {
   private display: [number, number] = [0, 0];
   private drag: { handle: Handle; base: Project; geo: Geometry; p0: [number, number] } | null = null;
   private readonly app: App;
+  /** Opens the Video Output FX. */
+  onOutputFx: (() => void) | null = null;
+  /** Opens or closes the External Video Preview. */
+  onExternal: (() => void) | null = null;
+  /** Copies (false) or saves (true) a snapshot of the current frame. */
+  onSnapshot: ((save: boolean) => void) | null = null;
+  externalOpen: () => boolean = () => false;
+  private fxBtn: HTMLButtonElement;
+  private extBtn: HTMLButtonElement;
 
   constructor(app: App) {
     this.app = app;
+    this.fxBtn = iconButton('fx', 'Video Output FX: effects on the whole project\'s finished picture', () => this.onOutputFx?.());
+    this.extBtn = iconButton('monitor', 'External Video Preview: the picture in its own window, for a second display', () => this.onExternal?.());
+    for (const b of [this.fxBtn, this.extBtn]) b.classList.add('toggle-btn');
     const glCanvas = app.compositor.canvas as HTMLCanvasElement;
     glCanvas.classList.add('preview-canvas');
     this.overlay = h('canvas', { class: 'preview-overlay', tabindex: '0', 'aria-label': 'Video preview. Drag the selected event to transform it.' });
@@ -71,7 +84,11 @@ export class PreviewView {
       this.quality,
     );
     this.el = h('section', { class: 'preview panel', 'aria-label': 'Video Preview' },
-      h('header', { class: 'panel-title' }, 'Video Preview'),
+      h('header', { class: 'panel-title preview-title' }, h('span', {}, 'Video Preview'), h('span', { class: 'spacer' }),
+        this.fxBtn,
+        iconButton('camera', 'Copy Snapshot: the current frame at project resolution to the clipboard', () => this.onSnapshot?.(false)),
+        iconButton('save', 'Save Snapshot to a PNG or JPEG file…', () => this.onSnapshot?.(true)),
+        this.extBtn),
       this.stage,
       transport,
     );
@@ -83,7 +100,7 @@ export class PreviewView {
   }
 
   private layout(): void {
-    const { width, height } = this.app.project.settings;
+    const { width, height } = this.app.viewProject.settings;
     const r = this.stage.getBoundingClientRect();
     const k = Math.min((r.width - 8) / width, (r.height - 8) / height);
     const w = Math.max(1, Math.floor(width * k));
@@ -107,7 +124,11 @@ export class PreviewView {
     const app = this.app;
     const p = app.project;
     this.layout();
-    this.timecode.textContent = `${formatTimecode(app.time, p.settings.rate)}`;
+    this.timecode.textContent = formatRuler(app.time, p.settings);
+    const outFx = (p.outputEffects ?? []).filter((f) => !f.bypass).length;
+    this.fxBtn.classList.toggle('on', outFx > 0);
+    this.fxBtn.title = `Video Output FX${outFx ? `: ${outFx} active` : ''}`;
+    this.extBtn.classList.toggle('on', this.externalOpen());
     this.timecode.title = `Project ${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps`;
     const playing = app.player.playing;
     this.playBtn.replaceChildren(icon(playing ? 'pause' : 'play'));

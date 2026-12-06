@@ -7,6 +7,7 @@ and compare the decoded result with the render the saving version made.
 BASELINE=<file in media/> compares with another render instead; RENDER_NAME names the output."""
 import base64, json, os, subprocess, sys, time
 import numpy as np
+import harness
 from playwright.sync_api import sync_playwright
 from harness import serve, launch, MEDIA, OUT, migrated
 
@@ -75,7 +76,7 @@ with sync_playwright() as p:
       const h = await root.getFileHandle('test-copy.sbx', { create: true }); window.showSaveFilePicker = async () => h; }""")
     page.evaluate('() => window.sandbox.workspace.save(true)')
     copy = page.evaluate("async () => (await (await (await navigator.storage.getDirectory()).getFileHandle('test-copy.sbx')).getFile()).text()")
-    check('9. saved copy (format 3) holds the unmodified project', json.loads(copy)['project'] == original and json.loads(copy)['version'] == 3 and not page.evaluate('() => window.sandbox.app.dirty'))
+    check(f'9. saved copy (format {harness.FORMAT_VERSION}) holds the unmodified project', json.loads(copy)['project'] == original and json.loads(copy)['version'] == harness.FORMAT_VERSION and not page.evaluate('() => window.sandbox.app.dirty'))
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "test-copy.sbx"); }', copy)
     page.evaluate(RELINK)
     t0 = time.time()

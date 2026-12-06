@@ -4,6 +4,7 @@ import './styles.css';
 import { App } from './app.ts';
 import { h } from './ui/dom.ts';
 import { Workspace } from './ui/workspace.ts';
+import { mixInto, neededAudio } from './audio/mixer.ts';
 
 function missingCapabilities(): string[] {
   const missing: string[] = [];
@@ -33,7 +34,7 @@ function boot(): void {
   app.player.requestRender();
   void workspace.offerRecovery();
   // Exposed for automated end-to-end checks; not an API.
-  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace };
+  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace, mixer: { mixInto, neededAudio } };
 }
 
 boot();

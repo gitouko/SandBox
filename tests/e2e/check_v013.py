@@ -11,6 +11,7 @@ loop playback; selected-region rendering compared with the matching part of a fu
 commands; no console errors."""
 import base64, json, os, subprocess, sys, time
 import numpy as np
+import harness
 from playwright.sync_api import sync_playwright
 from harness import serve, launch, MEDIA, OUT, OWNER_SBX, IMPORT_JS, migrated
 
@@ -50,8 +51,11 @@ def pixels_at(page, t):
 def orig_event(eid):
     return next(e for t in original['tracks'] for e in t['events'] if e['id'] == eid)
 
-EVENT_XY = """(id) => { const tl = window.sandbox.workspace.timeline; const p = window.sandbox.app.project; let y = 28 - tl.scrollY;
-  for (const t of p.tracks) { const h = t.type === 'video' ? 66 : 54; const e = t.events.find((x) => x.id === id); if (e) return { x: tl.x(e.start + e.length / 2), y: y + h / 2 }; y += h; } return null; }"""
+# Event centers from the timeline's own row geometry (0.1.4 changed the header and track heights).
+EVENT_XY = """(id) => { const tl = window.sandbox.workspace.timeline; const p = window.sandbox.app.project;
+  for (const t of p.tracks) { const e = t.events.find((x) => x.id === id); if (e) { const r = tl.trackRow(t.id); return { x: tl.x(e.start + e.length / 2), y: r.y + r.h / 2 }; } } return null; }"""
+# The ruler's time-selection and scrub band starts below the 0.1.4 marker bar.
+RULER_Y = 16 + 18
 
 def maxdiff(a, b):
     return max(abs(x - y) for x, y in zip(a, b)) if len(a) == len(b) else 999
@@ -96,7 +100,7 @@ with sync_playwright() as p:
     page.evaluate(SAVE_TO, 'v3.sbx')
     page.evaluate('() => window.sandbox.workspace.save(true)')
     saved = json.loads(page.evaluate(READ, 'v3.sbx'))
-    check('1. saves format 3 with the time selection as session information', saved['version'] == 3 and saved['app'].endswith('0.1.3') and saved.get('session', {}).get('timeSelection') == [TPS, 3 * TPS] and saved['project'] == original, saved['app'])
+    check(f'1. saves (format {harness.FORMAT_VERSION}) with the time selection as session information', saved['version'] == harness.FORMAT_VERSION and saved['app'].endswith(harness.APP_VERSION) and saved.get('session', {}).get('timeSelection') == [TPS, 3 * TPS] and saved['project'] == original, saved['app'])
     page.evaluate('async (t) => { await window.sandbox.workspace.openText(t, "v3.sbx"); }', json.dumps(saved))
     page.evaluate(OPEN.replace("await workspace.openText(t, 'owner.sbx');", ''), '')
     check('1. reopens identical, with the time selection restored', page.evaluate(PROJECT) == original and page.evaluate('() => window.sandbox.app.timeSelection') == [TPS, 3 * TPS])
@@ -286,16 +290,21 @@ with sync_playwright() as p:
     torg = page.locator('.organizer[data-type="transition"]')
     torg.locator('.org-item', has_text='Linear Wipe').click()
     pps = page.evaluate("() => window.sandbox.workspace.timeline.pxPerSecond")
-    torg.locator('.org-preset', has_text='Hard edge').drag_to(canvas, target_position={'x': 5.4 * pps, 'y': 28 + 30})
-    page.wait_for_selector('.dialog', timeout=5000)
+    row0 = page.evaluate("(id) => window.sandbox.workspace.timeline.trackRow(window.sandbox.app.project.tracks.find((t) => t.events.some((e) => e.id === id)).id)", red)
+    torg.locator('.org-preset', has_text='Hard edge').drag_to(canvas, target_position={'x': 5.4 * pps, 'y': row0['y'] + row0['h'] / 2})
+    page.wait_for_selector('.tool-window', timeout=5000)
     rb = page.evaluate(EV, red); bb = page.evaluate(EV, blue)
     check('6. dropped on a cut: a 1 s overlap centered on it, crossfading with the wipe', rb['start'] + rb['length'] == int(5.5 * TPS) and bb['start'] == int(4.5 * TPS) and bb.get('crossfadeFrom') == [red] and bb['transition']['kind'] == 'linear-wipe', f"{(rb['start'] + rb['length']) / TPS} {bb['start'] / TPS}")
-    dur = page.locator('.dialog input[aria-label="Duration"]')
+    dur = page.locator('.tool-window input[aria-label="Duration"]')
     dur.fill('2'); dur.press('Enter')
     page.wait_for_timeout(200)
+    # 0.1.4: the window's changes are previewed until applied; OK applies them as one undo step.
+    rb = page.evaluate(EV, red)
+    check('6. a typed duration is pending (previewed, not committed) until applied', rb['start'] + rb['length'] == int(5.5 * TPS))
+    page.locator('.tool-window button', has_text='OK').click()
+    page.wait_for_timeout(100)
     rb = page.evaluate(EV, red); bb = page.evaluate(EV, blue)
-    check('6. typing a duration sets the overlap, centered', rb['start'] + rb['length'] == 6 * TPS and bb['start'] == 4 * TPS)
-    page.locator('.dialog button', has_text='Close').last.click()
+    check('6. OK applies the duration: the overlap is set, centered', rb['start'] + rb['length'] == 6 * TPS and bb['start'] == 4 * TPS)
     page.evaluate(f"window.sandbox.app.seek({5 * TPS})"); wait_render(page)
     row = page.evaluate("""() => { const c = window.sandbox.app.compositor; const px = c.readPixels(); const w = c.canvas.width, h = c.canvas.height; const at = (x) => { const i = ((h - 1 - Math.floor(h / 2)) * w + x) * 4; return [px[i], px[i + 1], px[i + 2]]; }; return [at(10), at(Math.floor(w / 2) - 3), at(Math.floor(w / 2) + 3), at(w - 10)]; }""")
     check('6. halfway, the hard wipe from the left shows blue on the left half and red on the right', row[0] == [0, 0, 255] and row[1] == [0, 0, 255] and row[2] == [255, 0, 0] and row[3] == [255, 0, 0], str(row))
@@ -323,12 +332,12 @@ with sync_playwright() as p:
     page.wait_for_timeout(100)
     cb = canvas.bounding_box()
     pps = page.evaluate("() => window.sandbox.workspace.timeline.pxPerSecond")
-    page.mouse.move(cb['x'] + 1.0 * pps, cb['y'] + 18); page.mouse.down()
-    page.mouse.move(cb['x'] + 3.0 * pps, cb['y'] + 18, steps=8); page.mouse.up()
+    page.mouse.move(cb['x'] + 1.0 * pps, cb['y'] + RULER_Y); page.mouse.down()
+    page.mouse.move(cb['x'] + 3.0 * pps, cb['y'] + RULER_Y, steps=8); page.mouse.up()
     sel = page.evaluate('() => window.sandbox.app.timeSelection')
     check('7. dragging on the ruler makes a frame-snapped time selection, no undo step', sel and abs(sel[0] - TPS) <= TPS / 60 and abs(sel[1] - 3 * TPS) <= TPS / 60 and sel[0] % (TPS // 60) == 0 and not page.evaluate('() => window.sandbox.app.history.canUndo'), str(sel))
     page.evaluate(f'() => window.sandbox.app.setTimeSelection([{TPS}, {3 * TPS}])')
-    page.mouse.click(cb['x'] + 4.0 * pps, cb['y'] + 18)
+    page.mouse.click(cb['x'] + 4.0 * pps, cb['y'] + RULER_Y)
     check('7. a click on the ruler still positions the cursor and keeps the selection', abs(page.evaluate('() => window.sandbox.app.time') - 4 * TPS) <= TPS / 60 and page.evaluate('() => window.sandbox.app.timeSelection') == [TPS, 3 * TPS])
     page.keyboard.press('q')
     page.evaluate('() => window.sandbox.app.player.play()')

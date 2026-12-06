@@ -4,20 +4,25 @@
  *   source (decoded, uploaded or generated) → effects before Pan/Crop (in
  *   source pixels) → Pan/Crop placement → effects after it (in frame pixels)
  *   → event opacity → within the track: 'over', a dissolving fade-in, or
- *   transitions against the picture below → track opacity → over the tracks
- *   below → over black.
+ *   transitions against the picture below → Track FX → track Level →
+ *   compositing mode against what is below (a parent's children composited
+ *   first into a group, which then combines by the parent composite mode) →
+ *   over opaque black → Video Output FX.
  *
  * Preview and export use this same code; only the render scale differs.
  * Intermediate layers are RGBA16F when the GPU can render to it, else RGBA8.
  * Events with no effects before Pan/Crop take the direct path (one placement
- * pass), unchanged from 0.1.2.
+ * pass), and Source Alpha tracks without Track FX draw straight onto what is
+ * below, both unchanged from 0.1.2. Other modes, Track FX and groups take
+ * frame-sized targets from a small pool that is reused from frame to frame.
  */
 
 import type { Effect } from '../core/effects.ts';
+import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
 import type { Placement } from '../core/pancrop.ts';
 import type { TransitionStep } from '../core/timeline.ts';
 import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
-import { COPY, EFFECT, GENERATE, PLACE, PRESENT, TRANSITION, VERTEX } from './shaders.ts';
+import { COMPOSITE, COPY, EFFECT, GENERATE, PLACE, PRESENT, TRANSITION, VERTEX } from './shaders.ts';
 
 export type Upload = TexImageSource | VideoFrame;
 
@@ -50,11 +55,33 @@ export interface LayerInput {
   mode: 'over' | 'dissolve' | 'transition';
   weight: number;
   steps?: readonly TransitionStep[];
+  /** Frame Blend: the next source frame (same size and orientation) mixed in with `weight`. */
+  next?: { key: string; version: string; source: () => Upload | null; weight: number };
 }
 
 export interface TrackInput {
+  /** The track's Level. */
   opacity: number;
   layers: LayerInput[];
+  /** How the track's picture combines with what is below (or a parent's with its group); default Source Alpha. */
+  mode?: CompositeMode;
+  /** A parent's group against what is below; default Source Alpha. */
+  parentMode?: CompositeMode;
+  /** Track FX, evaluated at the frame's time, applied before the Level. */
+  effects?: readonly Effect[];
+  /** Compositing children, bottom first. */
+  children?: TrackInput[];
+}
+
+export interface RenderOptions {
+  /** Video Output FX, evaluated at the frame's time. */
+  output?: readonly Effect[];
+  /** Full-resolution rendering quality: 'best' samples scaled-down sources through mipmaps (trilinear). */
+  quality?: 'good' | 'best';
+  /** Keep the frame's alpha (transparent snapshots) instead of compositing over opaque black. */
+  transparent?: boolean;
+  /** Read the finished frame back into `captured` (snapshots): premultiplied RGBA8, top row first. */
+  capture?: boolean;
 }
 
 interface Program {
@@ -67,6 +94,9 @@ interface Target {
   fb: WebGLFramebuffer;
 }
 
+/** Frame-sized targets kept between frames beyond the fixed ones (groups, modes, Track and Output FX). */
+const MAX_POOLED_TARGETS = 6;
+
 interface CachedTexture {
   tex: WebGLTexture;
   /** Generated textures are render targets. */
@@ -74,9 +104,20 @@ interface CachedTexture {
   size?: [number, number];
   version: string;
   lastUsed: number;
+  /** Approximate GPU memory, for the cache budget. */
+  bytes: number;
+  /** Uploaded with mipmaps (rendering quality Best). */
+  mip?: boolean;
 }
 
-const MAX_CACHED_TEXTURES = 48;
+/**
+ * Source texture cache limits. Entries used by the frame being drawn are never
+ * evicted, so a frame that needs more than this still draws; the budget only
+ * bounds what is kept between frames (an entry count alone would not bound
+ * memory across resolutions).
+ */
+export const MAX_CACHED_TEXTURES = 64;
+export const MAX_CACHED_BYTES = 384 * 1024 * 1024;
 /** Source-sized processing targets kept for effects before Pan/Crop (by size). */
 const MAX_SOURCE_TARGETS = 2;
 
@@ -126,6 +167,14 @@ export function transitionUniforms(spec: TransitionSpec, w: number, h: number): 
   }
 }
 
+/** Bytes of an uploaded source (RGBA8). */
+function textureBytes(src: Upload, fallback: [number, number]): number {
+  const s = src as { displayWidth?: number; displayHeight?: number; width?: number; height?: number };
+  const w = s.displayWidth ?? s.width ?? fallback[0];
+  const h = s.displayHeight ?? s.height ?? fallback[1];
+  return Math.max(1, w) * Math.max(1, h) * 4;
+}
+
 export class Compositor {
   readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   private gl: WebGL2RenderingContext;
@@ -135,6 +184,10 @@ export class Compositor {
   private present!: Program;
   private generator!: Program;
   private transition!: Program;
+  private compositeProg!: Program;
+  /** Free frame-sized targets; acquired for groups, mode composites and effect chains, returned after the frame. */
+  private pool: Target[] = [];
+  private inUse = new Set<Target>();
   private vao!: WebGLVertexArrayObject;
   private targets: Target[] = [];
   private targetSize: [number, number] = [0, 0];
@@ -144,6 +197,10 @@ export class Compositor {
   private floatTargets = false;
   private frameCounter = 0;
   lost = false;
+  /** The last frame read back by a render with `capture` (premultiplied RGBA8, top row first). */
+  captured: { data: Uint8Array; width: number; height: number } | null = null;
+  /** Called after each frame is presented (the External Video Preview copies it). */
+  onPresent: (() => void) | null = null;
   onLost: (() => void) | null = null;
   onRestored: (() => void) | null = null;
 
@@ -161,6 +218,8 @@ export class Compositor {
       this.textures.clear();
       this.sourceTargets.clear();
       this.targets = [];
+      this.pool = [];
+      this.inUse.clear();
       this.targetSize = [0, 0];
       this.init();
       this.lost = false;
@@ -172,10 +231,11 @@ export class Compositor {
   private init(): void {
     const gl = this.gl;
     this.floatTargets = !!gl.getExtension('EXT_color_buffer_float');
-    this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha']);
+    this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix']);
     this.effect = this.program(EFFECT, ['u_tex', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_color']);
     this.copy = this.program(COPY, ['u_tex', 'u_alpha']);
-    this.present = this.program(PRESENT, ['u_tex', 'u_size']);
+    this.present = this.program(PRESENT, ['u_tex', 'u_size', 'u_keepAlpha']);
+    this.compositeProg = this.program(COMPOSITE, ['u_under', 'u_top', 'u_level', 'u_mode']);
     this.generator = this.program(GENERATE, ['u_kind', 'u_frame', 'u_scale', 'u_c1', 'u_c2', 'u_a', 'u_b']);
     this.transition = this.program(TRANSITION, ['u_a', 'u_b', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_kind', 'u_p', 'u_frame', 'u_scale', 'u_q0', 'u_q1']);
     this.vao = gl.createVertexArray()!;
@@ -204,8 +264,16 @@ export class Compositor {
     return this.floatTargets;
   }
 
+  /**
+   * A texture with its framebuffer. An incomplete framebuffer would draw
+   * nothing and sample as black, so it is diagnosed here: a float target
+   * that the GPU refuses falls back to RGBA8 for good, and an 8-bit one that
+   * fails is an error naming its size and status.
+   */
   private makeTarget(w: number, h: number, float = this.floatTargets): Target {
     const gl = this.gl;
+    const max = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    if (w > max || h > max) throw new Error(`A ${w}×${h} render target exceeds this GPU's texture limit (${max}).`);
     const tex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texStorage2D(gl.TEXTURE_2D, 1, float ? gl.RGBA16F : gl.RGBA8, w, h);
@@ -213,6 +281,17 @@ export class Compositor {
     const fb = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    if (status !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
+      gl.deleteTexture(tex);
+      gl.deleteFramebuffer(fb);
+      if (float) {
+        console.warn(`RGBA16F render targets are incomplete here (status 0x${status.toString(16)}); using RGBA8.`);
+        this.floatTargets = false;
+        return this.makeTarget(w, h, false);
+      }
+      throw new Error(`A ${w}×${h} RGBA8 render target is incomplete (framebuffer status 0x${status.toString(16)}).`);
+    }
     return { tex, fb };
   }
 
@@ -224,10 +303,35 @@ export class Compositor {
   private ensureTargets(w: number, h: number): void {
     if (this.targetSize[0] === w && this.targetSize[1] === h && this.targets.length) return;
     for (const t of this.targets) this.deleteTarget(t);
+    for (const t of this.pool) this.deleteTarget(t);
+    this.pool = [];
     this.targets = [];
     // master, track, two layer targets, and a second track target for transitions.
     for (let i = 0; i < 5; i++) this.targets.push(this.makeTarget(w, h));
     this.targetSize = [w, h];
+  }
+
+  /** A frame-sized target from the pool (or a new one). */
+  private acquire(): Target {
+    const t = this.pool.pop() ?? this.makeTarget(this.targetSize[0], this.targetSize[1]);
+    this.inUse.add(t);
+    return t;
+  }
+
+  private releaseTarget(t: Target): void {
+    if (!this.inUse.delete(t)) return;
+    if (this.pool.length < MAX_POOLED_TARGETS) this.pool.push(t);
+    else this.deleteTarget(t);
+  }
+
+  /** Targets still held after a frame go back to the pool (a frame that threw midway leaks none). */
+  private releaseAll(): void {
+    for (const t of [...this.inUse]) this.releaseTarget(t);
+  }
+
+  /** Frame-sized targets currently pooled or in use (diagnostics and tests). */
+  poolStats(): { pooled: number; inUse: number } {
+    return { pooled: this.pool.length, inUse: this.inUse.size };
   }
 
   /** Two targets of size w×h for effects before Pan/Crop; a few sizes are kept, the least recently used dropped. */
@@ -253,10 +357,12 @@ export class Compositor {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
+  private mipmaps = false;
+
   private texture(layer: LayerInput, frame: [number, number], scale: number): WebGLTexture | null {
     const gl = this.gl;
     let t = this.textures.get(layer.key);
-    if (t && t.version === layer.version) {
+    if (t && t.version === layer.version && (!!t.mip === this.mipmaps || !!layer.generate)) {
       t.lastUsed = this.frameCounter;
       return t.tex;
     }
@@ -264,15 +370,24 @@ export class Compositor {
     const src = layer.source();
     if (!src) return t?.tex ?? null;
     if (!t) {
-      t = { tex: gl.createTexture()!, version: '', lastUsed: 0 };
+      t = { tex: gl.createTexture()!, version: '', lastUsed: this.frameCounter, bytes: 0 };
       this.textures.set(layer.key, t);
-      this.evictTextures();
     }
+    t.bytes = textureBytes(src, layer.srcSize);
+    t.lastUsed = this.frameCounter;
+    this.evictTextures();
     gl.bindTexture(gl.TEXTURE_2D, t.tex);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src as TexImageSource);
     this.setSampling(gl.LINEAR);
+    if (this.mipmaps) {
+      // Best quality: a picture shown smaller than its pixels is filtered over them, not point-sampled between.
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      t.bytes = Math.round(t.bytes * 4 / 3);
+    }
+    t.mip = this.mipmaps;
     t.version = layer.version;
     t.lastUsed = this.frameCounter;
     return t.tex;
@@ -290,10 +405,11 @@ export class Compositor {
     const version = `${layer.version}@${w}x${h}`;
     if (cached?.version === version) { cached.lastUsed = this.frameCounter; return cached.tex; }
     let t = cached;
-    if (!t || t.size?.[0] !== w || t.size?.[1] !== h) {
-      if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb!); }
+    if (!t || !t.fb || t.size?.[0] !== w || t.size?.[1] !== h) {
+      if (t) this.deleteEntry(t);
       const target = this.makeTarget(w, h, false);
-      t = { tex: target.tex, fb: target.fb, size: [w, h], version: '', lastUsed: 0 };
+      // In use from now on: eviction below must never take the entry being drawn.
+      t = { tex: target.tex, fb: target.fb, size: [w, h], version: '', lastUsed: this.frameCounter, bytes: w * h * 4 };
       this.textures.set(layer.key, t);
       this.evictTextures();
     }
@@ -316,109 +432,249 @@ export class Compositor {
     return t.tex;
   }
 
+  /**
+   * Least recently used entries go first until the cache is within its count
+   * and byte budgets. Entries used in the current frame stay: deleting one
+   * would leave the frame sampling a deleted texture (which draws black).
+   */
   private evictTextures(): void {
-    if (this.textures.size <= MAX_CACHED_TEXTURES) return;
-    const sorted = [...this.textures.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
-    for (const [key, t] of sorted.slice(0, this.textures.size - MAX_CACHED_TEXTURES)) {
-      this.gl.deleteTexture(t.tex);
-      if (t.fb) this.gl.deleteFramebuffer(t.fb);
+    let bytes = 0;
+    for (const t of this.textures.values()) bytes += t.bytes;
+    if (this.textures.size <= MAX_CACHED_TEXTURES && bytes <= MAX_CACHED_BYTES) return;
+    const sorted = [...this.textures.entries()].filter(([, t]) => t.lastUsed < this.frameCounter).sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    for (const [key, t] of sorted) {
+      if (this.textures.size <= MAX_CACHED_TEXTURES && bytes <= MAX_CACHED_BYTES) break;
+      bytes -= t.bytes;
+      this.deleteEntry(t);
       this.textures.delete(key);
     }
+  }
+
+  private deleteEntry(t: CachedTexture): void {
+    this.gl.deleteTexture(t.tex);
+    if (t.fb) this.gl.deleteFramebuffer(t.fb);
   }
 
   /** Forgets a cached texture, e.g. when a decode lane closes. */
   dropTexture(key: string): void {
     const t = this.textures.get(key);
-    if (t) { this.gl.deleteTexture(t.tex); if (t.fb) this.gl.deleteFramebuffer(t.fb); this.textures.delete(key); }
+    if (t) { this.deleteEntry(t); this.textures.delete(key); }
+  }
+
+  /** Cached source textures: their number and approximate bytes (diagnostics and tests). */
+  cacheStats(): { count: number; bytes: number } {
+    let bytes = 0;
+    for (const t of this.textures.values()) bytes += t.bytes;
+    return { count: this.textures.size, bytes };
   }
 
   /**
    * Renders the frame at `scale` render pixels per frame pixel and presents
    * it to the canvas (resized to the render size).
    */
-  render(tracks: TrackInput[], frame: [number, number], scale: number): void {
+  render(tracks: TrackInput[], frame: [number, number], scale: number, opts: RenderOptions = {}): void {
     if (this.lost) return;
     const gl = this.gl;
     this.frameCounter++;
+    this.mipmaps = opts.quality === 'best';
     const w = Math.max(1, Math.round(frame[0] * scale));
     const h = Math.max(1, Math.round(frame[1] * scale));
     this.ensureTargets(w, h);
-    const [master, , evA, evB] = this.targets;
-    let trackT = this.targets[1];
-    let trackT2 = this.targets[4];
     gl.bindVertexArray(this.vao);
     gl.viewport(0, 0, w, h);
-    this.clear(master);
+    const master = this.targets[0];
+    // Over opaque black, as VEGAS composites (the lowest track's mode works against the black
+    // background, and Output FX see it); a transparent snapshot keeps the frame's own alpha.
+    this.clear(master, opts.transparent ? 0 : 1);
+    try {
+      let out = this.drawTracks(tracks, master, frame, scale);
+      const output = (opts.output ?? []).filter((e) => !e.bypass);
+      if (output.length) out = this.applyEffects(out, output, frame, scale);
+      gl.disable(gl.BLEND);
+      if (opts.capture) this.captured = this.readTarget(out, w, h);
+      this.presentTarget(out, w, h, !!opts.transparent);
+    } finally {
+      this.releaseAll();
+      gl.disable(gl.BLEND);
+    }
+    this.onPresent?.();
+  }
 
+  /** A target's pixels as premultiplied RGBA8 (through an 8-bit copy, so float targets read back too). */
+  private readTarget(t: Target, w: number, h: number): { data: Uint8Array; width: number; height: number } {
+    const gl = this.gl;
+    const tmp = this.makeTarget(w, h, false);
+    gl.viewport(0, 0, w, h);
+    this.drawCopy(tmp, t, 1);
+    const data = new Uint8Array(w * h * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tmp.fb);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    this.deleteTarget(tmp);
+    return { data, width: w, height: h };
+  }
+
+  /**
+   * Draws tracks (bottom first) onto `acc` and returns the target that holds
+   * the result (a mode other than Source Alpha writes a new one).
+   */
+  private drawTracks(tracks: readonly TrackInput[], acc: Target, frame: [number, number], scale: number): Target {
     for (const track of tracks) {
-      const direct = track.opacity >= 1 && track.layers.every((l) => l.mode === 'over');
-      const dest = () => (direct ? master : trackT);
-      if (!direct) this.clear(trackT);
-      for (const layer of track.layers) {
-        let tex = this.texture(layer, frame, scale);
-        if (layer.generate) gl.viewport(0, 0, w, h);
-        if (!tex) continue;
-        let srcLayer = layer;
-        const pre = layer.pre.filter((e) => !e.bypass);
-        if (pre.length) {
-          const processed = this.processSource(tex, layer, pre, scale);
-          tex = processed.tex;
-          // The processed picture is upright; its texture spans `size` source pixels.
-          srcLayer = { ...layer, orientation: 0, srcSize: processed.size };
-          gl.viewport(0, 0, w, h);
+      const mode = track.mode ?? 'source-alpha';
+      const fx = (track.effects ?? []).filter((e) => !e.bypass);
+      if (track.children?.length) {
+        // The children over transparency, the parent's picture into that group by its mode,
+        // then the group onto what is below by the parent composite mode.
+        let group = this.acquire();
+        this.clear(group, 0);
+        group = this.drawTracks(track.children, group, frame, scale);
+        if (track.layers.length) {
+          let pic = this.trackPicture(track, frame, scale, null)!;
+          if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
+          group = this.composite(group, pic, mode, track.opacity);
         }
-        const active = layer.effects.filter((e) => !e.bypass);
-        const alpha = layer.opacity;
-        if (layer.mode === 'transition') {
-          // The event's picture (opacity applied in the transition) into a layer target.
-          gl.disable(gl.BLEND);
-          this.clear(evA);
-          this.drawPlace(evA, tex, srcLayer, scale, 1);
-          let src = evA;
-          let dst = evB;
-          for (const fx of active) {
-            this.drawEffect(dst, src, fx, frame, scale);
-            [src, dst] = [dst, src];
-          }
-          const steps = layer.steps ?? [];
-          const entrance = steps.find((s) => !s.exit);
-          const exit = steps.find((s) => s.exit);
-          if (entrance && exit) {
-            this.drawTransition(dst, trackT, src, 1, alpha, false, entrance, frame, scale);
-            this.drawTransition(trackT2, dst, trackT, 1, 1, false, exit, frame, scale);
-          } else if (entrance) {
-            this.drawTransition(trackT2, trackT, src, 1, alpha, false, entrance, frame, scale);
-          } else if (exit) {
-            this.drawTransition(trackT2, src, trackT, alpha, 1, true, exit, frame, scale);
-          }
-          if (entrance || exit) [trackT, trackT2] = [trackT2, trackT];
-          continue;
-        }
-        if (!active.length) {
-          this.blend(layer);
-          this.drawPlace(dest(), tex, srcLayer, scale, alpha);
-        } else {
-          gl.disable(gl.BLEND);
-          this.clear(evA);
-          this.drawPlace(evA, tex, srcLayer, scale, 1);
-          let src = evA;
-          let dst = evB;
-          for (const fx of active) {
-            this.drawEffect(dst, src, fx, frame, scale);
-            [src, dst] = [dst, src];
-          }
-          this.blend(layer);
-          this.drawCopy(dest(), src, alpha);
-        }
+        acc = this.composite(acc, group, track.parentMode ?? 'source-alpha', 1);
+        this.releaseTarget(group);
+        continue;
       }
-      if (!direct) {
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        this.drawCopy(master, trackT, track.opacity);
+      const direct = mode === 'source-alpha' && !fx.length && track.opacity >= 1 && track.layers.every((l) => l.mode === 'over');
+      if (direct) { this.trackPicture(track, frame, scale, acc); continue; }
+      let pic = this.trackPicture(track, frame, scale, null)!;
+      if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
+      acc = this.composite(acc, pic, mode, track.opacity);
+    }
+    return acc;
+  }
+
+  /**
+   * Draws a track's layers: straight onto `direct` (Source Alpha, full level,
+   * no transitions or Track FX), or into a cleared track target whose result
+   * is returned (it is only valid until the next track is drawn).
+   */
+  private trackPicture(track: TrackInput, frame: [number, number], scale: number, direct: Target | null): Target | null {
+    const gl = this.gl;
+    const [w, h] = this.targetSize;
+    const [, , evA, evB] = this.targets;
+    let trackT = this.targets[1];
+    let trackT2 = this.targets[4];
+    if (!direct) this.clear(trackT, 0);
+    const dest = () => direct ?? trackT;
+    for (const layer of track.layers) {
+      let tex = this.texture(layer, frame, scale);
+      const next = layer.next && layer.next.weight > 0 ? this.texture({ ...layer, key: layer.next.key, version: layer.next.version, source: layer.next.source, generate: undefined }, frame, scale) : null;
+      gl.viewport(0, 0, w, h);
+      if (!tex) continue;
+      let blendTex = next ? { tex: next, weight: layer.next!.weight } : null;
+      let srcLayer = layer;
+      const pre = layer.pre.filter((e) => !e.bypass);
+      if (pre.length) {
+        const processed = this.processSource(tex, layer, pre, scale, blendTex);
+        tex = processed.tex;
+        blendTex = null;
+        // The processed picture is upright; its texture spans `size` source pixels.
+        srcLayer = { ...layer, orientation: 0, srcSize: processed.size };
+        gl.viewport(0, 0, w, h);
+      }
+      const active = layer.effects.filter((e) => !e.bypass);
+      const alpha = layer.opacity;
+      if (layer.mode === 'transition') {
+        // The event's picture (opacity applied in the transition) into a layer target.
+        gl.disable(gl.BLEND);
+        this.clear(evA, 0);
+        this.drawPlace(evA, tex, srcLayer, scale, 1, blendTex);
+        let src = evA;
+        let dst = evB;
+        for (const fx of active) {
+          this.drawEffect(dst, src, fx, frame, scale);
+          [src, dst] = [dst, src];
+        }
+        const steps = layer.steps ?? [];
+        const entrance = steps.find((st) => !st.exit);
+        const exit = steps.find((st) => st.exit);
+        if (entrance && exit) {
+          this.drawTransition(dst, trackT, src, 1, alpha, false, entrance, frame, scale);
+          this.drawTransition(trackT2, dst, trackT, 1, 1, false, exit, frame, scale);
+        } else if (entrance) {
+          this.drawTransition(trackT2, trackT, src, 1, alpha, false, entrance, frame, scale);
+        } else if (exit) {
+          this.drawTransition(trackT2, src, trackT, alpha, 1, true, exit, frame, scale);
+        }
+        if (entrance || exit) [trackT, trackT2] = [trackT2, trackT];
+        continue;
+      }
+      if (!active.length) {
+        this.blend(layer);
+        this.drawPlace(dest(), tex, srcLayer, scale, alpha, blendTex);
+      } else {
+        gl.disable(gl.BLEND);
+        this.clear(evA, 0);
+        this.drawPlace(evA, tex, srcLayer, scale, 1, blendTex);
+        let src = evA;
+        let dst = evB;
+        for (const fx of active) {
+          this.drawEffect(dst, src, fx, frame, scale);
+          [src, dst] = [dst, src];
+        }
+        this.blend(layer);
+        this.drawCopy(dest(), src, alpha);
       }
     }
     gl.disable(gl.BLEND);
+    return direct ? null : trackT;
+  }
 
+  /**
+   * `top` (scaled by `level`) combined with `under` by `mode`. Source Alpha
+   * blends into `under` and returns it; other modes write a new target from
+   * the pool (releasing `under` when it came from the pool).
+   */
+  private composite(under: Target, top: Target, mode: CompositeMode, level: number): Target {
+    const gl = this.gl;
+    gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
+    if (mode === 'source-alpha') {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawCopy(under, top, level);
+      gl.disable(gl.BLEND);
+      return under;
+    }
+    const out = this.acquire();
+    gl.disable(gl.BLEND);
+    const p = this.compositeProg;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, under.tex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, top.tex);
+    gl.uniform1i(p.u.u_under, 0);
+    gl.uniform1i(p.u.u_top, 1);
+    gl.uniform1f(p.u.u_level, level);
+    gl.uniform1i(p.u.u_mode, COMPOSITE_INDEX[mode]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE0);
+    this.releaseTarget(under);
+    return out;
+  }
+
+  /** An effect chain on a frame-sized picture, ping-ponging through pooled targets; returns the result. */
+  private applyEffects(src: Target, fx: readonly Effect[], frame: [number, number], scale: number): Target {
+    const gl = this.gl;
+    gl.disable(gl.BLEND);
+    gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
+    let a = src;
+    let spare: Target | null = null;
+    for (const e of fx) {
+      const dst = spare ?? this.acquire();
+      this.drawEffect(dst, a, e, frame, scale);
+      spare = this.inUse.has(a) ? a : null;
+      a = dst;
+    }
+    if (spare) this.releaseTarget(spare);
+    return a;
+  }
+
+  private presentTarget(t: Target, w: number, h: number, keepAlpha: boolean): void {
+    const gl = this.gl;
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -427,9 +683,10 @@ export class Compositor {
     gl.viewport(0, 0, w, h);
     gl.useProgram(this.present.prog);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, master.tex);
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
     gl.uniform1i(this.present.u.u_tex, 0);
     gl.uniform2f(this.present.u.u_size, w, h);
+    gl.uniform1i(this.present.u.u_keepAlpha, keepAlpha ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
@@ -438,7 +695,7 @@ export class Compositor {
    * target (at `sourceLevel`), processed there in source pixels, and the
    * result replaces the source for placement. Leaves the viewport changed.
    */
-  private processSource(tex: WebGLTexture, layer: LayerInput, pre: readonly Effect[], scale: number): { tex: WebGLTexture; size: [number, number] } {
+  private processSource(tex: WebGLTexture, layer: LayerInput, pre: readonly Effect[], scale: number, blendTex: { tex: WebGLTexture; weight: number } | null): { tex: WebGLTexture; size: [number, number] } {
     const gl = this.gl;
     const [sw, sh] = layer.srcSize;
     const level = sourceLevel(layer.placement.scale, scale);
@@ -447,9 +704,9 @@ export class Compositor {
     const [a, b] = this.sourcePair(w, h);
     gl.viewport(0, 0, w, h);
     gl.disable(gl.BLEND);
-    this.clear(a);
+    this.clear(a, 0);
     const identity: Placement = { m: [1, 0, 0, 1, 0, 0], clip: [0, 0, sw, sh], limits: [0, 0, sw, sh], scale: [1, 1] };
-    this.drawPlace(a, tex, { ...layer, placement: identity }, level, 1);
+    this.drawPlace(a, tex, { ...layer, placement: identity }, level, 1, blendTex);
     let src = a;
     let dst = b;
     for (const fx of pre) {
@@ -468,10 +725,10 @@ export class Compositor {
     return out;
   }
 
-  private clear(t: Target): void {
+  private clear(t: Target, alpha: 0 | 1): void {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
-    gl.clearColor(0, 0, 0, 0);
+    gl.clearColor(0, 0, 0, alpha);
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
 
@@ -486,7 +743,7 @@ export class Compositor {
     }
   }
 
-  private drawPlace(dest: Target, tex: WebGLTexture, layer: LayerInput, scale: number, alpha: number): void {
+  private drawPlace(dest: Target, tex: WebGLTexture, layer: LayerInput, scale: number, alpha: number, blendTex: { tex: WebGLTexture; weight: number } | null = null): void {
     const gl = this.gl;
     const { m, clip, limits, scale: s } = layer.placement;
     const p = this.place;
@@ -505,6 +762,12 @@ export class Compositor {
     gl.uniform1i(p.u.u_orient, layer.orientation / 90);
     gl.uniform1f(p.u.u_srcPerPx, 2 / ((s[0] + s[1]) * scale));
     gl.uniform1f(p.u.u_alpha, alpha);
+    // The second sampler is always bound (to the same texture when unused); u_mix 0 skips it.
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, blendTex?.tex ?? tex);
+    gl.uniform1i(p.u.u_tex2, 1);
+    gl.uniform1f(p.u.u_mix, blendTex ? Math.min(1, Math.max(0, blendTex.weight)) : 0);
+    gl.activeTexture(gl.TEXTURE0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
@@ -574,12 +837,15 @@ export class Compositor {
 
   dispose(): void {
     const gl = this.gl;
-    for (const t of this.textures.values()) { gl.deleteTexture(t.tex); if (t.fb) gl.deleteFramebuffer(t.fb); }
+    for (const t of this.textures.values()) this.deleteEntry(t);
     for (const t of this.targets) this.deleteTarget(t);
+    for (const t of [...this.pool, ...this.inUse]) this.deleteTarget(t);
     for (const pair of this.sourceTargets.values()) for (const t of pair) this.deleteTarget(t);
     this.textures.clear();
     this.sourceTargets.clear();
     this.targets = [];
+    this.pool = [];
+    this.inUse.clear();
     gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 }

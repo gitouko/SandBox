@@ -57,6 +57,11 @@ const PATHS: Record<string, string> = {
   zoomIn: 'M6.5 2a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM9.8 9.8L14 14M4.5 6.5h4M6.5 4.5v4',
   zoomOut: 'M6.5 2a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM9.8 9.8L14 14M4.5 6.5h4',
   grip: 'M5.5 4h.01M10.5 4h.01M5.5 8h.01M10.5 8h.01M5.5 12h.01M10.5 12h.01',
+  frames: 'M2.5 3.5h11v9h-11zM5.5 3.5v9M8 3.5v9M10.5 3.5v9',
+  metronome: 'M6 2.5h4l2.5 11h-9zM8 11l3.5-7M4.5 9.5h7',
+  marker: 'M4 2.5h8v6l-4 3-4-3zM8 11.5v3',
+  camera: 'M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2.5 2.5 0 100 5 2.5 2.5 0 000-5z',
+  monitor: 'M1.5 2.5h13v8.5h-13zM6 14h4M8 11v3',
   loop: 'M3 6.5A3.5 3.5 0 016.5 3h5L10 1.5M13 9.5A3.5 3.5 0 019.5 13h-5L6 14.5',
 };
 
@@ -125,6 +130,24 @@ export function parseNumber(text: string): number | null {
 }
 
 /**
+ * Characters a numeric field needs to show any value of its range (signs,
+ * decimals and the widest bound): flex layouts may shrink a field, never
+ * below this, so a value is never cut off. Bounds are usually round (−24),
+ * so values just inside them (−23.99) are measured too: they show every
+ * decimal the field allows.
+ */
+export function fieldChars(show: (v: number) => string, min: number | undefined, max: number | undefined, value: number, digits = 0): number {
+  const step = digits > 0 ? 10 ** -digits : 0;
+  const samples = [value, min, max].filter((v): v is number => v !== undefined && Number.isFinite(v));
+  if (step) {
+    if (min !== undefined && Number.isFinite(min)) samples.push(min + step);
+    if (max !== undefined && Number.isFinite(max)) samples.push(max - step);
+  }
+  const widest = Math.max(4, ...samples.map((v) => show(v).length));
+  return Math.min(16, widest + 1);
+}
+
+/**
  * Numeric field: typing commits on Enter or blur (Esc restores the value),
  * arrow keys step from the exact current value (Shift ×10), and dragging the
  * label scrubs (Esc or a canceled pointer undoes the scrub; a lost pointer
@@ -138,6 +161,7 @@ export function numberControl(label: string, value: number, opts: NumberOptions)
   let mixed = false;
   let scrubbing = false;
   const input = h('input', { type: 'text', inputmode: 'decimal', value: show(value), 'aria-label': label, spellcheck: 'false', title: opts.title });
+  input.style.minWidth = `calc(${fieldChars(show, opts.min, opts.max, value, opts.format ? 0 : digits)}ch + 14px)`;
   const clamp = (v: number) => {
     const r = Math.min(opts.max ?? Infinity, Math.max(opts.min ?? -Infinity, v));
     return opts.integer ? Math.round(r) : r;

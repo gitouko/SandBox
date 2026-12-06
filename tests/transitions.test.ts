@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deleteEvents, dropTransition, duplicateEvents, insertMedia, moveEvents, setCrossfade, setFade, setOverlap, setTransition, splitEvents, transitionSelection, trimEvents } from '../src/core/edit.ts';
 import type { Project, VideoEvent } from '../src/core/model.ts';
-import { eventFades, videoFades, videoLayers } from '../src/core/timeline.ts';
+import { eventFades, fadeInProgress, videoFades, videoLayers } from '../src/core/timeline.ts';
 import { TRANSITION_KINDS, applyTransition, createTransition, maskShare, transitionProgress, type RGBA } from '../src/core/transitions.ts';
 import { S, sampleProject } from './helpers.ts';
 
@@ -166,7 +166,8 @@ test('splits keep each half on its own edges; duplicates make new overlaps', () 
   assert.equal(left2.fadeOut, undefined);
   assert.equal(right2.fadeOut, 2 * S);
   assert.equal(videoFades(s2.project.tracks[0], left2).fadeIn, 2 * S);
-  assert.equal(videoFades(s2.project.tracks[0], right2).fadeIn, 0);
+  // The right half shares the chain's windows (anchored at the left half's start): no fade-in inside it.
+  assert.equal(fadeInProgress(right2, videoFades(s2.project.tracks[0], right2), right2.start), 1);
   const d = duplicateEvents(p, [a.id, b.id]);
   const copies = vids(d.project).filter((e) => d.ids.includes(e.id));
   assert.equal(eventFades(d.project.tracks[0], copies[1].id).fadeIn, 2 * S, 'the copies\' overlap is new and crossfades (setting on)');
@@ -300,7 +301,9 @@ test('splitting exactly at the start or end of a crossfade keeps it, picture and
     const fadeLens = (q: Project, t: number) => gains(q, t).map((f) => f.fadeIn + f.fadeOut).sort();
     for (const t of [8.5, 9.5]) assert.deepEqual(fadeLens(r.project, t), fadeLens(p, t), `audio fades at ${t} s after a split at ${at} s`);
   }
-  // A split strictly inside the overlap re-evaluates it (the contained half draws on top).
-  const inside = splitEvents(p, [b.id], 9 * S);
-  assert.notDeepEqual(look(inside.project, 8.5), look(p, 8.5));
+  // 0.1.5: a split strictly inside the overlap keeps it too (the halves form a split chain).
+  for (const id of [a.id, b.id]) {
+    const inside = splitEvents(p, [id], 9 * S);
+    for (const t of [8, 8.5, 8.999, 9, 9.5, 9.99, 10]) assert.deepEqual(look(inside.project, t), look(p, t), `split inside at 9 s, frame at ${t} s`);
+  }
 });

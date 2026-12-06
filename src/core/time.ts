@@ -99,7 +99,11 @@ export function ticksToMicros(t: Ticks): number {
   return Math.round((t * 1_000_000) / TICKS_PER_SECOND);
 }
 
-/** `hh:mm:ss;ff` style label using non-drop frame counting. */
+/**
+ * `hh:mm:ss:ff` label using non-drop frame counting. Non-drop timecode is
+ * written with colons; a semicolon before the frames marks drop-frame
+ * timecode (`timing.ts`, SMPTE Drop), which this is not.
+ */
 export function formatTimecode(t: Ticks, rate: Rate): string {
   const frame = Math.max(0, frameAt(t, rate));
   const base = Math.round(rate.num / rate.den);
@@ -109,17 +113,20 @@ export function formatTimecode(t: Ticks, rate: Rate): string {
   const mm = Math.floor(totalSeconds / 60) % 60;
   const hh = Math.floor(totalSeconds / 3600);
   const two = (n: number) => String(n).padStart(2, '0');
-  return `${two(hh)}:${two(mm)}:${two(ss)};${two(ff)}`;
+  return `${two(hh)}:${two(mm)}:${two(ss)}:${two(ff)}`;
 }
 
 /**
- * Ticks from typed time, rounded to a frame boundary: "hh:mm:ss;ff",
- * "mm:ss;ff" or "ss;ff" (frames after the semicolon, non-drop counting as in
- * `formatTimecode`), "mm:ss.sss" or plain seconds ("1.5"). Null for anything
- * else or a negative time.
+ * Ticks from typed time, rounded to a frame boundary (unless `snap` is
+ * false): "hh:mm:ss:ff" (four fields: frames last), "hh:mm:ss;ff",
+ * "mm:ss;ff" or "ss;ff" (frames after a semicolon, as 0.1.3 wrote them;
+ * non-drop counting as in `formatTimecode`), "mm:ss.sss" or plain seconds
+ * ("1.5"). Null for anything else or a negative time.
  */
-export function parseTimecode(text: string, rate: Rate): Ticks | null {
-  const t = text.trim().replace(',', '.');
+export function parseTimecode(text: string, rate: Rate, snap = true): Ticks | null {
+  let t = text.trim().replace(',', '.');
+  // Four colon-separated fields are hh:mm:ss:ff.
+  if (!t.includes(';') && t.split(':').length === 4) t = t.replace(/:(\d+)$/, ';$1');
   const num = (s: string) => (/^\d+(\.\d*)?$|^\.\d+$/.test(s) ? Number(s) : NaN);
   let frames = 0;
   const [clock, ff] = t.split(';');
@@ -136,5 +143,6 @@ export function parseTimecode(text: string, rate: Rate): Ticks | null {
   const base = Math.round(rate.num / rate.den);
   if (frames >= base && t.includes(':')) return null;
   const ticks = secondsToTicks(seconds) + frames * frameTicks(rate);
-  return ticks < 0 ? null : snapToFrame(ticks, rate);
+  if (ticks < 0) return null;
+  return snap ? snapToFrame(ticks, rate) : ticks;
 }

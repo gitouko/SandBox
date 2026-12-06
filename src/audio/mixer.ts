@@ -1,9 +1,19 @@
 /**
  * The project mixer, shared by playback and export: sums every audible event
- * into stereo at the project sample rate with event gain, track volume and
- * equal-power crossfades, then applies the output safety clipper. Pitched
+ * into stereo at the project sample rate with event gain, fades and
+ * equal-power crossfades, runs each track with Audio Track FX through its
+ * chain, applies track volume, then the output safety clipper. Pitched
  * events are read from their processed runs (`pitch.ts`) instead of the
- * decoded source; looping media is read at its wrapped position.
+ * decoded source; looping media is read at its wrapped position. Tracks
+ * without Track FX are mixed straight into the master as before.
+ *
+ * Tracks whose chain has memory (Parametric EQ) are mixed in fixed segments
+ * of project time (`EQ_SEGMENT` seconds from the project start): each segment
+ * is processed from silence starting `EQ_PREROLL` earlier, so the filters
+ * have settled when it begins, and its last `EQ_CROSSFADE` crossfades into
+ * the next segment's run over the same samples. Every sample is therefore a
+ * fixed function of the project, whatever blocks playback or export ask for;
+ * processed segments are cached per track version.
  *
  * Sources are read at their native rate through a band-limited interpolator:
  * a 32-tap Kaiser-windowed sinc, tabulated at 4096 phases. When the rates
@@ -13,11 +23,12 @@
  * positions pass through unchanged.
  */
 
-import type { Id, Project } from '../core/model.ts';
-import { audioParts, crossfadeGain } from '../core/timeline.ts';
+import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
+import { audibleTracks, audioFadeGain, audioFadeWindows, audioParts, eventFades, eventsInRange, type Fades } from '../core/timeline.ts';
+import { activeChain, applyAudioChain, statefulChain } from '../core/audioEffects.ts';
 import { TICKS_PER_SECOND, sampleTicks, type Ticks } from '../core/time.ts';
 import type { PcmCache } from './pcm.ts';
-import type { PitchCache } from './pitch.ts';
+import { runReady, runReadyEnd, type PitchCache } from './pitch.ts';
 
 /** Peaks above this level (−1 dBFS) are softly limited toward full scale. */
 const CLIP_KNEE = 0.891;
@@ -84,11 +95,22 @@ export interface NeededRange { assetId: Id; i0: number; i1: number }
  */
 export function neededAudio(p: Project, pcm: PcmCache, t0: Ticks, t1: Ticks): NeededRange[] {
   const out: NeededRange[] = [];
-  for (const { event: e } of audioParts(p, t0, t1)) {
+  // Segment-mixed tracks read their whole segments and pre-roll.
+  const sr = p.settings.sampleRate;
+  const tps = sampleTicks(sr);
+  const seg = eqLengths(sr);
+  const ext0 = (Math.floor(Math.floor(t0 / tps) / seg.seg) * seg.seg - seg.pre) * tps;
+  const ext1 = (Math.ceil(Math.ceil(t1 / tps) / seg.seg) * seg.seg) * tps;
+  const parts = [
+    ...audioParts(p, t0, t1).filter(({ track }) => !statefulChain(track.audioEffects)),
+    ...audioParts(p, ext0, ext1).filter(({ track }) => statefulChain(track.audioEffects)),
+  ];
+  for (const { event: e } of parts) {
     const rate = pcm.rateOf(e.source.assetId);
     if (!rate || e.pitch) continue;
-    let s0 = e.offset + (Math.max(t0, e.start) - e.start);
-    let s1 = e.offset + (Math.min(t1, e.start + e.length) - e.start);
+    const stateful = statefulChain(parts.find((x) => x.event === e)!.track.audioEffects);
+    let s0 = e.offset + (Math.max(stateful ? ext0 : t0, e.start) - e.start);
+    let s1 = e.offset + (Math.min(stateful ? ext1 : t1, e.start + e.length) - e.start);
     const asset = p.assets[e.source.assetId];
     if (asset?.loop && asset.duration > 0) {
       const d = asset.duration;
@@ -136,6 +158,151 @@ export function sourceSampleAt(pcm: PcmCache, assetId: Id, rate: number, pos: nu
 }
 
 /**
+ * Adds one event (at `gain`, with its fades) to `L`/`R` for `frames` project samples from tick
+ * `t0`. Returns true if needed audio was not yet decoded or processed (that part is silent).
+ */
+function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Track, e: AudioEvent, fades: Fades, gain: number, t0: Ticks, tps: number, frames: number, L: Float32Array, R: Float32Array): boolean {
+  const sr = p.settings.sampleRate;
+  const assetId = e.source.assetId;
+  const rate = pcm.rateOf(assetId);
+  if (!rate || gain === 0) return false;
+  let missing = false;
+  const end = e.start + e.length;
+  const i0 = Math.max(0, Math.ceil((e.start - t0) / tps));
+  const i1 = Math.min(frames, Math.ceil((end - t0) / tps));
+  const nativeTicks = TICKS_PER_SECOND / rate;
+  const windows = audioFadeWindows(e, fades);
+  const fadeInEnd = e.start + windows.fadeIn;
+  const fadeOutStart = end - windows.fadeOut;
+  const sameRate = rate === sr;
+  const table = kernel(sameRate ? 0.5 : CUTOFF * Math.min(1, sr / rate));
+  // A pitched event reads its processed run: one buffer indexed from the run's first
+  // sample, zero outside the run and missing where processing has not arrived yet.
+  const run = e.pitch ? pitch?.lookup(p, track, e) ?? null : null;
+  if (e.pitch && !run) return true;
+  const asset = p.assets[assetId];
+  const loop = !run && asset?.loop ? asset.duration : 0;
+  const shift = run ? run.i0 : 0;
+  let cached: ReturnType<PcmCache['chunkAt']> = null;
+  const whole = run ? { chunk: { l: run.l, r: run.r, lastUsed: 0 }, base: 0 } : null;
+  const chunkFor = (i: number): ReturnType<PcmCache['chunkAt']> => {
+    if (whole) return runReady(run!, i) ? whole : null;
+    if (!cached || i < cached.base || i >= cached.base + cached.chunk.l.length) cached = pcm.chunkAt(assetId, i, rate);
+    return cached;
+  };
+  const at = (ch: 0 | 1, i: number): number => {
+    if (i < 0 || (run && i >= run.n)) return 0;
+    const c = chunkFor(i);
+    if (!c) { missing = true; return 0; }
+    return (ch === 0 ? c.chunk.l : c.chunk.r)[i - c.base];
+  };
+  for (let i = i0; i < i1; i++) {
+    const t = t0 + i * tps;
+    let s = e.offset + (t - e.start);
+    if (loop) s = ((s % loop) + loop) % loop;
+    const pos = s / nativeTicks - shift;
+    let k = Math.floor(pos);
+    let phase = Math.round((pos - k) * PHASES);
+    if (phase === PHASES) { k++; phase = 0; }
+    let g = gain;
+    if (t < fadeInEnd || t >= fadeOutStart) g *= audioFadeGain(e, fades, t);
+    if (sameRate && phase === 0) {
+      L[i] += at(0, k) * g;
+      R[i] += at(1, k) * g;
+      continue;
+    }
+    const first = k - HALF_TAPS + 1;
+    const row = phase * TAPS;
+    let sl = 0;
+    let sr2 = 0;
+    // Fast path: every tap inside the current chunk (for a run: inside its processed part).
+    const c0 = first >= 0 ? chunkFor(first) : null;
+    if (c0 && first + TAPS <= (run ? runReadyEnd(run, first) : c0.base + c0.chunk.l.length)) {
+      const cl = c0.chunk.l;
+      const cr = c0.chunk.r;
+      const o = first - c0.base;
+      for (let j = 0; j < TAPS; j++) {
+        const c = table[row + j];
+        sl += cl[o + j] * c;
+        sr2 += cr[o + j] * c;
+      }
+    } else {
+      for (let j = 0; j < TAPS; j++) {
+        const c = table[row + j];
+        sl += at(0, first + j) * c;
+        sr2 += at(1, first + j) * c;
+      }
+    }
+    L[i] += sl * g;
+    R[i] += sr2 * g;
+  }
+  return missing;
+}
+
+/** Segment-mixed tracks: segment length, pre-roll and crossfade in project samples. */
+export const EQ_SEGMENT = 4;
+export const EQ_PREROLL = 1;
+export const EQ_CROSSFADE = 0.02;
+function eqLengths(sr: number) {
+  return { seg: EQ_SEGMENT * sr, pre: EQ_PREROLL * sr, xf: Math.round(EQ_CROSSFADE * sr) };
+}
+
+interface Segment { l: Float32Array; r: Float32Array; missing: boolean; at: number }
+/**
+ * Processed segments per track version (tracks are immutable: an edit makes a new one) and media
+ * table (looping, replaced or relinked media changes it).
+ */
+const segments = new WeakMap<Track, { assets: Project['assets']; map: Map<string, Segment> }>();
+const MAX_SEGMENTS = 6;
+
+/** A track's events summed (event gain, fades; before its chain and volume) over `frames` samples from project sample `start`. */
+function mixTrack(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Track, start: number, frames: number, l: Float32Array, r: Float32Array): boolean {
+  const tps = sampleTicks(p.settings.sampleRate);
+  const t0 = start * tps;
+  let missing = false;
+  for (const e of eventsInRange(track, t0, t0 + frames * tps)) missing = mixEvent(p, pcm, pitch, track, e as AudioEvent, eventFades(track, e.id), (e as AudioEvent).gain, t0, tps, frames, l, r) || missing;
+  return missing;
+}
+
+/** Segment `k` of a segment-mixed track (after its chain, before its volume). */
+function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Track, k: number): Segment {
+  const sr = p.settings.sampleRate;
+  const key = `${sr}:${k}`;
+  let entry = segments.get(track);
+  if (entry && entry.assets !== p.assets) entry = undefined;
+  let cache = entry?.map;
+  const hit = cache?.get(key);
+  // A segment that lacked audio is reused only briefly (the audio is probably on its way).
+  if (hit && (!hit.missing || performance.now() - hit.at < 250)) { cache!.delete(key); cache!.set(key, hit); return hit; }
+  const { seg, pre, xf } = eqLengths(sr);
+  const tps = sampleTicks(sr);
+  const a = k * seg - pre;
+  const n = seg + pre;
+  const inL = new Float32Array(n);
+  const inR = new Float32Array(n);
+  const missing = mixTrack(p, pcm, pitch, track, a, n, inL, inR);
+  // This segment's run (from silence at a), and the next segment's run over the samples they share.
+  const runL = inL.slice();
+  const runR = inR.slice();
+  applyAudioChain(track.audioEffects!, a, n, tps, runL, runR);
+  const b = (k + 1) * seg - pre;
+  const headL = inL.slice(n - pre);
+  const headR = inR.slice(n - pre);
+  applyAudioChain(track.audioEffects!, b, pre, tps, headL, headR);
+  const out: Segment = { l: runL.subarray(pre), r: runR.subarray(pre), missing, at: performance.now() };
+  for (let i = seg - xf; i < seg; i++) {
+    const w = (i - (seg - xf) + 0.5) / xf;
+    const j = i - seg + pre;
+    out.l[i] = out.l[i] * (1 - w) + headL[j] * w;
+    out.r[i] = out.r[i] * (1 - w) + headR[j] * w;
+  }
+  if (!cache) { cache = new Map(); segments.set(track, { assets: p.assets, map: cache }); }
+  cache.set(key, out);
+  while (cache.size > MAX_SEGMENTS) cache.delete(cache.keys().next().value!);
+  return out;
+}
+
+/**
  * Mixes `frames` project samples starting at project sample `start` into
  * `l` and `r` (overwritten). Returns true if any needed audio was not yet
  * decoded or processed (that part is silent).
@@ -148,79 +315,46 @@ export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number
   const t0 = start * tps;
   const t1 = t0 + frames * tps;
   let missing = false;
+  // Tracks with Track FX sum their events here first (event gain only), then go through their chain.
+  const buses = new Map<string, { l: Float32Array; r: Float32Array }>();
   for (const { event: e, track, fades } of audioParts(p, t0, t1)) {
-    const assetId = e.source.assetId;
-    const rate = pcm.rateOf(assetId);
-    if (!rate) continue;
-    const gain = e.gain * track.volume;
-    if (gain === 0) continue;
-    const end = e.start + e.length;
-    const i0 = Math.max(0, Math.ceil((e.start - t0) / tps));
-    const i1 = Math.min(frames, Math.ceil((end - t0) / tps));
-    const nativeTicks = TICKS_PER_SECOND / rate;
-    const fadeInEnd = e.start + fades.fadeIn;
-    const fadeOutStart = end - fades.fadeOut;
-    const sameRate = rate === sr;
-    const table = kernel(sameRate ? 0.5 : CUTOFF * Math.min(1, sr / rate));
-    // A pitched event reads its processed run: one buffer indexed from the run's first
-    // sample, zero outside the run and missing where processing has not arrived yet.
-    const run = e.pitch ? pitch?.lookup(p, track, e) ?? null : null;
-    if (e.pitch && !run) { missing = true; continue; }
-    const asset = p.assets[assetId];
-    const loop = !run && asset?.loop ? asset.duration : 0;
-    const shift = run ? run.i0 : 0;
-    let cached: ReturnType<PcmCache['chunkAt']> = null;
-    const whole = run ? { chunk: { l: run.l, r: run.r, lastUsed: 0 }, base: 0 } : null;
-    const chunkFor = (i: number): ReturnType<PcmCache['chunkAt']> => {
-      if (whole) return i >= run!.ready && i < run!.n ? null : whole;
-      if (!cached || i < cached.base || i >= cached.base + cached.chunk.l.length) cached = pcm.chunkAt(assetId, i, rate);
-      return cached;
-    };
-    const at = (ch: 0 | 1, i: number): number => {
-      if (i < 0 || (run && i >= run.n)) return 0;
-      const c = chunkFor(i);
-      if (!c) { missing = true; return 0; }
-      return (ch === 0 ? c.chunk.l : c.chunk.r)[i - c.base];
-    };
-    for (let i = i0; i < i1; i++) {
-      const t = t0 + i * tps;
-      let s = e.offset + (t - e.start);
-      if (loop) s = ((s % loop) + loop) % loop;
-      const pos = s / nativeTicks - shift;
-      let k = Math.floor(pos);
-      let phase = Math.round((pos - k) * PHASES);
-      if (phase === PHASES) { k++; phase = 0; }
-      let g = gain;
-      if (t < fadeInEnd || t >= fadeOutStart) g *= crossfadeGain(e, fades, t);
-      if (sameRate && phase === 0) {
-        l[i] += at(0, k) * g;
-        r[i] += at(1, k) * g;
-        continue;
+    if (statefulChain(track.audioEffects)) continue;
+    const fx = activeChain(track.audioEffects);
+    let L = l;
+    let R = r;
+    if (fx) {
+      let bus = buses.get(track.id);
+      if (!bus) { bus = { l: new Float32Array(frames), r: new Float32Array(frames) }; buses.set(track.id, bus); }
+      L = bus.l;
+      R = bus.r;
+    }
+    missing = mixEvent(p, pcm, pitch, track, e, fades, fx ? e.gain : e.gain * track.volume, t0, tps, frames, L, R) || missing;
+  }
+  for (const [id, bus] of buses) {
+    const track = p.tracks.find((x) => x.id === id)!;
+    applyAudioChain(track.audioEffects!, start, frames, tps, bus.l, bus.r);
+    const v = track.volume;
+    for (let i = 0; i < frames; i++) {
+      l[i] += bus.l[i] * v;
+      r[i] += bus.r[i] * v;
+    }
+  }
+  // Segment-mixed tracks: silent exactly when nothing plays from the first segment's pre-roll on.
+  const { seg, pre } = eqLengths(sr);
+  for (const track of audibleTracks(p, 'audio')) {
+    if (track.volume <= 0 || !statefulChain(track.audioEffects)) continue;
+    const k0 = Math.floor(start / seg);
+    if (!eventsInRange(track, (k0 * seg - pre) * tps, t1).length) continue;
+    const v = track.volume;
+    for (let k = k0; k * seg < start + frames; k++) {
+      const sg = trackSegment(p, pcm, pitch, track, k);
+      missing = sg.missing || missing;
+      const from = Math.max(start, k * seg);
+      const to = Math.min(start + frames, (k + 1) * seg);
+      for (let n = from; n < to; n++) {
+        l[n - start] += sg.l[n - k * seg] * v;
+        r[n - start] += sg.r[n - k * seg] * v;
       }
-      const first = k - HALF_TAPS + 1;
-      const row = phase * TAPS;
-      let sl = 0;
-      let sr2 = 0;
-      // Fast path: every tap inside the current chunk (for a run: inside its processed part).
-      const c0 = first >= 0 ? chunkFor(first) : null;
-      if (c0 && first + TAPS <= (run ? run.ready : c0.base + c0.chunk.l.length)) {
-        const cl = c0.chunk.l;
-        const cr = c0.chunk.r;
-        const o = first - c0.base;
-        for (let j = 0; j < TAPS; j++) {
-          const c = table[row + j];
-          sl += cl[o + j] * c;
-          sr2 += cr[o + j] * c;
-        }
-      } else {
-        for (let j = 0; j < TAPS; j++) {
-          const c = table[row + j];
-          sl += at(0, first + j) * c;
-          sr2 += at(1, first + j) * c;
-        }
-      }
-      l[i] += sl * g;
-      r[i] += sr2 * g;
     }
   }
   for (let i = 0; i < frames; i++) {

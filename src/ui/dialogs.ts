@@ -1,32 +1,38 @@
-/** Modal dialogs: export, media relinking, project properties, transitions, time selection, shortcuts and about. */
+/** Modal dialogs: export, media relinking, project properties, event properties, paste repeat, time selection, shortcuts and about. */
 
 import { APP_VERSION, type App } from '../app.ts';
 import type { Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
-import { findEvent, projectEnd, sourceLimit } from '../core/model.ts';
-import { expandGroups, moveEvents, partialOverlap, setFade, setOverlap, setPitch, setTransition, slipEvents, trimEvents, updateEvent } from '../core/edit.ts';
-import { INTERPS, INTERP_LABELS, type Interp } from '../core/anim.ts';
-import { videoFades } from '../core/timeline.ts';
-import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, type TransitionKind, type TransitionSpec } from '../core/transitions.ts';
+import { projectEnd, sourceLimit } from '../core/model.ts';
+import { MAX_PASTED_EVENTS, clipSpan, expandGroups, moveEvents, pasteRepeat, setAudioFade, setPitch, slipEvents, trimEvents, updateEvent } from '../core/edit.ts';
+import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, unitTicks, wholeCount } from '../core/timing.ts';
+import type { FadeCurve, GridUnit, Project, RulerFormat, RulerSettings } from '../core/model.ts';
+import { DEFAULT_GRID, DEFAULT_RULER } from '../core/model.ts';
+import { BEAT_NOTES, SAMPLE_RATES } from '../core/projectFile.ts';
+import { previewToggle } from './toolWindow.ts';
 import { PROJECT_RATES, TICKS_PER_SECOND, formatTimecode, frameTicks, parseTimecode, rateLabel, type Ticks } from '../core/time.ts';
 import { renderRange } from '../engine/export.ts';
-import { paramControl } from './params.ts';
 import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
 import { exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
-import { checkControl, dbField, formatSeconds, h, icon, numberControl, parseNumber } from './dom.ts';
+import { checkControl, dbField, formatSeconds, h, icon, numberControl } from './dom.ts';
 
-export function modal(title: string, ...content: (Node | string)[]): { el: HTMLElement; close: () => void; body: HTMLElement; footer: HTMLElement; onClose: (() => void) | null } {
+/**
+ * A modal dialog. `clear` keeps the workspace undimmed behind it, for dialogs
+ * whose changes are previewed live in the preview and the timeline.
+ */
+export function modal(title: string, ...content: (Node | string)[]): { el: HTMLElement; close: () => void; body: HTMLElement; footer: HTMLElement; onClose: (() => void) | null; onCancel: (() => void) | null } {
   const body = h('div', { class: 'dialog-body' }, ...content);
   const footer = h('footer', { class: 'dialog-footer' });
   const box = h('section', { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('header', { class: 'window-title' }, h('span', {}, title)), body, footer);
   const backdrop = h('div', { class: 'backdrop' }, box);
   const previous = document.activeElement as HTMLElement | null;
-  const result = { el: box, close: () => {}, body, footer, onClose: null as (() => void) | null };
-  result.close = () => { backdrop.remove(); previous?.focus?.(); result.onClose?.(); };
+  const result = { el: box, close: () => {}, body, footer, onClose: null as (() => void) | null, onCancel: null as (() => void) | null };
+  let closed = false;
+  result.close = () => { if (closed) return; closed = true; backdrop.remove(); previous?.focus?.(); result.onClose?.(); };
   backdrop.addEventListener('keydown', (e) => {
     e.stopPropagation();
-    if (e.key === 'Escape' && !box.dataset.busy) result.close();
+    if (e.key === 'Escape' && !box.dataset.busy) (result.onCancel ?? result.close)();
   });
   document.body.append(backdrop);
   setTimeout(() => (box.querySelector('button.primary, input, select, button') as HTMLElement | null)?.focus(), 0);
@@ -212,39 +218,167 @@ export function relinkDialog(app: App, only?: Asset): void {
   render();
 }
 
-export function settingsDialog(app: App): void {
-  const s = app.project.settings;
-  const w = h('input', { type: 'number', min: '16', max: '8192', step: '2', value: String(s.width), 'aria-label': 'Width' });
-  const hgt = h('input', { type: 'number', min: '16', max: '8192', step: '2', value: String(s.height), 'aria-label': 'Height' });
-  const rate = h('select', { 'aria-label': 'Frame rate' }, ...PROJECT_RATES.map((r, i) => h('option', { value: String(i), selected: r.num === s.rate.num && r.den === s.rate.den }, `${rateLabel(r)} fps`)));
-  const sr = h('select', { 'aria-label': 'Sample rate' }, ...[44100, 48000].map((v) => h('option', { value: String(v), selected: v === s.sampleRate }, `${v / 1000} kHz`)));
-  const presets = h('select', { 'aria-label': 'Size preset' }, h('option', { value: '' }, 'Custom'),
-    ...[[3840, 2160], [2560, 1440], [1920, 1080], [1280, 720], [1080, 1920], [1080, 1080], [854, 480], [640, 480]].map(([a, b]) => h('option', { value: `${a}x${b}`, selected: a === s.width && b === s.height }, `${a}×${b}`)));
-  presets.addEventListener('change', () => { if (presets.value) { const [a, b] = presets.value.split('x'); w.value = a; hgt.value = b; } });
-  const d = modal('Project Properties',
-    h('div', { class: 'panel-grid' },
-      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Preset'), presets),
-      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Frame rate'), rate),
-      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Width'), w),
-      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Height'), hgt),
-      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Audio'), sr),
-    ),
-    h('p', { class: 'hint' }, 'Changing the size keeps each event\'s Pan/Crop box in source pixels; pictures may need refitting.'),
+/** Project templates: frame size and rate. */
+const TEMPLATES: { label: string; w: number; h: number; rate: { num: number; den: number } }[] = [
+  { label: 'HD 1080-60p (1920×1080, 60 fps)', w: 1920, h: 1080, rate: { num: 60, den: 1 } },
+  { label: 'HD 1080-59.94p (1920×1080, 59.94 fps)', w: 1920, h: 1080, rate: { num: 60000, den: 1001 } },
+  { label: 'HD 1080-30p (1920×1080, 30 fps)', w: 1920, h: 1080, rate: { num: 30, den: 1 } },
+  { label: 'HD 1080-29.97p (1920×1080, 29.97 fps)', w: 1920, h: 1080, rate: { num: 30000, den: 1001 } },
+  { label: 'HD 1080-25p (1920×1080, 25 fps)', w: 1920, h: 1080, rate: { num: 25, den: 1 } },
+  { label: 'HD 1080-24p (1920×1080, 24 fps)', w: 1920, h: 1080, rate: { num: 24, den: 1 } },
+  { label: 'HD 720-30p (1280×720, 30 fps)', w: 1280, h: 720, rate: { num: 30, den: 1 } },
+  { label: 'HD 720-60p (1280×720, 60 fps)', w: 1280, h: 720, rate: { num: 60, den: 1 } },
+  { label: 'UHD 2160-30p (3840×2160, 30 fps)', w: 3840, h: 2160, rate: { num: 30, den: 1 } },
+  { label: 'QHD 1440-60p (2560×1440, 60 fps)', w: 2560, h: 1440, rate: { num: 60, den: 1 } },
+  { label: 'Vertical 1080×1920, 30 fps', w: 1080, h: 1920, rate: { num: 30, den: 1 } },
+  { label: 'Square 1080×1080, 30 fps', w: 1080, h: 1080, rate: { num: 30, den: 1 } },
+  { label: 'SD 854×480, 30 fps', w: 854, h: 480, rate: { num: 30, den: 1 } },
+  { label: 'SD 640×480, 29.97 fps', w: 640, h: 480, rate: { num: 30000, den: 1001 } },
+];
+
+const BEAT_NOTE_LABELS: Record<number, string> = { 1: 'Whole', 2: 'Half', 4: 'Quarter', 8: 'Eighth', 16: 'Sixteenth', 32: 'Thirty-second' };
+
+/**
+ * Project Properties: Video, Audio and Ruler. Changes are pending until OK or
+ * Apply (one undo step); with Live Preview on, the preview and the timeline
+ * show them meanwhile (frame size, resampling, quality, ruler format, tempo
+ * and grid). Changing the size keeps each event's Pan/Crop box in source
+ * pixels; changing tempo, meter or the ruler never moves events.
+ */
+export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'video'): void {
+  const owner = {};
+  const base = app.project.settings;
+  let next: ProjectSettings = structuredClone(base);
+  const ruler = () => next.ruler ?? { ...DEFAULT_RULER };
+  const grid = () => next.grid ?? { ...DEFAULT_GRID };
+  const change = (patch: Partial<ProjectSettings>) => {
+    next = { ...next, ...patch };
+    const same = JSON.stringify(next) === JSON.stringify(app.project.settings);
+    if (same) app.withdraw(owner);
+    else app.propose(owner, 'Project properties', (p) => ({ ...p, settings: next }));
+    refresh();
+  };
+  const setRuler = (patch: Partial<RulerSettings>) => change({ ruler: { ...ruler(), ...patch } });
+  // Video
+  const template = h('select', { 'aria-label': 'Template' }, h('option', { value: '' }, 'Custom'), ...TEMPLATES.map((t, i) => h('option', { value: String(i) }, t.label)));
+  template.addEventListener('change', () => { const t = TEMPLATES[Number(template.value)]; if (template.value && t) change({ width: t.w, height: t.h, rate: { ...t.rate } }); });
+  const even = (v: number) => Math.max(16, Math.min(8192, Math.round(v / 2) * 2));
+  const width = numberControl('Width', base.width, { step: 2, min: 16, max: 8192, digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) change({ width: even(v) }); } });
+  const height = numberControl('Height', base.height, { step: 2, min: 16, max: 8192, digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) change({ height: even(v) }); } });
+  const rate = h('select', { 'aria-label': 'Frame rate' }, ...PROJECT_RATES.map((r, i) => h('option', { value: String(i) }, `${rateLabel(r)} fps${r.den === 1001 ? ' (NTSC)' : ''}`)));
+  rate.addEventListener('change', () => change({ rate: { ...PROJECT_RATES[Number(rate.value)] } }));
+  const quality = h('select', { 'aria-label': 'Full-resolution rendering quality' }, h('option', { value: 'good' }, 'Good (bilinear)'), h('option', { value: 'best' }, 'Best (filtered when scaling down)'));
+  quality.addEventListener('change', () => change({ quality: quality.value === 'good' ? undefined : 'best' }));
+  const resample = h('select', { 'aria-label': 'Resample mode' }, h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'));
+  resample.addEventListener('change', () => change({ resample: resample.value === 'disable' ? undefined : 'frame-blend' }));
+  const startAll = checkControl('Start all new projects with these settings', false, () => {}, 'New projects (File › New) start with this size, rate, sample rate, quality, resampling and ruler');
+  const videoTab = h('div', { class: 'prop-section' },
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Template'), template),
+    h('div', { class: 'panel-grid' }, width.el, height.el),
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Frame rate'), rate),
+    h('label', { class: 'field wide', title: 'Good samples scaled pictures bilinearly; Best also filters over several source pixels where a picture is scaled down (sharper renders of large stills, more work)' }, h('span', { class: 'field-label' }, 'Rendering quality'), quality),
+    h('label', { class: 'field wide', title: 'For media with fewer frames per second than the project: Disable shows each source frame until the next; Frame blend mixes the two neighbouring frames by how far between them each project frame falls. No optical flow.' }, h('span', { class: 'field-label' }, 'Resample mode'), resample),
+    h('p', { class: 'hint' }, 'Fixed in SandBox: square pixels (1.0), progressive scan, no output rotation, 8-bit full-range values composited at video gamma (2.222, as VEGAS\'s 8-bit modes) in 16-bit floating-point intermediates where the GPU allows. VEGAS\'s Smart resample is not reproduced.'),
+    startAll.el,
   );
-  d.footer.append(button('Cancel', () => d.close()), button('OK', () => {
-    // An empty or malformed size keeps the current one rather than becoming 16 px.
-    const even = (v: string, current: number) => { const n = parseNumber(v); return n === null ? current : Math.max(16, Math.min(8192, Math.round(n / 2) * 2)); };
-    const next: ProjectSettings = { ...s, width: even(w.value, s.width), height: even(hgt.value, s.height), rate: { ...PROJECT_RATES[Number(rate.value)] }, sampleRate: Number(sr.value) };
-    app.edit('Project properties', (p) => ({ ...p, settings: next }));
-    d.close();
-  }, 'primary'));
+  // Audio
+  const sr = h('select', { 'aria-label': 'Sample rate' }, ...SAMPLE_RATES.map((v) => h('option', { value: String(v) }, `${v.toLocaleString('en-US')} Hz`)));
+  sr.addEventListener('change', () => change({ sampleRate: Number(sr.value) }));
+  const audioTab = h('div', { class: 'prop-section' },
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Master bus mode'), h('select', { disabled: true, 'aria-label': 'Master bus mode' }, h('option', {}, 'Stereo'))),
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Sample rate'), sr),
+    h('p', { class: 'hint' }, 'Mixing is in 32-bit floating point. Sources at other rates are resampled with a 32-tap band-limited filter; pitch shifting preserves duration. Renders use AAC or Opus, which have no PCM bit depth to choose.'),
+  );
+  // Ruler
+  const format = h('select', { 'aria-label': 'Ruler time format' }, ...RULER_FORMATS.map((f) => h('option', { value: f.value }, f.label)));
+  format.addEventListener('change', () => setRuler({ format: format.value as RulerFormat }));
+  const start = numberControl('Ruler start time', 0, {
+    step: 1, min: 0, digits: 0, integer: true,
+    format: (frames) => formatTimecode(frames * frameTicks(next.rate), next.rate),
+    parse: (t) => { const v = parseTimecode(t, next.rate); return v === null ? null : v / frameTicks(next.rate); },
+    title: 'The time the ruler shows at the start of the project (display only; nothing moves)',
+    onInput: (frames, f) => { if (f) setRuler({ start: frames * frameTicks(next.rate) }); },
+  });
+  const bpm = numberControl('Beats per minute', 120, { step: 1, min: 1, max: 1000, digits: 3, title: 'Tempo of the ruler, the musical grid and the metronome (events never move)', onInput: (v, f) => { if (f) setRuler({ bpm: v }); } });
+  const perMeasure = numberControl('Beats per measure', 4, { step: 1, min: 1, max: 64, digits: 0, integer: true, onInput: (v, f) => { if (f) setRuler({ beatsPerMeasure: v }); } });
+  const beatNote = h('select', { 'aria-label': 'Note that gets one beat' }, ...BEAT_NOTES.map((n) => h('option', { value: String(n) }, BEAT_NOTE_LABELS[n])));
+  beatNote.addEventListener('change', () => setRuler({ beatNote: Number(beatNote.value) as RulerSettings['beatNote'] }));
+  const gridUnit = h('select', { 'aria-label': 'Grid spacing' }, ...GRID_UNITS.map((u) => h('option', { value: u.value }, u.label)));
+  const gridCount = numberControl('Every', 1, { step: 1, min: 0.000001, max: 1e9, digits: 3, title: 'Multiples of the unit (whole numbers for frames and samples)', onInput: (v, f) => { if (f) change({ grid: { unit: grid().unit, count: wholeCount(grid().unit) ? Math.max(1, Math.round(v)) : v } }); } });
+  gridUnit.addEventListener('change', () => { const u = gridUnit.value as GridUnit; change({ grid: u === 'ruler' ? undefined : { unit: u, count: wholeCount(u) ? Math.max(1, Math.round(grid().count)) : grid().count } }); });
+  const rulerTab = h('div', { class: 'prop-section' },
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Ruler time format'), format),
+    start.el,
+    h('div', { class: 'section-label' }, 'Measures & Beats'),
+    bpm.el, perMeasure.el,
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Note that gets one beat'), beatNote),
+    h('div', { class: 'section-label' }, 'Grid'),
+    h('div', { class: 'button-row' }, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Grid spacing'), gridUnit), gridCount.el),
+    h('p', { class: 'hint' }, 'Measure 1 starts at the beginning of the project. Snap to Grid (Ctrl+F8) uses this spacing.'),
+  );
+  const tabs = { video: videoTab, audio: audioTab, ruler: rulerTab };
+  const tabButtons = (['video', 'audio', 'ruler'] as const).map((k) => h('button', { type: 'button', class: 'tab', role: 'tab', onclick: () => show(k) }, k === 'video' ? 'Video' : k === 'audio' ? 'Audio' : 'Ruler'));
+  const show = (k: keyof typeof tabs) => {
+    for (const [key, el] of Object.entries(tabs)) el.hidden = key !== k;
+    tabButtons.forEach((b, i) => { const on = ['video', 'audio', 'ruler'][i] === k; b.classList.toggle('on', on); b.setAttribute('aria-selected', String(on)); });
+  };
+  const live = previewToggle(app);
+  const status = h('p', { class: 'hint' });
+  const d = modal('Project Properties', h('div', { class: 'tabs', role: 'tablist' }, ...tabButtons), videoTab, audioTab, rulerTab, live.el, status);
+  d.el.classList.add('properties');
+  d.el.parentElement!.classList.add('clear');
+  const refresh = () => {
+    const t = TEMPLATES.findIndex((x) => x.w === next.width && x.h === next.height && x.rate.num === next.rate.num && x.rate.den === next.rate.den);
+    template.value = t >= 0 ? String(t) : '';
+    width.set(next.width);
+    height.set(next.height);
+    rate.value = String(PROJECT_RATES.findIndex((r) => r.num === next.rate.num && r.den === next.rate.den));
+    quality.value = next.quality ?? 'good';
+    resample.value = next.resample ?? 'disable';
+    sr.value = String(next.sampleRate);
+    const r = ruler();
+    format.value = r.format;
+    for (const o of format.options) if (o.value === 'smpte-drop') o.disabled = !dropFramesPerMinute(next.rate);
+    start.set(r.start / frameTicks(next.rate));
+    bpm.set(r.bpm);
+    perMeasure.set(r.beatsPerMeasure);
+    beatNote.value = String(r.beatNote);
+    gridUnit.value = grid().unit;
+    gridCount.set(grid().count);
+    gridCount.setDisabled(grid().unit === 'ruler');
+    live.set(app.prefs.livePreview);
+    const changed = app.hasProposal(owner);
+    applyBtn.disabled = !changed;
+    status.textContent = changed ? (app.prefs.livePreview ? 'Not applied yet: the preview and timeline show the changes.' : 'Not applied yet (Live Preview is off).') : '';
+  };
+  const commit = () => {
+    app.applyProposal(owner);
+    if ((startAll.el.querySelector('input') as HTMLInputElement).checked) app.setNewProjectSettings(app.project.settings);
+  };
+  const cancel = () => { app.withdraw(owner); d.close(); };
+  const applyBtn = button('Apply', () => { commit(); next = structuredClone(app.project.settings); refresh(); });
+  d.onCancel = cancel;
+  const off = app.subscribe(() => live.set(app.prefs.livePreview));
+  d.onClose = () => { off(); app.withdraw(owner); };
+  d.footer.append(button('Cancel', cancel), applyBtn, button('OK', () => { commit(); d.close(); }, 'primary'));
+  show(tab);
+  refresh();
 }
 
 export const SHORTCUTS: [string, string][] = [
   ['Space', 'Play / pause'], ['Left / Right', 'Previous / next frame'], ['Home / End', 'Go to start / end'],
   ['S', 'Split at cursor'], ['Delete', 'Delete selected events'], ['Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste at cursor'],
   ['Ctrl+D', 'Duplicate'], ['Ctrl+Z / Ctrl+Y', 'Undo / redo'], ['Ctrl+A', 'Select all events'], ['G / U', 'Group / ungroup'],
-  ['Alt+Enter', 'Event properties'],
+  ['Alt+Enter', 'Event properties (nothing selected: Project Properties)'],
+  ['Click / Shift+click', 'Select an event / select every event from the anchor to here'],
+  ['Ctrl+click / Ctrl+Shift+click', 'Add or remove one event / add the range from the anchor'],
+  ['Drag on empty timeline', 'Select events in the rectangle (Ctrl: add to the selection)'],
+  ['Esc', 'Cancel a drag, close the top window, or clear the selection'],
+  ['M', 'Insert a marker at the cursor (also during playback)'],
+  ['Ctrl+Left / Ctrl+Right', 'Previous / next marker'],
+  ['Ctrl+B', 'Paste Repeat'],
+  ['F8', 'Enable snapping'], ['Alt+F8', 'Quantize to frames'], ['Ctrl+F8', 'Snap to grid'], ['Shift+F8', 'Snap to markers'], ['Ctrl+Shift+F8', 'Snap to all events'],
+  ['Shift while dragging', 'Invert snapping for that drag'],
   ['Drag on the ruler', 'Time selection (drag its edges to resize, its bar to move; double-click the bar: whole project)'],
   ['Shift+click on the ruler', 'Extend the time selection'],
   ['Q', 'Loop playback of the time selection'],
@@ -254,7 +388,7 @@ export const SHORTCUTS: [string, string][] = [
   ['Ctrl+Shift+= or -', 'Reset pitch'],
   ['Numpad + / -', 'Same as = / - (Shift: octave)'],
   ['\\', 'Fit project in timeline'], ['Ctrl+wheel', 'Zoom timeline'], ['Shift+wheel', 'Scroll timeline'],
-  ['Ctrl+S / Ctrl+O', 'Save / open project'], ['Ctrl+I', 'Import media'], ['Ctrl+M', 'Render as…'], ['Esc', 'Cancel drag / close window'],
+  ['Ctrl+S / Ctrl+O', 'Save / open project'], ['Ctrl+I', 'Import media'], ['Ctrl+M', 'Render as…'],
   ['Keyframes: Ins / Del', 'Add / delete keyframes (in the keyframe view)'], ['Keyframes: Page Up / Down', 'Previous / next keyframe'],
   ['Keyframes: Up / Down', 'Previous / next row'], ['Keyframes: wheel / Shift+wheel', 'Scroll rows / scroll in time'],
   ['Event FX chain: Alt+Left / Right', 'Move the focused chain item earlier / later (Pan/Crop included)'],
@@ -276,70 +410,98 @@ export function aboutDialog(): void {
 }
 
 /**
- * Event Properties: exact values for the selected events, applied as you
- * type (each change one undo step). Timing edits move, trim or slip the
- * focused event together with its group, so linked audio and video stay in
- * sync; a value the source or the timeline cannot honour is limited, and the
- * dialog says so. Opacity applies to every selected video event, gain and
- * pitch to every selected audio event, as absolute values; fields whose
- * selected events differ show "mixed" until a value is typed.
+ * Event Properties: exact values for the selected events. Changes are pending
+ * until applied: with Live Preview on, the preview, the timeline and playback
+ * (pitch included, audibly) show them; Apply commits them as one undo step,
+ * OK applies and closes, Cancel or Esc discards them. Timing edits move,
+ * trim or slip the focused event together with its group, so linked audio and
+ * video stay in sync; a value the source or the timeline cannot honour is
+ * limited, and the dialog says so. Opacity applies to every selected video
+ * event; gain, pitch and audio fades to every selected audio event, as
+ * absolute values; fields whose selected events differ show "mixed" until a
+ * value is typed.
  */
 export function eventPropertiesDialog(app: App): void {
-  const pick = () => app.selectedEvents();
-  if (!pick().length) { app.notify('Select one or more events first.', 'warn'); return; }
-  const first = pick()[0];
+  const ids = [...app.selection];
+  const pick = (p: Project = app.viewProject) => p.tracks.flatMap((t) => t.events).filter((e) => ids.includes(e.id));
+  if (!pick(app.project).length) { app.notify('Select one or more events first.', 'warn'); return; }
+  const first = pick(app.project)[0];
   const focusId: Id = (app.focusEvent()?.event ?? first).id;
+  const owner = {};
+  /** Pending changes per field, applied in this order to the committed project. */
+  const ORDER = ['position', 'length', 'offset', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve'] as const;
+  type Field = (typeof ORDER)[number];
+  const pending = new Map<Field, (p: Project) => Project>();
   const rate = () => app.project.settings.rate;
   const ft = () => frameTicks(rate());
-  const timeOpts = (onTicks: (t: number, final: boolean) => void, title: string) => ({
+  const focusIn = (p: Project) => p.tracks.flatMap((t) => t.events).find((e) => e.id === focusId) ?? null;
+  const focus = () => focusIn(app.viewProject);
+  const applyAll = (p0: Project) => ORDER.reduce((p, f) => pending.get(f)?.(p) ?? p, p0);
+  const propose = () => {
+    if (pending.size) app.propose(owner, 'Event properties', applyAll);
+    else app.withdraw(owner);
+    refresh();
+  };
+  const set = (field: Field, fn: (p: Project) => Project) => { pending.set(field, fn); propose(); };
+  const timeOpts = (onTicks: (t: number) => void, title: string) => ({
     step: 1, digits: 0, integer: true, title,
     format: (frames: number) => formatTimecode(frames * ft(), rate()),
     parse: (t: string) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
-    onInput: (frames: number, final: boolean) => { if (final) onTicks(frames * ft(), final); },
+    onInput: (frames: number, final: boolean) => { if (final) onTicks(frames * ft()); },
   });
-  const focus = () => app.project.tracks.flatMap((t) => t.events).find((e) => e.id === focusId) ?? null;
   const limited = (what: string) => app.notify(`${what} was limited by the source media or the start of the timeline.`, 'warn');
+  // Timing: relative edits computed against the event as committed, so typing a value twice does not add up.
   const position = numberControl('Position', 0, timeOpts((t) => {
-    const e = focus();
-    if (!e) return;
-    app.edit('Event position', (p) => moveEvents(p, [e.id], t - e.start));
+    set('position', (p) => { const e = focusIn(p); return e ? moveEvents(p, [e.id], t - e.start) : p; });
     if (focus()?.start !== t) limited('The position');
   }, 'Start of the event on the timeline; its group moves with it'));
   const length = numberControl('Length', 0, { ...timeOpts((t) => {
-    const e = focus();
-    if (!e) return;
-    app.edit('Event length', (p) => trimEvents(p, [e.id], 'end', t - e.length));
+    set('length', (p) => { const e = focusIn(p); return e ? trimEvents(p, [e.id], 'end', t - e.length) : p; });
     if (focus()?.length !== t) limited('The length');
   }, 'Duration on the timeline; its group changes with it'), min: 1 });
   const offset = numberControl('Source start', 0, timeOpts((t) => {
-    const e = focus();
-    if (!e) return;
-    let applied = 0;
-    app.edit('Slip event', (p) => { const r = slipEvents(p, [e.id], t - e.offset); applied = r.applied; return r.project; });
-    if (applied !== t - e.offset) limited('The source start');
+    set('offset', (p) => { const e = focusIn(p); return e ? slipEvents(p, [e.id], t - e.offset).project : p; });
+    if (focus()?.offset !== t) limited('The source start');
   }, 'Where the event starts reading its source (slip): the content moves under the event, position and length stay'));
-  const setVideo = (label: string, fn: (e: VideoEvent) => VideoEvent) => app.edit(label, (p) => pick().filter((e) => e.type === 'video').reduce((acc, e) => updateEvent<VideoEvent>(acc, e.id, fn), p));
-  const setAudio = (label: string, fn: (e: AudioEvent) => AudioEvent) => app.edit(label, (p) => pick().filter((e) => e.type === 'audio').reduce((acc, e) => updateEvent<AudioEvent>(acc, e.id, fn), p));
-  const opacity = numberControl('Opacity', 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, final) => { if (final) setVideo('Event opacity', (e) => ({ ...e, opacity: v / 100 })); } });
-  const gain = dbField('Gain', 1, 16, (v, final) => { if (final) setAudio('Event gain', (e) => ({ ...e, gain: v })); }, undefined, 'Event gain');
+  const each = <T extends TimelineEvent>(type: T['type'], fn: (e: T) => T) => (p: Project) => pick(p).filter((e) => e.type === type).reduce((acc, e) => updateEvent<T>(acc, e.id, fn), p);
+  const audioIds = (p: Project) => pick(p).filter((e) => e.type === 'audio').map((e) => e.id);
+  const opacity = numberControl('Opacity', 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, final) => { if (final) set('opacity', each<VideoEvent>('video', (e) => ({ ...e, opacity: v / 100 }))); } });
+  const gain = dbField('Gain', 1, 16, (v, final) => { if (final) set('gain', each<AudioEvent>('audio', (e) => ({ ...e, gain: v }))); }, undefined, 'Event gain');
   const pitch = numberControl('Pitch', 0, {
     step: 1, min: -24, max: 24, digits: 2, unit: 'st',
-    title: 'Transposition in semitones, two decimals (cents); the duration does not change',
-    onInput: (st, final) => { if (final) app.edit('Event pitch', (p) => setPitch(p, pick().filter((e) => e.type === 'audio').map((e) => e.id), Math.round(st * 100))); },
+    title: 'Transposition in semitones, two decimals (cents); the duration does not change. While Live Preview is on, playback lets you hear it before applying',
+    onInput: (st, final) => { if (final) set('pitch', (p) => setPitch(p, audioIds(p), Math.round(st * 100))); },
   });
   const pitchCents = h('span', { class: 'hint' });
+  const fadeField = (edge: 'in' | 'out') => numberControl(edge === 'in' ? 'Fade in' : 'Fade out', 0, { ...timeOpts((t) => set(edge === 'in' ? 'fadeIn' : 'fadeOut', (p) => setAudioFade(p, audioIds(p), edge, t)), edge === 'in' ? 'Length of the fade-in from the start of each selected audio event (0: none)' : 'Length of the fade-out to the end of each selected audio event (0: none)'), min: 0 });
+  const fadeIn = fadeField('in');
+  const fadeOut = fadeField('out');
+  const curveSel = (edge: 'in' | 'out') => {
+    const sel = h('select', { 'aria-label': edge === 'in' ? 'Fade-in curve' : 'Fade-out curve', title: 'Shape of the fade' }, ...FADE_CURVES.map((c) => h('option', { value: c.value }, c.label)));
+    sel.addEventListener('change', () => set(edge === 'in' ? 'fadeInCurve' : 'fadeOutCurve', (p) => setAudioFade(p, audioIds(p), edge, null, sel.value as FadeCurve)));
+    return sel;
+  };
+  const fadeInCurve = curveSel('in');
+  const fadeOutCurve = curveSel('out');
   const info = h('div', { class: 'export-info' });
   const timingNote = h('p', { class: 'hint' });
+  const status = h('p', { class: 'hint' });
+  const live = previewToggle(app);
   const videoRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Video'), opacity.el);
   const audioRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Audio'), gain.el,
-    h('div', { class: 'button-row' }, pitch.el, pitchCents, h('button', { type: 'button', onclick: () => app.edit('Reset pitch', (p) => setPitch(p, pick().filter((e) => e.type === 'audio').map((e) => e.id), 0)) }, 'Reset')));
+    h('div', { class: 'button-row' }, pitch.el, pitchCents, h('button', { type: 'button', onclick: () => { pitch.set(0); set('pitch', (p) => setPitch(p, audioIds(p), 0)); } }, 'Reset')),
+    h('div', { class: 'button-row' }, fadeIn.el, fadeInCurve),
+    h('div', { class: 'button-row' }, fadeOut.el, fadeOutCurve));
   const d = modal('Event Properties',
     info,
     h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Timing'), position.el, length.el, offset.el, timingNote),
     videoRows,
     audioRows,
+    live.el,
+    status,
   );
   d.el.classList.add('properties');
+  d.el.parentElement!.classList.add('clear');
   const same = <T,>(values: T[], ctrl: { set(v: number): void; setMixed(): void }, toNumber: (v: T) => number) => {
     if (!values.length) return;
     if (values.every((v) => v === values[0])) ctrl.set(toNumber(values[0]));
@@ -347,16 +509,16 @@ export function eventPropertiesDialog(app: App): void {
   };
   const refresh = () => {
     const sel = pick();
-    if (!sel.length) { d.close(); return; }
+    if (!pick(app.project).length) { cancel(); return; }
     const e = focus() ?? sel[0];
-    const group = expandGroups(app.project, [e.id]);
+    const group = expandGroups(app.viewProject, [e.id]);
     // Timing edits are relative moves of one event and its group; with more selected they would be ambiguous.
     const single = sel.every((x) => group.has(x.id));
     for (const c of [position, length, offset]) c.setDisabled(!single);
     position.set(e.start / ft());
     length.set(e.length / ft());
     offset.set(e.offset / ft());
-    const limit = sourceLimit(app.project, e);
+    const limit = sourceLimit(app.viewProject, e);
     timingNote.textContent = single
       ? `${group.size > 1 ? `Linked: ${group.size} events change together. ` : ''}${Number.isFinite(limit) ? `Source length ${formatTimecode(limit, rate())}.` : e.source.kind === 'media' && app.project.assets[e.source.assetId]?.loop ? 'The source loops, so the event may run past its end.' : ''}`
       : 'Timing applies to one event (and its group) at a time; select a single event to edit it.';
@@ -367,14 +529,25 @@ export function eventPropertiesDialog(app: App): void {
     same(videos.map((x) => x.opacity), opacity, (v) => v * 100);
     same(audios.map((x) => x.gain), gain, (v) => v);
     same(audios.map((x) => x.pitch), pitch, (v) => v / 100);
+    same(audios.map((x) => x.fadeIn ?? 0), fadeIn, (v) => v / ft());
+    same(audios.map((x) => x.fadeOut ?? 0), fadeOut, (v) => v / ft());
+    const curves = (k: 'fadeInCurve' | 'fadeOutCurve') => [...new Set(audios.map((x) => x[k] ?? 'linear'))];
+    fadeInCurve.value = curves('fadeInCurve').length === 1 ? curves('fadeInCurve')[0] : '';
+    fadeOutCurve.value = curves('fadeOutCurve').length === 1 ? curves('fadeOutCurve')[0] : '';
     const pitches = [...new Set(audios.map((x) => x.pitch))];
     pitchCents.textContent = pitches.length === 1 ? `${pitches[0]} cents` : `${pitches.length} values`;
-    const names = [...new Set(sel.map((x: TimelineEvent) => (x.source.kind === 'media' ? app.project.assets[x.source.assetId]?.name ?? '' : 'Generated text')))];
+    const names = [...new Set(sel.map((x: TimelineEvent) => (x.source.kind === 'media' ? app.project.assets[x.source.assetId]?.name ?? '' : 'Generated media')))];
     info.textContent = `${sel.length === 1 ? '1 event' : `${sel.length} events`}: ${names.slice(0, 3).join(', ')}${names.length > 3 ? ', …' : ''}${sel.length > 1 ? ` · editing ${formatTimecode(e.start, rate())}` : ''}`;
+    live.set(app.prefs.livePreview);
+    applyBtn.disabled = !pending.size;
+    status.textContent = pending.size ? (app.prefs.livePreview ? 'Not applied yet: the preview and playback show the changes.' : 'Not applied yet (Live Preview is off).') : '';
   };
-  const off = app.subscribe(refresh);
-  d.onClose = () => off();
-  d.footer.append(button('Close', () => d.close(), 'primary'));
+  const cancel = () => { app.withdraw(owner); d.close(); };
+  const applyBtn = button('Apply', () => { app.applyProposal(owner); pending.clear(); refresh(); });
+  d.onCancel = cancel;
+  const off = app.subscribe(() => { if (!app.history.inTransaction) refresh(); });
+  d.onClose = () => { off(); app.withdraw(owner); };
+  d.footer.append(button('Cancel', cancel), applyBtn, button('OK', () => { app.applyProposal(owner); d.close(); }, 'primary'));
   refresh();
 }
 
@@ -441,103 +614,6 @@ export async function replaceMediaDialog(app: App, asset: Asset): Promise<void> 
   update();
 }
 
-/**
- * Properties of one transition: an event's fade-in (`in`: its crossfades and
- * entrance fade) or its exit fade (`out`). Type, curve, parameters and
- * duration; each change is one undo step and shows in the preview at once.
- */
-export function transitionDialog(app: App, id: Id, edge: 'in' | 'out'): void {
-  const ev = () => { const r = findEvent(app.project, id); return r?.event.type === 'video' ? { e: r.event, track: r.track } : null; };
-  const spec = (): TransitionSpec => { const r = ev(); return (edge === 'in' ? r?.e.transition : r?.e.transitionOut) ?? createTransition('dissolve'); };
-  const set = (label: string, next: TransitionSpec) => app.edit(label, (p) => setTransition(p, id, edge, next));
-  const rate = () => app.project.settings.rate;
-  const ft = () => frameTicks(rate());
-  const kind = h('select', { 'aria-label': 'Transition' }, ...TRANSITION_KINDS.map((k) => h('option', { value: k }, TRANSITION_INFO[k].name)));
-  kind.addEventListener('change', () => { const s0 = spec(); set(`${TRANSITION_INFO[kind.value as TransitionKind].name} transition`, createTransition(kind.value as TransitionKind, undefined, s0.interp)); build(); });
-  const curve = h('select', { 'aria-label': 'Progress curve', title: 'How the transition progresses over its duration' }, ...INTERPS.map((i) => h('option', { value: i }, INTERP_LABELS[i])));
-  curve.addEventListener('change', () => set('Transition curve', { ...spec(), interp: curve.value as Interp }));
-  const params = h('div', { class: 'prop-section' });
-  const note = h('p', { class: 'hint' });
-  /** The partner of a crossfade: the earlier event the fade-in comes from with the longest overlap. */
-  const partner = () => {
-    const r = ev();
-    if (!r || edge !== 'in') return null;
-    let best: { id: Id; len: Ticks } | null = null;
-    for (const a of r.track.events) {
-      const len = partialOverlap(a, r.e);
-      if (len && r.e.crossfadeFrom?.includes(a.id) && (!best || len > best.len)) best = { id: a.id, len };
-    }
-    return best;
-  };
-  const duration = numberControl('Duration', 0, {
-    step: 1, digits: 0, integer: true, min: 1,
-    format: (frames) => formatTimecode(frames * ft(), rate()),
-    parse: (t) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
-    title: 'Length of the transition (timecode or seconds). A crossfade changes the overlap of its two events, centered on it, as far as their media allows',
-    onInput: (frames, final) => {
-      if (!final) return;
-      const len = frames * ft();
-      const pr = partner();
-      const r = ev();
-      if (!r) return;
-      if (pr) {
-        let made = 0;
-        let why: string | null = null;
-        app.edit('Transition duration', (p) => { const x = setOverlap(p, pr.id, id, len); made = x.length; why = x.note; return x.project; });
-        if (made !== len && why) app.notify(why, 'warn');
-      } else {
-        app.edit('Fade duration', (p) => setFade(p, id, edge, len));
-      }
-      refresh();
-    },
-  });
-  const controls: ((v: TransitionSpec) => void)[] = [];
-  const build = () => {
-    const s0 = spec();
-    const info = TRANSITION_INFO[s0.kind];
-    controls.length = 0;
-    params.replaceChildren(h('div', { class: 'section-label' }, info.name), ...(info.params.length ? info.params.map((d) => {
-      const c = paramControl(d, (v, final) => { if (final) set(`${info.name} ${d.label.toLowerCase()}`, { ...spec(), params: { ...spec().params, [d.id]: v } }); }, () => {}, info.defaults[d.id]);
-      controls.push((sp) => c.update(sp.params[d.id]));
-      return c.el;
-    }) : [h('p', { class: 'hint' }, 'No settings: the pictures blend by the progress curve.')]));
-    refresh();
-  };
-  const refresh = () => {
-    const r = ev();
-    if (!r) { d.close(); return; }
-    const s0 = spec();
-    kind.value = s0.kind;
-    curve.value = s0.interp;
-    for (const c of controls) c(s0);
-    const f = videoFades(r.track, r.e);
-    const len = edge === 'in' ? f.fadeIn : f.fadeOut;
-    duration.set(len / ft());
-    const pr = partner();
-    note.textContent = edge === 'out'
-      ? 'Exit fade: the event goes to what is below it on the track (transparency on the top track shows the tracks below).'
-      : pr ? `Crossfade from the earlier event over their overlap${(r.e.fadeIn ?? 0) > pr.len ? ' (an entrance fade is longer and sets the duration)' : ''}. The incoming event is the one shown on the right of the overlap.`
-        : 'Entrance fade: the event comes in over what is below it on the track.';
-  };
-  const d = modal(edge === 'in' ? 'Transition (fade in)' : 'Transition (fade out)',
-    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Transition'), kind),
-    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Curve'), curve),
-    duration.el,
-    params,
-    note,
-  );
-  d.el.classList.add('properties');
-  const remove = button(edge === 'in' && partner() ? 'Reset to Dissolve' : 'Remove fade', () => {
-    if (edge === 'in' && partner()) set('Dissolve transition', createTransition('dissolve'));
-    else app.edit(edge === 'in' ? 'Remove fade in' : 'Remove fade out', (p) => setTransition(setFade(p, id, edge, 0), id, edge, null));
-    d.close();
-  });
-  d.footer.append(remove, button('Close', () => d.close(), 'primary'));
-  const unsubscribe = app.subscribe(() => { if (!app.history.inTransaction) refresh(); });
-  d.onClose = () => unsubscribe();
-  build();
-}
-
 /** Precise start, end and length of the time selection, and loop playback. */
 export function timeSelectionDialog(app: App): void {
   const rate = () => app.project.settings.rate;
@@ -572,3 +648,74 @@ export function timeSelectionDialog(app: App): void {
   refresh();
 }
 
+
+/**
+ * Paste Repeat (Ctrl+B): the clipboard pasted `count` times at the cursor,
+ * End to End (each copy starting where the previous arrangement ends) or with
+ * Even Spacing between the starts of the copies, in any musical or time
+ * unit. The proposed copies show on the timeline (and in the preview) while
+ * the values change; OK pastes them as one undo step, Cancel or Esc leaves
+ * the project as it was. Copies are placed by Quantize to Frames (on frames
+ * when the clipboard holds video).
+ */
+export function pasteRepeatDialog(app: App): void {
+  const clip = app.clipboard;
+  if (!clip) { app.notify('Copy events first (Ctrl+C), then Paste Repeat.', 'warn'); return; }
+  const owner = {};
+  const anchor = app.time;
+  const video = clip.items.some((i) => i.event.type === 'video');
+  const span = clipSpan(clip);
+  let count = 3;
+  let even = false;
+  let unit: GridUnit = 'second';
+  let every = 1;
+  const countField = numberControl('Number of times to paste', count, { step: 1, min: 1, max: 1000, digits: 0, integer: true, title: 'Copies to paste (the copied events themselves are not counted)', onInput: (v, final) => { count = v; if (final) update(); } });
+  const endToEnd = h('input', { type: 'radio', name: 'paste-spacing', checked: true });
+  const evenly = h('input', { type: 'radio', name: 'paste-spacing' });
+  const everyField = numberControl('Paste every', every, { step: 1, min: 0.000001, max: 1e9, digits: 3, title: 'Interval between the starts of the copies', onInput: (v, final) => { every = v; if (final) update(); } });
+  const unitSel = h('select', { 'aria-label': 'Spacing unit' }, ...GRID_UNITS.filter((u) => u.value !== 'ruler').map((u) => h('option', { value: u.value, selected: u.value === unit }, u.label)));
+  unitSel.addEventListener('change', () => { unit = unitSel.value as GridUnit; if (wholeCount(unit)) every = Math.max(1, Math.round(every)); everyField.set(every); update(); });
+  for (const r of [endToEnd, evenly]) r.addEventListener('change', () => { even = evenly.checked; update(); });
+  const info = h('p', { class: 'hint' });
+  const live = previewToggle(app);
+  const d = modal('Paste Repeat',
+    countField.el,
+    h('div', { class: 'section-label' }, 'Paste spacing'),
+    h('label', { class: 'check' }, endToEnd, h('span', {}, 'End to end')),
+    h('label', { class: 'check' }, evenly, h('span', {}, 'Even spacing')),
+    h('div', { class: 'button-row' }, everyField.el, unitSel),
+    info,
+    live.el,
+  );
+  d.el.classList.add('properties');
+  d.el.parentElement!.classList.add('clear');
+  const interval = () => (even ? (unitTicks(unit, app.project.settings) ?? 0) * every : span);
+  const place = (t: number) => app.place(t, video);
+  const apply = (p: Project) => pasteRepeat(p, clip, anchor, count, interval(), place).project;
+  const ok = button('OK', () => { app.applyProposal(owner); d.close(); }, 'primary');
+  const update = () => {
+    everyField.setDisabled(!even);
+    unitSel.disabled = !even;
+    live.set(app.prefs.livePreview);
+    const total = count * clip.items.length;
+    const valid = count >= 1 && total <= MAX_PASTED_EVENTS && (!even || interval() > 0);
+    ok.disabled = !valid;
+    const iv = interval();
+    info.textContent = total > MAX_PASTED_EVENTS
+      ? `That would create ${total} events; at most ${MAX_PASTED_EVENTS} can be pasted at once.`
+      : `${count} cop${count === 1 ? 'y' : 'ies'} of ${clip.items.length} event${clip.items.length === 1 ? '' : 's'} from ${formatTimecode(anchor, app.project.settings.rate)}, every ${formatSeconds(iv / TICKS_PER_SECOND)}${iv < span ? ' (copies overlap)' : iv > span ? ' (with gaps)' : ''}, ending at ${formatTimecode(anchor + Math.round((count - 1) * iv) + span, app.project.settings.rate)}.`;
+    if (valid) app.propose(owner, `Paste repeat (${count}×)`, apply);
+    else app.withdraw(owner);
+  };
+  const cancel = () => { app.withdraw(owner); d.close(); };
+  d.onCancel = cancel;
+  d.onClose = () => { app.withdraw(owner); off(); };
+  const off = app.subscribe(() => live.set(app.prefs.livePreview));
+  d.footer.append(button('Cancel', cancel), ok);
+  update();
+}
+
+/** Audio fade controls for Event Properties: lengths and curves of the selected audio events. */
+export const FADE_CURVES: { value: FadeCurve; label: string }[] = [
+  { value: 'linear', label: 'Linear' }, { value: 'fast', label: 'Fast' }, { value: 'slow', label: 'Slow' }, { value: 'smooth', label: 'Smooth' }, { value: 'sharp', label: 'Sharp' },
+];

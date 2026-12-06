@@ -5,7 +5,14 @@ import { addTrack } from '../core/edit.ts';
 import { projectEnd } from '../core/model.ts';
 import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
-import { aboutDialog, eventPropertiesDialog, exportDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog, transitionDialog } from './dialogs.ts';
+import { aboutDialog, eventPropertiesDialog, exportDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
+import { ChainWindow } from './chainWindow.ts';
+import { ExternalPreview } from './externalPreview.ts';
+import { transitionWindow } from './transitionWindow.ts';
+import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, gridOf, rulerOf } from '../core/timing.ts';
+import { checkControl, numberControl } from './dom.ts';
+import { formatRuler } from '../core/timing.ts';
+import type { GridUnit, RulerFormat } from '../core/model.ts';
 import { h, icon, iconButton } from './dom.ts';
 import { EventWindow } from './eventWindow.ts';
 import { closeMenu, showMenu, type MenuItem } from './menu.ts';
@@ -17,6 +24,10 @@ import type { ComponentType } from '../core/components.ts';
 import { PreviewView } from './preview.ts';
 import { TimelineView } from './timeline.ts';
 
+interface RecentEntry { name: string; handle: FileSystemFileHandle; at: number }
+/** Entries in File › Recent Projects. */
+const MAX_RECENT = 15;
+
 export class Workspace {
   readonly el: HTMLElement;
   private timeline: TimelineView;
@@ -24,9 +35,11 @@ export class Workspace {
   private media: MediaPanel;
   private organizers: Record<ComponentType, Organizer>;
   private eventWindow: EventWindow;
+  private chainWindow: ChainWindow;
+  readonly external: ExternalPreview;
   private notices: HTMLElement;
   private titleEl: HTMLElement;
-  private toggles: { snap: HTMLButtonElement; xfade: HTMLButtonElement; undo: HTMLButtonElement; redo: HTMLButtonElement };
+  private toggles: { snap: HTMLButtonElement; quantize: HTMLButtonElement; metronome: HTMLButtonElement; xfade: HTMLButtonElement; undo: HTMLButtonElement; redo: HTMLButtonElement };
   private tabs: Record<'media' | ComponentType, HTMLButtonElement>;
   private readonly app: App;
 
@@ -42,11 +55,21 @@ export class Workspace {
       generator: new Organizer(app, 'generator'),
     };
     this.eventWindow = new EventWindow(app);
+    this.chainWindow = new ChainWindow(app);
+    this.external = new ExternalPreview(app, () => app.compositor.canvas as HTMLCanvasElement);
+    app.compositor.onPresent = () => this.external.draw();
+    app.externalPixels = () => this.external.pixels();
+    this.external.onChange = () => app.changed();
+    this.timeline.onTrackFx = (id) => this.chainWindow.open({ kind: 'track', trackId: id });
+    this.preview.onOutputFx = () => this.chainWindow.open({ kind: 'output' });
+    this.preview.onExternal = () => this.external.toggle();
+    this.preview.onSnapshot = (save) => void (save ? this.saveSnapshot() : this.copySnapshot());
+    this.preview.externalOpen = () => this.external.isOpen;
     // Opening keeps a selection that includes the event (effects may have just been added to all of it).
     const openEvent = (id: string, tab?: string) => { if (!app.selection.has(id)) app.select([id]); this.eventWindow.open(id, tab); };
     this.timeline.onOpenEvent = openEvent;
     for (const o of Object.values(this.organizers)) o.onOpenEvent = openEvent;
-    this.timeline.onTransition = (id, edge) => transitionDialog(app, id, edge);
+    this.timeline.onTransition = (id, edge) => transitionWindow(app, id, edge);
     this.timeline.onTimeSelection = () => timeSelectionDialog(app);
     this.timeline.onRenderSelection = () => exportDialog(app, true);
     this.media.onRelink = (a) => relinkDialog(app, a);
@@ -59,13 +82,20 @@ export class Workspace {
         { label: 'Open Project…', key: 'Ctrl+O', run: () => void this.open() },
         { label: 'Save', key: 'Ctrl+S', run: () => void this.save(false) },
         { label: 'Save As…', key: 'Ctrl+Shift+S', run: () => void this.save(true) },
+        { label: 'Rename Project…', run: () => this.renameDialog() },
+        null,
+        ...this.recentItems(),
         null,
         { label: 'Import Media…', key: 'Ctrl+I', run: () => void this.importMedia() },
         { label: 'Locate Missing Media…', run: () => relinkDialog(app), disabled: !app.missingAssets().length },
         null,
         { label: 'Render As…', key: 'Ctrl+M', run: () => exportDialog(app) },
         { label: 'Render Time Selection…', run: () => exportDialog(app, true), disabled: !app.timeSelection },
-        { label: 'Project Properties…', run: () => settingsDialog(app) },
+        null,
+        { label: 'Copy Snapshot', run: () => void this.copySnapshot() },
+        { label: 'Save Snapshot…', run: () => void this.saveSnapshot() },
+        null,
+        { label: 'Project Properties…', key: 'Alt+Enter on empty', run: () => settingsDialog(app) },
       ]],
       ['Edit', () => [
         { label: app.history.undoLabel ? `Undo ${app.history.undoLabel}` : 'Undo', key: 'Ctrl+Z', run: () => app.undo(), disabled: !app.history.canUndo },
@@ -74,6 +104,7 @@ export class Workspace {
         { label: 'Cut', key: 'Ctrl+X', run: () => app.cut(), disabled: !app.selection.size },
         { label: 'Copy', key: 'Ctrl+C', run: () => app.copy(), disabled: !app.selection.size },
         { label: 'Paste', key: 'Ctrl+V', run: () => app.paste(), disabled: !app.clipboard },
+        { label: 'Paste Repeat…', key: 'Ctrl+B', run: () => pasteRepeatDialog(app), disabled: !app.clipboard },
         { label: 'Duplicate', key: 'Ctrl+D', run: () => app.duplicate(), disabled: !app.selection.size },
         { label: 'Delete', key: 'Del', run: () => app.deleteSelection(), disabled: !app.selection.size },
         null,
@@ -91,20 +122,58 @@ export class Workspace {
         { label: 'Video Track', run: () => app.edit('Insert video track', (p) => addTrack(p, 'video', 0).project) },
         { label: 'Audio Track', run: () => app.edit('Insert audio track', (p) => addTrack(p, 'audio').project) },
         null,
+        { label: 'Marker', key: 'M', run: () => app.insertMarker() },
+        null,
         { label: 'Text at Cursor', key: 'T', run: () => this.timeline.insertTextAt(app.time) },
         ...GENERATOR_KINDS.filter((k) => k !== 'text').map((k) => ({ label: `${GENERATOR_INFO[k].name} at Cursor`, run: () => { const id = app.insertGenerator(k, {}, app.time); if (id) openEvent(id); } })),
       ]],
       ['View', () => [
         { label: 'Event FX and Pan/Crop', run: () => { const f = app.focusEvent(); if (f) this.eventWindow.open(f.event.id); else app.notify('Select a video event first.', 'warn'); } },
+        { label: 'Video Output FX', run: () => this.chainWindow.open({ kind: 'output' }) },
+        { label: 'External Video Preview', checked: this.external.isOpen, run: () => this.external.toggle() },
         null,
         { label: 'Zoom In', key: '= (no audio selected)', run: () => this.timeline.zoom(1.5) },
         { label: 'Zoom Out', key: '- (no audio selected)', run: () => this.timeline.zoom(1 / 1.5) },
         { label: 'Fit Project', key: '\\', run: () => this.timeline.fit() },
         null,
+        { label: 'Go to Previous Marker', key: 'Ctrl+Left', run: () => this.jumpMarker(-1) },
+        { label: 'Go to Next Marker', key: 'Ctrl+Right', run: () => this.jumpMarker(1) },
+        null,
         { label: 'Loop Playback', key: 'Q', checked: app.loopPlayback, run: () => app.setLoopPlayback(!app.loopPlayback) },
-        { label: 'Snapping', checked: app.prefs.snapping, run: () => app.setPref('snapping', !app.prefs.snapping) },
-        { label: 'Automatic Crossfades (new overlaps)', checked: app.project.settings.autoCrossfade, run: () => this.toggleCrossfades() },
       ]],
+      ['Options', () => {
+        const pr = app.prefs;
+        const flip = (k: 'quantize' | 'snapping' | 'snapGrid' | 'snapMarkers' | 'snapAllEvents' | 'audioOnlyFree' | 'metronome' | 'metronomeAccent' | 'livePreview') => () => app.setPref(k, !pr[k]);
+        const s = app.project.settings;
+        const grid = gridOf(s);
+        const ruler = rulerOf(s);
+        return [
+          { label: 'Quantize to Frames', key: 'Alt+F8', checked: pr.quantize, run: flip('quantize') },
+          { label: 'Free Audio-Only Edits (no frame quantizing)', checked: pr.audioOnlyFree, run: flip('audioOnlyFree'), title: 'Audio-only moves, trims and fades land on samples even with Quantize to Frames on' },
+          null,
+          { label: 'Enable Snapping', key: 'F8', checked: pr.snapping, run: flip('snapping') },
+          { label: 'Snap to Grid', key: 'Ctrl+F8', checked: pr.snapGrid, run: flip('snapGrid') },
+          { label: 'Snap to Markers', key: 'Shift+F8', checked: pr.snapMarkers, run: flip('snapMarkers') },
+          { label: 'Snap to All Events', key: 'Ctrl+Shift+F8', checked: pr.snapAllEvents, run: flip('snapAllEvents') },
+          null,
+          ...(['ruler', 'measure', 'beat', 'quarter', 'eighth', 'sixteenth', 'triplet-eighth', 'frame', 'second'] as GridUnit[]).map((u) => ({
+            label: `Grid: ${GRID_UNITS.find((x) => x.value === u)!.label}`, checked: grid.unit === u && (u === 'ruler' || grid.count === 1),
+            run: () => app.edit('Grid spacing', (p) => ({ ...p, settings: { ...p.settings, grid: u === 'ruler' ? undefined : { unit: u, count: 1 } } })),
+          })),
+          { label: 'Grid Spacing and Ruler…', run: () => settingsDialog(app, 'ruler') },
+          null,
+          ...RULER_FORMATS.map((f) => ({
+            label: `Ruler: ${f.label}`, checked: ruler.format === f.value, disabled: f.value === 'smpte-drop' && !dropFramesPerMinute(s.rate),
+            run: () => app.edit('Ruler format', (p) => ({ ...p, settings: { ...p.settings, ruler: { ...rulerOf(p.settings), format: f.value as RulerFormat } } })),
+          })),
+          null,
+          { label: 'Metronome', checked: pr.metronome, run: flip('metronome') },
+          { label: 'Metronome Volume and Accent…', run: () => this.metronomeDialog() },
+          null,
+          { label: 'Live Preview of Proposed Changes', checked: pr.livePreview, run: flip('livePreview') },
+          { label: 'Automatic Crossfades (new overlaps)', checked: app.project.settings.autoCrossfade, run: () => this.toggleCrossfades() },
+        ];
+      }],
       ['Help', () => [
         { label: 'Keyboard Shortcuts', key: '?', run: () => shortcutsDialog() },
         { label: 'About SandBox', run: () => aboutDialog() },
@@ -125,7 +194,9 @@ export class Workspace {
     this.toggles = {
       undo: iconButton('undo', 'Undo (Ctrl+Z)', () => app.undo()),
       redo: iconButton('redo', 'Redo (Ctrl+Y)', () => app.redo()),
-      snap: toggle('magnet', 'Snapping', () => app.setPref('snapping', !app.prefs.snapping)),
+      snap: toggle('magnet', 'Enable Snapping (F8); Shift while dragging inverts it', () => app.setPref('snapping', !app.prefs.snapping)),
+      quantize: toggle('frames', 'Quantize to Frames (Alt+F8)', () => app.setPref('quantize', !app.prefs.quantize)),
+      metronome: toggle('metronome', 'Metronome (playback only)', () => app.setPref('metronome', !app.prefs.metronome)),
       xfade: toggle('xfade', 'Automatic crossfades for overlaps created from now on (existing overlaps stay as they are)', () => this.toggleCrossfades()),
     };
     this.titleEl = h('span', { class: 'doc-title' });
@@ -140,8 +211,9 @@ export class Workspace {
       iconButton('split', 'Split at cursor (S)', () => app.split()),
       iconButton('trash', 'Delete (Del)', () => app.deleteSelection()),
       iconButton('text', 'Insert text at cursor', () => this.timeline.insertTextAt(app.time)),
+      iconButton('marker', 'Insert marker at cursor (M)', () => app.insertMarker()),
       h('span', { class: 'sep' }),
-      this.toggles.snap, this.toggles.xfade,
+      this.toggles.snap, this.toggles.quantize, this.toggles.xfade, this.toggles.metronome,
       h('span', { class: 'sep' }),
       h('button', { class: 'render-btn', type: 'button', title: 'Render the project to a video file (Ctrl+M)', onclick: () => exportDialog(app) }, icon('render', 16), 'Render'),
     );
@@ -168,7 +240,7 @@ export class Workspace {
       upper, hSplit, timelineSection,
       this.notices,
     );
-    document.body.append(this.eventWindow.el);
+    document.body.append(this.eventWindow.el, this.chainWindow.el);
     this.splitter(vSplit, 'x', (v) => this.el.style.setProperty('--side-width', `${v}px`), () => left.getBoundingClientRect().width, 220, 700);
     this.splitter(hSplit, 'y', (v) => this.el.style.setProperty('--upper-height', `${v}px`), () => upper.getBoundingClientRect().height, 200, window.innerHeight - 200);
     void store.loadPref<{ side?: number; upper?: number }>('layout').then((l) => {
@@ -185,6 +257,7 @@ export class Workspace {
     document.addEventListener('dragover', (e) => e.preventDefault());
     document.addEventListener('drop', (e) => e.preventDefault());
     app.subscribe(() => this.render());
+    void this.loadRecent();
     this.render();
   }
 
@@ -229,10 +302,13 @@ export class Workspace {
     this.preview.render();
     this.media.render();
     this.eventWindow.render();
+    this.chainWindow.render();
     this.toggles.undo.disabled = !app.history.canUndo;
     this.toggles.redo.disabled = !app.history.canRedo;
-    this.toggles.snap.classList.toggle('on', app.prefs.snapping);
-    this.toggles.snap.setAttribute('aria-pressed', String(app.prefs.snapping));
+    for (const [btn, on] of [[this.toggles.snap, app.prefs.snapping], [this.toggles.quantize, app.prefs.quantize], [this.toggles.metronome, app.prefs.metronome]] as const) {
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
     this.toggles.xfade.classList.toggle('on', app.project.settings.autoCrossfade);
     this.toggles.xfade.setAttribute('aria-pressed', String(app.project.settings.autoCrossfade));
     const title = `${app.dirty ? '• ' : ''}${app.fileName}`;
@@ -303,6 +379,7 @@ export class Workspace {
         name = handle.name;
         app.markSaved(project, session, handle, name);
         if (session === app.session) app.openedVersion = FORMAT_VERSION;
+        void this.remember(handle, name);
       } else {
         const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
         h('a', { href: url, download: name.endsWith('.sbx') ? name : `${name}.sbx` }).click();
@@ -344,6 +421,7 @@ export class Workspace {
       return;
     }
     app.fileHandle = handle;
+    void this.remember(handle, name);
     const session = app.session;
     await app.reconnectStoredHandles(false);
     if (session !== app.session) return;
@@ -372,6 +450,215 @@ export class Workspace {
       } },
       { label: 'Discard', run: () => { this.app.dismiss(id); void store.clearAutosave(); } },
     ]);
+  }
+
+  // Markers
+
+  /** Moves the cursor to the previous or next marker. */
+  private jumpMarker(dir: -1 | 1): void {
+    const app = this.app;
+    const t = app.time;
+    const list = app.project.markers ?? [];
+    const m = dir > 0 ? list.find((x) => x.time > t) : [...list].reverse().find((x) => x.time < t);
+    if (m) app.seek(m.time);
+    else app.notify(list.length ? `No marker ${dir > 0 ? 'after' : 'before'} the cursor.` : 'The project has no markers yet: press M to insert one at the cursor.');
+  }
+
+  private metronomeDialog(): void {
+    const app = this.app;
+    const on = checkControl('Metronome during playback', app.prefs.metronome, (v) => app.setPref('metronome', v));
+    const accent = checkControl('Accent the first beat of each measure', app.prefs.metronomeAccent, (v) => app.setPref('metronomeAccent', v));
+    const vol = numberControl('Volume', app.prefs.metronomeVolume * 100, { step: 1, min: 0, max: 100, digits: 0, unit: '%', onInput: (v, f) => { if (f) app.setPref('metronomeVolume', v / 100); } });
+    const r = rulerOf(app.project.settings);
+    const d = modal('Metronome', on.el, vol.el, accent.el, h('p', { class: 'hint' }, `Clicks follow the project tempo (${r.bpm} BPM, ${r.beatsPerMeasure}/${r.beatNote}) from measure 1 at the project start, in playback only: renders never include them. Tempo and meter: Project Properties › Ruler.`));
+    d.el.classList.add('properties');
+    d.footer.append(h('button', { type: 'button', class: 'primary', onclick: () => d.close() }, 'Close'));
+  }
+
+  // Snapshots
+
+  /** The current frame (committed project, full resolution) as a PNG on the clipboard. */
+  private async copySnapshot(): Promise<void> {
+    const app = this.app;
+    const write = navigator.clipboard?.write?.bind(navigator.clipboard);
+    if (!write || typeof ClipboardItem === 'undefined') {
+      app.notify('This browser cannot put images on the clipboard; use Save Snapshot instead.', 'warn');
+      return;
+    }
+    // The item is created at once with a pending image, so the click still counts as the user's action.
+    const png = this.snapshotBlob(1, false, 'image/png');
+    try {
+      await write([new ClipboardItem({ 'image/png': png })]);
+      const p = app.project.settings;
+      app.notify(`Copied the frame at ${formatRuler(app.time, p)} (${p.width}×${p.height}) to the clipboard.`);
+    } catch (e) {
+      app.notify(`Could not copy the snapshot: ${(e as Error).message}. Try Save Snapshot.`, 'error');
+    }
+  }
+
+  private async snapshotBlob(scale: number, transparent: boolean, type: string): Promise<Blob> {
+    const img = await this.app.captureFrame(scale, transparent);
+    const c = new OffscreenCanvas(img.width, img.height);
+    const g = c.getContext('2d')!;
+    g.putImageData(img, 0, 0);
+    return c.convertToBlob(type === 'image/jpeg' ? { type, quality: 0.95 } : { type });
+  }
+
+  /** Save Snapshot: PNG (optionally transparent) or JPEG, at project or preview resolution; optionally added to Project Media. */
+  private saveSnapshot(): void {
+    const app = this.app;
+    const p = app.project.settings;
+    const format = h('select', { 'aria-label': 'Format' }, h('option', { value: 'png' }, 'PNG'), h('option', { value: 'jpeg' }, 'JPEG (no transparency: black background)'));
+    const size = h('select', { 'aria-label': 'Size' }, h('option', { value: 'full' }, `Project size (${p.width}×${p.height})`), h('option', { value: 'preview' }, `Preview size (${Math.round(p.width * app.previewScale())}×${Math.round(p.height * app.previewScale())})`));
+    const transparent = checkControl('Transparent background (PNG)', false, () => update(), 'Keep the frame\'s own alpha instead of the black background: areas no track covers stay transparent');
+    const addMedia = checkControl('Add to Project Media', true, () => {});
+    const update = () => { (transparent.el.querySelector('input') as HTMLInputElement).disabled = format.value !== 'png'; };
+    format.addEventListener('change', update);
+    const d = modal('Save Snapshot', h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Format'), format), h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Size'), size), transparent.el, addMedia.el,
+      h('p', { class: 'hint' }, `The frame at ${formatRuler(app.time, p)} as the project renders it (changes not yet applied in an open window are not included), without editing guides.`));
+    d.el.classList.add('properties');
+    const go = async () => {
+      const jpeg = format.value === 'jpeg';
+      const scale = size.value === 'full' ? 1 : app.previewScale();
+      const clear = !jpeg && (transparent.el.querySelector('input') as HTMLInputElement).checked;
+      const base = `${app.fileName.replace(/\.sbx$/i, '') || 'SandBox'} ${formatRuler(app.time, p).replace(/[:;.]/g, '-')}`;
+      const name = `${base}.${jpeg ? 'jpg' : 'png'}`;
+      const blobP = this.snapshotBlob(scale, clear, jpeg ? 'image/jpeg' : 'image/png');
+      type Picker = (o: object) => Promise<FileSystemFileHandle>;
+      const picker = (window as unknown as { showSaveFilePicker?: Picker }).showSaveFilePicker;
+      d.close();
+      try {
+        if (picker) {
+          const handle = await picker({ suggestedName: name, types: [jpeg ? { description: 'JPEG image', accept: { 'image/jpeg': ['.jpg', '.jpeg'] } } : { description: 'PNG image', accept: { 'image/png': ['.png'] } }] });
+          const w = await handle.createWritable();
+          try { await w.write(await blobP); await w.close(); } catch (e) { await w.abort().catch(() => {}); throw e; }
+          app.notify(`Saved ${handle.name}.`);
+          if ((addMedia.el.querySelector('input') as HTMLInputElement).checked) await app.importFiles([await handle.getFile()], [handle]);
+        } else {
+          const blob = await blobP;
+          const url = URL.createObjectURL(blob);
+          h('a', { href: url, download: name }).click();
+          setTimeout(() => URL.revokeObjectURL(url), 30_000);
+          if ((addMedia.el.querySelector('input') as HTMLInputElement).checked) await app.importFiles([new File([blob], name, { type: blob.type, lastModified: Date.now() })]);
+        }
+      } catch (e) {
+        if ((e as DOMException).name !== 'AbortError') app.notify(`Could not save the snapshot: ${(e as Error).message}`, 'error');
+      }
+    };
+    d.footer.append(h('button', { type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'button', class: 'primary', onclick: () => void go() }, 'Save…'));
+    update();
+  }
+
+  // Recent projects
+
+  private recent: RecentEntry[] = [];
+
+  private async loadRecent(): Promise<void> {
+    try { this.recent = (await store.loadPref<RecentEntry[]>('recentProjects')) ?? []; } catch { this.recent = []; }
+    this.recent = this.recent.filter((r) => r && typeof r.name === 'string' && r.handle).slice(0, MAX_RECENT);
+  }
+
+  private saveRecent(): void {
+    void store.savePref('recentProjects', this.recent).catch(() => {});
+  }
+
+  /** Puts a project file first in the list (after a successful open or save); the same file appears once. */
+  private async remember(handle: FileSystemFileHandle | null, name: string): Promise<void> {
+    if (!handle) return;
+    const kept: RecentEntry[] = [];
+    for (const r of this.recent) {
+      let same = false;
+      try { same = await r.handle.isSameEntry(handle); } catch { same = false; }
+      if (!same) kept.push(r);
+    }
+    this.recent = [{ name, handle, at: Date.now() }, ...kept].slice(0, MAX_RECENT);
+    this.saveRecent();
+  }
+
+  private recentItems(): (MenuItem | null)[] {
+    if (!this.recent.length) return [{ label: 'Recent Projects: none yet', run: () => {}, disabled: true }];
+    return [
+      ...this.recent.map((r, i) => ({ label: `${i + 1}  ${r.name}`, title: `Last opened or saved ${new Date(r.at).toLocaleString()}`, run: () => void this.openRecent(r) })),
+      { label: 'Clear Recent Projects', run: () => { this.recent = []; this.saveRecent(); this.app.notify('Recent projects cleared (the files are not touched).'); } },
+    ];
+  }
+
+  /** Opens a recent project: asks for permission again if the browser needs it; a file that moved or vanished can be removed from the list. */
+  private async openRecent(r: RecentEntry): Promise<void> {
+    const app = this.app;
+    if (app.dirty && !confirm('Open another project? Unsaved changes in this one will be lost.')) return;
+    type Perm = { queryPermission(o: object): Promise<PermissionState>; requestPermission(o: object): Promise<PermissionState> };
+    try {
+      const h2 = r.handle as unknown as Perm;
+      let state = await h2.queryPermission({ mode: 'readwrite' });
+      if (state !== 'granted') state = await h2.requestPermission({ mode: 'readwrite' });
+      if (state !== 'granted') { app.notify(`${r.name}: permission to open it was not given.`, 'warn'); return; }
+      const file = await r.handle.getFile();
+      await this.openText(await file.text(), file.name, r.handle);
+    } catch (e) {
+      const gone = (e as DOMException).name === 'NotFoundError';
+      const id = app.notify(gone ? `${r.name} is no longer where it was (moved, renamed or deleted).` : `Could not open ${r.name}: ${(e as Error).message}`, 'warn', [
+        { label: 'Remove from list', run: () => { app.dismiss(id); this.recent = this.recent.filter((x) => x !== r); this.saveRecent(); } },
+        { label: 'Open…', run: () => { app.dismiss(id); void this.open(); } },
+      ]);
+    }
+  }
+
+  // Renaming
+
+  /**
+   * Rename Project: the project's file is renamed in place where the browser
+   * can (FileSystemHandle.move). Chromium refuses to replace an existing file
+   * unless SandBox already may write to it, so a rename that could replace a
+   * recent project with that name is refused here; a browser without native
+   * renaming gets a clearly labeled Save As instead (the original file stays).
+   * An unsaved project just takes the name for its first save.
+   */
+  private renameDialog(): void {
+    const app = this.app;
+    const input = h('input', { type: 'text', value: app.fileName.replace(/\.sbx$/i, ''), 'aria-label': 'Project name', maxlength: '200' });
+    const note = h('p', { class: 'hint' });
+    const handle = app.fileHandle as (FileSystemFileHandle & { move?: (name: string) => Promise<void> }) | null;
+    note.textContent = !handle ? 'This project has no file yet: the name is used when you save it.'
+      : handle.move ? 'Renames the project file in its folder.' : 'This browser cannot rename files: Save As writes a copy under the new name; the original file stays where it is.';
+    const d = modal('Rename Project', h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Name'), input), note);
+    d.el.classList.add('properties');
+    const go = async () => {
+      const base = input.value.trim().replace(/\.sbx$/i, '');
+      if (!base || /[\\/:*?"<>|]/.test(base) || base.length > 200) { note.textContent = 'Use a name without \\ / : * ? " < > | (at most 200 characters).'; return; }
+      const name = `${base}.sbx`;
+      if (name === app.fileName) { d.close(); return; }
+      d.close();
+      await this.saving;
+      if (!handle) { app.fileName = name; app.changed(); app.notify(`The project is now called ${name}; it is written there when you save.`); return; }
+      if (!handle.move) { app.fileName = name; await this.save(true); return; }
+      for (const r of this.recent) {
+        if (r.name !== name) continue;
+        let writable = false;
+        try { writable = (await (r.handle as unknown as { queryPermission(o: object): Promise<PermissionState> }).queryPermission({ mode: 'readwrite' })) === 'granted'; } catch { writable = false; }
+        if (writable && !(await r.handle.isSameEntry(handle).catch(() => false))) {
+          app.notify(`Not renamed: a project named ${name} that SandBox can write to may be in the same folder, and renaming could replace it. Use Save As to choose the location.`, 'warn');
+          return;
+        }
+      }
+      try {
+        type Perm = { requestPermission(o: object): Promise<PermissionState> };
+        if ((await (handle as unknown as Perm).requestPermission({ mode: 'readwrite' })) !== 'granted') { app.notify('Not renamed: permission to change the file was not given.', 'warn'); return; }
+        await handle.move(name);
+        const old = app.fileName;
+        app.fileName = handle.name;
+        app.changed();
+        await this.remember(handle, handle.name);
+        app.notify(`Renamed ${old} to ${handle.name}.`);
+      } catch (e) {
+        const id = app.notify(`The file could not be renamed (${(e as Error).message}); it was not changed.`, 'error', [
+          { label: 'Save As…', run: () => { app.dismiss(id); app.fileName = name; void this.save(true); } },
+        ]);
+      }
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') void go(); });
+    d.footer.append(h('button', { type: 'button', onclick: () => d.close() }, 'Cancel'), h('button', { type: 'button', class: 'primary', onclick: () => void go() }, handle && !handle.move ? 'Save As…' : 'Rename'));
+    setTimeout(() => input.select(), 0);
   }
 
   // Keyboard
@@ -406,7 +693,17 @@ export class Workspace {
     // Ctrl+= and Ctrl+- are the browser's zoom keys: taken over only while audio is selected.
     const pitch = this.pitchKey(e);
     if (pitch) { run(pitch); return; }
-    if (e.altKey && k === 'Enter') { run(() => eventPropertiesDialog(app)); return; }
+    // The F8 family (VEGAS): reserved by some systems; the Options menu and toolbar always work.
+    if (k === 'F8') {
+      if (e.altKey) run(() => app.setPref('quantize', !app.prefs.quantize));
+      else if (ctrl && e.shiftKey) run(() => app.setPref('snapAllEvents', !app.prefs.snapAllEvents));
+      else if (ctrl) run(() => app.setPref('snapGrid', !app.prefs.snapGrid));
+      else if (e.shiftKey) run(() => app.setPref('snapMarkers', !app.prefs.snapMarkers));
+      else run(() => app.setPref('snapping', !app.prefs.snapping));
+      return;
+    }
+    if (e.altKey && k === 'Enter') { run(() => (app.selection.size ? eventPropertiesDialog(app) : settingsDialog(app))); return; }
+    if (ctrl && (k === 'ArrowLeft' || k === 'ArrowRight')) { run(() => this.jumpMarker(k === 'ArrowLeft' ? -1 : 1)); return; }
     if (ctrl) {
       const lower = k.toLowerCase();
       if (lower === 'z' && !e.shiftKey) run(() => app.undo());
@@ -414,6 +711,7 @@ export class Workspace {
       else if (lower === 'c') run(() => app.copy());
       else if (lower === 'x') run(() => app.cut());
       else if (lower === 'v') run(() => app.paste());
+      else if (lower === 'b') run(() => pasteRepeatDialog(app));
       else if (lower === 'd') run(() => app.duplicate());
       else if (lower === 'a') run(() => app.selectAll());
       else if (lower === 's') run(() => void this.save(e.shiftKey));
@@ -436,6 +734,8 @@ export class Workspace {
       case 'u': case 'U': run(() => app.ungroup()); break;
       case 't': case 'T': run(() => this.timeline.insertTextAt(app.time)); break;
       case 'q': case 'Q': run(() => app.setLoopPlayback(!app.loopPlayback)); break;
+      // Works during playback too: the marker lands at the time being heard.
+      case 'm': case 'M': run(() => app.insertMarker()); break;
       case '+': case '=': run(() => this.timeline.zoom(1.5)); break;
       case '-': case '_': run(() => this.timeline.zoom(1 / 1.5)); break;
       case '\\': run(() => this.timeline.fit()); break;
@@ -443,6 +743,7 @@ export class Workspace {
       case 'Escape':
         if (this.timeline.escape()) e.preventDefault();
         else if (this.eventWindow.isOpen) run(() => this.eventWindow.close());
+        else if (this.chainWindow.isOpen) run(() => this.chainWindow.close());
         else app.clearSelection();
         break;
     }

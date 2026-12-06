@@ -11,6 +11,7 @@ import { defaultPanState, mapToSource, placement, type PanState } from '../../sr
 import { generatePixel, generatorDefaults, type GeneratorKind } from '../../src/core/generators.ts';
 import { applyTransition, createTransition, over, type RGBA, type TransitionSpec } from '../../src/core/transitions.ts';
 import { generatedUniforms } from '../../src/engine/frame.ts';
+import { COMPOSITE_MODES, compositePixel, type CompositeMode } from '../../src/core/compositing.ts';
 
 const W = 96;
 const H = 54;
@@ -158,13 +159,14 @@ rows.push(...orderCases.map(([name, pre, post]) => row(name, checkOrder(pre, pos
 // Generators
 const GW = 192;
 const GH = 108;
-const gcomp = new Compositor(new OffscreenCanvas(GW, GH));
+const gcompRef = { c: new Compositor(new OffscreenCanvas(GW, GH)) };
 function checkGenerator(kind: GeneratorKind, q: Record<string, unknown>): { max: number; mean: number } {
   const params = { ...generatorDefaults(kind), ...q } as never;
   const fr: [number, number] = [GW, GH];
-  const layer: LayerInput = { key: `gen:${kind}`, version: JSON.stringify(params), source: () => null, generate: generatedUniforms(kind, params, fr), srcSize: fr, orientation: 0, placement: placement(defaultPanState(fr, fr), fr, fr, true), pre: [], effects: [], opacity: 1, mode: 'over', weight: 1 };
-  gcomp.render([{ opacity: 1, layers: [layer] }], fr, 1);
-  const out = gcomp.readPixels();
+  // Keyed like the app's static generators: one cache entry per parameter state.
+  const layer: LayerInput = { key: `gen:${kind}:${JSON.stringify(params)}`, version: JSON.stringify(params), source: () => null, generate: generatedUniforms(kind, params, fr), srcSize: fr, orientation: 0, placement: placement(defaultPanState(fr, fr), fr, fr, true), pre: [], effects: [], opacity: 1, mode: 'over', weight: 1 };
+  gcompRef.c.render([{ opacity: 1, layers: [layer] }], fr, 1);
+  const out = gcompRef.c.readPixels();
   let max = 0;
   let sum = 0;
   for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
@@ -223,6 +225,72 @@ const trCases: [string, TransitionSpec, number, boolean][] = [
   ['Exit fade: push right', createTransition('push', { direction: 'right' }), 0.25, true],
 ];
 rows.push(...trCases.map(([name, spec, p, exit]) => row(`Transition: ${name}`, checkTransition(spec, p, exit))));
+
+// Track compositing (0.1.4): B (stripes, partly transparent) at Level 0.8 over A (the gradient,
+// transparent at its left edge) by each mode, both over the opaque black background. Reference:
+// compositePixel, the CPU definition of every mode.
+const semi = new Uint8ClampedArray(stripes);
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (Math.floor(y / 6) % 2 === 0) semi[(y * W + x) * 4 + 3] = 160;
+const bitmapS = await createImageBitmap(new ImageData(semi, W, H), { premultiplyAlpha: 'premultiply' });
+const imgS = premulOf(semi, W, H);
+const flat = new Uint8ClampedArray(W * H * 4);
+for (let i = 0; i < W * H; i++) flat.set([51, 128, 179, 255], i * 4);
+const bitmapC = await createImageBitmap(new ImageData(flat, W, H), { premultiplyAlpha: 'premultiply' });
+const imgC = premulOf(flat, W, H);
+const BLACK: RGBA = [0, 0, 0, 1];
+const at = (c: RGBA, k: number): RGBA => [c[0] * k, c[1] * k, c[2] * k, c[3] * k];
+const layerOf = (key: string, bmp: ImageBitmap): LayerInput => ({ key, version: '1', source: () => bmp, srcSize: [W, H], orientation: 0, placement: pl, pre: [], effects: [], opacity: 1, mode: 'over', weight: 1 });
+const px = (img: Img, x: number, y: number) => texel(img, Math.floor(x), Math.floor(y));
+function checkMode(mode: CompositeMode): { max: number; mean: number } {
+  compositor.render([{ opacity: 1, layers: [layerOf('src', bitmap)] }, { opacity: 0.8, mode, layers: [layerOf('S', bitmapS)] }], [W, H], 1);
+  return compare((x, y) => compositePixel(mode, at(px(imgS, x, y), 0.8), compositePixel('source-alpha', px(srcImg, x, y), BLACK)), W, H);
+}
+rows.push(...COMPOSITE_MODES.map((m) => row(`Compositing: ${m}, Level 80 %`, checkMode(m))));
+// A parent group: C at the bottom; above it a parent (S, Multiply into its group) with one child
+// (the gradient, Screen); the group joins C by Overlay.
+function checkGroup(): { max: number; mean: number } {
+  const tracks: TrackInput[] = [
+    { opacity: 1, layers: [layerOf('C', bitmapC)] },
+    { opacity: 0.9, mode: 'multiply', parentMode: 'overlay', layers: [layerOf('S', bitmapS)], children: [{ opacity: 0.7, mode: 'screen', layers: [layerOf('src', bitmap)] }] },
+  ];
+  compositor.render(tracks, [W, H], 1);
+  return compare((x, y) => {
+    const under = compositePixel('source-alpha', px(imgC, x, y), BLACK);
+    let group = compositePixel('screen', at(px(srcImg, x, y), 0.7), [0, 0, 0, 0]);
+    group = compositePixel('multiply', at(px(imgS, x, y), 0.9), group);
+    return compositePixel('overlay', group, under);
+  }, W, H);
+}
+rows.push(row('Compositing: parent group (child Screen, parent Multiply, group Overlay)', checkGroup()));
+// Generator texture cache under pressure: more distinct states than the cache holds (64) in a
+// row on one compositor (0.1.3 blacked out here), each identical to the same state rendered by a
+// compositor with an empty cache; then the first state again, and a state after rendering at
+// another resolution. (The exact comparison is with the uncached render: against the CPU
+// reference a few states differ by one of the four antialiasing samples where a cell edge passes
+// within float32 precision of a sample point, a property of the reference, not of the cache.)
+{
+  const states = Array.from({ length: 80 }, (_, i) => ({ cell: [6 + (i % 17), 5 + (i % 11)], rotation: i * 4, color1: [1, (i % 7) / 6, 0, 1], color2: [0, 0.2, (i % 5) / 4, 1] }));
+  const shared = gcompRef.c;
+  const pictures = states.map((q) => { checkGenerator('checkerboard', q); return shared.readPixels().slice(); });
+  let worst = 0;
+  states.forEach((q, i) => {
+    const fresh = new Compositor(new OffscreenCanvas(GW, GH));
+    gcompRef.c = fresh;
+    checkGenerator('checkerboard', q);
+    const ref = fresh.readPixels();
+    gcompRef.c = shared;
+    fresh.dispose();
+    for (let k = 0; k < ref.length; k++) worst = Math.max(worst, Math.abs(ref[k] - pictures[i][k]));
+  });
+  rows.push(row('Generator cache: 80 checkerboard states in a row, each identical to an uncached render', { max: worst, mean: 0 }, 0));
+  rows.push(row('Generator cache: the first state again after 80 (vs the reference)', checkGenerator('checkerboard', states[0])));
+  const fr: [number, number] = [GW, GH];
+  const params = { ...generatorDefaults('color-gradient'), angle: 15 } as never;
+  gcompRef.c.render([{ opacity: 1, layers: [{ key: 'gen:g', version: 'r', source: () => null, generate: generatedUniforms('color-gradient', params, fr), srcSize: fr, orientation: 0, placement: placement(defaultPanState(fr, fr), fr, fr, true), pre: [], effects: [], opacity: 1, mode: 'over', weight: 1 }] }], fr, 0.5);
+  rows.push(row('Generator cache: correct at full size after a half-size render', checkGenerator('checkerboard', states[1])));
+  const stats = gcompRef.c.cacheStats();
+  rows.push(`<tr><td>Generator cache bounded: ${stats.count} textures, ${(stats.bytes / 1048576).toFixed(1)} MiB</td><td></td><td></td><td class="${stats.count <= 64 ? 'pass' : 'fail'}">${stats.count <= 64 ? 'pass' : 'FAIL'}</td></tr>`);
+}
 const gl = (new OffscreenCanvas(1, 1).getContext('webgl2') as WebGL2RenderingContext);
 const info = gl.getExtension('WEBGL_debug_renderer_info');
 document.getElementById('out')!.innerHTML =

@@ -16,7 +16,7 @@ import type { App } from '../app.ts';
 import type { GeneratedSource, Id, VideoEvent } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
 import { removeEffect } from '../core/edit.ts';
-import { EFFECT_INFO, animateEffect, effectParams, isAnimated, setEffectParamsAt, stopAnimation, type Effect, type EffectParams } from '../core/effects.ts';
+import { animateEffect, effectInfo, effectParams, isAnimated, setEffectParamsAt, stopAnimation, type Effect, type EffectParams } from '../core/effects.ts';
 import { GENERATOR_INFO, generatorDefaults } from '../core/generators.ts';
 import { animatable, animateParam, isAnimatedIn, paramsAt, writeParamsAt, type ParamValue, type Params } from '../core/params.ts';
 import { checkControl, h, icon, iconButton } from './dom.ts';
@@ -24,6 +24,14 @@ import type { KeyframeView } from './keyframes.ts';
 import { paramControl, type ParamControl } from './params.ts';
 
 type Edit = (label: string, fn: (e: VideoEvent) => VideoEvent, final: boolean) => void;
+
+/** Where an effect chain lives when it is not an event's (Track FX and Output FX, shown as a project-time event). */
+export interface ChainHost {
+  event: () => VideoEvent | null;
+  remove: (fxId: Id) => void;
+  /** Describes where the chain runs, for the hint. */
+  where: string;
+}
 
 export class EffectEditor {
   readonly el: HTMLElement;
@@ -40,7 +48,10 @@ export class EffectEditor {
   /** Called after the effect was removed, so the window can show another tab. */
   onRemoved: (() => void) | null = null;
 
-  constructor(app: App, keys: KeyframeView, eventId: Id, fxId: Id, edit: Edit, cancel: () => void, move: (dir: -1 | 1) => void) {
+  private readonly host: ChainHost | null;
+
+  constructor(app: App, keys: KeyframeView, eventId: Id, fxId: Id, edit: Edit, cancel: () => void, move: (dir: -1 | 1) => void, host: ChainHost | null = null) {
+    this.host = host;
     this.app = app;
     this.keys = keys;
     this.eventId = eventId;
@@ -48,7 +59,7 @@ export class EffectEditor {
     this.editEvent = edit;
     this.cancel = cancel;
     const fx0 = this.fx()!;
-    const info = EFFECT_INFO[fx0.kind];
+    const info = effectInfo(fx0.kind);
     const rows = info.params.map((d) => {
       const c = paramControl(d, (v, final) => this.setParam(d.label, d.id, v, final), () => this.cancel(), info.defaults[d.id]);
       this.controls.set(d.id, c);
@@ -80,6 +91,7 @@ export class EffectEditor {
   }
 
   private event(): VideoEvent | null {
+    if (this.host) return this.host.event();
     const ref = findEvent(this.app.project, this.eventId);
     return ref?.event.type === 'video' ? ref.event : null;
   }
@@ -99,7 +111,7 @@ export class EffectEditor {
 
   private reset(): void {
     const fx = this.fx();
-    if (fx) this.edit(`Reset ${EFFECT_INFO[fx.kind].name}`, (f, at) => setEffectParamsAt(f, at, structuredClone(EFFECT_INFO[f.kind].defaults) as Partial<EffectParams>), true);
+    if (fx) this.edit(`Reset ${effectInfo(fx.kind).name}`, (f, at) => setEffectParamsAt(f, at, structuredClone(effectInfo(f.kind).defaults) as Partial<EffectParams>), true);
   }
 
   private setAnimated(on: boolean): void {
@@ -108,14 +120,15 @@ export class EffectEditor {
     if (!e || !fx) return;
     if (on) { this.edit('Animate effect', (f) => animateEffect(f, e.offset), true); return; }
     const n = Object.values(fx.anim ?? {}).reduce((a, k) => a + k.length, 0);
-    if (n > Object.keys(fx.anim ?? {}).length && !confirm(`Stop animating ${EFFECT_INFO[fx.kind].name}? Its keyframes are removed and the values at the cursor stay. (Undo brings them back.)`)) { this.animate.set(true); return; }
+    if (n > Object.keys(fx.anim ?? {}).length && !confirm(`Stop animating ${effectInfo(fx.kind).name}? Its keyframes are removed and the values at the cursor stay. (Undo brings them back.)`)) { this.animate.set(true); return; }
     this.edit('Stop animating effect', (f, at) => stopAnimation(f, at), true);
   }
 
   private remove(): void {
     const fx = this.fx();
     if (!fx) return;
-    this.app.edit(`Remove ${EFFECT_INFO[fx.kind].name}`, (p) => removeEffect(p, this.eventId, this.fxId));
+    if (this.host) this.host.remove(this.fxId);
+    else this.app.edit(`Remove ${effectInfo(fx.kind).name}`, (p) => removeEffect(p, this.eventId, this.fxId));
     this.onRemoved?.();
   }
 
@@ -130,10 +143,10 @@ export class EffectEditor {
     this.bypass.set(fx.bypass);
     this.animate.set(isAnimated(fx));
     const animated = Object.keys(fx.anim ?? {});
-    const where = (e.panCropIndex ?? 0) > e.effects.findIndex((f) => f.id === fx.id) ? 'before Pan/Crop, on the source picture' : 'after Pan/Crop, on the placed frame';
+    const where = this.host ? this.host.where : (e.panCropIndex ?? 0) > e.effects.findIndex((f) => f.id === fx.id) ? 'before Pan/Crop, on the source picture' : 'after Pan/Crop, on the placed frame';
     this.hint.textContent = animated.length
-      ? `Animated: ${animated.map((id) => EFFECT_INFO[fx.kind].params.find((d) => d.id === id)?.label ?? id).join(', ')}. A change to an animated value edits or adds its keyframe at the cursor; static values change everywhere. Runs ${where}.`
-      : `Static: changes apply to the whole event. Runs ${where}. Double-click a slider to reset it.`;
+      ? `Animated: ${animated.map((id) => effectInfo(fx.kind).params.find((d) => d.id === id)?.label ?? id).join(', ')}. A change to an animated value edits or adds its keyframe at the cursor; static values change everywhere. Runs ${where}.`
+      : `Static: changes apply ${this.host ? 'at every time' : 'to the whole event'}. Runs ${where}. Double-click a slider to reset it.`;
   }
 
   cancelGesture(): boolean {

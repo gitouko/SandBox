@@ -5,21 +5,30 @@
  */
 
 import { formatPitch, type App } from '../app.ts';
-import type { Id, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
+import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
 import { eventEnd, findEvent, projectEnd, sourceLimit } from '../core/model.ts';
-import { addTrack, insertText, moveEvents, moveTrack, removeTrack, setCrossfade, setFade, setTrack, setTransition, trimEvents } from '../core/edit.ts';
+import { addTrack, expandGroups, insertText, moveEvents, moveTrack, removeTrack, setAudioFade, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
+import { chainOf, crossfadePartner, explicitFades, fadeShape, fadeSpecs } from '../core/timeline.ts';
+import { formatRuler, gridLines, gridOf, measureTicks, beatTicks, nearestGrid, rulerOf, spacingTicks } from '../core/timing.ts';
 import { isEffectKind } from '../core/effects.ts';
 import { GENERATOR_INFO, isGeneratorKind } from '../core/generators.ts';
 import { componentById, PITCH_SHIFT_ID } from '../core/components.ts';
 import { eventFades, eventsInRange, videoFades } from '../core/timeline.ts';
 import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, isTransitionKind } from '../core/transitions.ts';
-import { TICKS_PER_SECOND, formatTimecode, frameTicks, snapToFrame, type Ticks } from '../core/time.ts';
-import { dbField, h, icon, numberControl } from './dom.ts';
+import { TICKS_PER_SECOND, frameTicks, parseTimecode, snapToFrame, type Ticks } from '../core/time.ts';
+import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMakeParent, compositingFamily, isCompositingParent, parentMode, trackDepth, trackMode, type CompositeMode } from '../core/compositing.ts';
+import { dbField, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
 import { showMenu, type MenuItem } from './menu.ts';
 
-const RULER = 28;
+/** The marker bar above the ruler. */
+const MARKER_BAR = 16;
+/** Bottom of the header (marker bar and ruler); tracks start below it. */
+const RULER = 44;
+const RULER_TOP = MARKER_BAR;
 const EDGE = 6;
 const SNAP_PX = 8;
+/** Audio fade handles: the top corners of an audio event. */
+const FADE_GRIP = 8;
 export const ASSET_MIME = 'application/x-sandbox-asset';
 /** A component from the organizer: JSON `{ id, preset }` (a bare effect kind is accepted too). */
 export const FX_MIME = 'application/x-sandbox-fx';
@@ -27,8 +36,8 @@ export const FX_MIME = 'application/x-sandbox-fx';
 export const GEN_TYPE = 'application/x-sandbox-kind-generator';
 export const AUDIO_TYPE = 'application/x-sandbox-kind-audio';
 export const TRANSITION_TYPE = 'application/x-sandbox-kind-transition';
-/** Height of the time selection bar at the top of the ruler. */
-const SEL_BAR = 9;
+/** Bottom of the time selection bar at the top of the ruler. */
+const SEL_BAR = RULER_TOP + 9;
 
 /** A component dragged from the organizer. */
 export function readComponent(data: string): { id: string; preset: number } | null {
@@ -38,6 +47,23 @@ export function readComponent(data: string): { id: string; preset: number } | nu
     const v = JSON.parse(data) as { id?: unknown; preset?: unknown };
     return typeof v.id === 'string' && componentById(v.id) ? { id: v.id, preset: Number.isInteger(v.preset) ? (v.preset as number) : 0 } : null;
   } catch { return null; }
+}
+
+/** Markers with times in [t0, t1] (the list is sorted by time). */
+function markersNear(markers: readonly Marker[], t0: Ticks, t1: Ticks): Marker[] {
+  let lo = 0;
+  let hi = markers.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (markers[mid].time < t0) lo = mid + 1; else hi = mid; }
+  const out: Marker[] = [];
+  for (let i = lo; i < markers.length && markers[i].time <= t1; i++) out.push(markers[i]);
+  return out;
+}
+
+function allEventsIn(p: Project, ids: readonly Id[]): TimelineEvent[] {
+  const set = new Set(ids);
+  const out: TimelineEvent[] = [];
+  for (const t of p.tracks) for (const e of t.events) if (set.has(e.id)) out.push(e);
+  return out;
 }
 
 const C = {
@@ -57,13 +83,33 @@ const C = {
   audioHead: '#3e7668',
   wave: '#9fd6c4',
   missing: '#7a3434',
+  marker: '#e8a63e',
 };
 
-const trackHeight = (t: Track) => (t.type === 'video' ? 66 : 54);
+/** Row heights: a video track has a third row for compositing (mode, parent/child). */
+export const VIDEO_TRACK_HEIGHT = 84;
+export const AUDIO_TRACK_HEIGHT = 54;
+const trackHeight = (t: Track) => (t.type === 'video' ? VIDEO_TRACK_HEIGHT : AUDIO_TRACK_HEIGHT);
+/** Indentation of a compositing child's header per level. */
+const INDENT = 10;
+
+/** What a snapped position aligned to, for the indicator. */
+interface SnapHit {
+  /** Where the target is. */
+  t: Ticks;
+  /** Where the edit lands: differs from `t` when Quantize to Frames moved it off an off-frame target (drawn dashed). */
+  placed: Ticks;
+  kind: 'cursor' | 'event' | 'grid' | 'marker' | 'selection' | 'start';
+  /** For event edges: the track the edge is on (the indicator is drawn on that track only). */
+  trackId?: Id;
+}
 
 type Drag =
-  | { kind: 'move'; base: Project; ids: Id[]; x0: number; y0: number; startTrack: number; type: TrackType; started: boolean; anchor: TimelineEvent; clickT: Ticks }
-  | { kind: 'trim'; base: Project; ids: Id[]; edge: 'start' | 'end'; x0: number; anchor: TimelineEvent }
+  | { kind: 'move'; base: Project; ids: Id[]; x0: number; y0: number; startTrack: number; type: TrackType; started: boolean; anchor: TimelineEvent; clickT: Ticks; video: boolean; shiftClick: 'range' | 'add-range' | null }
+  | { kind: 'trim'; base: Project; ids: Id[]; edge: 'start' | 'end'; x0: number; anchor: TimelineEvent; video: boolean }
+  /** An audio event's fade handle: the fade of every selected audio event follows. */
+  | { kind: 'fade'; base: Project; ids: Id[]; edge: 'in' | 'out'; x0: number; anchor: AudioEvent }
+  | { kind: 'marker'; id: Id; x0: number; base: Ticks; started: boolean; project?: Project }
   | { kind: 'scrub' }
   | { kind: 'band'; x0: number; y0: number; x1: number; y1: number; additive: boolean; base: Set<Id> }
   /** Time selection on the ruler: created from `anchor`, an edge resized, or moved whole. */
@@ -78,7 +124,11 @@ export class TimelineView {
   private scrollT = 0;
   private scrollY = 0;
   private drag: Drag | null = null;
-  private snapLine: Ticks | null = null;
+  private snapHit: SnapHit | null = null;
+  /** Shift held during a drag: snapping is temporarily inverted (VEGAS). */
+  private shiftHeld = false;
+  /** Vertical zoom of the track rows (1 = normal heights). */
+  private vScale = 1;
   private dropHint: { trackIndex: number; t: Ticks } | null = null;
   private headerSig = '';
   /** A track being dragged by its header: insertion before row `to` (0…n). */
@@ -86,6 +136,11 @@ export class TimelineView {
   private readonly app: App;
   /** Opens Event Properties for the selection. */
   onProperties: (() => void) | null = null;
+  private hTrack: HTMLElement;
+  private hThumb: HTMLElement;
+  private vTrack: HTMLElement;
+  private vThumb: HTMLElement;
+  private viewField: NumberControl;
 
   constructor(app: App) {
     this.app = app;
@@ -95,9 +150,33 @@ export class TimelineView {
     const corner = h('div', { class: 'timeline-corner' },
       h('span', { class: 'timecode-small' }),
     );
+    this.hThumb = h('div', { class: 'tl-thumb' });
+    this.hTrack = h('div', { class: 'tl-scroll h', role: 'scrollbar', 'aria-orientation': 'horizontal', 'aria-label': 'Scroll the timeline in time' }, this.hThumb);
+    this.vThumb = h('div', { class: 'tl-thumb' });
+    this.vTrack = h('div', { class: 'tl-scroll v', role: 'scrollbar', 'aria-orientation': 'vertical', 'aria-label': 'Scroll the tracks' }, this.vThumb);
+    this.scrollbar(this.hTrack, this.hThumb, 'x');
+    this.scrollbar(this.vTrack, this.vThumb, 'y');
+    this.viewField = numberControl('View', 10, {
+      step: 1, min: 0.01, max: 36000, digits: 2, unit: 's',
+      title: 'Visible duration of the timeline, in seconds (or typed as timecode); zooms about the cursor',
+      parse: (text) => { const v = parseTimecode(text, this.app.project.settings.rate, false); return v === null ? null : v / TICKS_PER_SECOND; },
+      onInput: (v, final) => { if (final) this.setVisible(v); },
+    });
+    this.viewField.el.classList.add('tl-view-field');
+    const zoomBar = h('div', { class: 'timeline-zoom' },
+      iconButton('zoomOut', 'Zoom out (-)', () => this.zoom(1 / 1.5)),
+      iconButton('zoomIn', 'Zoom in (=)', () => this.zoom(1.5)),
+      iconButton('fit', 'Fit the project (\\)', () => this.fit()),
+      this.viewField.el,
+      h('button', { type: 'button', class: 'toggle', title: 'Shorter track rows', 'aria-label': 'Shorter track rows', onclick: () => this.setRowScale(this.vScale / 1.25) }, '▾'),
+      h('button', { type: 'button', class: 'toggle', title: 'Taller track rows', 'aria-label': 'Taller track rows', onclick: () => this.setRowScale(this.vScale * 1.25) }, '▴'),
+    );
     this.el = h('div', { class: 'timeline' },
       h('div', { class: 'timeline-left' }, corner, this.headers),
       h('div', { class: 'timeline-right' }, this.canvas),
+      this.vTrack,
+      zoomBar,
+      this.hTrack,
     );
     new ResizeObserver(() => this.draw()).observe(this.canvas);
     this.canvas.addEventListener('pointerdown', (e) => this.pointerDown(e));
@@ -127,13 +206,24 @@ export class TimelineView {
     return this.scrollT + x / this.pxPerTick;
   }
 
+  private rowH(t: Track): number {
+    return Math.round(trackHeight(t) * this.vScale);
+  }
+
+  /** Track rows of what the timeline shows (the proposal while one is previewed). */
   private rows(): { track: Track; index: number; y: number; h: number }[] {
     let y = RULER - this.scrollY;
-    return this.app.project.tracks.map((track, index) => {
-      const r = { track, index, y, h: trackHeight(track) };
+    return this.app.viewProject.tracks.map((track, index) => {
+      const r = { track, index, y, h: this.rowH(track) };
       y += r.h;
       return r;
     });
+  }
+
+  /** Where a track's row is on the canvas (CSS pixels), for tools and automated checks; null if absent. */
+  trackRow(id: Id): { y: number; h: number } | null {
+    const r = this.rows().find((x) => x.track.id === id);
+    return r ? { y: r.y, h: r.h } : null;
   }
 
   private rowAt(y: number) {
@@ -141,7 +231,7 @@ export class TimelineView {
   }
 
   private contentHeight(): number {
-    return this.app.project.tracks.reduce((s, t) => s + trackHeight(t), 0);
+    return this.app.viewProject.tracks.reduce((s, t) => s + this.rowH(t), 0);
   }
 
   private hit(x: number, y: number): { event: TimelineEvent; track: Track; zone: 'start' | 'end' | 'body' } | null {
@@ -163,11 +253,87 @@ export class TimelineView {
     return null;
   }
 
-  zoom(factor: number, anchorX = this.canvas.clientWidth / 2): void {
-    const t = this.t(anchorX);
-    this.pxPerSecond = Math.min(4000, Math.max(0.2, this.pxPerSecond * factor));
-    this.scrollT = Math.max(0, t - anchorX / this.pxPerTick);
+  /** Zooms about `anchorX` (default: the cursor when it is in view, else the middle). */
+  zoom(factor: number, anchorX?: number): void {
+    const w = this.canvas.clientWidth;
+    const cursorX = this.x(this.app.time);
+    const ax = anchorX ?? (cursorX >= 0 && cursorX <= w ? cursorX : w / 2);
+    const t = this.t(ax);
+    this.pxPerSecond = Math.min(40000, Math.max(0.02, this.pxPerSecond * factor));
+    this.scrollT = Math.max(0, t - ax / this.pxPerTick);
     this.draw();
+  }
+
+  /** Shows `seconds` of the timeline across the view, keeping the cursor (or the middle) in place. */
+  setVisible(seconds: number): void {
+    const w = this.canvas.clientWidth || 1;
+    this.zoom(w / Math.max(0.01, seconds) / this.pxPerSecond);
+  }
+
+  /** Vertical zoom of the track rows. */
+  setRowScale(v: number): void {
+    this.vScale = Math.min(4, Math.max(1, Math.round(v * 100) / 100));
+    this.headerSig = '';
+    this.render();
+  }
+
+  /** A square scrollbar: drag the thumb, or click the track to page. */
+  private scrollbar(track: HTMLElement, thumb: HTMLElement, axis: 'x' | 'y'): void {
+    thumb.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      thumb.setPointerCapture(e.pointerId);
+      const p0 = axis === 'x' ? e.clientX : e.clientY;
+      const s0 = axis === 'x' ? this.scrollT : this.scrollY;
+      const { total, size } = this.extent(axis);
+      const len = axis === 'x' ? track.clientWidth : track.clientHeight;
+      const move = (m: PointerEvent) => {
+        const d = ((axis === 'x' ? m.clientX : m.clientY) - p0) / Math.max(1, len) * total;
+        this.scrollTo(axis, s0 + d, total - size);
+      };
+      const up = () => { thumb.removeEventListener('pointermove', move); thumb.removeEventListener('pointerup', up); thumb.removeEventListener('lostpointercapture', up); };
+      thumb.addEventListener('pointermove', move);
+      thumb.addEventListener('pointerup', up);
+      thumb.addEventListener('lostpointercapture', up);
+    });
+    track.addEventListener('pointerdown', (e) => {
+      if (e.target !== track) return;
+      const r = thumb.getBoundingClientRect();
+      const before = axis === 'x' ? e.clientX < r.left : e.clientY < r.top;
+      const { total, size } = this.extent(axis);
+      this.scrollTo(axis, (axis === 'x' ? this.scrollT : this.scrollY) + (before ? -size : size) * 0.9, total - size);
+    });
+  }
+
+  /** The scrollable extent along an axis: everything (`total`) and the visible part (`size`), in ticks or pixels. */
+  private extent(axis: 'x' | 'y'): { total: number; size: number } {
+    if (axis === 'x') {
+      const size = this.canvas.clientWidth / this.pxPerTick;
+      return { total: Math.max(projectEnd(this.app.viewProject) + size * 0.25, this.scrollT + size, size), size };
+    }
+    const size = Math.max(1, this.canvas.clientHeight - RULER);
+    return { total: Math.max(this.contentHeight() + 20, size, this.scrollY + size), size };
+  }
+
+  private scrollTo(axis: 'x' | 'y', v: number, max: number): void {
+    if (axis === 'x') this.scrollT = Math.max(0, Math.min(Math.max(0, max), v));
+    else this.scrollY = Math.max(0, Math.min(Math.max(0, max), v));
+    this.draw();
+  }
+
+  private renderScrollbars(): void {
+    for (const [axis, track, thumb] of [['x', this.hTrack, this.hThumb], ['y', this.vTrack, this.vThumb]] as const) {
+      const { total, size } = this.extent(axis);
+      const len = axis === 'x' ? track.clientWidth : track.clientHeight;
+      const pos = axis === 'x' ? this.scrollT : this.scrollY;
+      const thumbLen = Math.max(16, (size / total) * len);
+      const at = total > size ? (pos / (total - size)) * (len - thumbLen) : 0;
+      thumb.style[axis === 'x' ? 'width' : 'height'] = `${thumbLen}px`;
+      thumb.style[axis === 'x' ? 'left' : 'top'] = `${Math.max(0, Math.min(len - thumbLen, at))}px`;
+    }
+    const visible = this.canvas.clientWidth / this.pxPerSecond;
+    if (document.activeElement?.closest?.('.tl-view-field') !== this.viewField.el) this.viewField.set(visible);
   }
 
   /** Fits the whole project into view. */
@@ -182,26 +348,58 @@ export class TimelineView {
 
   // Snapping
 
-  private snap(t: Ticks, exclude: ReadonlySet<Id>): Ticks {
-    const p = this.app.project;
-    const framed = snapToFrame(t, p.settings.rate);
-    this.snapLine = null;
-    if (!this.app.prefs.snapping) return framed;
+  /** Whether snapping applies now: Enable Snapping, inverted while Shift is held during a drag. */
+  private get snapping(): boolean {
+    return this.app.prefs.snapping !== this.shiftHeld;
+  }
+
+  /** Grid interval in ticks: the project's grid spacing, or the ruler's own marks. */
+  private gridInterval(): number {
+    const s = this.app.project.settings;
+    return spacingTicks(gridOf(s), s) ?? this.rulerSteps().minor;
+  }
+
+  /**
+   * The position an edit at `t` takes: the nearest snap target within a few
+   * pixels when snapping applies (the cursor, time selection edges, the
+   * project start, event edges on the edited track or, with Snap to All
+   * Events, every track; grid lines with Snap to Grid; markers with Snap to
+   * Markers), then placed by Quantize to Frames (`App.place`). Equally near
+   * targets are taken in that order, so the choice is deterministic. Events in
+   * `exclude` (the ones being moved) are never targets. `video`: the edit
+   * involves video, which must land on frames when quantizing.
+   */
+  private snap(t: Ticks, exclude: ReadonlySet<Id>, opts: { trackIds?: ReadonlySet<Id>; video?: boolean } = {}): Ticks {
+    const app = this.app;
+    const p = app.project;
+    const video = opts.video ?? true;
+    this.snapHit = null;
+    if (!this.snapping) return app.place(t, video);
     const limit = SNAP_PX / this.pxPerTick;
-    let best = framed;
+    let best: SnapHit | null = null;
     let bestD = limit;
-    const consider = (c: Ticks) => {
+    const consider = (c: Ticks, kind: SnapHit['kind'], trackId?: Id) => {
       const d = Math.abs(c - t);
-      if (d < bestD) { bestD = d; best = c; this.snapLine = c; }
+      if (d < bestD) { bestD = d; best = { t: c, placed: c, kind, trackId }; }
     };
-    consider(this.app.player.position);
-    consider(0);
-    for (const tr of p.tracks) for (const e of eventsInRange(tr, t - limit, t + limit)) {
-      if (exclude.has(e.id)) continue;
-      consider(e.start);
-      consider(eventEnd(e));
+    consider(app.player.position, 'cursor');
+    if (app.prefs.snapMarkers) for (const m of markersNear(p.markers ?? [], t - limit, t + limit)) consider(m.time, 'marker');
+    if (app.timeSelection) { consider(app.timeSelection[0], 'selection'); consider(app.timeSelection[1], 'selection'); }
+    for (const tr of p.tracks) {
+      if (!app.prefs.snapAllEvents && opts.trackIds && !opts.trackIds.has(tr.id)) continue;
+      for (const e of eventsInRange(tr, t - limit, t + limit)) {
+        if (exclude.has(e.id)) continue;
+        consider(e.start, 'event', tr.id);
+        consider(eventEnd(e), 'event', tr.id);
+      }
     }
-    return best;
+    if (app.prefs.snapGrid) consider(nearestGrid(t, this.gridInterval()), 'grid');
+    consider(0, 'start');
+    const hit = best as SnapHit | null;
+    if (!hit) return app.place(t, video);
+    hit.placed = app.place(hit.t, video);
+    this.snapHit = hit;
+    return hit.placed;
   }
 
   // Pointer interaction
@@ -211,47 +409,147 @@ export class TimelineView {
     return [e.clientX - r.left, e.clientY - r.top];
   }
 
+  /**
+   * An audio event's fade handle under the point: the top corners of an audio event. A split
+   * chain has one fade-in handle (on its first member) and one fade-out handle (on its last),
+   * where the chain's fades end, which may lie over another member.
+   */
+  private fadeAt(x: number, y: number): { event: AudioEvent; edge: 'in' | 'out' } | null {
+    const row = this.rowAt(y);
+    if (!row || row.track.type !== 'audio' || y > row.y + 2 + FADE_GRIP + 6) return null;
+    const t = this.t(x);
+    const slack = FADE_GRIP / this.pxPerTick;
+    for (const e of eventsInRange(row.track, t - slack, t + slack).reverse()) {
+      const c = chainOf(row.track, e.id);
+      const first = (c?.first ?? e) as AudioEvent;
+      const last = (c?.last ?? e) as AudioEvent;
+      const [s0, s1] = c ? [c.start, c.end] : [e.start, eventEnd(e)];
+      const x0 = this.x(s0 + Math.min(s1 - s0, first.fadeIn ?? 0));
+      const x1 = this.x(s1 - Math.min(s1 - s0, last.fadeOut ?? 0));
+      if (Math.abs(x - x0) <= FADE_GRIP && x >= this.x(s0) - 1) return { event: first, edge: 'in' };
+      if (Math.abs(x - x1) <= FADE_GRIP && x <= this.x(s1) + 1) return { event: last, edge: 'out' };
+    }
+    return null;
+  }
+
+  /** The span a fade edit on `e` may use: the event, or its split chain. */
+  private spanOf(e: TimelineEvent): [Ticks, Ticks] {
+    const track = this.app.viewProject.tracks.find((t) => t.events.some((x) => x.id === e.id));
+    const c = track ? chainOf(track, e.id) : null;
+    return c ? [c.start, c.end] : [e.start, eventEnd(e)];
+  }
+
+  /** The marker whose tag is under the point (in the marker bar). */
+  private markerAt(x: number): Marker | null {
+    // Tags reach at most 200 px right of their marker; the later marker wins where tags meet.
+    const list = this.app.project.markers ?? [];
+    const near = markersNear(list, this.t(x - 200), this.t(x + 2));
+    for (let k = near.length - 1; k >= 0; k--) {
+      const m = near[k];
+      const mx = this.x(m.time);
+      if (x >= mx - 2 && x <= mx + Math.max(14, this.tagWidth(m, list.indexOf(m)))) return m;
+    }
+    return null;
+  }
+
+  private tagWidth(m: Marker, i: number): number {
+    this.g.font = '10px system-ui, sans-serif';
+    return this.g.measureText(`${i + 1}${m.name ? ` ${m.name}` : ''}`).width + 8;
+  }
+
+  /**
+   * Anchored range selection (Shift+click): the events intersecting the time
+   * from the anchor event's start (or the anchor time) to the clicked event's
+   * end, on the tracks from the anchor's to the clicked one's. `add` keeps the
+   * current selection (Ctrl+Shift+click). The anchor stays where it was.
+   */
+  private selectRange(trackIndex: number, t0: Ticks, t1: Ticks, add: boolean): void {
+    const app = this.app;
+    const anchor = app.selectionAnchor;
+    const p = app.project;
+    const a = anchor && p.tracks[anchor.trackIndex] ? anchor : { trackIndex, start: t0, end: t1 };
+    const [i0, i1] = [Math.min(a.trackIndex, trackIndex), Math.max(a.trackIndex, trackIndex)];
+    const [s0, s1] = [Math.min(a.start, t0), Math.max(a.end, t1)];
+    const ids: Id[] = [];
+    for (let i = i0; i <= i1; i++) for (const e of eventsInRange(p.tracks[i], s0, s1)) if (e.start < s1 && eventEnd(e) > s0) ids.push(e.id);
+    const keep = add ? [...app.selection] : [];
+    app.select([...keep, ...ids]);
+    if (!anchor) app.selectionAnchor = { trackIndex, start: t0, end: t1 };
+  }
+
   private pointerDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     this.canvas.focus();
     const [x, y] = this.local(e);
     this.canvas.setPointerCapture(e.pointerId);
+    this.shiftHeld = false;
+    if (y < MARKER_BAR) { this.markerDown(e, x); return; }
     if (y < RULER) {
       this.rulerDown(e, x, y);
       return;
     }
-    const hit = this.hit(x, y);
+    const app = this.app;
     const row = this.rowAt(y);
-    if (row) this.app.activeTrack = row.track.id;
-    if (!hit) {
-      const additive = e.ctrlKey || e.metaKey || e.shiftKey;
-      if (!additive) this.app.clearSelection();
-      this.drag = { kind: 'band', x0: x, y0: y, x1: x, y1: y, additive, base: new Set(this.app.selection) };
+    if (row) app.activeTrack = row.track.id;
+    const fade = !e.shiftKey && !(e.ctrlKey || e.metaKey) ? this.fadeAt(x, y) : null;
+    if (fade) {
+      if (!app.selection.has(fade.event.id)) app.select([fade.event.id]);
+      const ids = app.selectedEvents().filter((ev) => ev.type === 'audio').map((ev) => ev.id);
+      app.begin();
+      this.drag = { kind: 'fade', base: app.project, ids, edge: fade.edge, x0: x, anchor: fade.event };
       return;
     }
-    if (e.ctrlKey || e.metaKey) this.app.toggleSelect(hit.event.id);
-    else if (!this.app.selection.has(hit.event.id)) this.app.select([hit.event.id]);
-    if (!this.app.selection.has(hit.event.id)) return;
-    const ids = [...this.app.selection];
-    const base = this.app.project;
-    if (hit.zone !== 'body') {
-      this.app.begin();
-      this.drag = { kind: 'trim', base, ids, edge: hit.zone, x0: x, anchor: hit.event };
+    const hit = this.hit(x, y);
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (!hit) {
+      // Shift+click on empty space extends a range to there; dragging draws a marquee (additive with a modifier).
+      const additive = ctrl || e.shiftKey;
+      if (!additive) { app.clearSelection(); app.selectionAnchor = null; }
+      this.drag = { kind: 'band', x0: x, y0: y, x1: x, y1: y, additive, base: new Set(app.selection) };
+      return;
+    }
+    const trackIndex = app.project.tracks.indexOf(hit.track);
+    // Shift+click: decided on release (a range); dragging with Shift instead moves with snapping inverted.
+    const shiftClick: 'range' | 'add-range' | null = e.shiftKey ? (ctrl ? 'add-range' : 'range') : null;
+    if (!shiftClick) {
+      if (ctrl) app.toggleSelect(hit.event.id);
+      else if (!app.selection.has(hit.event.id)) app.select([hit.event.id]);
+      app.selectionAnchor = { trackIndex, start: hit.event.start, end: eventEnd(hit.event) };
+      if (!app.selection.has(hit.event.id)) return;
+    }
+    const ids = app.selection.has(hit.event.id) ? [...app.selection] : [...expandGroups(app.project, [hit.event.id])];
+    const base = app.project;
+    const video = allEventsIn(base, ids).some((ev) => ev.type === 'video');
+    if (hit.zone !== 'body' && !shiftClick) {
+      app.begin();
+      this.drag = { kind: 'trim', base, ids, edge: hit.zone, x0: x, anchor: hit.event, video };
     } else {
       const typed = base.tracks.filter((t) => t.type === hit.track.type);
-      this.drag = { kind: 'move', base, ids, x0: x, y0: y, startTrack: typed.indexOf(hit.track), type: hit.track.type, started: false, anchor: hit.event, clickT: this.t(x) };
+      this.drag = { kind: 'move', base, ids, x0: x, y0: y, startTrack: typed.indexOf(hit.track), type: hit.track.type, started: false, anchor: hit.event, clickT: this.t(x), video, shiftClick };
     }
+  }
+
+  /** The marker bar: drag a tag to move it, click it to go to it. */
+  private markerDown(e: PointerEvent, x: number): void {
+    const m = this.markerAt(x);
+    if (!m) { this.drag = null; return; }
+    this.drag = { kind: 'marker', id: m.id, x0: x, base: m.time, started: false };
+    void e;
   }
 
   private pointerMove(e: PointerEvent): void {
     const [x, y] = this.local(e);
     const d = this.drag;
     if (!d) {
-      const hit = y >= RULER ? this.hit(x, y) : null;
-      const range = y < RULER ? this.rangeZone(x, y) : null;
-      this.canvas.style.cursor = hit ? (hit.zone === 'body' ? 'grab' : 'ew-resize') : range === 'start' || range === 'end' ? 'ew-resize' : range === 'move' ? 'grab' : y < RULER ? 'text' : 'default';
+      const fade = y >= RULER ? this.fadeAt(x, y) : null;
+      const hit = y >= RULER && !fade ? this.hit(x, y) : null;
+      const range = y >= RULER_TOP && y < RULER ? this.rangeZone(x, y) : null;
+      const marker = y < MARKER_BAR ? this.markerAt(x) : null;
+      this.canvas.style.cursor = fade ? (fade.edge === 'in' ? 'ne-resize' : 'nw-resize') : hit ? (hit.zone === 'body' ? 'grab' : 'ew-resize') : marker ? 'grab' : range === 'start' || range === 'end' ? 'ew-resize' : range === 'move' ? 'grab' : y < RULER && y >= RULER_TOP ? 'text' : 'default';
+      this.canvas.title = marker ? `Marker ${(this.app.project.markers ?? []).indexOf(marker) + 1}${marker.name ? `: ${marker.name}` : ''} at ${formatRuler(marker.time, this.app.project.settings)} (drag to move, double-click to rename, right-click for more)` : fade ? `Fade ${fade.edge}: drag to change` : '';
       return;
     }
+    this.shiftHeld = e.shiftKey;
     if (d.kind === 'range') {
       if (!d.started && Math.abs(x - d.x0) < 3) return;
       d.started = true;
@@ -265,8 +563,16 @@ export class TimelineView {
       this.draw();
       return;
     }
+    if (d.kind === 'marker') {
+      if (!d.started && Math.abs(x - d.x0) < 3) return;
+      if (!d.started) { d.started = true; d.project = this.app.project; this.app.begin(); }
+      const t = this.snap(Math.max(0, d.base + (x - d.x0) / this.pxPerTick), new Set());
+      this.app.update(updateMarkers(d.project!, new Map([[d.id, { time: t }]])));
+      this.draw();
+      return;
+    }
     if (d.kind === 'scrub') {
-      this.app.seek(snapToFrame(Math.max(0, this.t(x)), this.app.project.settings.rate));
+      this.app.seek(this.app.place(Math.max(0, this.t(x))));
     } else if (d.kind === 'band') {
       d.x1 = x;
       d.y1 = y;
@@ -278,27 +584,43 @@ export class TimelineView {
       }
       this.app.selection = ids;
       this.app.changed();
+    } else if (d.kind === 'fade') {
+      const a = d.anchor;
+      const [s0, s1] = this.spanOf(a);
+      const from = d.edge === 'in' ? s0 + Math.min(s1 - s0, a.fadeIn ?? 0) : s1 - Math.min(s1 - s0, a.fadeOut ?? 0);
+      const target = this.snap(Math.max(s0, Math.min(s1, from + (x - d.x0) / this.pxPerTick)), new Set([a.id]), { video: false, trackIds: new Set([this.trackOf(a.id)]) });
+      const len = d.edge === 'in' ? target - s0 : s1 - target;
+      // Every selected audio event gets the same fade length (limited to its own length).
+      this.app.update(setAudioFade(d.base, d.ids, d.edge, Math.max(0, len)));
     } else if (d.kind === 'trim') {
       const exclude = new Set(d.ids);
       const edgeT = d.edge === 'start' ? d.anchor.start : eventEnd(d.anchor);
-      const target = this.snap(edgeT + (x - d.x0) / this.pxPerTick, exclude);
+      const target = this.snap(edgeT + (x - d.x0) / this.pxPerTick, exclude, { video: d.video, trackIds: this.tracksOf(d.base, d.ids) });
       this.app.update(trimEvents(d.base, d.ids, d.edge, target - edgeT));
     } else if (d.kind === 'move') {
       if (!d.started) {
         if (Math.abs(x - d.x0) < 4 && Math.abs(y - d.y0) < 4) return;
         d.started = true;
+        // A Shift-drag of an unselected event moves it (and its group) alone.
+        if (d.shiftClick && !d.ids.every((id) => this.app.selection.has(id))) this.app.select(d.ids);
         this.app.begin();
         this.canvas.style.cursor = 'grabbing';
       }
       const exclude = new Set(d.ids);
       const raw = (x - d.x0) / this.pxPerTick;
-      // Snap whichever edge of the dragged event lands closer to a target.
-      const sStart = this.snap(d.anchor.start + raw, exclude);
-      const startLine = this.snapLine;
-      const sEnd = this.snap(eventEnd(d.anchor) + raw, exclude);
-      const useEnd = this.snapLine !== null && (startLine === null || Math.abs(sEnd - (eventEnd(d.anchor) + raw)) < Math.abs(sStart - (d.anchor.start + raw)));
-      if (!useEnd) this.snapLine = startLine;
-      const delta = useEnd ? sEnd - eventEnd(d.anchor) : sStart - d.anchor.start;
+      // The first and last edges of the moved group snap, whichever lands closer to a target.
+      const moved = allEventsIn(d.base, d.ids);
+      const g0 = Math.min(...moved.map((ev) => ev.start));
+      const g1 = Math.max(...moved.map(eventEnd));
+      const trackIds = this.tracksOf(d.base, d.ids);
+      const sStart = this.snap(g0 + raw, exclude, { video: d.video, trackIds });
+      const startHit = this.snapHit;
+      const sEnd = this.snap(g1 + raw, exclude, { video: d.video, trackIds });
+      const endHit = this.snapHit;
+      const useEnd = endHit !== null && (startHit === null || Math.abs(endHit.t - (g1 + raw)) < Math.abs(startHit.t - (g0 + raw)));
+      this.snapHit = useEnd ? endHit : startHit;
+      // One delta for the whole group keeps linked audio and video in sync.
+      const delta = useEnd ? sEnd - g1 : sStart - g0;
       const row = this.rowAt(y);
       const typed = d.base.tracks.filter((t) => t.type === d.type);
       const over = row && row.track.type === d.type ? typed.findIndex((t) => t.id === row.track.id) : -1;
@@ -308,31 +630,55 @@ export class TimelineView {
     this.draw();
   }
 
+  private trackOf(id: Id): Id {
+    return findEvent(this.app.project, id)?.track.id ?? '';
+  }
+
+  private tracksOf(p: Project, ids: readonly Id[]): Set<Id> {
+    const set = new Set(ids);
+    return new Set(p.tracks.filter((t) => t.events.some((e) => set.has(e.id))).map((t) => t.id));
+  }
+
   private pointerUp(e: PointerEvent): void {
     const d = this.drag;
     this.drag = null;
-    this.snapLine = null;
+    this.snapHit = null;
+    this.shiftHeld = false;
     if (!d) return;
+    const app = this.app;
     if (d.kind === 'range') {
       // A click without a drag positions the cursor, as before.
-      if (!d.started && d.mode === 'new') this.app.seek(snapToFrame(Math.max(0, this.t(d.x0)), this.app.project.settings.rate));
-    } else if (d.kind === 'trim') this.app.end('Trim');
-    else if (d.kind === 'move') {
-      if (d.started) this.app.end('Move');
-      else this.app.seek(snapToFrame(Math.max(0, d.clickT), this.app.project.settings.rate));
+      if (!d.started && d.mode === 'new') app.seek(app.place(Math.max(0, this.t(d.x0))));
+    } else if (d.kind === 'trim') app.end('Trim');
+    else if (d.kind === 'fade') app.end(d.edge === 'in' ? 'Audio fade in' : 'Audio fade out');
+    else if (d.kind === 'marker') {
+      if (d.started) app.end('Move marker');
+      else app.seek(d.base);
+    } else if (d.kind === 'move') {
+      if (d.started) app.end('Move');
+      else if (d.shiftClick) {
+        const ti = app.project.tracks.indexOf(findEvent(app.project, d.anchor.id)?.track as Track);
+        this.selectRange(ti, d.anchor.start, eventEnd(d.anchor), d.shiftClick === 'add-range');
+      } else app.seek(app.place(Math.max(0, d.clickT)));
     } else if (d.kind === 'band' && Math.abs(d.x1 - d.x0) < 3 && Math.abs(d.y1 - d.y0) < 3) {
-      const [x] = this.local(e);
-      this.app.seek(snapToFrame(Math.max(0, this.t(x)), this.app.project.settings.rate));
+      const [x, y] = this.local(e);
+      const row = this.rowAt(y);
+      if (e.shiftKey && row && app.selectionAnchor) {
+        const t = this.t(x);
+        this.selectRange(row.index, t, t, e.ctrlKey || e.metaKey);
+      } else app.seek(app.place(Math.max(0, this.t(x))));
     }
     this.canvas.style.cursor = 'default';
     this.draw();
   }
 
   private cancelDrag(): void {
-    if (this.drag && (this.drag.kind === 'trim' || (this.drag.kind === 'move' && this.drag.started))) this.app.cancel();
-    if (this.drag?.kind === 'range' && this.drag.started) this.app.setTimeSelection(this.drag.base);
+    const d = this.drag;
+    if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker') && d.started))) this.app.cancel();
+    if (d?.kind === 'range' && d.started) this.app.setTimeSelection(d.base);
     this.drag = null;
-    this.snapLine = null;
+    this.snapHit = null;
+    this.shiftHeld = false;
     this.draw();
   }
 
@@ -345,6 +691,12 @@ export class TimelineView {
 
   private doubleClick(e: MouseEvent): void {
     const [x, y] = this.local(e);
+    if (y < MARKER_BAR) {
+      const m = this.markerAt(x);
+      if (m) this.renameMarker(m.id);
+      else this.renameMarker(this.app.insertMarker(this.snap(Math.max(0, this.t(x)), new Set())));
+      return;
+    }
     if (y < RULER) {
       // Double-clicking the selection bar selects the whole project's time.
       if (y < SEL_BAR) this.app.setTimeSelection([0, projectEnd(this.app.project)]);
@@ -374,8 +726,10 @@ export class TimelineView {
       const e = list[i] as VideoEvent;
       if (t < e.start - slack || t > eventEnd(e) + slack) continue;
       const f = videoFades(row.track, e);
-      if (f.fadeIn && t <= e.start + f.fadeIn) return { event: e, edge: 'in' };
-      if (f.fadeOut && t >= eventEnd(e) - f.fadeOut) return { event: e, edge: 'out' };
+      // A split chain's windows are anchored to the chain: its fade-in belongs to its first member, its exit fade to its last.
+      const [s0, s1] = f.span ? [f.span.start, f.span.end] : [e.start, eventEnd(e)];
+      if (f.fadeIn && t <= s0 + f.fadeIn) return { event: (f.span?.first ?? e) as VideoEvent, edge: 'in' };
+      if (f.fadeOut && t >= s1 - f.fadeOut) return { event: (f.span?.last ?? e) as VideoEvent, edge: 'out' };
       return null;
     }
     return null;
@@ -418,7 +772,7 @@ export class TimelineView {
     if (y >= SEL_BAR && Math.abs(x - this.x(app.time)) <= 6) {
       if (app.player.playing) app.player.pause();
       this.drag = { kind: 'scrub' };
-      app.seek(snapToFrame(Math.max(0, this.t(x)), app.project.settings.rate));
+      app.seek(app.place(Math.max(0, this.t(x))));
       return;
     }
     this.drag = { kind: 'range', mode: 'new', x0: x, anchor: t, started: false, base: app.timeSelection };
@@ -434,25 +788,78 @@ export class TimelineView {
       null,
       { label: 'Loop Playback', key: 'Q', checked: app.loopPlayback, run: () => app.setLoopPlayback(!app.loopPlayback) },
       { label: 'Render Selection…', run: () => this.onRenderSelection?.(), disabled: !r },
+      null,
+      { label: 'Insert Marker at Cursor', key: 'M', run: () => app.insertMarker() },
     ]);
   }
 
   onOpenEvent: ((id: Id, tab?: string) => void) | null = null;
+  /** Opens a track's Track FX. */
+  onTrackFx: ((trackId: Id) => void) | null = null;
+
+  /** An inline field over the marker's tag: Enter renames, Esc keeps the name. */
+  renameMarker(id: Id): void {
+    const list = this.app.project.markers ?? [];
+    const i = list.findIndex((m) => m.id === id);
+    if (i < 0) return;
+    const m = list[i];
+    const input = h('input', { class: 'marker-rename', value: m.name, maxlength: '500', 'aria-label': `Name of marker ${i + 1}`, placeholder: `Marker ${i + 1}` });
+    input.style.left = `${Math.max(0, Math.min(this.canvas.clientWidth - 160, this.x(m.time)))}px`;
+    let done = false;
+    const finish = (save: boolean) => {
+      if (done) return;
+      done = true;
+      input.remove();
+      if (save && input.value !== m.name) this.app.renameMarker(id, input.value);
+      this.canvas.focus();
+    };
+    input.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') finish(true); if (ev.key === 'Escape') finish(false); });
+    input.addEventListener('blur', () => finish(true));
+    this.canvas.parentElement!.append(input);
+    input.focus();
+    input.select();
+  }
+
+  private markerMenu(e: MouseEvent, x: number): void {
+    const app = this.app;
+    const m = this.markerAt(x);
+    const at = this.snap(Math.max(0, this.t(x)), new Set());
+    this.snapHit = null;
+    if (m) {
+      showMenu(e.clientX, e.clientY, [
+        { label: 'Go To', run: () => app.seek(m.time) },
+        { label: 'Rename…', run: () => this.renameMarker(m.id) },
+        { label: 'Delete', run: () => app.deleteMarker(m.id) },
+      ]);
+      return;
+    }
+    const markers = app.project.markers ?? [];
+    const sel = app.timeSelection;
+    showMenu(e.clientX, e.clientY, [
+      { label: 'Insert Marker Here', run: () => this.renameMarker(app.insertMarker(at)) },
+      { label: 'Insert Marker at Cursor', key: 'M', run: () => app.insertMarker() },
+      null,
+      { label: 'Delete Markers in Time Selection', disabled: !sel || !markers.some((x2) => x2.time >= sel[0] && x2.time < sel[1]), run: () => app.deleteMarker(...markers.filter((x2) => sel && x2.time >= sel[0] && x2.time < sel[1]).map((x2) => x2.id)) },
+      { label: 'Delete All Markers', disabled: !markers.length, run: () => app.deleteMarker(...markers.map((x2) => x2.id)) },
+    ]);
+  }
 
   private contextMenu(e: MouseEvent): void {
     e.preventDefault();
     const [x, y] = this.local(e);
+    if (y < MARKER_BAR) { this.markerMenu(e, x); return; }
     if (y < RULER) { this.rulerMenu(e); return; }
     const hit = this.hit(x, y);
     const app = this.app;
     const row = this.rowAt(y);
-    const at = snapToFrame(Math.max(0, this.t(x)), app.project.settings.rate);
+    const at = app.place(Math.max(0, this.t(x)));
     const tr = this.transitionAt(x, y);
     if (tr) {
       const { event: ev, edge } = tr;
       const spec = edge === 'in' ? ev.transition : ev.transitionOut;
       const track = row!.track;
-      const partners = edge === 'in' ? (ev.crossfadeFrom ?? []).filter((id) => track.events.some((o) => o.id === id && o.start < ev.start && eventEnd(o) > ev.start && eventEnd(o) < eventEnd(ev))) : [];
+      const partner = edge === 'in' ? crossfadePartner(track, ev.id) : null;
+      const partners = partner ? [partner.id] : [];
       const explicit = edge === 'in' ? ev.fadeIn : ev.fadeOut;
       showMenu(e.clientX, e.clientY, [
         { label: 'Transition Properties…', run: () => this.onTransition?.(ev.id, edge) },
@@ -633,7 +1040,7 @@ export class TimelineView {
   render(): void {
     // Headers rebuild only when what they show changes, and never during an edit: that
     // would replace the slider, field or header being dragged. The end of the edit renders again.
-    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}`).join('/') + `|${this.app.activeTrack}`;
+    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${(t.videoEffects ?? t.audioEffects ?? []).map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}`).join('/') + `|${this.app.activeTrack}`;
     if (sig !== this.headerSig && !this.app.history.inTransaction && !this.trackDrag) {
       this.headerSig = sig;
       this.renderHeaders();
@@ -673,8 +1080,13 @@ export class TimelineView {
       this.headers.querySelector('.track-drop')?.remove();
       this.draw();
       if (!commit || !d.started) return;
-      const to = d.to > d.from ? d.to - 1 : d.to;
-      if (to !== d.from) this.app.edit('Move track', (p) => moveTrack(p, d.id, to));
+      // A compositing parent moves with its family (the block from it to its last child).
+      const fam = compositingFamily(this.app.project.tracks, d.id);
+      const first = fam[0] ?? d.from;
+      const last = fam[fam.length - 1] ?? d.from;
+      if (d.to > first && d.to <= last + 1) return;
+      const to = d.to > first ? d.to - (last - first + 1) : d.to;
+      this.app.edit('Move track', (p) => moveTrack(p, d.id, to));
     };
     const up = () => finish(true);
     const cancel = () => finish(false);
@@ -695,13 +1107,13 @@ export class TimelineView {
     let to = 0;
     let acc = 0;
     for (const t of this.app.project.tracks) {
-      if (y > acc + trackHeight(t) / 2) to++;
-      acc += trackHeight(t);
+      if (y > acc + this.rowH(t) / 2) to++;
+      acc += this.rowH(t);
     }
     d.to = to;
     let line = this.headers.querySelector<HTMLElement>('.track-drop');
     if (!line) { line = h('div', { class: 'track-drop' }); this.headers.append(line); }
-    const at = this.app.project.tracks.slice(0, to).reduce((sum, t) => sum + trackHeight(t), 0);
+    const at = this.app.project.tracks.slice(0, to).reduce((sum, t) => sum + this.rowH(t), 0);
     line.style.top = `${at - this.scrollY - 1}px`;
     this.draw();
   }
@@ -719,6 +1131,27 @@ export class TimelineView {
     if (next === this.scrollY) return;
     this.scrollY = next;
     this.updateTrackDrag();
+  }
+
+  /**
+   * The compositing mode menu of a track (or a parent's group): hovering a
+   * mode previews it on the actual picture (a proposal, withdrawn when the
+   * menu closes); choosing one commits it as one undo step.
+   */
+  private compositeMenu(anchor: HTMLElement, trackId: Id, parent: boolean): void {
+    const app = this.app;
+    const track = app.project.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    const current = parent ? parentMode(track) : trackMode(track);
+    const owner = {};
+    const r = anchor.getBoundingClientRect();
+    showMenu(r.left, r.bottom + 2, COMPOSITE_MENU.map((m: CompositeMode) => ({
+      label: COMPOSITE_LABELS[m],
+      title: COMPOSITE_HELP[m],
+      checked: m === current,
+      preview: () => app.propose(owner, `Compositing mode: ${COMPOSITE_LABELS[m]}`, (p) => setTrack(p, trackId, parent ? { parentMode: m } : { compositeMode: m })),
+      run: () => { if (m !== current) app.setCompositeMode(trackId, m, parent); },
+    })), anchor, { onClose: () => app.withdraw(owner) });
   }
 
   private renderHeaders(): void {
@@ -774,18 +1207,40 @@ export class TimelineView {
       // Keyboard changes arrive without a pointer: each is one step.
       level.addEventListener('change', () => { if (base) set(Number(level.value), true); });
       level.addEventListener('dblclick', () => { endDrag(true); app.edit('Reset level', (p) => setTrack(p, track.id, { volume: 1 })); });
-      const grip = h('span', { class: 'track-grip', title: 'Drag to reorder the track' }, icon('grip', 14));
-      const el = h('div', { class: `track-header ${track.type}${app.activeTrack === track.id ? ' active' : ''}`, style: `height:${trackHeight(track)}px` },
+      const grip = h('span', { class: 'track-grip', title: 'Drag to reorder the track (a compositing parent moves with its children)' }, icon('grip', 14));
+      const chain = (video ? track.videoEffects : track.audioEffects) ?? [];
+      const fxOn = chain.some((f) => !f.bypass);
+      const fxBtn = h('button', { class: `toggle fx${fxOn ? ' on' : ''}`, type: 'button', title: `${video ? 'Video' : 'Audio'} Track FX${chain.length ? `: ${chain.length} effect${chain.length === 1 ? '' : 's'}` : ''}`, 'aria-label': 'Track FX', onclick: () => this.onTrackFx?.(track.id) }, icon('fx', 12));
+      const depth = trackDepth(track);
+      const rows: HTMLElement[] = [
         h('div', { class: 'track-top' },
           grip,
           h('span', { class: 'track-icon', title: video ? 'Video track' : 'Audio track' }, icon(video ? 'film' : 'wave', 14)),
           h('span', { class: 'track-num' }, String(index + 1)),
           name,
-          toggle('M', 'mute', track.mute, video ? 'Hide track' : 'Mute track'),
+          fxBtn,
+          toggle('M', 'mute', track.mute, video ? 'Hide track (with its compositing children)' : 'Mute track'),
           toggle('S', 'solo', track.solo, 'Solo track'),
         ),
-        h('div', { class: 'track-bottom' }, level, field.el),
-      );
+      ];
+      if (video) {
+        const parent = isCompositingParent(app.project, track.id);
+        const modeBtn = (which: 'track' | 'parent') => {
+          const mode = which === 'parent' ? parentMode(track) : trackMode(track);
+          const b = h('button', { class: `composite-btn${mode !== 'source-alpha' ? ' on' : ''}`, type: 'button', title: which === 'parent' ? `Parent composite mode: how this group combines with the tracks below (${COMPOSITE_LABELS[mode]})` : `Compositing mode: how this track combines with ${parent ? 'its children' : 'the tracks below'} (${COMPOSITE_LABELS[mode]})` }, which === 'parent' ? `⇊ ${COMPOSITE_LABELS[mode]}` : COMPOSITE_LABELS[mode]);
+          b.addEventListener('click', () => this.compositeMenu(b, track.id, which === 'parent'));
+          return b;
+        };
+        rows.push(h('div', { class: 'track-tools' },
+          modeBtn('track'),
+          ...(parent ? [modeBtn('parent')] : []),
+          h('span', { class: 'spacer' }),
+          h('button', { class: 'toggle', type: 'button', title: 'Make compositing parent: one level out (its children come with it)', 'aria-label': 'Make compositing parent', disabled: !canMakeParent(app.project, track.id), onclick: () => app.makeParent(track.id) }, '⇤'),
+          h('button', { class: 'toggle', type: 'button', title: 'Make compositing child of the track above (Ctrl: with its own children)', 'aria-label': 'Make compositing child', disabled: !canMakeChild(app.project, track.id), onclick: (ev: Event) => app.makeChild(track.id, (ev as MouseEvent).ctrlKey || (ev as MouseEvent).metaKey) }, '⇥'),
+        ));
+      }
+      rows.push(h('div', { class: 'track-bottom' }, level, field.el));
+      const el = h('div', { class: `track-header ${track.type}${app.activeTrack === track.id ? ' active' : ''}${depth ? ' child' : ''}`, style: `height:${this.rowH(track)}px;padding-left:${depth * INDENT}px` }, ...rows);
       el.addEventListener('pointerdown', (ev) => {
         app.activeTrack = track.id;
         this.headers.querySelectorAll('.track-header').forEach((x) => x.classList.toggle('active', x === el));
@@ -816,10 +1271,11 @@ export class TimelineView {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.fillStyle = C.bg;
     g.fillRect(0, 0, w, hgt);
-    const p = this.app.project;
+    const p = this.app.viewProject;
     const t0 = this.t(0);
     const t1 = this.t(w);
     this.headers.scrollTop = this.scrollY;
+    this.proposedIds = this.app.viewProject !== this.app.project ? this.newIds() : null;
 
     for (const r of this.rows()) {
       if (r.y > hgt || r.y + r.h < RULER) continue;
@@ -831,6 +1287,10 @@ export class TimelineView {
         g.fillStyle = 'rgba(118,157,220,0.12)';
         g.fillRect(0, r.y, w, r.h);
       }
+    }
+    this.drawGrid(w, hgt);
+    for (const r of this.rows()) {
+      if (r.y > hgt || r.y + r.h < RULER) continue;
       this.drawRow(r.track, r.y, r.h, t0, t1, w);
     }
 
@@ -844,13 +1304,14 @@ export class TimelineView {
       }
     }
     this.drawRuler(w);
+    this.drawMarkers(w, hgt);
     if (sel) {
       const sx0 = this.x(sel[0]);
       const sx1 = this.x(sel[1]);
       g.fillStyle = this.app.loopPlayback ? C.accent : '#8a929c';
-      g.fillRect(Math.max(0, sx0), 0, Math.max(1, Math.min(w, sx1) - Math.max(0, sx0)), SEL_BAR - 2);
+      g.fillRect(Math.max(0, sx0), RULER_TOP, Math.max(1, Math.min(w, sx1) - Math.max(0, sx0)), SEL_BAR - RULER_TOP - 2);
       g.fillStyle = C.text;
-      for (const sx of [sx0, sx1]) if (sx >= -1 && sx <= w + 1) g.fillRect(Math.round(sx), 0, 1, hgt);
+      for (const sx of [sx0, sx1]) if (sx >= -1 && sx <= w + 1) g.fillRect(Math.round(sx), RULER_TOP, 1, hgt - RULER_TOP);
     }
     const px = this.x(this.app.time);
     if (px >= -1 && px <= w + 1) {
@@ -863,13 +1324,9 @@ export class TimelineView {
       g.closePath();
       g.fill();
     }
-    const snapT = this.snapLine ?? this.dropHint?.t ?? null;
-    if (snapT !== null) {
-      g.fillStyle = C.accent;
-      g.fillRect(Math.round(this.x(snapT)), RULER, 1, hgt - RULER);
-    }
+    this.drawSnap(hgt);
     if (this.trackDrag?.started) {
-      const y = RULER - this.scrollY + p.tracks.slice(0, this.trackDrag.to).reduce((sum, t) => sum + trackHeight(t), 0);
+      const y = RULER - this.scrollY + p.tracks.slice(0, this.trackDrag.to).reduce((sum, t) => sum + this.rowH(t), 0);
       g.fillStyle = C.accent;
       g.fillRect(0, y - 1, w, 2);
     }
@@ -888,6 +1345,106 @@ export class TimelineView {
       g.fillText('Drag media here from Project Media or your file manager', w / 2, RULER + Math.min(80, (hgt - RULER) / 2));
       g.textAlign = 'left';
     }
+    this.renderScrollbars();
+  }
+
+  /** Ids of events the shown proposal adds (drawn dashed), cached per committed project. */
+  private proposedIds: Set<Id> | null = null;
+  private committedIds: { p: Project; ids: Set<Id> } | null = null;
+
+  private newIds(): Set<Id> {
+    const p = this.app.project;
+    if (this.committedIds?.p !== p) this.committedIds = { p, ids: new Set(p.tracks.flatMap((t) => t.events.map((e) => e.id))) };
+    const known = this.committedIds.ids;
+    const out = new Set<Id>();
+    for (const t of this.app.viewProject.tracks) for (const e of t.events) if (!known.has(e.id)) out.add(e.id);
+    return out;
+  }
+
+  /** The snap indicator: across the timeline, or on the target's track for event edges; dashed when quantization moved the edit off the target. */
+  private drawSnap(hgt: number): void {
+    const g = this.g;
+    const hit = this.snapHit;
+    const t = hit?.t ?? this.dropHint?.t ?? null;
+    if (t === null) return;
+    let y0 = RULER;
+    let y1 = hgt;
+    if (hit?.trackId) {
+      const r = this.rows().find((x) => x.track.id === hit.trackId);
+      if (r) { y0 = r.y; y1 = r.y + r.h; }
+    }
+    const x = Math.round(this.x(t));
+    g.fillStyle = hit?.kind === 'marker' ? C.marker : C.accent;
+    if (hit && hit.placed !== hit.t) {
+      for (let y = y0; y < y1; y += 6) g.fillRect(x, y, 1, 3);
+      g.fillRect(Math.round(this.x(hit.placed)), y0, 1, y1 - y0);
+    } else g.fillRect(x, y0, 1, y1 - y0);
+  }
+
+  /** Grid lines at the project's grid spacing; drawn thinned when too dense to read (snapping keeps the chosen interval). */
+  private drawGrid(w: number, hgt: number): void {
+    const s = this.app.viewProject.settings;
+    const spacing = spacingTicks(gridOf(s), s);
+    if (spacing === null) return;
+    let step = spacing;
+    while (step * this.pxPerTick < 6) step *= 2;
+    const lines = gridLines(this.t(0), this.t(w), step);
+    if (!lines) return;
+    const g = this.g;
+    const r = rulerOf(s);
+    const musical = ['measure', 'beat'].includes(gridOf(s).unit) || !['frame', 'sample', 'second', 'millisecond', 'microsecond'].includes(gridOf(s).unit);
+    const measure = measureTicks(r);
+    for (const t of lines) {
+      const downbeat = musical && Math.abs(t / measure - Math.round(t / measure)) < 1e-6;
+      g.fillStyle = downbeat ? 'rgba(229,231,234,0.16)' : 'rgba(229,231,234,0.07)';
+      g.fillRect(Math.round(this.x(t)), RULER, 1, hgt - RULER);
+    }
+  }
+
+  /** Marker tags in the marker bar (numbered in time order, with their names) and their guides across the tracks. */
+  private drawMarkers(w: number, hgt: number): void {
+    const g = this.g;
+    g.fillStyle = '#1f2226';
+    g.fillRect(0, 0, w, MARKER_BAR);
+    g.fillStyle = C.line;
+    g.fillRect(0, MARKER_BAR - 1, w, 1);
+    const list = this.app.viewProject.markers ?? [];
+    if (!list.length) return;
+    // Only the markers in view (binary search), at most one per pixel column: a zoomed-out view of
+    // thousands costs what its width does. Guides are one dashed path.
+    let lo = 0;
+    let hi = list.length;
+    const t0 = this.t(-200);
+    const t1 = this.t(w);
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].time < t0) lo = mid + 1; else hi = mid; }
+    g.font = '10px system-ui, sans-serif';
+    const shown: { m: Marker; i: number; x: number }[] = [];
+    for (let i = lo; i < list.length && list[i].time <= t1; i++) {
+      const x = Math.round(this.x(list[i].time));
+      if (shown.length && shown[shown.length - 1].x === x) { shown[shown.length - 1] = { m: list[i], i, x }; continue; }
+      shown.push({ m: list[i], i, x });
+    }
+    g.save();
+    g.strokeStyle = 'rgba(232,166,62,0.35)';
+    g.lineWidth = 1;
+    g.setLineDash([2, 3]);
+    g.beginPath();
+    for (const { x } of shown) { g.moveTo(x + 0.5, RULER); g.lineTo(x + 0.5, hgt); }
+    g.stroke();
+    g.restore();
+    shown.forEach(({ m, i, x }, k) => {
+      // Crowded markers: a tag only as wide as the gap to the next one; the number shows when it fits.
+      const next = shown[k + 1]?.x ?? Infinity;
+      const tw = Math.max(1, Math.min(this.tagWidth(m, i), next - x));
+      g.fillStyle = C.marker;
+      g.fillRect(x, 1, tw, MARKER_BAR - 3);
+      if (tw >= 12) {
+        g.fillStyle = '#1a1406';
+        g.fillText(`${i + 1}${m.name ? ` ${m.name}` : ''}`, x + 3, MARKER_BAR - 5, tw - 5);
+      }
+      g.fillStyle = C.marker;
+      g.fillRect(x, 1, 1, MARKER_BAR - 2);
+    });
   }
 
   /**
@@ -920,34 +1477,53 @@ export class TimelineView {
     flush();
   }
 
+  /** Ruler marks for the zoom level and the ruler format: major (labeled) and minor intervals in ticks. */
+  private rulerSteps(): { major: number; minor: number } {
+    const s = this.app.viewProject.settings;
+    const r = rulerOf(s);
+    const minPx = 80;
+    if (r.format === 'measures-beats') {
+      const beat = beatTicks(r);
+      const measure = measureTicks(r);
+      const choices = [beat / 16, beat / 4, beat, measure, measure * 2, measure * 4, measure * 8, measure * 16, measure * 64];
+      const major = choices.find((c) => c * this.pxPerTick >= minPx) ?? choices[choices.length - 1];
+      return { major, minor: major >= measure ? (major === measure ? beat : major / 4) : major / 4 };
+    }
+    const steps = [1 / 30, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
+    let step = (steps.find((x) => x * this.pxPerSecond >= minPx) ?? 3600) * TICKS_PER_SECOND;
+    const frame = frameTicks(s.rate);
+    if (r.format === 'frames' || r.format === 'time-frames' || r.format === 'smpte-drop') {
+      if (step < frame) step = frame;
+      else if (step < TICKS_PER_SECOND) step = Math.max(frame, Math.round(step / frame) * frame);
+    }
+    return { major: step, minor: step / 5 };
+  }
+
   private drawRuler(w: number): void {
     const g = this.g;
-    const rate = this.app.project.settings.rate;
+    const s = this.app.viewProject.settings;
     g.fillStyle = C.ruler;
-    g.fillRect(0, 0, w, RULER);
+    g.fillRect(0, RULER_TOP, w, RULER - RULER_TOP);
     g.fillStyle = C.line;
     g.fillRect(0, RULER - 1, w, 1);
-    const steps = [1 / 30, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
-    const minPx = 80;
-    let step = steps.find((s) => s * this.pxPerSecond >= minPx) ?? 3600;
-    const frameSec = frameTicks(rate) / TICKS_PER_SECOND;
-    if (step < frameSec) step = frameSec;
-    const minor = step / 5;
-    const s0 = Math.floor(this.t(0) / TICKS_PER_SECOND / minor) * minor;
+    const { major, minor } = this.rulerSteps();
     g.font = '10px ui-monospace, Consolas, monospace';
     g.fillStyle = C.dim;
-    for (let s = s0; ; s += minor) {
-      const x = this.x(s * TICKS_PER_SECOND);
+    const k0 = Math.floor(this.t(0) / minor);
+    const ratio = Math.round(major / minor);
+    for (let k = Math.max(0, k0); ; k++) {
+      const t = Math.round(k * minor);
+      const x = this.x(t);
       if (x > w) break;
-      const major = Math.abs(s / step - Math.round(s / step)) < 1e-6;
-      g.fillRect(Math.round(x), major ? RULER - 12 : RULER - 5, 1, major ? 11 : 4);
-      if (major && x >= -50) g.fillText(formatTimecode(Math.round(s * TICKS_PER_SECOND), rate), x + 3, 11);
+      const isMajor = k % ratio === 0;
+      g.fillRect(Math.round(x), isMajor ? RULER - 12 : RULER - 5, 1, isMajor ? 11 : 4);
+      if (isMajor && x >= -80) g.fillText(formatRuler(t, s), x + 3, RULER_TOP + 11);
     }
   }
 
   private drawEvent(e: TimelineEvent, track: Track, y: number, rowH: number, viewW: number): void {
     const g = this.g;
-    const p = this.app.project;
+    const p = this.app.viewProject;
     const x0 = this.x(e.start);
     const x1 = this.x(eventEnd(e));
     const left = Math.max(-2, x0);
@@ -1012,6 +1588,11 @@ export class TimelineView {
     // Transitions other than a linear dissolve are named over their window.
     const f = e.type === 'video' ? videoFades(track, e) : eventFades(track, e.id);
     const crossIn = eventFades(track, e.id).fadeIn;
+    // A split chain's windows are anchored to the chain; each member draws the part inside it (the drawing is clipped).
+    const [s0, s1] = f.span ? [f.span.start, f.span.end] : [e.start, eventEnd(e)];
+    const xs0 = this.x(s0);
+    const xs1 = this.x(s1);
+    const specs = e.type === 'video' ? fadeSpecs(e, f) : {};
     g.strokeStyle = 'rgba(229,231,234,0.8)';
     g.lineWidth = 1;
     const badge = (xa: number, xb: number, text: string) => {
@@ -1023,26 +1604,63 @@ export class TimelineView {
       g.fillStyle = C.text;
       g.fillText(text, xa + 6, top + head + 12, w - 8);
     };
-    if (f.fadeIn > 0) {
-      const xe = this.x(e.start + f.fadeIn);
+    if (f.fadeIn > 0 && e.start < s0 + f.fadeIn) {
+      const xe = this.x(s0 + f.fadeIn);
       g.beginPath();
-      g.moveTo(x0, top + hh);
+      g.moveTo(xs0, top + hh);
       g.lineTo(xe, top + head);
-      if (crossIn > 0) { g.moveTo(x0, top + head); g.lineTo(xe, top + hh); }
+      if (crossIn > 0) { g.moveTo(xs0, top + head); g.lineTo(xe, top + hh); }
       g.stroke();
-      const spec = e.type === 'video' ? e.transition : undefined;
-      if (spec && (spec.kind !== 'dissolve' || spec.interp !== 'linear')) badge(x0, xe, TRANSITION_INFO[spec.kind].name);
+      const spec = specs.inSpec;
+      if (spec && (spec.kind !== 'dissolve' || spec.interp !== 'linear')) badge(Math.max(x0, xs0), Math.min(x1, xe), TRANSITION_INFO[spec.kind].name);
     }
-    if (e.type === 'video' && f.fadeOut > 0) {
-      const xs = this.x(eventEnd(e) - f.fadeOut);
+    if (e.type === 'video' && f.fadeOut > 0 && eventEnd(e) > s1 - f.fadeOut) {
+      const xs = this.x(s1 - f.fadeOut);
       g.beginPath();
       g.moveTo(xs, top + head);
-      g.lineTo(x1, top + hh);
+      g.lineTo(xs1, top + hh);
       g.stroke();
-      const spec = e.transitionOut;
-      if (spec && (spec.kind !== 'dissolve' || spec.interp !== 'linear')) badge(xs, x1, TRANSITION_INFO[spec.kind].name);
+      const spec = specs.outSpec;
+      if (spec && (spec.kind !== 'dissolve' || spec.interp !== 'linear')) badge(Math.max(x0, xs), Math.min(x1, xs1), TRANSITION_INFO[spec.kind].name);
+    }
+    // Explicit audio fades: their gain curves, from silence at the edge to full level.
+    if (e.type === 'audio') {
+      g.strokeStyle = 'rgba(255,226,140,0.9)';
+      const curve = (len: number, shape: Parameters<typeof fadeShape>[0], out: boolean) => {
+        const xa = out ? this.x(s1 - len) : xs0;
+        const xb = out ? xs1 : this.x(s0 + len);
+        const n = Math.max(2, Math.min(64, Math.round(xb - xa)));
+        g.beginPath();
+        for (let i = 0; i <= n; i++) {
+          const u = i / n;
+          const gain = fadeShape(shape, out ? 1 - u : u);
+          const xx = xa + (xb - xa) * u;
+          const yy = top + head + (hh - head) * (1 - gain);
+          if (i) g.lineTo(xx, yy); else g.moveTo(xx, yy);
+        }
+        g.stroke();
+      };
+      const x = explicitFades(e, f);
+      if (x.fin && e.start < s0 + x.fin) curve(x.fin, x.inCurve, false);
+      if (x.fout && eventEnd(e) > s1 - x.fout) curve(x.fout, x.outCurve, true);
+      if (selected) {
+        // Fade handles at the top corners (where the fades end): one pair per split chain, drawn
+        // by whichever member they fall in (the drawing is clipped to each member).
+        g.fillStyle = '#ffe28c';
+        g.fillRect(this.x(s0 + x.fin) - 2, top, 5, 5);
+        g.fillRect(this.x(s1 - x.fout) - 3, top, 5, 5);
+      }
     }
     g.restore();
+    if (this.proposedIds?.has(e.id)) {
+      // Proposed (not yet applied): a dashed outline.
+      g.save();
+      g.setLineDash([4, 3]);
+      g.strokeStyle = '#ffe28c';
+      g.lineWidth = 2;
+      g.strokeRect(x0 + 1, top + 1, Math.max(1, x1 - x0 - 2), hh - 2);
+      g.restore();
+    }
     // Source end reached: a notch on the event's right edge.
     const limit = sourceLimit(p, e);
     if (Number.isFinite(limit) && e.offset + e.length >= limit) {

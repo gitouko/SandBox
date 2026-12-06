@@ -15,11 +15,23 @@
  * at those logical times wrapped into the file, so the processed audio
  * continues across loop boundaries on the event's unwrapped clock.
  *
+ * Bounded processing (0.1.5): a run longer than `CHUNK_SECONDS` is processed
+ * in fixed chunks of its own sample index. Each chunk is a gated segment that
+ * starts `PREROLL_SECONDS` before the chunk (so the processor has settled)
+ * and continues `LOOKAHEAD_SECONDS` past it (so the gate after it does not
+ * reach the chunk's own samples); consecutive chunks are joined by an
+ * equal-power crossfade over the last `JOIN_SECONDS` before each boundary.
+ * Every sample is a fixed function of the run, whichever chunk is processed
+ * first, so playback and export stay identical; a seek deep into a long event
+ * waits for one chunk instead of everything before it. A run of one chunk is
+ * processed exactly as before (one gated segment).
+ *
  * Processing happens off the main thread in a worker (or in-thread where no
- * worker is given, as in tests), one run at a time, in the order requested,
- * and arrives progressively: the mixer plays what is ready and reports the
- * rest as missing. Results are cached by media generation, source range,
- * pitch and loop; least recently used runs are dropped beyond a budget.
+ * worker is given, as in tests), one chunk at a time, starting with the chunk
+ * that playback or export needs next, and arrives progressively: the mixer
+ * plays what is ready and reports the rest as missing. Results are cached by
+ * media generation, source range, pitch and loop; least recently used runs
+ * are dropped beyond a budget.
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
@@ -78,6 +90,12 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
 /** Processes one run's input; `onPiece` receives consecutive output pieces. Rejects with an AbortError when aborted. */
 export type PitchBackend = ((input: Float32Array[], sampleRate: number, cents: number, onPiece: (offset: number, data: Float32Array[]) => void, signal: AbortSignal) => Promise<void>) & { dispose?: () => void };
 
+/** Bounded processing: chunk length, pre-roll, lookahead and join crossfade, in seconds of source. */
+export const CHUNK_SECONDS = 8;
+export const PREROLL_SECONDS = 0.5;
+export const LOOKAHEAD_SECONDS = 0.25;
+export const JOIN_SECONDS = 0.03;
+
 export interface Run {
   key: string;
   assetId: Id;
@@ -91,8 +109,21 @@ export interface Run {
   loop: Ticks;
   l: Float32Array;
   r: Float32Array;
-  /** Samples processed so far, from the start. */
-  ready: number;
+  /** Chunk length, join crossfade, pre-roll and lookahead in samples. */
+  chunk: number;
+  xf: number;
+  pre: number;
+  ahead: number;
+  /** Per chunk: output samples delivered, counted from the chunk's input start (`chunkInput`). */
+  filled: Int32Array;
+  /** Per chunk: complete. */
+  complete: Uint8Array;
+  /** Per boundary c (between chunks c − 1 and c): crossfaded. */
+  joined: Uint8Array;
+  /** Chunk c's own output before its boundary, awaiting the join with chunk c − 1. */
+  early: Map<number, [Float32Array, Float32Array]>;
+  /** The run index processing should continue from (where playback or export needs audio next). */
+  want: number;
   done: Promise<void>;
   error: Error | null;
   settle: () => void;
@@ -102,6 +133,35 @@ export interface Run {
   /** An export is waiting for it: never abandon. */
   awaited: boolean;
   abort: AbortController;
+}
+
+/** The input range [a, b) of chunk `c` (run indices). */
+export function chunkInput(run: Pick<Run, 'n' | 'chunk' | 'pre' | 'ahead'>, c: number): [number, number] {
+  const count = Math.ceil(run.n / run.chunk);
+  if (count <= 1) return [0, run.n];
+  return [Math.max(0, c * run.chunk - run.pre), Math.min(run.n, (c + 1) * run.chunk + run.ahead)];
+}
+
+/** Whether run sample `i` is processed (indices outside the run are silence, always ready). */
+export function runReady(run: Run, i: number): boolean {
+  if (i < 0 || i >= run.n) return true;
+  const c = Math.floor(i / run.chunk);
+  const count = run.complete.length;
+  // The last `xf` samples before a boundary are the join: both chunks are needed.
+  if (c + 1 < count && i >= (c + 1) * run.chunk - run.xf) return !!run.joined[c + 1];
+  return i - chunkInput(run, c)[0] < run.filled[c];
+}
+
+/** The end of the processed stretch starting at `i` within its chunk (`i` itself when not ready). */
+export function runReadyEnd(run: Run, i: number): number {
+  if (i < 0 || i >= run.n || !runReady(run, i)) return i;
+  const c = Math.floor(i / run.chunk);
+  const count = run.complete.length;
+  const a = chunkInput(run, c)[0];
+  let end = Math.min(run.n, a + run.filled[c], (c + 1) * run.chunk);
+  if (c + 1 < count && !run.joined[c + 1]) end = Math.min(end, (c + 1) * run.chunk - run.xf);
+  else if (c + 1 < count && end >= (c + 1) * run.chunk - run.xf) end = (c + 1) * run.chunk;
+  return Math.max(i, end);
 }
 
 /** About two minutes of 48 kHz stereo; runs in use are kept beyond it. */
@@ -132,7 +192,7 @@ export class PitchCache {
   }
 
   /** The run an event reads, if the event is pitched and its media is attached. */
-  private spec(p: Project, track: Track, e: AudioEvent): Omit<Run, 'l' | 'r' | 'ready' | 'done' | 'error' | 'settle' | 'lastUsed' | 'wanted' | 'awaited' | 'abort'> | null {
+  private spec(p: Project, track: Track, e: AudioEvent): Pick<Run, 'key' | 'assetId' | 'generation' | 'rate' | 'i0' | 'n' | 'cents' | 'loop'> | null {
     const spec = pitchRuns(track).get(e.id);
     const rate = this.pcm.rateOf(e.source.assetId);
     if (!spec || !rate) return null;
@@ -162,6 +222,7 @@ export class PitchCache {
   prepare(p: Project, t0: Ticks, t1: Ticks, awaited = false): Promise<void> {
     const now = performance.now();
     const jobs: Promise<void>[] = [];
+    const wantFirst = new Set<Run>();
     for (const { event: e, track } of audioParts(p, t0, t1)) {
       if (!e.pitch) continue;
       const s = this.spec(p, track, e);
@@ -173,6 +234,11 @@ export class PitchCache {
       }
       run.wanted = now;
       run.awaited ||= awaited;
+      // Where this mix needs the run first: processing continues from there.
+      const nt = TICKS_PER_SECOND / run.rate;
+      const idx = Math.max(0, Math.min(run.n - 1, Math.floor((e.offset + Math.max(0, t0 - e.start)) / nt) - run.i0));
+      run.want = wantFirst.has(run) ? Math.min(run.want, idx) : idx;
+      wantFirst.add(run);
       jobs.push(run.done.then(() => { if (run.error) throw run.error; }));
     }
     this.pump();
@@ -182,8 +248,12 @@ export class PitchCache {
   private create(s: NonNullable<ReturnType<PitchCache['spec']>>): Run {
     let settle = () => {};
     const done = new Promise<void>((res) => { settle = res; });
+    const chunk = Math.max(1, Math.round(CHUNK_SECONDS * s.rate));
+    const count = Math.max(1, Math.ceil(s.n / chunk));
     const run: Run = {
-      ...s, l: new Float32Array(s.n), r: new Float32Array(s.n), ready: 0, done, error: null, settle,
+      ...s, l: new Float32Array(s.n), r: new Float32Array(s.n), done, error: null, settle,
+      chunk, xf: Math.round(JOIN_SECONDS * s.rate), pre: Math.round(PREROLL_SECONDS * s.rate), ahead: Math.round(LOOKAHEAD_SECONDS * s.rate),
+      filled: new Int32Array(count), complete: new Uint8Array(count), joined: new Uint8Array(count), early: new Map(), want: 0,
       lastUsed: performance.now(), wanted: performance.now(), awaited: false, abort: new AbortController(),
     };
     this.runs.set(run.key, run);
@@ -222,14 +292,16 @@ export class PitchCache {
 
   private async process(run: Run): Promise<void> {
     try {
-      const input = await this.gather(run);
-      if (this.runs.get(run.key) !== run || this.library.generation(run.assetId) !== run.generation) throw new DOMException('Media changed', 'AbortError');
-      await this.backend()(input, run.rate, run.cents, (offset, data) => {
-        run.l.set(data[0], offset);
-        run.r.set(data[1] ?? data[0], offset);
-        run.ready = offset + data[0].length;
+      for (let c = this.nextChunk(run); c >= 0; c = this.nextChunk(run)) {
+        const [a, b] = chunkInput(run, c);
+        const input = await this.gather(run, a, b);
+        if (this.runs.get(run.key) !== run || this.library.generation(run.assetId) !== run.generation) throw new DOMException('Media changed', 'AbortError');
+        await this.backend()(input, run.rate, run.cents, (offset, data) => this.deliver(run, c, a, offset, data), run.abort.signal);
+        run.complete[c] = 1;
+        this.join(run, c);
+        this.join(run, c + 1);
         this.onProgress?.();
-      }, run.abort.signal);
+      }
       this.finish(run, null);
     } catch (e) {
       const aborted = (e as DOMException).name === 'AbortError';
@@ -240,20 +312,73 @@ export class PitchCache {
     }
   }
 
-  /** The run's input: source samples at its logical positions, wrapped into the file for looping media. */
-  private async gather(run: Run): Promise<Float32Array[]> {
+  /** The next chunk to process: the first incomplete one from where audio is wanted, then any earlier one. */
+  private nextChunk(run: Run): number {
+    const count = run.complete.length;
+    const from = Math.min(count - 1, Math.floor(run.want / run.chunk));
+    for (let c = from; c < count; c++) if (!run.complete[c]) return c;
+    for (let c = 0; c < from; c++) if (!run.complete[c]) return c;
+    return -1;
+  }
+
+  /** A piece of chunk `c`'s output (`offset` from its input start `a`): its own samples go to the run, the part before its boundary waits for the join. */
+  private deliver(run: Run, c: number, a: number, offset: number, data: Float32Array[]): void {
+    const L = data[0];
+    const Rr = data[1] ?? data[0];
+    const own0 = c * run.chunk;
+    const own1 = Math.min(run.n, (c + 1) * run.chunk);
+    const count = run.complete.length;
+    for (let j = 0; j < L.length; j++) {
+      const k = a + offset + j;
+      if (k >= own0 && k < own1) {
+        // A chunk's last `xf` samples are crossfaded later; until then they hold this chunk's output.
+        if (!(c + 1 < count && run.joined[c + 1] && k >= own1 - run.xf)) { run.l[k] = L[j]; run.r[k] = Rr[j]; }
+      } else if (c > 0 && k >= own0 - run.xf && k < own0) {
+        let e = run.early.get(c);
+        if (!e) { e = [new Float32Array(run.xf), new Float32Array(run.xf)]; run.early.set(c, e); }
+        e[0][k - (own0 - run.xf)] = L[j];
+        e[1][k - (own0 - run.xf)] = Rr[j];
+      }
+    }
+    run.filled[c] = Math.max(run.filled[c], offset + L.length);
+    // The join after this chunk needs this chunk's samples before the boundary.
+    this.join(run, c + 1);
+    this.join(run, c);
+    this.onProgress?.();
+  }
+
+  /** Crossfades boundary c (equal power) once chunk c − 1 is complete and chunk c has delivered its samples before the boundary. */
+  private join(run: Run, c: number): void {
+    if (c <= 0 || c >= run.complete.length || run.joined[c] || !run.complete[c - 1]) return;
+    const b = c * run.chunk;
+    const [a] = chunkInput(run, c);
+    if (run.filled[c] < b - a) return;
+    const e = run.early.get(c)!;
+    for (let j = 0; j < run.xf; j++) {
+      const k = b - run.xf + j;
+      const w = ((j + 0.5) / run.xf) * (Math.PI / 2);
+      run.l[k] = run.l[k] * Math.cos(w) + e[0][j] * Math.sin(w);
+      run.r[k] = run.r[k] * Math.cos(w) + e[1][j] * Math.sin(w);
+    }
+    run.early.delete(c);
+    run.joined[c] = 1;
+  }
+
+  /** The run's input over run indices [a, b): source samples at its logical positions, wrapped into the file for looping media. */
+  private async gather(run: Run, a: number, b: number): Promise<Float32Array[]> {
     const nt = TICKS_PER_SECOND / run.rate;
-    const l = new Float32Array(run.n);
-    const r = new Float32Array(run.n);
+    const n = b - a;
+    const l = new Float32Array(n);
+    const r = new Float32Array(n);
     if (!run.loop) {
-      await this.pcm.load(run.assetId, run.i0, run.i0 + run.n);
-      for (let k = 0; k < run.n;) {
-        const i = run.i0 + k;
+      await this.pcm.load(run.assetId, run.i0 + a, run.i0 + b);
+      for (let k = 0; k < n;) {
+        const i = run.i0 + a + k;
         if (i < 0) { k++; continue; }
         const c = this.pcm.chunkAt(run.assetId, i, run.rate);
         if (!c) throw new Error('audio could not be decoded');
         const from = i - c.base;
-        const count = Math.min(run.n - k, c.chunk.l.length - from);
+        const count = Math.min(n - k, c.chunk.l.length - from);
         l.set(c.chunk.l.subarray(from, from + count), k);
         r.set(c.chunk.r.subarray(from, from + count), k);
         k += count;
@@ -262,9 +387,9 @@ export class PitchCache {
     }
     await this.pcm.load(run.assetId, 0, Math.ceil(run.loop / nt) + 1);
     const at: [number, number] = [0, 0];
-    for (let k = 0; k < run.n; k++) {
+    for (let k = 0; k < n; k++) {
       // Logical sample times are whole ticks, so wrapping them is exact; the media position may fall between samples.
-      const m = (((run.i0 + k) * nt) % run.loop + run.loop) % run.loop;
+      const m = (((run.i0 + a + k) * nt) % run.loop + run.loop) % run.loop;
       if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt, at)) throw new Error('audio could not be decoded');
       l[k] = at[0];
       r[k] = at[1];
@@ -277,7 +402,7 @@ export class PitchCache {
     this.runs.delete(run.key);
     this.resident -= run.n;
     run.abort.abort();
-    if (!run.error && run.ready < run.n) this.finish(run, new Error('Pitch processing was canceled.'));
+    if (!run.error && run.complete.some((x) => !x)) this.finish(run, new Error('Pitch processing was canceled.'));
   }
 
   private evict(): void {

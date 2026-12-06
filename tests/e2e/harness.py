@@ -1,10 +1,10 @@
 """Shared helpers for SandBox browser checks: serves the built app plus test media
 and launches the system Chrome (real Chrome build with proprietary codecs)."""
-import functools, http.server, os, threading, urllib.parse
+import functools, http.server, os, re, threading, urllib.parse
 from playwright.sync_api import sync_playwright
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DIST = os.path.join(HERE, '..', '..', 'dist')
+DIST = os.environ.get('SANDBOX_DIST') or os.path.join(HERE, '..', '..', 'dist')
 MEDIA = os.path.join(HERE, 'media')
 CHROME = os.environ.get('CHROME', '/usr/bin/google-chrome')
 # The owner's private regression project: the newest fixture present (0.1.2, then 0.1.1, then
@@ -109,3 +109,9 @@ def migrated(project):
                             anim[pid].append(key)
                     fx['anim'] = anim
     return p
+
+
+# The current project format and app version, read from the sources, so checks need no update when they change.
+_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src')
+FORMAT_VERSION = int(re.search(r"export const FORMAT_VERSION = (\d+);", open(os.path.join(_SRC, 'core', 'projectFile.ts')).read()).group(1))
+APP_VERSION = re.search(r"export const APP_VERSION = '([^']+)';", open(os.path.join(_SRC, 'app.ts')).read()).group(1)
