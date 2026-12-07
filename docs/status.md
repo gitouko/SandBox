@@ -1,15 +1,144 @@
 # Status and continuation
 
-Updated: 2026-12-07, at the end of the Prototype 0.2.2 session ("Advanced Track Processing & Legacy Compatibility").
+Updated: 2026-12-07, at the end of the Prototype 0.2.3 session ("Advanced Masking, Animation & Native Compatibility Recovery").
 
 ## Where things stand
+
+- **Version:** 0.2.3 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.3`).
+- **Base:** 0.2.2 (`4214e73`), continued in place (same architecture). The work is committed in the agent's clone as stage commits after `4214e73` (history in `sandbox-history-0.2.3.bundle`) and delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/`.
+- **Project format 9.** 0.2.3 opens formats 1–8 with their meaning and saves format 9, which 0.2.2 refuses with its "newer SandBox" message. Opening a format 8 project never applies its kept native masks (Re-evaluate does, on request). Native `.veg` files are only read.
+- **Dependencies:** unchanged; no new or upgraded dependency. **No third-party code copied.** BananaV (`b90f413…`, still its current revision) was consulted for mask facts only; the VegTips list (MIT) for plug-in names only. Both are listed in `THIRD_PARTY_NOTICES.md` and [veg-format.md](veg-format.md).
+
+## What 0.2.3 changed
+
+| Area | 0.2.2 | 0.2.3 |
+|---|---|---|
+| Track display colour | Header and a 3 px band on events | **Whole events**: body, label bar, label text (the higher-contrast of two), waveform, for video, audio and generated events, new, moved and existing, at every zoom including compact rows; the selected accent and the missing-media warning stay; presentation only |
+| Pan/Crop masks | Native masks kept, not applied | **Editable Bézier masks** in the Pan/Crop window's **Mask** mode: pen (click for corners, drag for handles, close on the first anchor or Enter), normal edit (anchors, handles, whole paths; Shift adds, Alt splits a handle), add/remove anchor, split tangent, rectangle and ellipse (Shift square/circle, Ctrl from the centre), transform (move, scale, rotate); several paths, each positive, negative or disabled, with opacity, feather (none, in, out, both; 0–50 % of the shorter side), anti-alias, open/closed; path list (order, duplicate, delete), anchor fields (point, handles, kind), path fields (position, size, rotate by, flip); a coverage overlay; Apply to FX; Live Preview; every gesture one undo step |
+| Mask animation | — | Its own **Mask** keyframe lane (Event FX keyframe view and the Pan/Crop window): keys at the cursor, the six curves, per-path opacity and feather rows; paths interpolate by id, anchors when their ids match (otherwise the earlier key holds) |
+| Rendering | — | Masks rasterized per frame (CPU, cached as a texture per shape and size) and applied on the GPU after the post-Pan/Crop effects: cut, or with Apply to FX a mix of the unprocessed and processed picture; unmasked events keep their exact paths |
+| Native masks | Kept, reported "not applied" | **Applied at import** with ids and times kept exactly (64-bit as decimal strings); findings for older layouts, unknown kinds, clamped feathering, topology changes, duplicates, truncation |
+| Re-evaluate | Effects only | Also **masks** of projects imported by 0.2.2 (mask-only events included): previewed, Cancel restores, Apply is one undo step; never over a user's mask, never a mask the user removed, never twice |
+| Copied effects | Copies, splits and pastes could share native provenance | **`cloneEffects`**: every copy has its own effect ids (video and audio) and its records follow them, so the report, recovery and deletions stay coherent |
+| Reports | Counts of sampled findings could overstate | The current report says how a count is known: exact, as imported (`12×*`), or a range after removals (`3–12×`); JSON schema 3 |
+| Native names | 11 legacy classes named | +18 from the VegTips list (VEGAS legacy Threshold, Wave, Border, Chroma Blur; Displacement Map and Height Map compositors; 12 NewBlue legacy plug-ins), names only |
+| Research tools | — | `tools/vegas/SandBoxInventory.cs`, a **read-only** VEGAS script listing installed plug-ins (and, if asked, the open project's effects with OFX parameter names) to a JSON file the owner chooses |
+| Format | 8 | 9 |
+
+**Defects found and fixed during verification** (each has a check): the mask editor's pen dropped a new anchor when the pointer moved before release (the drag was recomputed from the transaction's base); the transform box mixed source and reference coordinates; ending a gesture with no movement reverted it; clicks of click-only tools fell through to panning; THE EPICNESS OF FLIPPY's 7th mask was described in 0.2.2's notes as the 17-anchor shape (it has 59 anchors, feathered out by 3 %); a mapped mask with no paths reported as applied (now "removed"); **the mask path's X field had the same accessible name as the Pan/Crop window's X** (an older check, `check_v012`, found two fields named "X"; the mask fields are now "Path X", "Path Y", "Path width", "Path height", "Path opacity", shown short).
+
+## Verified here (Linux VM, headless Chrome with software WebGL)
+
+Every result below was produced in this session on the final code (2026-12-07), not carried over. The harness asks Chrome for SwiftShader; the WebGL renderer Chrome reports is **ANGLE on Mesa's llvmpipe**: software, no GPU.
+
+- `npm run check` and `npm run build` pass. **`npm test`: 331 tests pass** (new: `mask` 17, `maskRecover` 5, `stageA023` 4, `research023` 3; extended: `current`, `fuzz`). **The random-edit fuzz passes 300 seeds** (`FUZZ_SEEDS=300`), now with Pan/Crop masks and mask keys mixed into the edits (every state saves and reopens exactly).
+- **`check_v023.py`: 51/51** through the real interface (see AGENTS.md): track colours on whole events by canvas pixels (**C**, 8); mask drawing, editing, typed fields, modes, opacity, feathering, anti-aliasing, transform, Apply to FX in the preview and in an MP4 render read back by ffmpeg, save and reopen in format 9 (**A**, 20); mask keyframes, a split that changes no frame, a pasted copy, rate and reverse, Replace Media by a smaller file, undo, reopen (**B**, 10); THE EPICNESS OF FLIPPY's masks (**D**, 5); a format 8 project's masks recovered by Re-evaluate with preview, Cancel, one undo step and the user's masks left alone (**E**, 7).
+- **GPU vs CPU references** (`check_effects.py`): all 93 rows pass, including **7 mask rows** (cut through a 2× zoom, Apply to FX inside only, Apply to FX with no post effect changing nothing, negative feathered at 60 %, two paths feathered out with HSL after, effects before and after Pan/Crop): largest difference 1 level of 255.
+- **Older suites, final build:** `check_v022` 84/84 (two expectations updated for intended 0.2.3 changes: format 9 is accepted where format 8 was required, and Flippy's 7 masks are counted across the new mask rows instead of one "kept" row), `check_v021` 45/45, `check_v020` 52/52, `check_export` 12 (every failure path), `check_integrity` 19, `check_features` and `check_timeline` (all 12 checks true each), `check_rotation`, `check_sync_scale` (A/V offset 0.0 ms). **With the owner's own projects** (`test 0.1.2.sbx`, `test 0.1.3.sbx` and their renders, staged from the owner's `tests` folder into the git-ignored media folder): `check_pancrop` 47, `check_lifecycle` 16 (12 reopen-and-relink cycles: JS heap 10.1 → 10.3 MB, no growth), `check_owner_project` 17 (now run: its baselines were copied under the names it expects), `check_v012` 68, `check_v013` 46 (one expectation updated: the keyframe hierarchy lists the new Mask lane after Pan/Crop); no failures.
+- **0.2.2 → 0.2.3 parity** (`check_v015.py` with a 0.2.2 build made from `4214e73`): a project made and saved by that build shows **all 40 preview frames identical** in 0.2.3, saves as format 9 and reopens to itself; part B passes. (Its first check fails as expected: it expects the 0.1.4-era format.)
+- **0.1.3 → 0.2.3 parity** (`check_v014.py` part A with a 0.1.3 build made from `45d5025`, not run in 0.2.2): the owner's `test 0.1.3.sbx` shows **all 304 preview frames identical** at full quality; the full and region renders match the 0.1.3 build within encoder run-to-run differences with identical decoded audio, and match the owner's own 0.1.3 baseline renders (42/42 frames). Part B 56/56. These two parity checks and `check_v014` ran on the build just before the last change (the mask rasterizer's windows, which touches masked events only; none of these projects has a mask); every other check above ran on the final build.
+- **Renders read back independently** with ffmpeg in `check_v023` (a masked event with Apply to FX: inside inverted, outside untouched, within 2 levels), `check_v013`, `check_v014` and `check_v022`.
+- **The inventory script** compiled with Mono `mcs -langversion:5` together with stand-in classes and produced the expected JSON (outside VEGAS only).
+
+### The owner's `.veg` projects, compared with the 0.2.2 reports
+
+Findings counted per status (instances), 0.2.2 → 0.2.3; the full 0.2.3 reports are delivered next to the 0.2.2 ones (`… REPORT 0.2.3.txt`).
+
+| Project | Tracks, events | Implemented | Inferred | Partial | Preserved | Unsupported |
+|---|---|---|---|---|---|---|
+| THE EPICNESS OF FLIPPY (VEGAS 11.1) | 7, 1,455 | 2,908 → **2,915** | 143 → 143 | 270 → 270 | 882 → **875** | 4 → 4 |
+| X Goes Crazy (11.1) | 2, 628 | 618 → 618 | 67 → 67 | 1 → 1 | 36 → 36 | — |
+| CoolVEGReplace (12) | 7, 774 | 524 → 524 | 2 → 2 | 5 → 5 | 14 → 14 | 1 → 1 |
+| scan (VEGAS 8) | 24, 7,943 | 14,225 → 14,225 | 500 → 500 | 1 → 1 | 10 → 10 | — |
+
+- **THE EPICNESS OF FLIPPY:** its **7 masks are applied** (6 × 17 anchors feathered both ways by 2 % on "Video 1"; 1 × 59 anchors feathered out by 3 % on "Video 4", on an animated Pan/Crop), reported "Pan/Crop masks applied … not yet compared with a VEGAS render". Through the interface (`check_v023` D) the imported mask changes the picture (mean 321.3 against 406.1 with the mask off, media relinked to `fredcrazy.mp4`). Fourteen formerly unidentified classes now carry names (e.g. NewBlue Motion Blur 20, Dream Glow 19, Threshold 12, Zoom Blur 10), still kept, not rendered. Unchanged: 686 legacy Deform records (value order unknown), the Custom compositor on 4 tracks (Source Alpha used), Pitch Shift's Preserve duration (partial).
+- **X Goes Crazy, CoolVEGReplace:** names only (Threshold, Wave; NewBlue Wiggle, Wave, the legacy Displacement Map compositor as a Track FX).
+- **scan:** unchanged (no masks, no newly named classes).
+
+### Research outcomes
+
+- **Custom compositor `{C8C5F00A-EA00-429D-8611-9B07E90692D1}` (Flippy, 4 tracks): still not identified.** Checked this session: the VegTips Video FX list (it gives VEGAS's legacy Displacement Map `A0EA25A6` and Height Map `784AC605` compositor classes and the OFX Bump Map; this class is none of them) and a web search for the GUID (no result). The VEGAS Pro 18 manual names Displacement Map, Height Map and Bump Map as the bundled compositors, so a legacy Bump Map class is possible but not established. **Blocker:** the class's name in a VEGAS installation; the inventory script lists it. Source Alpha stays in use, disclosed.
+- **Legacy Deform `{F4205AB4…}` (687 records): encoding established, order not.** New, measured on every record (`tests/research023.test.ts`): each instance has exactly one keyframe at time 0 that holds a full copy of the 112-byte settings, and 446 records keep all-zero settings with their values only in that keyframe; slot 0 and the ten values of slots 4–13 are **16-bit slider positions** ((n − 32767.5) / 32767.5, n an integer 0–65535); words 1 and 2 are the integers 1 and 0; slot 3 holds no setting. Which control each of the ten values is cannot be read from the corpus, and VEGAS's scripting interface cannot read non-OFX parameters (forum finding), so **controlled samples** are the only route (one control moved per saved project). Not mapped.
+- **Modern OFX Deform:** no instance in the corpus; its parameter names are not established from a primary source (BananaV's own Deform uses its own parameter names, which are not evidence of VEGAS's). Not mapped; the inventory script (Yes, on a project using it) would list the names.
+- **Legacy Linear Blur `{8DBE8301…}` (scan, 214):** not in the VegTips list; stays an **inferred** identity (two numbers shaped like Angle and Amount), as in 0.2.2.
+- **Names (VegTips, MIT, names only):** 18 legacy classes named (see [veg-format.md](veg-format.md)); still unidentified: `F32240A5` ("Newspaper", 21), `2246E033` (8), `4F0EAA90` (1), `8EFD2490` (1).
+- **OFX Bézier keyframes:** none in the corpus (all 83 OFX keys are linear); behaviour unchanged (Bézier keys would become linear, reported).
+- **Color Curves animation:** none of the 62 Color Curves records is keyed; nothing to carry.
+- **Pitch Shift automation:** all 708 instances are event effects; the manual describes effect automation for track and bus effects only; no record carries automation; nothing to carry.
+- **Non-effect recovery:** masks are now recovered by Re-evaluate (above); other kept native data (3D Track Motion parts, event envelopes, regions, unknown track switches) has nothing new SandBox can apply yet.
+- **The VEGAS-side inventory utility** (`tools/vegas/SandBoxInventory.cs`): written, compiled with Mono `mcs` at C# 5 and run against stand-in classes (folder walk, duplicates across folders, ClassID refusals for OFX, IsOFX throwing for legacy plug-ins, OFX parameter names, types, values and choices, track compositors, the project's file name without its folder, JSON escaping). **Not run inside VEGAS.**
+
+### Mask performance
+
+Measured with `measure_v023.py` on this VM (headless Chrome, **software WebGL**: ANGLE on Mesa llvmpipe; no GPU; numbers are not RTX 4070 figures, and repeated runs vary by up to about ±40 % here). The mask's coverage is rasterized on the CPU once per shape and size and cached as a texture; it is then applied on the GPU in one pass.
+
+- **CPU rasterization alone** (`maskCoverage` at 1280 × 720, median of 20): before this session's window optimization → after (two runs). Sharp rectangle 9.0 → 6.1–6.4 ms; ellipse feathered both ways by 5 % 35.3 → 20.8–32.6 ms; a smaller animated ellipse 35.2 → 8.8–12.7 ms; four feathered paths (one negative) 118.6 → 34.4–43.3 ms. The optimization works inside each path's window (its bounds grown by the feather's spread) and gives the same 8-bit coverage as the whole-picture computation (`tests/mask.test.ts`, 40 random cases).
+- **Paused redraws** of a 1280 × 720 clip in a 1920 × 1080 project (preview canvas 768 × 432; draw plus a GPU read-back; mean of 40): no mask 6.1 ms; static rectangle 10.7; feathered ellipse 11.7; four feathered paths 12.6. Stepping one frame per redraw (20 positions): no mask 10.0 ms; the static feathered ellipse 14.6; the animated ellipse 22.6 (its coverage changes every frame; positions already visited are cached). With a Gaussian Blur after Pan/Crop: blur alone 107 ms, blur and a cut mask 117, blur with Apply to FX 140 (the blur dominates in software GL).
+- **THE EPICNESS OF FLIPPY** (media relinked to `fredcrazy.mp4`), 28 paused frames over its 7 masked events: median 34.5 ms with masks, 38.3 ms with masks off (no measurable difference); a 3 s MP4 render from the first masked event: 16.4 s (5.5 fps) with masks, 14.9 s (6.0 fps) without (about 10 % more).
+- **Reading:** a static mask costs one rasterization and then a texture pass; an animated feathered mask costs a CPU rasterization per new frame (tens of milliseconds at full source size here), which in playback is reduced by the preview's sampling level and in rendering runs at the source's size. If the owner-side check shows animated feathered masks dropping frames on the RTX 4070, moving the feather blur to the GPU is the next step (0.2.4 inventory).
+
+**Owner-side check (Dell G16 / RTX 4070):** as for 0.2.2 (`npm run build`; the four `.veg` files in `tests/e2e/media/veg/`, `fredcrazy.mp4` and `tests/e2e/make_media.sh`'s media in `tests/e2e/media/`; Python with Playwright), then `python tests/e2e/measure_v023.py` (writes `tests/e2e/out/measure_v023.json`). For GPU figures remove the software-WebGL flags in `harness.py`'s `launch` for that run. By hand: in THE EPICNESS OF FLIPPY, play over a masked shot with the preview at Auto and note whether the picture keeps up; draw an ellipse mask with 20 % feather on a 1080p clip, animate it over two seconds and play it.
+
+## Decisions made without the owner's guidance
+
+1. **Feathering model is SandBox's own**: a Gaussian over the filled shape with reach r = amount × the shorter side of the event's reference picture (σ = r / √(2 ln 255)); Out = min(1, 2v), In = max(0, 2v − 1), Both as blurred. VEGAS's exact falloff is not documented and was not measured.
+2. **Apply to FX** follows the manual and BananaV's reading: effects after Pan/Crop are limited to the mask (a mix of the picture before and after them); effects before Pan/Crop are never masked; without post effects Apply to FX changes nothing.
+3. **Mask keys are content-anchored** (animation time), like every Pan/Crop key: splits, trims, rate and reverse keep the mask on the picture.
+4. **Topology changes between keys** (anchor ids differ) do not morph: the earlier key's path holds until the next key (reported "partial" for native masks).
+5. **Native ids and times are decimal strings** in format 9 (lossless 64-bit); format 8 files' numbers are converted on load.
+6. **Unknown anchor kinds become corners; feather amounts above 0.5 are clamped** (both reported).
+7. **Recovery is conservative:** a kept native mask is applied only to an event without a mask; a user's own mask is counted and left; a mask the user switched off, deleted or edited is not offered again; mask-only events (no effect records) are eligible.
+8. **Mask texture size** follows the source's sampling level, halved until at most 4096 × 4096; the workspace overlay is rasterized at up to 480 px.
+9. **Event colours** are derived from the track colour (body mixed 50 % toward the background, label bar 22 %; for generated media 42 % and 12 %; text the higher-contrast of two; waveform toward light); the selected event keeps the accent label bar; offline events keep the warning body.
+10. **The Mask lane is always listed under Pan/Crop** in the keyframe view (as VEGAS's Pan/Crop window lists it), mask or not; per-path opacity and feather rows for up to 16 paths.
+11. **Mask editor preferences** (last tool, overlay) are stored in the browser's preferences, never in projects.
+12. **Sampled report counts**: a carried finding whose import recorded only some places shows `N×*` (as imported) or a range after removals, instead of a possibly overstated exact count.
+13. **VegTips names** are shown as "NewBlue … (legacy)" or "… (legacy)" to keep them apart from SandBox's own components; none is mapped to processing.
+14. **The inventory script** reads VEGAS objects only through reflection (so a missing property is `null`, never a crash), uses C# 5, records the project's file name but not its folder, and writes only the file chosen in the Save dialog.
+
+## For the owner
+
+- **Approval asked:** reusing BananaV's *facts* about masks (anchor kinds, path composition order, feather amount basis, Apply to FX placement) and the VegTips list's *names* (MIT), as listed in `THIRD_PARTY_NOTICES.md`; no code copied or translated.
+- **Run the inventory script once** (`tools/vegas/README.md`): with THE EPICNESS OF FLIPPY open and **Yes**, it should name the Custom compositor `{C8C5F00A…}` and list the OFX parameters VEGAS exposes. Nothing is changed and nothing is sent; share the JSON only if you want to.
+- **Controlled VEGAS samples** (the table in `tools/vegas/README.md`): Deform with one control moved per project (the encoding is known; the order is not), the legacy Linear Blur, OFX Bézier keyframes, Color Curves with two keys, and a few masks rendered to stills by VEGAS (positive, negative, each feather type, Apply to FX on and off) to compare SandBox's feathering and anti-aliasing.
+- **Please check in the app (none was compared with VEGAS):** the mask tools on your own footage, Flippy's masked shots, how feathering looks next to VEGAS, and the track colours on your timelines.
+- **Owner-side performance check (Dell G16 / RTX 4070):** see "Mask performance" above.
+
+## Not verified / open
+
+- **Nothing in 0.2.3 was compared with VEGAS output**: mask feathering, anti-aliasing, path composition and Apply to FX follow the manual, BananaV's reading and SandBox's own model.
+- **Not identified:** the Custom compositor `{C8C5F00A…}`, `F32240A5` ("Newspaper", 21), `2246E033` (8), `4F0EAA90`, `8EFD2490`; the legacy Linear Blur and Invert stay inferred.
+- **Not mapped:** legacy Deform (order unknown), modern OFX Deform (absent from the corpus; parameter names not established), the other named legacy classes; OFX Bézier keys (none in the corpus) still become linear; Color Curves stay static (no keyed instance exists); Pitch Shift has no automation to carry (event effects).
+- **The inventory script has not run inside VEGAS** (compiled and checked against stand-in classes only).
+- **Not run here:** `check_legacy.py` and `check_format1.py` (0.1.1–0.1.2 builds; the step that matters, 0.2.2 → 0.2.3, was checked with `check_v015.py` against the 0.2.2 build), `monkey.py`.
+- **Performance on real hardware is unmeasured**: every figure above is software WebGL.
+
+## Inventory for 0.2.4 (prioritized)
+
+1. **Legacy Deform** (687 records, the largest unrendered item in the corpus): map it once controlled samples give the order of its ten 16-bit values (the reader, the 16-bit decoding and SandBox's Deform exist; only the correspondence is missing).
+2. **Compare masks with VEGAS** on Flippy's shots and a few controlled masks (feather falloff, anti-aliasing, Apply to FX), and adjust SandBox's model where VEGAS differs.
+3. **The Custom compositor `{C8C5F00A…}`** (4 Flippy tracks): identify it with the inventory script; implement it only if it is a compositor whose behaviour can be established (e.g. a legacy Bump Map).
+4. **Most-used named legacy plug-ins** (each needs its own settings correspondence from samples): Swirl (24), NewBlue Motion Blur (20), Dream Glow (19), Gradient Map (18), Light Rays (14), Soft Contrast (13), Threshold (13), Zoom Blur (10); and the unidentified `F32240A5` "Newspaper" (21).
+5. **Pitch Shift's Preserve duration** with VEGAS's stretch modes (267 partial findings).
+6. **Event envelopes and regions** (kept and reported today).
+7. **Comparing 0.2.1–0.2.2 components with VEGAS renders** (Track Motion, Shadow/Glow, blurs, track plug-ins, envelopes): none has been compared.
+8. **OFX Bézier keyframes and Color Curves animation**, only if samples show them in use.
+9. **Real-hardware performance** of masks, Shadow/Glow and dense projects on the RTX 4070 (the owner-side procedure above), and any optimization it calls for (for example rasterizing animated masks on the GPU).
+
+---
+
+# Record of 0.2.2 (kept for reference)
+
+Written at the end of the Prototype 0.2.2 session; superseded where 0.2.3 above says so.
+
+### Where things stood at 0.2.2
 
 - **Version:** 0.2.2 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.2`).
 - **Base:** 0.2.1 (`9c7d176`), continued in place (same architecture). The work is committed in the agent's clone as stage commits after `9c7d176` and delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/`.
 - **Project format 8.** 0.2.2 opens formats 1–7 unchanged in meaning and saves format 8, which 0.2.1 refuses with its "newer SandBox" message. Opening never rewrites a file; saving over an older-format file asks first. Native `.veg` files are only read.
 - **Dependencies:** unchanged; no new or upgraded dependency. **No third-party code copied.** BananaV (revision `b90f413…`) was consulted for facts about VEGAS's files only (listed in [veg-format.md](veg-format.md) and `THIRD_PARTY_NOTICES.md`); every 0.2.2 effect, motion and envelope computation is SandBox's own.
 
-## What 0.2.2 changed
+### What 0.2.2 changed
 
 | Area | 0.2.1 | 0.2.2 |
 |---|---|---|
@@ -32,7 +161,7 @@ Updated: 2026-12-07, at the end of the Prototype 0.2.2 session ("Advanced Track 
 
 Defects found and fixed during verification (each has a check): the Track Motion lane checkbox toggled twice (a click on its label bubbled to the lane); **a 3 s region of scan.veg could not be rendered** ("Some audio could not be decoded or processed": a track with Track EQ/Compressor/Gate mixes in segments with pre-roll that read past the block, but its pitched events were prepared only for the block; now the prepared range covers the segments, in export and playback); **the paused preview stayed undrawn after a seek when three or more events read one file at different times** (the per-file request slot let one picture's requests supersede each other; reproduced in the 0.2.1 build too, so it predates 0.2.2; now a picture's requests form one batch and only a newer picture supersedes them, and the per-file frame cache grows to the number of times one picture reads, at most 24).
 
-## Verified here (Linux VM, headless Chrome with software WebGL)
+### Verified here (Linux VM, headless Chrome with software WebGL)
 
 Every result below was produced in this session on the final code (2026-12-07), not carried over.
 
@@ -43,7 +172,7 @@ Every result below was produced in this session on the final code (2026-12-07), 
 - **0.2.1 → 0.2.2 parity** (`check_v015.py` with the 0.2.1 build): a project made and saved by 0.2.1 shows **all 40 preview frames identical** in 0.2.2, saves as format 8 and reopens to itself; part B passes. (Its first check fails as expected: it expects the 0.1.4-era format.)
 - **Renders read back independently** with ffmpeg in `check_v022` part M (Track Motion region and whole project) and `check_v013` (29.97 fps region: 30 frames).
 
-### The owner's `.veg` projects, compared with the 0.2.1 reports
+#### The owner's `.veg` projects, compared with the 0.2.1 reports
 
 Findings counted per status (instances), 0.2.1 → 0.2.2 (same report semantics; the full 0.2.2 reports are delivered next to the 0.2.1 ones):
 
@@ -59,7 +188,7 @@ Findings counted per status (instances), 0.2.1 → 0.2.2 (same report semantics;
 - **Still kept, not rendered (largest):** Flippy's 685 legacy Deform records (named, value order unknown), unidentified legacy plug-ins (Newspaper 21, `{11C9191D…}` 19, Afterlife 15, …), Swirl, Light Rays, Soft Contrast, Gradient Map (legacy, named only); X Goes Crazy's Radial Pixelate, Cookie Cutter, TV Simulator, Pinch/Punch, Pixelate, Glow, Film Effects; CoolVEGReplace's Starburst, Swirl and four unidentified plug-ins, ExpressFX Chorus, Vibrato; scan's Reverb and Smooth/Enhance (track plug-ins). Unsupported: Flippy's 4 Custom-compositor tracks (Source Alpha used), CoolVEGReplace's Sony Test Pattern generator.
 - **Partial:** Pitch Shift's Preserve duration (SandBox's pitch processor, 264 + 3), mixed Audio FX chains, scan's text generator.
 
-### Research outcomes
+#### Research outcomes
 
 - **Flippy's custom compositor `{C8C5F00A-EA00-429D-8611-9B07E90692D1}`: not identified.** The four track blocks are 0xB4 bytes each (mode −1, level 1, the class at 0x6C, nothing else non-zero); no other chunk names the class or holds compositor settings; BananaV reads only modes 1, 2, 3, 12 and treats the rest as Source Alpha; a web search found nothing. Kept, Source Alpha used, disclosed in reports and before rendering. Needs a controlled VEGAS sample (see "For the owner").
 - **Legacy Deform `{F4205AB4…}`: identity confirmed by name only** (a public VEGAS plug-in list), not mapped: ten values in −1…1 match the OFX Deform's parameter count, but their order cannot be established from the corpus.
@@ -69,7 +198,7 @@ Findings counted per status (instances), 0.2.1 → 0.2.2 (same report semantics;
 - **Track switches:** header bit 0 = Mute (BananaV's tests; **inferred**: no corpus track has it); bits 0x10 and 0x100000 seen, meaning unknown, kept and reported; Solo not found; Invert Phase read from the audio settings (all zero in the corpus); the track pan type is not stored where SandBox reads (Balance 0 dB used, reported).
 - **Masks:** layout read (research from BananaV, confirmed on Flippy's 7 masks: one keyframe, one closed antialiased positive path of 17 anchors, feather 0.02 both ways).
 
-### Dense projects
+#### Dense projects
 
 Measured with `measure_v022.py` on this VM (headless Chrome, **software WebGL** through SwiftShader, no GPU; numbers are not RTX 4070 figures). The owner's media are not in this workspace, so every media entry was relinked to `fredcrazy.mp4` (one 31 s file read by every event: a worst case for shared decoding). "Densest" is the second with the most events.
 
@@ -89,7 +218,7 @@ Measured with `measure_v022.py` on this VM (headless Chrome, **software WebGL** 
 
 **Owner-side check on the Dell G16 (Chrome or Edge):** `npm run build`; put the four `.veg` files in `tests/e2e/media/veg/` and `fredcrazy.mp4` in `tests/e2e/media/`; install Python and Playwright (`pip install playwright`); run `set CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe` then `python tests/e2e/measure_v022.py` (it writes `tests/e2e/out/measure_v022.json`). The harness launches Chrome with software WebGL (`--use-angle=swiftshader`); for GPU figures remove those two flags in `harness.py`'s `launch` for that run. By hand: import THE EPICNESS OF FLIPPY with its media found, play from 0:20 for ten seconds with the preview at Auto and note whether audio stays continuous and the picture keeps up; render 0:20–0:23 as MP4 and time it.
 
-## Decisions made without the owner's guidance
+### Decisions made without the owner's guidance
 
 1. **Static track controls are trims of their envelopes:** volume multiplies (dB add), pan adds and clamps, composite level multiplies (my reading of the VEGAS manual).
 2. **Track mute bit applied** although no corpus track has it (BananaV's VEGAS samples); unknown header bits are reported, never applied.
@@ -106,14 +235,14 @@ Measured with `measure_v022.py` on this VM (headless Chrome, **software WebGL** 
 13. **Segment-mixed tracks prepare their pitched runs over the segment reach** (slightly more work ahead of playback and render; correctness over cost).
 14. **The exact-frame cache per file grows with one picture's needs** (up to 24 frames), trading memory for not re-decoding every layer on each redraw.
 
-## For the owner
+### For the owner
 
 - **Approval asked:** reusing BananaV's *facts* for 0.2.2 (track plug-in record layouts, mask layout, envelope kinds, Track Motion layout, the track mute bit, the blur range-to-sigma relation), as listed in `THIRD_PARTY_NOTICES.md`; no code copied or translated.
 - **Controlled VEGAS samples that would settle open questions:** a track with the Custom compositor `{C8C5F00A…}` in a fresh project (and the compositor's name in VEGAS's dialog); legacy Deform with one parameter changed at a time; a muted track and a soloed track; a track per pan type; a pan envelope at full left; a masked event with two paths and an animated mask; renders of each for comparison.
 - **Please check in the app (none was compared with VEGAS):** Track Motion, Shadow and Glow on your projects; the three blurs and Deform; the track plug-ins' sound; envelopes' feel; the compact Color Curves editor; the Grouped media commands.
 - **Owner-side performance check (your Dell G16 / RTX 4070):** see "Dense projects" above.
 
-## Not verified / open
+### Not verified / open
 
 - Nothing in 0.2.2 was compared with VEGAS output (imported Track Motion's units and directions, Shadow/Glow, blur radii, Deform's geometry, the track plug-ins' sound, envelope curve shapes, the inferred legacy Linear Blur).
 - Masks are not applied; 3D Track Motion is not applied; event envelopes, region import, the native pan type and the Custom compositor remain open (see [roadmap.md](roadmap.md)).

@@ -18,7 +18,7 @@
 
 import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
 import { DEFAULT_SETTINGS, newId, sortEvents } from '../model.ts';
-import { TICKS_PER_SECOND, frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
+import { frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
 import { EFFECT_INFO, type Effect } from '../effects.ts';
 import { neutralEffect, type AudioEffect } from '../audioEffects.ts';
 import { normalizeCompositing, type CompositeMode } from '../compositing.ts';
@@ -28,6 +28,8 @@ import { DEFAULT_GLOW, DEFAULT_SHADOW, IDENTITY_BOX, createHalo, isIdentityBox, 
 import { ENVELOPE_INFO, type EnvelopeKind, type EnvelopePoint, type TrackEnvelope } from '../envelopes.ts';
 import { versionLabel } from './document.ts';
 import { NATIVE_CURVES } from './read.ts';
+import { unitsToTicks } from './units.ts';
+import { mapNativeMask, maskFindings, maskShape } from './nativeMask.ts';
 import { DEFAULT_TRACK_AUDIO_FX, audioFxName, generatorIdentity, videoFxIdentity } from './catalog.ts';
 import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
 import { MAX_OFX_KEYS } from '../model.ts';
@@ -53,6 +55,16 @@ export interface CompatItem {
   /** Native identity (plug-in id, class GUID, field). */
   native?: string;
   count: number;
+  /**
+   * How `count` is known (current report only; absent = exact). `imported`:
+   * the import's count, every place it recorded still exists but not every
+   * place was recorded, so later deletions of unrecorded places cannot be
+   * seen. `at-most`: some recorded places are gone; `count` is an upper bound
+   * and `known` places certainly remain.
+   */
+  basis?: 'imported' | 'at-most';
+  /** With `basis: 'at-most'`: how many places certainly remain. */
+  known?: number;
   where: CompatLocation[];
 }
 
@@ -71,9 +83,6 @@ export interface ImportReport {
 const WHERE_LIMIT = 200;
 /** 100 ns units per second. */
 const UNITS = 10_000_000n;
-const TPS = BigInt(TICKS_PER_SECOND);
-
-/** Units → ticks, to the nearest tick (ties away from zero), refusing values beyond the safe range. */
 /**
  * Event channel values (audio event structure, +0x04). 1000 (Both) is in
  * every corpus project; the others are as the BananaV research names them,
@@ -81,12 +90,7 @@ const TPS = BigInt(TICKS_PER_SECOND);
  */
 const NATIVE_CHANNELS: Record<number, AudioEvent['channels']> = { 1001: 'right', 1002: 'left', 1005: 'combine', 1006: 'swap' };
 
-export function unitsToTicks(u: bigint): Ticks {
-  const n = u * TPS;
-  const q = n >= 0n ? (n + UNITS / 2n) / UNITS : -((-n + UNITS / 2n) / UNITS);
-  if (q > BigInt(Number.MAX_SAFE_INTEGER) || q < -BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('A time in the project is beyond SandBox\'s range.');
-  return Number(q);
-}
+export { unitsToTicks };
 
 /** A time that VEGAS stored for a frame boundary of `rate` (within one unit) as that boundary exactly; else the nearest tick. */
 export function frameAligned(u: bigint, rate: Rate): Ticks {
@@ -277,9 +281,6 @@ function mapPanCrop(ctx: Context, pc: VegPanCrop | undefined, keepAspect: boolea
     if (pc.keys.some((k) => Math.abs(k.px - k.cx) > 1e-6 || Math.abs(k.py - k.cy) > 1e-6) && new Set(pc.keys.map((k) => k.angle)).size > 1) ctx.report.add('pan-pivot', 'partial', 'processing', 'Pan/Crop rotation about a pivot other than the box center is interpolated about the center', where);
   }
   if (!pc.fill) ctx.report.add('pan-no-fill', 'unsupported', 'processing', 'Pan/Crop with "Stretch to fill frame" off is shown filling the frame', where);
-  // 0.2.2: the mask's paths, anchors, tangents, modes, feathering and keyframes are kept with the event (not applied yet).
-  if (pc.masks) ctx.report.add('pan-mask', 'preserved', 'processing', 'Pan/Crop masks: kept with the event (paths, keyframes, modes, feathering) but not applied yet — the event shows unmasked', where, { native: `${pc.mask?.keys.length ?? 0} mask keyframe${pc.mask?.keys.length === 1 ? '' : 's'}, ${new Set(pc.mask?.keys.flatMap((k) => k.paths.map((x) => x.id)) ?? []).size} path${new Set(pc.mask?.keys.flatMap((k) => k.paths.map((x) => x.id)) ?? []).size === 1 ? '' : 's'}` });
-  else if (pc.mask?.keys.some((k) => k.paths.length)) ctx.report.add('pan-mask-off', 'preserved', 'structure', 'Pan/Crop masks switched off: kept with the event', where);
   const out: PanCrop = { keepAspect, keys };
   if (pc.size[0] > 0 && pc.size[1] > 0 && (pc.size[0] !== src[0] || pc.size[1] !== src[1])) out.ref = [pc.size[0], pc.size[1]];
   return out;
@@ -485,7 +486,15 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   }
   if (v.video && v.video.undersample < 1) ctx.report.add('undersample', 'unsupported', 'processing', 'Undersample rates are not supported', where, { native: String(v.video.undersample) });
   if (records.length) e.native = { ...e.native!, records: records.slice(0, MAX_NATIVE_RECORDS) };
-  if (v.panCrop?.mask) e.native = { ...e.native!, mask: v.panCrop.mask };
+  // 0.2.3: masks SandBox can represent are applied (editable, on the Pan/Crop); the native record stays as provenance.
+  const nm = v.panCrop?.mask;
+  if (nm) {
+    const mapped = mapNativeMask(nm, offset);
+    const kept = { ...nm, base: offset, ...(mapped ? { mapped: 'import' as const, ...(mapped.notes.length ? { mappedNotes: mapped.notes } : {}) } : {}) };
+    if (mapped) e.panCrop = { ...e.panCrop, mask: mapped.mask };
+    e.native = { ...e.native!, mask: kept };
+    for (const f of maskFindings(kept, e.panCrop.mask)) ctx.report.add(f.code, f.status, f.area, f.title, where, { native: maskShape(kept) });
+  }
   return e;
 }
 
@@ -672,6 +681,8 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
         records.push({ kind: 'compositor', plugin: t.compositor, name: `Custom compositor {${t.compositor}}`, layout: 'track' });
         // 0.2.2 research (THE EPICNESS OF FLIPPY): the track block names the class and nothing else (no
         // settings, no separate compositor chunk), and no public source names this class, so it stays unidentified.
+        // 0.2.3: the VegTips Video FX list (catalog.ts) names VEGAS's legacy Displacement Map and Height Map
+        // compositor classes and the OFX Bump Map; this class is none of them, and the list does not name it.
         ctx.report.add('composite-custom', 'unsupported', 'processing', 'Custom track compositing by a compositor plug-in SandBox cannot identify (the file names its class and stores no settings for it): Source Alpha is used, the class is kept', { track: index }, { native: `mode -1, compositor {${t.compositor}}` });
       } else ctx.report.add('composite-unknown', 'unsupported', 'processing', 'Track compositing modes SandBox could not identify use Source Alpha', { track: index }, { native: `mode ${t.compositeMode === 0xffffffff ? -1 : t.compositeMode}` });
     }

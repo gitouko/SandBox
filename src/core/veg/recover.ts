@@ -19,11 +19,14 @@
  *   project. One undo step (the caller's edit).
  */
 
-import type { AudioEvent, NativeRecord, Project, TimelineEvent, Track, VideoEvent } from '../model.ts';
+import type { AudioEvent, NativeMask, NativeRecord, Project, TimelineEvent, Track, VideoEvent } from '../model.ts';
 import type { Effect } from '../effects.ts';
 import type { AudioEffect } from '../audioEffects.ts';
 import { videoFxIdentity } from './catalog.ts';
 import { audioFxKind, fromRecord, mapAudioFx, mapVideoFx, type MapNote } from './nativeFx.ts';
+import { mapNativeMask } from './nativeMask.ts';
+import { maskList } from './read.ts';
+import { Block } from './riff.ts';
 
 export interface RecoveryResult {
   project: Project;
@@ -36,6 +39,12 @@ export interface RecoveryResult {
   /** Records that name a SandBox component but could not be read (left as they were). */
   unreadable: Map<string, number>;
   notes: MapNote[];
+  /**
+   * Pan/Crop masks (0.2.3): applied now (kept native masks never mapped
+   * before), and left alone because the event has a mask of its own (the
+   * user's work is never replaced).
+   */
+  masks: { applied: number; partial: number; own: number };
 }
 
 /**
@@ -107,6 +116,7 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
   const notes: MapNote[] = [];
   let appended = 0;
   const count = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+  const masks = { applied: 0, partial: 0, own: 0 };
 
   /** Carries a record list into a chain (no Pan/Crop): video or audio, track or output. */
   const carry = <F extends { id: string }>(chain: readonly F[] | undefined, records: readonly NativeRecord[] | undefined, kind: 'video-fx' | 'audio-fx', map: (r: NativeRecord) => F | null, allowed: (r: NativeRecord) => boolean): { chain: F[]; records: NativeRecord[] } | null => {
@@ -155,12 +165,14 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
       if (r) track = { ...track, audioEffects: r.chain, native: { ...track.native, records: r.records } };
     }
     const events = track.events.map((e): TimelineEvent => {
-      if (!e.native?.records?.length) return e;
       if (e.type === 'audio') {
+        if (!e.native?.records?.length) return e;
         const r = carry((e as AudioEvent).effects, e.native.records, 'audio-fx', mapAudio, (x) => !!audioFxKind(x.plugin));
         return r ? { ...e, effects: r.chain, native: { ...e.native, records: r.records } } : e;
       }
-      return carryEvent(e as VideoEvent);
+      // A masked event may have no effect records at all: masks are recovered on their own.
+      const v = e.native?.records?.length ? carryEvent(e as VideoEvent) : (e as VideoEvent);
+      return carryMask(v);
     });
     return events.some((e, i) => e !== track.events[i]) ? { ...track, events } : track;
   });
@@ -201,14 +213,51 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
     return out;
   }
 
+  /**
+   * A kept native mask never mapped before (a 0.2.2 import) becomes the
+   * event's editable mask: read again from its raw bytes when they were kept
+   * (exact 64-bit ids, and anything the decoded fields left out), else from
+   * the decoded fields. Never when the event has a mask of its own, and never
+   * again once mapped (a mapped mask the user removed stays removed).
+   */
+  function carryMask(e: VideoEvent): VideoEvent {
+    const kept = e.native?.mask;
+    if (!kept || kept.mapped || !kept.keys.some((k) => k.paths.length)) return e;
+    if (e.panCrop.mask) { masks.own++; return e; }
+    const native = reread(kept);
+    // The keys' origin: recorded by 0.2.3 imports; before, the first Pan/Crop key (the import put it at native time 0).
+    const base = kept.base ?? e.panCrop.keys[0]?.time ?? e.offset;
+    const r = mapNativeMask(native, base);
+    if (!r) return e;
+    const notes = kept.base === undefined && r.mask.keys.length > 1 ? [...r.notes, 'timing-inferred'].sort() : r.notes;
+    if (notes.some((n) => n !== 'timing-inferred' && n !== 'older-layout')) masks.partial++;
+    masks.applied++;
+    const mask: NativeMask = { ...native, mapped: 'recovered', ...(notes.length ? { mappedNotes: notes } : {}), ...(kept.base !== undefined ? { base: kept.base } : {}) };
+    return { ...e, panCrop: { ...e.panCrop, mask: r.mask }, native: { ...e.native!, mask } };
+  }
+
   let project: Project = { ...p, tracks };
   const out = carry(p.outputEffects, p.native?.records, 'video-fx', mapVideo, videoKnown);
   if (out) project = { ...project, outputEffects: out.chain, native: { ...project.native!, records: out.records } };
-  return { project, added, appended, skipped, unreadable, notes };
+  return { project, added, appended, skipped, unreadable, notes, masks };
+}
+
+/** A kept native mask read again from its raw bytes when it has them (lossless); as kept otherwise or when they do not read. */
+function reread(kept: NativeMask): NativeMask {
+  if (!kept.raw) return kept;
+  try {
+    const bin = atob(kept.raw);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const fresh = maskList(new Block(bytes, 0, bytes.length), kept.enabled, kept.applyToFx);
+    return fresh ? { ...fresh, raw: kept.raw } : kept;
+  } catch {
+    return kept;
+  }
 }
 
 
-/** How many kept native records SandBox could carry now (what Re-evaluate would add at most). */
+/** How many kept native records and masks SandBox could carry now (what Re-evaluate would add at most). */
 export function recoverableCount(p: Project): number {
   let n = 0;
   const check = (records: readonly NativeRecord[] | undefined, audioTrack = false) => {
@@ -221,7 +270,11 @@ export function recoverableCount(p: Project): number {
   check(p.native?.records);
   for (const t of p.tracks) {
     check(t.native?.records, t.type === 'audio');
-    for (const e of t.events) check(e.native?.records);
+    for (const e of t.events) {
+      check(e.native?.records);
+      const m = e.native?.mask;
+      if (e.type === 'video' && m && !m.mapped && !e.panCrop.mask && m.keys.some((k) => k.paths.length)) n++;
+    }
   }
   return n;
 }

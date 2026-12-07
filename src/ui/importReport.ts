@@ -11,7 +11,7 @@ import type { Project } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
 import { STATUS_LABELS, type CompatItem, type CompatStatus, type ImportReport } from '../core/veg/import.ts';
 import { recoverableCount, reevaluateNative } from '../core/veg/recover.ts';
-import { currentCompatibility, currentReportText } from '../core/veg/current.ts';
+import { countText, currentCompatibility, currentReportText } from '../core/veg/current.ts';
 import { APP_VERSION } from '../app.ts';
 import { formatTimecode } from '../core/time.ts';
 import { h } from './dom.ts';
@@ -149,7 +149,7 @@ function row(app: App, item: CompatItem): HTMLElement {
     where) : null;
   return h('div', { class: 'report-item', role: 'listitem' },
     h('span', { class: 'report-status', 'data-status': item.status, title: STATUS_HELP[item.status] }, STATUS_LABELS[item.status]),
-    h('span', { class: 'report-count' }, `${item.count}×`),
+    h('span', { class: 'report-count', title: item.basis === 'imported' ? 'The import\'s count: it recorded only some places, so places removed since may not all be seen' : item.basis === 'at-most' ? 'Some recorded places were removed; the import did not record every place, so this is a range' : 'Exact' }, countText(item)),
     h('div', { class: 'report-text' },
       h('div', {}, item.title),
       item.native ? h('div', { class: 'hint report-native' }, item.native) : null,
@@ -187,15 +187,20 @@ export function recoveryDialog(app: App): void {
   const body = h('div', { class: 'recovery-body' });
   const apply = h('button', { type: 'button', class: 'primary' }, 'Apply');
   const list = (m: Map<string, number>) => h('ul', {}, ...[...m].sort((a, b) => b[1] - a[1]).map(([name, n]) => h('li', {}, `${n}× ${name}`)));
+  // Effects carried plus masks applied: what Apply would change.
+  const changes = (r: ReturnType<typeof plan>) => [...r.added.values()].reduce((a, b) => a + b, 0) + r.masks.applied;
   const render = () => {
     const r = plan();
-    const total = [...r.added.values()].reduce((a, b) => a + b, 0);
+    const effects = [...r.added.values()].reduce((a, b) => a + b, 0);
+    const total = changes(r);
     const parts: (HTMLElement | string)[] = [];
     if (!total) {
-      parts.push(h('p', {}, recoverableCount(app.project) ? 'No kept native effect can be carried over as things are (see below).' : 'This project keeps no native effects that SandBox has now. Nothing would change.'));
+      parts.push(h('p', {}, recoverableCount(app.project) ? 'Nothing kept can be carried over as things are (see below).' : 'This project keeps no native effects or masks that SandBox has now. Nothing would change.'));
     } else {
-      parts.push(h('p', {}, `${total} kept native effect${total === 1 ? '' : 's'} would render as SandBox effect${total === 1 ? '' : 's'}. Nothing changes until you choose Apply (one undo step); the native settings stay saved with the project.`), list(r.added));
+      if (effects) parts.push(h('p', {}, `${effects} kept native effect${effects === 1 ? '' : 's'} would render as SandBox effect${effects === 1 ? '' : 's'}. Nothing changes until you choose Apply (one undo step); the native settings stay saved with the project.`), list(r.added));
+      if (r.masks.applied) parts.push(h('p', { class: 'mask-recovery' }, `${r.masks.applied} kept Pan/Crop mask${r.masks.applied === 1 ? '' : 's'} would be applied (editable in the Pan/Crop window's Mask mode)${r.masks.partial ? `; ${r.masks.partial} of them partly (see the report after applying)` : ''}. Nothing changes until you choose Apply.`));
     }
+    if (r.masks.own) parts.push(h('p', { class: 'hint' }, `${r.masks.own} event${r.masks.own === 1 ? ' has' : 's have'} a mask of ${r.masks.own === 1 ? 'its' : 'their'} own: ${r.masks.own === 1 ? 'its' : 'their'} kept native mask${r.masks.own === 1 ? ' stays' : 's stay'} unapplied, never replacing your work.`));
     if (r.appended) parts.push(h('p', { class: 'warn-text' }, `${r.appended} of them would go to the end of their chain: those chains were edited, so their native place cannot be matched.`));
     const unmatched = r.skipped.size ? r.skipped : null;
     if (unmatched || r.appended) {
@@ -213,7 +218,7 @@ export function recoveryDialog(app: App): void {
     parts.push(h('p', { class: 'hint' }, still.length ? `Kept without rendering afterwards: ${still.slice(0, 12).map((x) => `${x.count}× ${x.name}`).join(', ')}${still.length > 12 ? ', …' : ''}.` : 'Nothing native would be left unrendered.'));
     body.replaceChildren(...parts);
     apply.disabled = !total;
-    if (total) app.propose(owner, label, (p) => { const x = reevaluateNative(p, { appendUnmatched: append }); return x.added.size ? x.project : p; });
+    if (total) app.propose(owner, label, (p) => { const x = reevaluateNative(p, { appendUnmatched: append }); return changes(x) ? x.project : p; });
     else app.withdraw(owner);
   };
   const d = modal(label, body);
@@ -221,8 +226,9 @@ export function recoveryDialog(app: App): void {
   const cancel = () => { app.withdraw(owner); d.close(); };
   apply.addEventListener('click', () => {
     const r = plan();
-    const total = [...r.added.values()].reduce((a, b) => a + b, 0);
-    if (app.applyProposal(owner)) app.notify(`${total} native effect${total === 1 ? '' : 's'} now render${total === 1 ? 's' : ''} as SandBox effects. Edit › Undo reverts this in one step.`);
+    const effects = [...r.added.values()].reduce((a, b) => a + b, 0);
+    const what = [effects ? `${effects} native effect${effects === 1 ? '' : 's'}` : '', r.masks.applied ? `${r.masks.applied} mask${r.masks.applied === 1 ? '' : 's'}` : ''].filter(Boolean).join(' and ');
+    if (app.applyProposal(owner)) app.notify(`${what} now ${effects + r.masks.applied === 1 ? 'renders' : 'render'} in SandBox. Edit › Undo reverts this in one step.`);
     d.close();
   });
   d.onCancel = cancel;
@@ -246,9 +252,9 @@ export function diagnosticJson(report: ImportReport | null, project: Project, in
   const clean = (s: string | undefined) => (s === undefined ? undefined : includePaths ? s : redactPaths(s));
   const cur = currentCompatibility(project);
   const orig = project.native?.original;
-  const finding = (i: CompatItem) => ({ code: i.code, status: i.status, area: i.area, title: clean(i.title), native: clean(i.native), count: i.count, where: i.where.map((w) => ({ track: w.track, ...(w.time !== undefined ? { time: w.time } : {}) })) });
+  const finding = (i: CompatItem) => ({ code: i.code, status: i.status, area: i.area, title: clean(i.title), native: clean(i.native), count: i.count, countBasis: i.basis ?? 'exact', ...(i.basis === 'at-most' ? { atLeast: i.known ?? 0 } : {}), where: i.where.map((w) => ({ track: w.track, ...(w.time !== undefined ? { time: w.time } : {}) })) });
   return JSON.stringify({
-    kind: 'sandbox-native-compatibility', schema: 2, app: `SandBox ${APP_VERSION}`, created: new Date().toISOString(), paths: includePaths ? 'included' : 'left out',
+    kind: 'sandbox-native-compatibility', schema: 3, app: `SandBox ${APP_VERSION}`, created: new Date().toISOString(), paths: includePaths ? 'included' : 'left out',
     file: clean(report?.file ?? project.native?.file), native: { label: report?.label ?? project.native?.label, version: report?.version ?? project.native?.version, fingerprint: orig?.fingerprint ?? null },
     original: report
       ? { source: 'this session', importedBy: `SandBox ${APP_VERSION}`, counts: { tracks: report.tracks, events: report.events, skipped: report.skipped, media: report.media.length }, findings: report.items.map(finding) }

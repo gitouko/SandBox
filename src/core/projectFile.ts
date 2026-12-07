@@ -6,6 +6,17 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 9 (SandBox 0.2.3) adds Bézier masks on Pan/Crop (`panCrop.mask`:
+ * the Mask lane's switch, Apply to FX and keyframes holding paths of anchors
+ * with their handles, modes, opacity, feathering and anti-aliasing; ids
+ * stable across keys) and makes kept native masks lossless: their ids and
+ * times are decimal text (format 8 stored them as numbers, exact only up to
+ * 2^53), with whether the reader's bounds cut them (`truncated`) and when
+ * they were mapped to an editable mask (`mapped`, `mappedNotes`). Version 8
+ * files have no editable masks, so their events render exactly as before:
+ * opening one never switches its kept native masks on (Re-evaluate Native
+ * Compatibility offers that, previewed).
+ *
  * Version 8 (SandBox 0.2.2) adds 2D Track Motion and Parent Motion on video
  * tracks (`motion`, `parentMotion`: keyframed boxes in project time with
  * optional 2D Shadow and Glow lanes); track automation envelopes
@@ -73,16 +84,17 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 8,
+ * version 2. They are never rewritten by opening. Saving writes version 9,
  * which older SandBox versions refuse rather than misread.
  */
 
-import type { Asset, AudioEvent, Crop, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
+import type { Asset, AudioEvent, Crop, MaskAnchor, MaskKey, MaskPath, PanMask, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
 import { MAX_OFX_KEYS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
 import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
 import type { TrackDefaults } from './edit.ts';
 import { MASK_LIMITS } from './veg/read.ts';
+import { ANCHOR_KINDS, MASK_BOUNDS, MASK_FEATHERS, MASK_MODES, MAX_FEATHER, anchorTotal } from './mask.ts';
 import { isGridUnit, isRulerFormat, wholeCount } from './timing.ts';
 import { INTERPS, type Interp, type KeyBase } from './anim.ts';
 import { EFFECT_INFO, EFFECT_SINCE, SPLIT_PARAMS, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, splitVectorParams, upgradeParams, type Effect, type EffectKind } from './effects.ts';
@@ -94,7 +106,7 @@ import type { Halo, HaloKey, MotionKey, Rgba, TrackMotion } from './motion.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 8;
+export const FORMAT_VERSION = 9;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -527,6 +539,65 @@ function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
     if (r.length !== 2) fail(`${path}.ref`, 'expected a width and a height');
     out.ref = [num(r[0], `${path}.ref[0]`, 1, 1e5), num(r[1], `${path}.ref[1]`, 1, 1e5)];
   }
+  if (version >= 9 && pc.mask !== undefined) out.mask = validatePanMask(pc.mask, `${path}.mask`, version);
+  return out;
+}
+
+/** A mask path's or anchor's id: letters, digits, `_` and `-` (native ids are signed decimals). */
+const maskIdent = (v: unknown, path: string) => {
+  const s = str(v, path, 40);
+  if (!/^[A-Za-z0-9_-]+$/.test(s)) fail(path, 'invalid identifier');
+  return s;
+};
+
+const COORD = 1e7;
+
+function validateMaskAnchor(v: unknown, path: string): MaskAnchor {
+  const a = obj(v, path);
+  const n = (k: string, lim = COORD) => num(a[k], `${path}.${k}`, -lim, lim);
+  return { id: maskIdent(a.id, `${path}.id`), x: n('x'), y: n('y'), ix: n('ix'), iy: n('iy'), ox: n('ox'), oy: n('oy'), kind: oneOf(a.kind, `${path}.kind`, ANCHOR_KINDS) };
+}
+
+function validateMaskPath(v: unknown, path: string): MaskPath {
+  const p = obj(v, path);
+  const anchors = arr(p.anchors, `${path}.anchors`);
+  if (anchors.length > MASK_BOUNDS.anchors) fail(`${path}.anchors`, 'too many anchors');
+  const out: MaskPath = {
+    id: maskIdent(p.id, `${path}.id`),
+    closed: bool(p.closed, `${path}.closed`),
+    mode: oneOf(p.mode, `${path}.mode`, MASK_MODES),
+    opacity: num(p.opacity, `${path}.opacity`, 0, 1),
+    feather: oneOf(p.feather, `${path}.feather`, MASK_FEATHERS),
+    featherAmount: num(p.featherAmount, `${path}.featherAmount`, 0, MAX_FEATHER),
+    antialias: bool(p.antialias, `${path}.antialias`),
+    anchors: anchors.map((a, i) => validateMaskAnchor(a, `${path}.anchors[${i}]`)),
+  };
+  const seen = new Set<string>();
+  for (const a of out.anchors) { if (seen.has(a.id)) fail(`${path}.anchors`, `duplicate anchor id ${a.id}`); seen.add(a.id); }
+  return out;
+}
+
+/**
+ * An editable mask (format 9): keys sorted with unique times, paths with
+ * unique ids within a key and anchors with unique ids within a path (they are
+ * what keys correspond by), bounded in count.
+ */
+function validatePanMask(v: unknown, path: string, version: number): PanMask {
+  const m = obj(v, path);
+  const list = arr(m.keys, `${path}.keys`);
+  if (list.length > MASK_BOUNDS.keys) fail(`${path}.keys`, 'too many mask keyframes');
+  const keys = sortedKeys(list.map((x, i): MaskKey => {
+    const q = `${path}.keys[${i}]`;
+    const k = obj(x, q);
+    const paths = arr(k.paths, `${q}.paths`);
+    if (paths.length > MASK_BOUNDS.paths) fail(`${q}.paths`, 'too many paths');
+    const key: MaskKey = { ...validateKeyBase(k, q, version), paths: paths.map((p, j) => validateMaskPath(p, `${q}.paths[${j}]`)) };
+    const seen = new Set<string>();
+    for (const p of key.paths) { if (seen.has(p.id)) fail(`${q}.paths`, `duplicate path id ${p.id}`); seen.add(p.id); }
+    return key;
+  }), `${path}.keys`);
+  const out: PanMask = { enabled: bool(m.enabled, `${path}.enabled`), applyToFx: bool(m.applyToFx, `${path}.applyToFx`), keys };
+  if (anchorTotal(out) > MASK_BOUNDS.total) fail(path, 'too many anchors in all');
   return out;
 }
 
@@ -655,7 +726,24 @@ function validateOriginal(v: unknown, path: string): OriginalImport {
   return out;
 }
 
-function validateMask(v: unknown, path: string): NativeMask {
+/**
+ * A native 64-bit integer kept as decimal text (format 9). Format 8 stored a
+ * number (exact up to 2^53, as the reader gave it), which becomes its text.
+ */
+function nativeInt(v: unknown, path: string, version: number): string {
+  if (version < 9) {
+    const n = num(v, path, -9.3e18, 9.3e18);
+    if (!Number.isInteger(n)) fail(path, 'expected a whole number');
+    return BigInt(n).toString();
+  }
+  const s = str(v, path, 21);
+  if (!/^-?\d{1,19}$/.test(s)) fail(path, 'expected a 64-bit integer as decimal text');
+  const b = BigInt(s);
+  if (b > 0x7fffffffffffffffn || b < -0x8000000000000000n) fail(path, 'expected a 64-bit integer');
+  return b.toString();
+}
+
+function validateMask(v: unknown, path: string, version: number): NativeMask {
   const o = obj(v, path);
   const keys = arr(o.keys, `${path}.keys`);
   if (keys.length > MASK_LIMITS.keys) fail(`${path}.keys`, 'too many mask keyframes');
@@ -669,20 +757,20 @@ function validateMask(v: unknown, path: string): NativeMask {
       const paths = arr(ko.paths, `${q}.paths`);
       if (paths.length > MASK_LIMITS.paths) fail(`${q}.paths`, 'too many paths');
       return {
-        time: n(ko.time, `${q}.time`), curve: int(ko.curve, `${q}.curve`, 0, 0xffffffff),
+        time: nativeInt(ko.time, `${q}.time`, version), curve: int(ko.curve, `${q}.curve`, 0, 0xffffffff),
         paths: paths.map((pv, j) => {
           const r = `${q}.paths[${j}]`;
           const po = obj(pv, r);
           const anchors = arr(po.anchors, `${r}.anchors`);
           if (anchors.length > MASK_LIMITS.anchors) fail(`${r}.anchors`, 'too many anchors');
           return {
-            id: n(po.id, `${r}.id`), closed: bool(po.closed, `${r}.closed`), antialias: bool(po.antialias, `${r}.antialias`),
+            id: nativeInt(po.id, `${r}.id`, version), closed: bool(po.closed, `${r}.closed`), antialias: bool(po.antialias, `${r}.antialias`),
             mode: int(po.mode, `${r}.mode`, -0x80000000, 0x7fffffff), opacity: n(po.opacity, `${r}.opacity`), feather: int(po.feather, `${r}.feather`, -0x80000000, 0x7fffffff),
             featherAmount: n(po.featherAmount, `${r}.featherAmount`), flags: int(po.flags, `${r}.flags`, 0, 0xffffffff),
             anchors: anchors.map((av, m) => {
               const a = obj(av, `${r}.anchors[${m}]`);
               const at = (k: string) => n(a[k], `${r}.anchors[${m}].${k}`);
-              return { id: at('id'), x: at('x'), y: at('y'), inX: at('inX'), inY: at('inY'), outX: at('outX'), outY: at('outY'), kind: int(a.kind, `${r}.anchors[${m}].kind`, -0x80000000, 0x7fffffff) };
+              return { id: nativeInt(a.id, `${r}.anchors[${m}].id`, version), x: at('x'), y: at('y'), inX: at('inX'), inY: at('inY'), outX: at('outX'), outY: at('outY'), kind: int(a.kind, `${r}.anchors[${m}].kind`, -0x80000000, 0x7fffffff) };
             }),
           };
         }),
@@ -693,6 +781,16 @@ function validateMask(v: unknown, path: string): NativeMask {
     const raw = str(o.raw, `${path}.raw`, Math.ceil((MASK_LIMITS.raw * 4) / 3) + 4);
     if (!/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) fail(`${path}.raw`, 'expected base64');
     out.raw = raw;
+  }
+  if (version >= 9) {
+    if (o.truncated !== undefined && bool(o.truncated, `${path}.truncated`)) out.truncated = true;
+    if (o.mapped !== undefined) out.mapped = oneOf(o.mapped, `${path}.mapped`, ['import', 'recovered'] as const);
+    if (o.base !== undefined) out.base = int(o.base, `${path}.base`);
+    if (o.mappedNotes !== undefined) {
+      const notes = arr(o.mappedNotes, `${path}.mappedNotes`);
+      if (notes.length > 16) fail(`${path}.mappedNotes`, 'too many notes');
+      out.mappedNotes = notes.map((x, i) => str(x, `${path}.mappedNotes[${i}]`, 64));
+    }
   }
   return out;
 }
@@ -709,7 +807,7 @@ function nativeNotes(v: unknown, path: string): string[] {
   return list.map((x, i) => str(x, `${path}[${i}]`, 200));
 }
 
-function validateNativeEvent(v: unknown, path: string): NativeEventInfo {
+function validateNativeEvent(v: unknown, path: string, version: number): NativeEventInfo {
   const o = obj(v, path);
   const out: NativeEventInfo = { id: str(o.id, `${path}.id`, 32) };
   if (o.name !== undefined) out.name = str(o.name, `${path}.name`, 1024);
@@ -726,7 +824,7 @@ function validateNativeEvent(v: unknown, path: string): NativeEventInfo {
   if (o.activeTake !== undefined) out.activeTake = int(o.activeTake, `${path}.activeTake`, -1, 64);
   if (o.records !== undefined) out.records = nativeRecords(o.records, `${path}.records`);
   if (o.notes !== undefined) out.notes = nativeNotes(o.notes, `${path}.notes`);
-  if (o.mask !== undefined) out.mask = validateMask(o.mask, `${path}.mask`);
+  if (o.mask !== undefined) out.mask = validateMask(o.mask, `${path}.mask`, version);
   return out;
 }
 
@@ -756,7 +854,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     if (rate !== 1 || reverse || (version >= 7 && e.sourceStart !== undefined)) base.sourceStart = int(e.sourceStart, `${path}.sourceStart`);
     if (rate !== 1) base.rate = rate;
     if (reverse) base.reverse = true;
-    if (e.native !== undefined) base.native = validateNativeEvent(e.native, `${path}.native`);
+    if (e.native !== undefined) base.native = validateNativeEvent(e.native, `${path}.native`, version);
   }
   // Fades of split-chain members may reach past their own event (version 5); before, they were limited to it.
   const fadeLength = (x: unknown, q: string) => (version >= 5 ? int(x, q, 0) : Math.min(base.length, int(x, q, 0)));

@@ -99,15 +99,33 @@ plug-ins carried); Convolution Kernel and Spherize parts animated separately; na
 kept; the Original Import and Current Compatibility reports; format 8. Evidence and limits:
 [status.md](status.md).
 
-## Proposed 0.2.3: advanced masking and animation
+## 0.2.3: advanced masking, animation and native compatibility recovery (done)
 
-- Bézier mask editing (anchors, tangents, rectangle and ellipse tools, several paths, positive and
-  negative, feathering, antialiasing, Apply to FX, animated paths, Live Preview), then applying the
-  native masks 0.2.2 keeps (their geometry and keyframes are already preserved).
-- Color Curves topology animation (evidence-dependent).
+Done: track display colours recolour whole events (body, label bar, text, waveform; every zoom);
+editable Bézier Pan/Crop masks (pen, normal edit, add/remove anchor, smooth/corner/split tangents,
+rectangle and ellipse, several paths, positive/negative/disabled, opacity, feathering in/out/both,
+anti-aliasing, move/scale/rotate, typed fields, Apply to FX, Live Preview) with their own keyframe
+lane; GPU mask rendering with a CPU reference; native masks applied at import (lossless 64-bit ids
+and times) and recovered by Re-evaluate for older projects; coherent native records when effects
+are copied, split or pasted; the current report says how a sampled count is known; VegTips names
+for legacy plug-ins; a read-only VEGAS inventory script (`tools/vegas/`); format 9. Evidence and
+limits: [status.md](status.md).
+
+## Proposed 0.2.4
+
+In order of value for the owner's projects (details in [status.md](status.md), "Inventory for 0.2.4"):
+
+- Legacy Deform (687 records in the corpus) once controlled VEGAS samples establish its value
+  order (the encoding is known since 0.2.3); then the other named legacy plug-ins with the most
+  uses (NewBlue Motion Blur 20, Dream Glow 19, Swirl 24, Gradient Map 18, Light Rays 14).
+- The Custom compositor `{C8C5F00A…}` once the inventory script names it.
+- Comparing masks (feathering, anti-aliasing, Apply to FX) and the 0.2.1–0.2.2 effects with VEGAS
+  renders of the same projects.
+- Mask workflow refinements the owner finds in use (for example mask presets).
+- Color Curves topology animation and OFX Bézier keyframes, only with samples that show them.
 - 3D Track Motion (the native records' 3D parts are kept and reported).
 
-## 0.2.x: what is still open from the 0.2.0–0.2.2 scopes
+## 0.2.x: what is still open from the 0.2.0–0.2.3 scopes
 
 - Event envelopes (velocity, transition progress), region import.
 - Window Layouts; the expanded Video Preview toolbar; an independent output frame rate in Render As;
@@ -115,11 +133,11 @@ kept; the Original Import and Current Compatibility reports; format 8. Evidence 
 - MP3 render (needs the owner's approval of `@mediabunny/mp3-encoder`); WMV and AVI have no
   browser writer and stay listed as unavailable.
 - More native effects mapped by identity (each needs a measured parameter correspondence): the
-  legacy Deform record's value order; Swirl, Light Rays, Soft Contrast, Gradient Map and the other
-  named legacy plug-ins; the Custom compositor `{C8C5F00A…}` (unidentified); VEGAS's Time Stretch
-  modes for Pitch Shift's Preserve duration; the native track pan type.
-- Comparing the 0.2.1 and 0.2.2 effects, Track Motion, envelopes and the audio plug-ins with VEGAS
-  renders (none was compared; the owner's VEGAS is needed).
+  legacy Deform record's value order; Swirl, Light Rays, Soft Contrast, Gradient Map, NewBlue's
+  legacy plug-ins and the other named ones; the Custom compositor `{C8C5F00A…}` (unidentified);
+  VEGAS's Time Stretch modes for Pitch Shift's Preserve duration; the native track pan type.
+- Comparing the 0.2.1–0.2.3 effects, masks, Track Motion, envelopes and the audio plug-ins with
+  VEGAS renders (none was compared; the owner's VEGAS is needed).
 
 ## 0.2.x: more Video FX, transitions, generators and audio effects
 

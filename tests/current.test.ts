@@ -14,8 +14,9 @@ import { createEffect } from '../src/core/effects.ts';
 import { parseProject, serializeProject } from '../src/core/projectFile.ts';
 import { asset } from './helpers.ts';
 
-const mask: NativeMask = { enabled: true, applyToFx: false, keys: [{ time: 0, curve: 0, paths: [{ id: 7, closed: true, antialias: true, mode: 1, opacity: 1, feather: 0, featherAmount: 0, flags: 3, anchors: [
-  { id: 1, x: 10, y: 10, inX: 8, inY: 10, outX: 12, outY: 10, kind: 0 }, { id: 2, x: 100, y: 10, inX: 100, inY: 8, outX: 100, outY: 12, kind: 2 }, { id: 3, x: 50, y: 80, inX: 50, inY: 80, outX: 50, outY: 80, kind: 1 },
+// Format 9: native ids and times are decimal text (lossless 64-bit).
+const mask: NativeMask = { enabled: true, applyToFx: false, keys: [{ time: '0', curve: 0, paths: [{ id: '7', closed: true, antialias: true, mode: 1, opacity: 1, feather: 0, featherAmount: 0, flags: 3, anchors: [
+  { id: '1', x: 10, y: 10, inX: 8, inY: 10, outX: 12, outY: 10, kind: 0 }, { id: '2', x: 100, y: 10, inX: 100, inY: 8, outX: 100, outY: 12, kind: 2 }, { id: '3', x: 50, y: 80, inX: 50, inY: 80, outX: 50, outY: 80, kind: 1 },
 ] }] }], raw: 'AAEC' };
 
 function imported(): { p: Project; report: ImportReport; ids: string[] } {
@@ -65,7 +66,8 @@ test('the current report: carried, removed and kept effects; masks, switches and
   assert.equal(codes.get('fx-carried')!.status, 'inferred', 'Invert (legacy) is an inferred identity');
   assert.ok(codes.get('fx-removed')!.title.includes('since removed'));
   assert.equal(codes.get('fx-kept')!.count, 1);
-  assert.equal(codes.get('pan-mask')!.native, '1 keyframe, 1 path');
+  assert.equal(codes.get('pan-mask')!.native, '1 mask keyframe, 1 path, 3 anchors at the first');
+  assert.equal(codes.get('pan-mask')!.status, 'preserved', 'never mapped (an import before 0.2.3): kept, not applied');
   assert.equal(codes.get('track-flags')!.native, '0x10', 'bit 0 is the mute switch, interpreted');
   assert.equal(codes.get('track-envelope')!.status, 'unsupported');
   assert.equal(codes.get('undersample')!.count, 1, 'carried from the original while its event exists');

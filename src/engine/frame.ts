@@ -17,6 +17,7 @@ import { effectAt, type Effect } from '../core/effects.ts';
 import { generatorParamsAt } from '../core/generators.ts';
 import type { Params } from '../core/params.ts';
 import { panAt, placement } from '../core/pancrop.ts';
+import { maskAt } from '../core/mask.ts';
 import { motionAt } from '../core/motion.ts';
 import { trackLevelAt, videoTree, type TrackLayers, type VideoLayer } from '../core/timeline.ts';
 import { formatTimecode, rateToFps, ticksToSeconds, type Ticks } from '../core/time.ts';
@@ -79,6 +80,8 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const local = animTime(e, t);
     const effects = e.effects.map((fx) => effectAt(fx, local));
     const split = Math.min(effects.length, e.panCropIndex ?? 0);
+    // Masks (0.2.3) at animation time, like the box; none when they change nothing (the plain path stays).
+    const mask = maskAt(e.panCrop, local, src);
     const base = {
       srcSize: src,
       placement: placement(panAt(e.panCrop, local, src), src, frame, e.panCrop.keepAspect),
@@ -88,6 +91,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       mode: blend,
       weight,
       steps,
+      ...(mask ? { mask: { key: `mask:${e.id}`, state: mask } } : {}),
     };
     if (e.source.kind === 'generated') {
       const gen = e.source;

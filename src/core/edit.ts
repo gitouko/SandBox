@@ -9,6 +9,7 @@ import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, PanCrop
 import { isIdentityBox, type TrackMotion } from './motion.ts';
 import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
+import { addMaskKey } from './mask.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
 import type { AudioEffect, PanMode } from './audioEffects.ts';
 import type { CompositeMode } from './compositing.ts';
@@ -566,8 +567,23 @@ export function stretchEvents(p: Project, ids: Iterable<Id>, edge: 'start' | 'en
 
 // Splitting
 
+/**
+ * Gives a copied event its own effect instances (Video and Audio Event FX):
+ * new ids, and its native records' `mapped` links follow their effect to the
+ * copy's instance, so a copy's carried effects stay carried (not "removed")
+ * and editing one copy never touches another.
+ */
 function cloneEffects(e: TimelineEvent): TimelineEvent {
-  return e.type === 'video' ? { ...e, effects: e.effects.map((fx) => ({ ...structuredClone(fx), id: newId() })) } : e;
+  const list = e.type === 'video' ? e.effects : e.effects;
+  if (!list?.length) return e;
+  const ids = new Map<Id, Id>();
+  const effects = list.map((fx) => { const id = newId(); ids.set(fx.id, id); return { ...structuredClone(fx), id }; });
+  let out = { ...e, effects } as TimelineEvent;
+  const records = out.native?.records;
+  if (records?.some((r) => r.mapped && ids.has(r.mapped))) {
+    out = { ...out, native: { ...out.native!, records: records.map((r) => (r.mapped && ids.has(r.mapped) ? { ...r, mapped: ids.get(r.mapped)! } : r)) } };
+  }
+  return out;
 }
 
 /**
@@ -578,7 +594,9 @@ function cloneEffects(e: TimelineEvent): TimelineEvent {
  * extending the event back to the left restores the original animation.
  */
 function startKeys(e: VideoEvent, t: Ticks): VideoEvent {
-  const panCrop: PanCrop = e.panCrop.keys.length > 1 ? addKey(e.panCrop, t) : e.panCrop;
+  let panCrop: PanCrop = e.panCrop.keys.length > 1 ? addKey(e.panCrop, t) : e.panCrop;
+  // The Mask lane (0.2.3) has its own keys: an animated mask gets its exact start key too.
+  if (panCrop.mask && panCrop.mask.keys.length > 1) panCrop = { ...panCrop, mask: addMaskKey(panCrop.mask, t) };
   const effects = e.effects.map((fx) => keyEffectAt(fx, t));
   let source = e.source;
   if (source.kind === 'generated' && source.anim) {

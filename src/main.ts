@@ -5,7 +5,8 @@ import { App } from './app.ts';
 import { h } from './ui/dom.ts';
 import { Workspace } from './ui/workspace.ts';
 import { mixInto, neededAudio } from './audio/mixer.ts';
-import { addTrack, moveEvents, setAssetEffects, setTrack, setTrackMotion, updateTrackEnvelope } from './core/edit.ts';
+import { addTrack, moveEvents, replaceAsset, setAssetEffects, setRate, setReverse, setTrack, setTrackMotion, updateTrackEnvelope } from './core/edit.ts';
+import { addMaskKey, affineAbout, createMask, ellipsePath, evalMask, maskAt, maskCoverage, rectanglePath, transformPath, writeMaskAt } from './core/mask.ts';
 import { createHalo, createMotion, setBoxAt, DEFAULT_GLOW, DEFAULT_SHADOW } from './core/motion.ts';
 import { createEffect } from './core/effects.ts';
 import { recoverableCount } from './core/veg/recover.ts';
@@ -42,7 +43,7 @@ function boot(): void {
   app.player.requestRender();
   void workspace.offerRecovery();
   // Exposed for automated end-to-end checks; not an API.
-  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace, mixer: { mixInto, neededAudio }, edit: { addTrack, moveEvents, setAssetEffects, setTrack, setTrackMotion, updateTrackEnvelope }, motion: { createHalo, createMotion, setBoxAt, DEFAULT_GLOW, DEFAULT_SHADOW }, effects: { createEffect }, recover: { recoverableCount }, presets: { allUserPresets }, reports: { current: currentCompatibility }, dialogs: { settingsDialog: () => settingsDialog(app) } };
+  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace, mixer: { mixInto, neededAudio }, edit: { addTrack, moveEvents, replaceAsset, setAssetEffects, setRate, setReverse, setTrack, setTrackMotion, updateTrackEnvelope }, mask: { addMaskKey, affineAbout, createMask, ellipsePath, evalMask, maskAt, maskCoverage, rectanglePath, transformPath, writeMaskAt }, motion: { createHalo, createMotion, setBoxAt, DEFAULT_GLOW, DEFAULT_SHADOW }, effects: { createEffect }, recover: { recoverableCount }, presets: { allUserPresets }, reports: { current: currentCompatibility }, dialogs: { settingsDialog: () => settingsDialog(app) } };
 }
 
 boot();

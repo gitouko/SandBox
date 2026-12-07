@@ -22,7 +22,8 @@ import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
 import type { Placement } from '../core/pancrop.ts';
 import type { TransitionStep } from '../core/timeline.ts';
 import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
-import { BLUR, COMPOSITE, COPY, EFFECT, GENERATE, HALO, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
+import { BLUR, COMPOSITE, COPY, EFFECT, GENERATE, HALO, MASK, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
+import { maskCoverage, maskSignature, type MaskState } from '../core/mask.ts';
 import { affinePlacement, boxMatrix, compose, haloMatrix, haloSigma, isIdentityBox, type HaloLook, type MotionAt } from '../core/motion.ts';
 
 export type Upload = TexImageSource | VideoFrame;
@@ -58,6 +59,8 @@ export interface LayerInput {
   steps?: readonly TransitionStep[];
   /** Frame Blend: the next source frame (same size and orientation) mixed in with `weight`. */
   next?: { key: string; version: string; source: () => Upload | null; weight: number };
+  /** Pan/Crop masks at the frame's time (0.2.3), in source pixels; absent when they change nothing. `key` names its coverage texture. */
+  mask?: { key: string; state: MaskState };
 }
 
 export interface TrackInput {
@@ -193,6 +196,7 @@ export class Compositor {
   private compositeProg!: Program;
   private blurProg!: Program;
   private haloProg!: Program;
+  private maskProg!: Program;
   /** Free frame-sized targets; acquired for groups, mode composites and effect chains, returned after the frame. */
   private pool: Target[] = [];
   private inUse = new Set<Target>();
@@ -252,6 +256,7 @@ export class Compositor {
     this.transition = this.program(TRANSITION, ['u_a', 'u_b', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_kind', 'u_p', 'u_frame', 'u_scale', 'u_q0', 'u_q1']);
     this.blurProg = this.program(BLUR, ['u_tex', 'u_size', 'u_dir', 'u_sigma', 'u_edge', 'u_orig', 'u_pick', 'u_usePick']);
     this.haloProg = this.program(HALO, ['u_tex', 'u_color', 'u_amount']);
+    this.maskProg = this.program(MASK, ['u_tex', 'u_plain', 'u_mask', 'u_scale', 'u_m', 'u_mo', 'u_src', 'u_fx']);
     this.vao = gl.createVertexArray()!;
   }
 
@@ -727,17 +732,22 @@ export class Compositor {
       }
       const active = layer.effects.filter((e) => !e.bypass);
       const alpha = layer.opacity;
+      // A mask that applies to FX changes nothing without effects after Pan/Crop (the picture is the same inside and out).
+      const mask = layer.mask && (!layer.mask.state.applyToFx || active.length) ? layer.mask : null;
       if (layer.mode === 'transition') {
         // The event's picture (opacity applied in the transition) into a layer target.
         gl.disable(gl.BLEND);
         this.clear(evA, 0);
         this.drawPlace(evA, tex, srcLayer, scale, 1, blendTex);
+        const plain = mask?.state.applyToFx ? this.keepPlain(evA) : null;
         let src = evA;
         let dst = evB;
         for (const fx of active) {
           this.drawEffect(dst, src, fx, frame, scale);
           [src, dst] = [dst, src];
         }
+        if (mask) { this.drawMask(dst, src, plain, layer, mask, scale); [src, dst] = [dst, src]; }
+        if (plain) this.releaseTarget(plain);
         const steps = layer.steps ?? [];
         const entrance = steps.find((st) => !st.exit);
         const exit = steps.find((st) => st.exit);
@@ -752,19 +762,22 @@ export class Compositor {
         if (entrance || exit) [trackT, trackT2] = [trackT2, trackT];
         continue;
       }
-      if (!active.length) {
+      if (!active.length && !mask) {
         this.blend(layer);
         this.drawPlace(dest(), tex, srcLayer, scale, alpha, blendTex);
       } else {
         gl.disable(gl.BLEND);
         this.clear(evA, 0);
         this.drawPlace(evA, tex, srcLayer, scale, 1, blendTex);
+        const plain = mask?.state.applyToFx ? this.keepPlain(evA) : null;
         let src = evA;
         let dst = evB;
         for (const fx of active) {
           this.drawEffect(dst, src, fx, frame, scale);
           [src, dst] = [dst, src];
         }
+        if (mask) { this.drawMask(dst, src, plain, layer, mask, scale); [src, dst] = [dst, src]; }
+        if (plain) this.releaseTarget(plain);
         this.blend(layer);
         this.drawCopy(dest(), src, alpha);
       }
@@ -920,6 +933,86 @@ export class Compositor {
     gl.uniform1f(p.u.u_mix, blendTex ? Math.min(1, Math.max(0, blendTex.weight)) : 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** A copy of the placed picture before its effects (Apply to FX), in a pooled target the caller releases. */
+  private keepPlain(src: Target): Target {
+    const t = this.acquire();
+    this.gl.disable(this.gl.BLEND);
+    this.drawCopy(t, src, 1);
+    return t;
+  }
+
+  /** Pixels of a mask coverage texture at most (about 16 megapixels: a 4K source at full size). */
+  static readonly MAX_MASK_PIXELS = 4096 * 4096;
+
+  /**
+   * The mask's coverage as a texture in source pixels, at the scale effects
+   * before Pan/Crop use (`sourceLevel`: at least one coverage pixel per
+   * rendered pixel), rasterized on the CPU (`maskCoverage`) only when its
+   * paths or resolution change; cached with the source textures (8 bits).
+   */
+  private maskTexture(layer: LayerInput, mask: NonNullable<LayerInput['mask']>, scale: number): WebGLTexture {
+    const gl = this.gl;
+    const [sw, sh] = layer.srcSize;
+    let level = sourceLevel(layer.placement.scale, scale);
+    while (level > 1 / 64 && Math.ceil(sw * level) * Math.ceil(sh * level) > Compositor.MAX_MASK_PIXELS) level /= 2;
+    const w = Math.max(1, Math.ceil(sw * level));
+    const h = Math.max(1, Math.ceil(sh * level));
+    const version = `${maskSignature(mask.state)}@${w}x${h}`;
+    let t = this.textures.get(mask.key);
+    if (t && t.version === version) { t.lastUsed = this.frameCounter; return t.tex; }
+    if (!t) {
+      t = { tex: gl.createTexture()!, version: '', lastUsed: this.frameCounter, bytes: 0 };
+      this.textures.set(mask.key, t);
+    }
+    t.bytes = w * h;
+    t.lastUsed = this.frameCounter;
+    this.evictTextures();
+    // The raster covers exactly w / level × h / level source pixels (the texture's edge is the source's when level divides evenly).
+    const cov = maskCoverage(mask.state, [w / level, h / level], w, h);
+    const bytes = new Uint8Array(w * h);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.round(cov.data[i] * 255);
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, bytes);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    this.setSampling(gl.LINEAR);
+    t.size = [w / level, h / level];
+    t.mip = this.mipmaps;
+    t.version = version;
+    return t.tex;
+  }
+
+  /** The masked picture into `dest`: `src` cut by the mask, or `plain` with `src` mixed in where the mask is (Apply to FX). */
+  private drawMask(dest: Target, src: Target, plain: Target | null, layer: LayerInput, mask: NonNullable<LayerInput['mask']>, scale: number): void {
+    const gl = this.gl;
+    const tex = this.maskTexture(layer, mask, scale);
+    const span = this.textures.get(mask.key)!.size!;
+    gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
+    gl.disable(gl.BLEND);
+    const { m } = layer.placement;
+    const p = this.maskProg;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, src.tex);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, (plain ?? src).tex);
+    gl.uniform1i(p.u.u_plain, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(p.u.u_mask, 2);
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniformMatrix2fv(p.u.u_m, false, [m[0], m[2], m[1], m[3]]);
+    gl.uniform2f(p.u.u_mo, m[4], m[5]);
+    gl.uniform2f(p.u.u_src, span[0], span[1]);
+    gl.uniform1i(p.u.u_fx, plain ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE0);
   }
 
   /** Color Curves' lookup table (RGBA32F, CURVE_TABLE × 1), uploaded when the curves change. */

@@ -104,6 +104,56 @@ const C = {
   marker: '#e8a63e',
 };
 
+/** The colors an event is drawn with: its body, label bar, label text and waveform. */
+interface EventPalette { body: string; head: string; text: string; wave: string }
+
+const DEFAULT_PALETTES: Record<'video' | 'text' | 'audio', EventPalette> = {
+  video: { body: C.video, head: C.videoHead, text: C.text, wave: C.wave },
+  text: { body: C.text_, head: C.textHead, text: C.text, wave: C.wave },
+  audio: { body: C.audio, head: C.audioHead, text: C.text, wave: C.wave },
+};
+const trackPalettes = new Map<string, EventPalette>();
+
+const rgbOf = (hex: string): [number, number, number] => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)) as [number, number, number];
+const hexOf = (c: number[]): string => `#${c.map((v) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0')).join('')}`;
+const mixRgb = (a: number[], b: number[], t: number) => a.map((v, i) => v + (b[i] - v) * t);
+/** WCAG relative luminance of an sRGB color. */
+const luminance = (c: number[]) => {
+  const [r, g, b] = c.map((v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+
+/**
+ * The palette of an event on a track with a display color (presentation only):
+ * the whole body and label bar take the track's color, darkened toward the
+ * lane so thumbnails, waveforms and lines stay readable; the label text is
+ * light or dark, whichever contrasts more with the bar.
+ */
+function eventPalette(track: Track, kind: 'video' | 'text' | 'audio'): EventPalette {
+  if (!track.color) return DEFAULT_PALETTES[kind];
+  const key = `${track.color}|${kind}`;
+  let p = trackPalettes.get(key);
+  if (!p) {
+    const c = rgbOf(track.color);
+    const bg = rgbOf(C.bg);
+    // Generated media keeps a slightly lighter body than media of the same track, as without a color.
+    const head = mixRgb(c, bg, kind === 'text' ? 0.12 : 0.22);
+    const body = mixRgb(c, bg, kind === 'text' ? 0.42 : 0.5);
+    const light = rgbOf(C.text);
+    const dark = rgbOf('#10141a');
+    const lh = luminance(head);
+    p = {
+      body: hexOf(body),
+      head: hexOf(head),
+      text: contrast(lh, luminance(light)) >= contrast(lh, luminance(dark)) ? C.text : '#10141a',
+      wave: hexOf(mixRgb(c, light, 0.55)),
+    };
+    trackPalettes.set(key, p);
+  }
+  return p;
+}
+
 /** Row heights: a video track has a third row for compositing (mode, parent/child). */
 export const VIDEO_TRACK_HEIGHT = 84;
 export const AUDIO_TRACK_HEIGHT = 74;
@@ -1897,7 +1947,7 @@ export class TimelineView {
       const x0 = this.x(e.start);
       const x1 = this.x(eventEnd(e));
       if (x1 - x0 < 3) {
-        const color = this.app.selection.has(e.id) ? C.accent : e.type === 'audio' ? C.audioHead : e.source.kind === 'generated' ? C.textHead : C.videoHead;
+        const color = this.app.selection.has(e.id) ? C.accent : eventPalette(track, e.type === 'audio' ? 'audio' : e.source.kind === 'generated' ? 'text' : 'video').head;
         const a = Math.floor(x0);
         const b = Math.max(a + 1, Math.ceil(x1));
         if (color === runColor && a <= runEnd) runEnd = Math.max(runEnd, b);
@@ -1969,12 +2019,11 @@ export class TimelineView {
     const head = EVENT_HEAD;
     const top = y + 2;
     const hh = rowH - 4;
-    g.fillStyle = missing ? C.missing : e.type === 'audio' ? C.audio : isText ? C.text_ : C.video;
+    const pal = eventPalette(track, e.type === 'audio' ? 'audio' : isText ? 'text' : 'video');
+    // Missing media keeps its warning color; the track's color stays on its label bar.
+    g.fillStyle = missing ? C.missing : pal.body;
     g.fillRect(left, top, right - left, hh);
-    // The track's display color (presentation only): a band along the event's bottom.
-    if (track.color && !missing) { g.fillStyle = track.color; g.fillRect(left, top + hh - 3, right - left, 3); }
-    g.fillStyle = e.type === 'audio' ? C.audioHead : isText ? C.textHead : C.videoHead;
-    if (selected) g.fillStyle = C.accent;
+    g.fillStyle = selected ? C.accent : pal.head;
     g.fillRect(left, top, right - left, head);
 
     g.save();
@@ -1982,7 +2031,7 @@ export class TimelineView {
     g.rect(left, top, right - left, hh);
     g.clip();
     if (e.type === 'video' && e.source.kind === 'media') this.drawThumb(e.source.assetId, x0, top + head, hh - head);
-    if (e.type === 'audio') this.drawWave(e, x0, top + head, hh - head, left, right);
+    if (e.type === 'audio') this.drawWave(e, x0, top + head, hh - head, left, right, pal.wave);
     const asset = e.source.kind === 'media' ? p.assets[e.source.assetId] : null;
     let label = generated ? (generated.generator === 'text' ? `T  ${String(generated.params.text).split('\n')[0]}` : GENERATOR_INFO[generated.generator].name) : asset?.name ?? '';
     if (missing) label = `Missing: ${label}`;
@@ -1993,7 +2042,7 @@ export class TimelineView {
     if ((e.rate ?? 1) !== 1) label = `×${(e.rate ?? 1).toFixed(3).replace(/\.?0+$/, '')}${e.type === 'audio' && e.preservePitch === false ? ' (tape)' : ''}  ${label}`;
     if (e.reverse) label = `◂ reversed  ${label}`;
     if (asset?.loop) label = `${label}  (looping)`;
-    g.fillStyle = selected ? '#10141a' : C.text;
+    g.fillStyle = selected ? '#10141a' : pal.text;
     g.font = '11px system-ui, sans-serif';
     const buttons = this.eventButtons(e, top, viewW);
     g.fillText(label, Math.max(x0, 0) + 5, top + 11, Math.max(10, (buttons.length ? buttons[0].x : right) - Math.max(x0, 0) - 8));
@@ -2155,13 +2204,13 @@ export class TimelineView {
    * timeline interval plays, scaled by the event's gain. Not the processed
    * sound: pitch and Audio Event FX are not reflected.
    */
-  private drawWave(e: TimelineEvent, x0: number, y: number, hh: number, left: number, right: number): void {
+  private drawWave(e: TimelineEvent, x0: number, y: number, hh: number, left: number, right: number, color: string): void {
     if (e.source.kind !== 'media' || hh < 8) return;
     const peaks = this.app.library.waveform(e.source.assetId);
     if (!peaks) return;
     const g = this.g;
     const mid = y + hh / 2;
-    g.fillStyle = C.wave;
+    g.fillStyle = color;
     const gain = e.type === 'audio' ? e.gain : 1;
     const asset = this.app.viewProject.assets[e.source.assetId];
     for (let px = Math.floor(left); px < right; px++) {

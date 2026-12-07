@@ -8,9 +8,15 @@
  *   audio plug-in names in chains, generator names in media entries;
  * - BananaV's tables (class GUIDs of VEGAS's DirectX audio plug-ins; noted
  *   `bananav`), which the file's own names confirm wherever both exist;
- * - a VEGAS missing-plug-in list posted publicly (`list`: names next to class
- *   GUIDs and an "isOFX: False" flag, as VEGAS reports them; 0.2.2), for names
- *   only: settings of those classes are not interpreted unless noted;
+ * - public plug-in lists (`list`), for names only: settings of those classes
+ *   are not interpreted unless noted. Two lists are used: a VEGAS missing-plug-in
+ *   list posted publicly (names next to class GUIDs and an "isOFX: False" flag,
+ *   as VEGAS reports them; 0.2.2), and the VegTips Video FX list (0.2.3;
+ *   github.com/zzzzzz9125/VegTips, MIT, `public/csv/videofx.csv` at commit
+ *   6da4dc89f564e39a1521ced5fda3de37fd990080: name, group and UID of the Video
+ *   FX of a VEGAS installation). VegTips confirms every name the first list gave
+ *   and adds the classes marked below. It does not list the legacy Linear Blur
+ *   and Invert classes or the Flippy compositor class;
  * - inference (`inferred`): a legacy class whose preset names and settings
  *   layout point to one effect. Inferred identities are reported as such
  *   until a VEGAS diagnostic or a controlled test confirms them.
@@ -75,6 +81,27 @@ const NATIVE_VIDEO: Record<string, VideoFxIdentity> = {
   '929DBBC0-641E-4887-BB4E-1A0CC2697101': { name: 'Rays (legacy)', source: 'list' },
   '56122D6B-4FD1-481A-8700-3F79603E2D1C': { name: 'Glint (legacy)', source: 'list' },
   'B78CBE2C-9292-4C7C-9682-5D8A71CC984B': { name: 'Film Grain (legacy)', source: 'list' },
+  // Names from the VegTips Video FX list (0.2.3; see above). VEGAS's own legacy (DXT) classes:
+  'C3062BE8-E69D-11D1-9AA9-00A0C99B12C5': { name: 'Threshold (legacy)', source: 'list' },
+  'EC1A2314-0C38-11D2-9AAC-00A0C99B12C5': { name: 'Wave (legacy)', source: 'list' },
+  '7F6B9FB2-61D8-4D24-999B-405396B27769': { name: 'Border (legacy)', source: 'list' },
+  'BA0529A7-3E80-4383-89D0-608A403E19DA': { name: 'Chroma Blur (legacy)', source: 'list' },
+  // Listed as a custom compositing plug-in (Composite Mode FX), not a Video FX.
+  'A0EA25A6-851F-481D-ABE4-9359422497C2': { name: 'Displacement Map (legacy compositor)', source: 'list' },
+  '784AC605-39D0-4AA0-9CEF-1BD943BA4442': { name: 'Height Map (legacy compositor)', source: 'list' },
+  // NewBlue's legacy (DXT) plug-ins, which older VEGAS releases bundled (group "NewBlue DXT").
+  '11C9191D-D44C-4FE9-85BB-3FE627BB4661': { name: 'NewBlue Motion Blur (legacy)', source: 'list' },
+  'DBB1EF99-3DEB-4BBA-8461-A4226CACB4C5': { name: 'NewBlue Dream Glow (legacy)', source: 'list' },
+  '26367F65-7462-453A-B16F-F3A90E9D5969': { name: 'NewBlue Zoom Blur (legacy)', source: 'list' },
+  '65D82D1B-0629-4A62-8EB5-BBEA16D56FB2': { name: 'NewBlue Film Camera (legacy)', source: 'list' },
+  'ECCD97FA-0799-4982-9EF1-0C0EC7C58A23': { name: 'NewBlue Warp (legacy)', source: 'list' },
+  'B0BE237A-5B9F-4F9E-8660-0B5B2F0F5039': { name: 'NewBlue Spin Blur (legacy)', source: 'list' },
+  'A5D0E7A3-E80B-42DC-ABCC-43D7EA0BE402': { name: 'NewBlue Film Pro (legacy)', source: 'list' },
+  '58FA9B1F-2C60-4CDF-B68F-1DA10F18E199': { name: 'NewBlue Earthquake (legacy)', source: 'list' },
+  'CED66F98-947B-4616-95BF-1EF3D4A6A906': { name: 'NewBlue Wiggle (legacy)', source: 'list' },
+  '0ABA150B-7B80-4FE6-945D-5F7A74D2BC48': { name: 'NewBlue Film Damage (legacy)', source: 'list' },
+  'C6001E1F-0DBF-456B-A844-E17EFD873B67': { name: 'NewBlue Ripple (legacy)', source: 'list' },
+  'EF36937C-ED89-4587-A052-A51F966DA593': { name: 'NewBlue Shear Energy (legacy)', source: 'list' },
 };
 
 export function videoFxIdentity(layout: string, plugin: string): VideoFxIdentity {

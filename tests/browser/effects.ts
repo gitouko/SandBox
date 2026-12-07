@@ -7,7 +7,9 @@
  */
 import { Compositor, type LayerInput, type TrackInput } from '../../src/render/compositor.ts';
 import { animateEffect, applyChain, applyImage, createEffect, effectAt, setEffectParamsAt, type Effect } from '../../src/core/effects.ts';
-import { defaultPanState, mapToSource, placement, type PanState } from '../../src/core/pancrop.ts';
+import { defaultPanState, mapToSource, placement, type PanState, type Placement } from '../../src/core/pancrop.ts';
+import { ellipsePath, maskCoverage, rectanglePath, type MaskState } from '../../src/core/mask.ts';
+import type { MaskPath } from '../../src/core/model.ts';
 import { generatePixel, generatorDefaults, type GeneratorKind } from '../../src/core/generators.ts';
 import { applyTransition, createTransition, over, type RGBA, type TransitionSpec } from '../../src/core/transitions.ts';
 import { generatedUniforms } from '../../src/engine/frame.ts';
@@ -205,6 +207,40 @@ const v022: [string, Effect[]][] = [
   ['Chain: Deform then Gaussian Blur', [fx('deform', { squeezeLeft: 0.5 }), fx('gaussian-blur', { horizontal: 0.03, vertical: 0.03 })]],
 ];
 rows.push(...v022.map(([name, effects]) => row(name, checkImage(effects))));
+
+// 0.2.3 Pan/Crop masks: the coverage raster (`maskCoverage`, the CPU code the compositor uploads)
+// sampled bilinearly through the placement; cut = picture × coverage, Apply to FX = the picture
+// before its effects after Pan/Crop mixed toward the processed one by the coverage.
+function checkMask(state: MaskState, place: Placement, pre: Effect[], post: Effect[]): { max: number; mean: number } {
+  const layer: LayerInput = { key: 'src', version: '1', source: () => bitmap, srcSize: [W, H], orientation: 0, placement: place, pre, effects: post, opacity: 1, mode: 'over', weight: 1, mask: { key: 'mask:t', state } };
+  compositor.render([{ opacity: 1, layers: [layer] }], [W, H], 1);
+  const cov = maskCoverage(state, [W, H], W, H);
+  const covImg: Img = { w: W, h: H, px: new Float64Array(W * H * 4) };
+  for (let i = 0; i < W * H; i++) covImg.px[i * 4] = Math.round(cov.data[i] * 255) / 255;
+  const processed: Img = { w: W, h: H, px: new Float64Array(W * H * 4) };
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) processed.px.set(premul(applyChain(straight(texel(srcImg, i, j)), pre, i + 0.5, j + 0.5, W, H)), (j * W + i) * 4);
+  const active = post.filter((e) => !e.bypass);
+  const masks = !state.applyToFx || active.length > 0;
+  return compare((x, y) => {
+    const [qx, qy] = mapToSource(place, x, y);
+    const plain = bilinear(processed, qx, qy);
+    const done = premul(applyChain(straight(plain), post, x, y, W, H));
+    if (!masks) return done;
+    const k = bilinear(covImg, qx, qy)[0];
+    return state.applyToFx ? (plain.map((v, c) => v + (done[c] - v) * k) as RGBA) : (done.map((v) => v * k) as RGBA);
+  }, W, H);
+}
+const ellipseState = (over: Partial<MaskState> = {}, path: Partial<MaskPath> = {}): MaskState => ({ applyToFx: false, featherBase: H, paths: [{ ...ellipsePath('e', 18, 8, 70, 46), ...path }], ...over });
+const maskCases: [string, MaskState, Placement, Effect[], Effect[]][] = [
+  ['Mask: ellipse cuts the picture', ellipseState(), pl, [], []],
+  ['Mask: through a 2× zoom, Invert after Pan/Crop, cut', ellipseState(), zpl, [], [fx('invert', {})]],
+  ['Mask: Apply to FX, Invert after Pan/Crop (inside only)', ellipseState({ applyToFx: true }), zpl, [], [fx('invert', {})]],
+  ['Mask: Apply to FX with no effect after Pan/Crop changes nothing', ellipseState({ applyToFx: true }), pl, [fx('invert', {})], []],
+  ['Mask: negative, feathered both ways, 60 % opacity', ellipseState({}, { mode: 'negative', feather: 'both', featherAmount: 0.15, opacity: 0.6 }), pl, [], []],
+  ['Mask: two paths (rectangle minus ellipse), feathered out, HSL after', { applyToFx: false, featherBase: H, paths: [rectanglePath('r', 5, 5, 90, 50), { ...ellipsePath('e', 30, 15, 60, 40), mode: 'negative', feather: 'out', featherAmount: 0.1 }] }, zpl, [], [fx('hsl', { hue: 0.4 })]],
+  ['Mask: Apply to FX, effects before and after Pan/Crop', ellipseState({ applyToFx: true }, { feather: 'in', featherAmount: 0.1 }), zpl, [fx('hsl', { saturation: 0 })], [fx('invert', {})]],
+];
+rows.push(...maskCases.map(([name, st, place, pre, post]) => row(name, checkMask(st, place, pre, post))));
 
 // Track Motion: the box moves the track's picture (bilinear, transparent outside); pixels within
 // 1.5 px of the box's edge are left out (the GPU antialiases them).

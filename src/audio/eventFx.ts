@@ -95,6 +95,14 @@ export interface FxUnit {
   clock: number;
 }
 
+const chainKeys = new WeakMap<object, string>();
+/** An Audio Event FX chain's content as a key, without the instances' ids. */
+function chainKey(effects: readonly { id: Id }[]): string {
+  let k = chainKeys.get(effects);
+  if (k === undefined) { k = JSON.stringify(effects.map(({ id: _id, ...fx }) => fx)); chainKeys.set(effects, k); }
+  return k;
+}
+
 const units = new WeakMap<Track, { assets: Project['assets']; sr: number; gens: string; map: Map<Id, FxUnit | null> }>();
 
 /** Whether an audio event's sound goes through its Audio Event FX. */
@@ -113,7 +121,8 @@ export function unitOf(p: Project, track: Track, e: AudioEvent, generation: (id:
   const map = entry.map;
   if (map.has(e.id)) return map.get(e.id)!;
   if (!hasEventFx(e)) { map.set(e.id, null); return null; }
-  const fxKey = JSON.stringify(e.effects);
+  // A chain's content, not its instances' ids: the halves of a split (each with its own instances) stay one unit.
+  const fxKey = chainKey(e.effects!);
   const span = chainOf(track, e.id);
   let members: AudioEvent[] = [e];
   if (span) {
@@ -121,8 +130,8 @@ export function unitOf(p: Project, track: Track, e: AudioEvent, generation: (id:
     const at = list.findIndex((m) => m.id === e.id);
     let a = at;
     let b = at;
-    while (a > 0 && JSON.stringify(list[a - 1].effects) === fxKey) a--;
-    while (b < list.length - 1 && JSON.stringify(list[b + 1].effects) === fxKey) b++;
+    while (a > 0 && list[a - 1].effects && chainKey(list[a - 1].effects!) === fxKey) a--;
+    while (b < list.length - 1 && list[b + 1].effects && chainKey(list[b + 1].effects!) === fxKey) b++;
     members = list.slice(a, b + 1);
   }
   const tps = sampleTicks(sr);

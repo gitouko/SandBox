@@ -5,3 +5,7 @@ dist/
 tests/e2e/media/
 tests/e2e/out/
 __pycache__/
+
+# Outputs of the VEGAS inventory script check (tools/vegas/README.md)
+tools/vegas/check/inventory-check.*
+sandbox-vegas-inventory.json

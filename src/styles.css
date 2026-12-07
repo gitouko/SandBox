@@ -416,3 +416,11 @@ kbd { font: 11px var(--mono); background: var(--input); border: 1px solid var(--
 .color-curves .button-row { gap: 10px; align-items: center; }
 /* 0.2.2: the two views of the Native Compatibility Report. */
 .report-tabs { display: flex; gap: 4px; margin-bottom: 6px; }
+
+/* Mask mode of the Pan/Crop workspace (0.2.3) */
+.pancrop-position, .mask-props { display: flex; flex-direction: column; gap: 10px; }
+.mask-props .field > span:first-child { color: var(--dim); min-width: 48px; }
+.mask-paths { width: 100%; font-size: 12px; }
+.mask-tools .seg { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; }
+.pancrop-position-tools { display: inline-flex; align-items: center; gap: 4px; }
+.section-label.sub { margin-top: 4px; }

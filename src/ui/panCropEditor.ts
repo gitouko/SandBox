@@ -25,6 +25,7 @@ import { store } from '../persist/store.ts';
 import { rasterizeText } from '../render/text.ts';
 import { checkControl, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
 import type { KeyframeView } from './keyframes.ts';
+import { MaskEditor } from './maskEditor.ts';
 
 type Handle = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
 type Pt = [number, number];
@@ -44,14 +45,15 @@ const isQuarter = (deg: number) => {
 
 interface Camera { zoom: number; cx: number; cy: number }
 
-interface Tools { grid: boolean; snap: boolean; fromCenter: boolean; axis: 'free' | 'x' | 'y' }
+interface Tools { grid: boolean; snap: boolean; fromCenter: boolean; axis: 'free' | 'x' | 'y'; mode: 'position' | 'mask' }
 
-let tools: Tools = { grid: true, snap: true, fromCenter: true, axis: 'free' };
+let tools: Tools = { grid: true, snap: true, fromCenter: true, axis: 'free', mode: 'position' };
 void store.loadPref<Partial<Tools>>('pancropTools').then((t) => { if (t) tools = { ...tools, ...t }; }).catch(() => {});
 
 type Gesture =
   | { kind: 'box'; mode: 'move' | 'rotate' | Handle; pointerId: number; at: number; s0: PanState; src: [number, number]; toSource: (x: number, y: number) => Pt; p0: Pt; lastAngle: number; turned: number }
-  | { kind: 'pan'; pointerId: number; cam0: Camera; x0: number; y0: number };
+  | { kind: 'pan'; pointerId: number; cam0: Camera; x0: number; y0: number }
+  | { kind: 'mask'; pointerId: number };
 
 export class PanCropEditor {
   readonly el: HTMLElement;
@@ -79,6 +81,11 @@ export class PanCropEditor {
   private spaceDown = false;
   private resize: ResizeObserver;
   private destroyed = false;
+  /** Mask mode (0.2.3): the mask tools and properties in place of the box's. */
+  private mask: MaskEditor;
+  private modeButtons: Record<Tools['mode'], HTMLButtonElement>;
+  private positionProps!: HTMLElement;
+  private positionTools!: HTMLElement;
 
   constructor(app: App, eventId: Id, keys: KeyframeView) {
     this.app = app;
@@ -134,10 +141,32 @@ export class PanCropEditor {
     this.axisButtons = { free: axisBtn('free', 'Free', 'Move in any direction'), x: axisBtn('x', 'X', 'Move horizontally only'), y: axisBtn('y', 'Y', 'Move vertically only') };
     this.zoomLabel = h('span', { class: 'hint' });
     this.sourceInfo = h('span', { class: 'hint' });
+    this.mask = new MaskEditor({
+      app,
+      event: () => this.event(),
+      at: (e) => this.keys.at(e),
+      toView: (x, y) => this.toView(this.camera, x, y),
+      toSourceNow: () => {
+        const cam = { ...this.camera };
+        const rect = this.canvas.getBoundingClientRect();
+        return (x, y) => [cam.cx + (x - rect.width / 2) / cam.zoom, cam.cy + (y - rect.height / 2) / cam.zoom];
+      },
+      zoom: () => this.camera.zoom,
+      edit: (label, change, final) => this.edit(label, (e) => change(e), final),
+      finishEdit: (label) => { if (!this.liveBase) return; this.liveBase = null; this.app.end(label); },
+      cancelEdit: () => this.cancelEdit(),
+      requestDraw: () => this.requestDraw(),
+    });
+    const modeBtn = (mode: Tools['mode'], label: string, title: string) => {
+      const b = h('button', { type: 'button', class: 'seg', title, 'aria-pressed': String(tools.mode === mode) }, label);
+      b.addEventListener('click', () => this.setMode(mode));
+      return b;
+    };
+    this.modeButtons = { position: modeBtn('position', 'Position', 'Edit the Pan/Crop box (the Position lane)'), mask: modeBtn('mask', 'Mask', 'Draw and edit Bézier masks (the Mask lane)') };
 
     const section = (title: string, ...children: (HTMLElement | null)[]) => h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, title), ...children);
     const frame = (): [number, number] => [app.project.settings.width, app.project.settings.height];
-    const props = h('div', { class: 'pancrop-props' },
+    this.positionProps = h('div', { class: 'pancrop-position' },
       section('Position', this.fields.x.el, this.fields.y.el, this.fields.w.el, this.fields.h.el, this.checks.lock.el),
       section('Rotation', this.fields.rotation.el),
       section('Crop', this.fields.cropL.el, this.fields.cropT.el, this.fields.cropR.el, this.fields.cropB.el),
@@ -145,18 +174,26 @@ export class PanCropEditor {
       section('Workspace', this.fields.zoom.el, this.checks.grid.el, this.checks.snap.el, this.checks.center.el),
       h('div', { class: 'button-row wrap' },
         h('button', { type: 'button', title: 'Reset the box at the cursor to fit the whole source', onclick: () => this.edit('Reset Pan/Crop', (e, at) => ({ ...e, panCrop: writePanAt(e.panCrop, at, defaultPanCrop(src(), frame()).keys[0], src()) }), true) }, icon('reset', 14), 'Reset'),
-        h('button', { type: 'button', title: 'Reset and remove all keyframes', onclick: () => this.edit('Clear Pan/Crop animation', (e) => ({ ...e, panCrop: defaultPanCrop(src(), frame()) }), true) }, 'Reset all'),
+        // Reset all keeps the event's masks (their own lane): only the box and its keys are reset.
+        h('button', { type: 'button', title: 'Reset the box and remove its keyframes (masks stay)', onclick: () => this.edit('Clear Pan/Crop animation', (e) => ({ ...e, panCrop: { ...defaultPanCrop(src(), frame()), ...(e.panCrop.mask ? { mask: e.panCrop.mask } : {}), ...(e.panCrop.ref ? { ref: e.panCrop.ref } : {}) } }), true) }, 'Reset all'),
       ),
     );
+    const props = h('div', { class: 'pancrop-props' }, this.positionProps, this.mask.props);
+    this.positionTools = h('span', { class: 'pancrop-position-tools' },
+      h('span', { class: 'hint' }, 'Move'),
+      h('span', { class: 'segmented' }, this.axisButtons.free, this.axisButtons.x, this.axisButtons.y),
+    );
     const toolbar = h('div', { class: 'pancrop-tools', role: 'toolbar', 'aria-label': 'Pan/Crop workspace' },
+      h('span', { class: 'segmented' }, this.modeButtons.position, this.modeButtons.mask),
+      h('span', { class: 'sep' }),
+      this.positionTools,
+      this.mask.tools,
+      h('span', { class: 'sep' }),
       iconButton('fit', 'Fit the box and source in view', () => { this.autoFit = true; this.fit(); }),
       h('button', { type: 'button', title: 'One source pixel per screen pixel', onclick: () => this.setZoom(1 / (window.devicePixelRatio || 1)) }, '1:1'),
       this.zoomLabel,
-      h('span', { class: 'sep' }),
-      h('span', { class: 'hint' }, 'Move'),
-      h('span', { class: 'segmented' }, this.axisButtons.free, this.axisButtons.x, this.axisButtons.y),
       h('span', { class: 'spacer' }),
-      h('span', { class: 'hint' }, 'Wheel: zoom · drag outside the box: pan · Shift: constrain · Esc: cancel'),
+      h('span', { class: 'hint' }, 'Wheel: zoom · Space or middle drag: pan · Shift: constrain · Esc: cancel'),
     );
     this.el = h('div', { class: 'pancrop' },
       props,
@@ -171,7 +208,16 @@ export class PanCropEditor {
 
   /** True while a pointer gesture runs; the window must not switch events or rebuild then. */
   get busy(): boolean {
-    return this.gesture?.kind === 'box' || this.keys.busy;
+    return this.gesture?.kind === 'box' || this.gesture?.kind === 'mask' || this.keys.busy;
+  }
+
+  /** Position (the box) or Mask: which lane the workspace and the properties edit (remembered). */
+  setMode(mode: Tools['mode']): void {
+    if (this.gesture) return;
+    tools = { ...tools, mode };
+    this.saveTools();
+    this.syncTools();
+    this.update();
   }
 
   private event(): VideoEvent | null {
@@ -221,6 +267,9 @@ export class PanCropEditor {
     this.gesture = null;
     this.snapGuides = { x: null, y: null };
     if (g && this.canvas.hasPointerCapture(g.pointerId)) this.canvas.releasePointerCapture(g.pointerId);
+    if (g?.kind === 'mask') { this.mask.end(commit); this.requestDraw(); return true; }
+    // Esc with no gesture: the mask mode ends drawing or clears its selection first.
+    if (!g && !commit && tools.mode === 'mask' && this.mask.escape()) return true;
     if (!this.liveBase) { this.requestDraw(); return !!g; }
     this.liveBase = null;
     if (commit) this.app.end(this.gestureLabel(g));
@@ -254,6 +303,12 @@ export class PanCropEditor {
     this.checks.grid.set(tools.grid);
     this.checks.snap.set(tools.snap);
     this.checks.center.set(tools.fromCenter);
+    for (const [mode, b] of Object.entries(this.modeButtons)) { b.classList.toggle('on', tools.mode === mode); b.setAttribute('aria-pressed', String(tools.mode === mode)); }
+    const masking = tools.mode === 'mask';
+    this.positionProps.hidden = masking;
+    this.positionTools.hidden = masking;
+    this.mask.props.hidden = !masking;
+    this.mask.tools.hidden = !masking;
     this.requestDraw();
   }
 
@@ -282,6 +337,7 @@ export class PanCropEditor {
     this.sourceInfo.textContent = `Source ${src[0]}×${src[1]} · frame ${width}×${height}`;
     this.sourceInfo.textContent += e.panCrop.ref ? ` · keys made for ${e.panCrop.ref[0]}×${e.panCrop.ref[1]}` : '';
     this.requestFrame(e, at);
+    if (tools.mode === 'mask') this.mask.update();
     this.requestDraw();
   }
 
@@ -440,6 +496,20 @@ export class PanCropEditor {
     g.lineWidth = 1;
     g.strokeRect(Math.round(sx) + 0.5, Math.round(sy) + 0.5, Math.round(sw), Math.round(sh));
     const geo = this.geometry(state);
+    if (tools.mode === 'mask') {
+      // Mask mode: the masks over the source; the box as a thin outline for orientation.
+      this.mask.draw(g, false);
+      g.strokeStyle = 'rgba(118, 157, 220, 0.5)';
+      g.lineWidth = 1;
+      g.setLineDash([5, 4]);
+      g.beginPath();
+      geo.corners.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+      g.closePath();
+      g.stroke();
+      g.setLineDash([]);
+      this.drawZoomLabel();
+      return;
+    }
     // Dim everything the box does not sample.
     g.fillStyle = 'rgba(10, 11, 13, 0.6)';
     g.beginPath();
@@ -514,7 +584,13 @@ export class PanCropEditor {
     g.arc(geo.rotate[0], geo.rotate[1], HANDLE_PX + 0.5, 0, Math.PI * 2);
     g.fill();
     g.stroke();
-    const pct = cam.zoom * 100;
+    // The event's masks, faintly, so their place shows while the box is edited.
+    this.mask.draw(g, true);
+    this.drawZoomLabel();
+  }
+
+  private drawZoomLabel(): void {
+    const pct = this.camera.zoom * 100;
     this.zoomLabel.textContent = `${pct < 10 ? pct.toFixed(1) : Math.round(pct)}%`;
     this.fields.zoom.set(pct);
   }
@@ -577,7 +653,18 @@ export class PanCropEditor {
       this.setZoom(this.camera.zoom * Math.exp(-ev.deltaY * 0.0015), this.local(ev));
     }, { passive: false });
     c.addEventListener('keydown', (ev) => {
-      if (ev.key === ' ') { this.spaceDown = true; ev.preventDefault(); ev.stopPropagation(); }
+      if (ev.key === ' ') { this.spaceDown = true; ev.preventDefault(); ev.stopPropagation(); return; }
+      if (tools.mode !== 'mask' || this.gesture) return;
+      // Mask mode: Delete removes the selected anchors (or path), Enter closes the path being drawn, arrows nudge.
+      if (ev.key === 'Delete' || ev.key === 'Backspace') { if (this.mask.deleteSelection()) { ev.preventDefault(); ev.stopPropagation(); } }
+      else if (ev.key === 'Enter') { if (this.mask.closeDrawing()) { ev.preventDefault(); ev.stopPropagation(); } }
+      else if (ev.key.startsWith('Arrow')) {
+        const d = ev.shiftKey ? 10 : 1;
+        const [dx, dy] = ev.key === 'ArrowLeft' ? [-d, 0] : ev.key === 'ArrowRight' ? [d, 0] : ev.key === 'ArrowUp' ? [0, -d] : [0, d];
+        this.mask.nudge(dx, dy);
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
     });
     c.addEventListener('keyup', (ev) => { if (ev.key === ' ') this.spaceDown = false; });
     c.addEventListener('blur', () => { this.spaceDown = false; });
@@ -590,8 +677,13 @@ export class PanCropEditor {
     this.canvas.focus({ preventScroll: true });
     const p = this.local(ev);
     const { at, state } = this.state(e);
-    const target = ev.button === 1 || this.spaceDown ? null : this.hit(p, state);
     ev.preventDefault();
+    if (tools.mode === 'mask' && ev.button === 0 && !this.spaceDown) {
+      const r = this.mask.pointerDown(ev, p);
+      if (r === 'gesture') { this.gesture = { kind: 'mask', pointerId: ev.pointerId }; this.canvas.setPointerCapture(ev.pointerId); return; }
+      if (r === 'done') return;
+    }
+    const target = ev.button === 1 || this.spaceDown || tools.mode === 'mask' ? null : this.hit(p, state);
     if (!target) {
       this.gesture = { kind: 'pan', pointerId: ev.pointerId, cam0: { ...this.camera }, x0: p[0], y0: p[1] };
       this.canvas.setPointerCapture(ev.pointerId);
@@ -616,10 +708,11 @@ export class PanCropEditor {
     const p = this.local(ev);
     if (!g) {
       const e = this.event();
-      if (e) this.canvas.style.cursor = this.spaceDown ? 'grab' : this.cursorFor(this.hit(p, this.state(e).state), this.state(e).state);
+      if (e) this.canvas.style.cursor = this.spaceDown ? 'grab' : tools.mode === 'mask' ? this.mask.cursor(p) : this.cursorFor(this.hit(p, this.state(e).state), this.state(e).state);
       return;
     }
     if (g.pointerId !== ev.pointerId) return;
+    if (g.kind === 'mask') { this.mask.pointerMove(ev, p); return; }
     if (g.kind === 'pan') {
       this.camera = { ...g.cam0, cx: g.cam0.cx - (p[0] - g.x0) / g.cam0.zoom, cy: g.cam0.cy - (p[1] - g.y0) / g.cam0.zoom };
       this.autoFit = false;

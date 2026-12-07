@@ -373,43 +373,59 @@ function panCropOf(b: Block): VegPanCrop | undefined {
 export const MASK_LIMITS = { keys: 2000, paths: 64, anchors: 2000, raw: 256 * 1024 };
 
 /**
- * The Pan/Crop masks (0.2.2, for preservation): every mask keyframe (MSKK:
- * MSKB time i64 at 0, curve u32 at 0x10), its paths (PATH: PTHB id i64 at 0,
- * feather amount f64 at 0x10, flags u32 at 0x18 — 1 closed, 2 antialias, 4
- * negative in older files — feather kind i32 at 0x1C, opacity f64 at 0x20,
- * mode i32 at 0x28) and their anchors (ANCP: id i64 at 0, point f64×2 at
- * 0x08, incoming and outgoing tangent ends f64×2 at 0x18 and 0x28, kind i32 at
- * 0x38). Layout as BananaV b90f413 reads it. Undefined when there is no mask.
+ * The Pan/Crop masks (0.2.2, for preservation; mapped to editable masks since
+ * 0.2.3): every mask keyframe (MSKK: MSKB time i64 at 0, curve u32 at 0x10),
+ * its paths (PATH: PTHB id i64 at 0, feather amount f64 at 0x10, flags u32 at
+ * 0x18 — 1 closed, 2 antialias, 4 negative in older files — feather kind i32
+ * at 0x1C, opacity f64 at 0x20, mode i32 at 0x28) and their anchors (ANCP: id
+ * i64 at 0, point f64×2 at 0x08, incoming and outgoing tangent ends f64×2 at
+ * 0x18 and 0x28, kind i32 at 0x38). Layout as BananaV b90f413 reads it,
+ * confirmed on the corpus. Ids and times are kept as decimal text, so 64-bit
+ * values survive exactly. Whatever the bounds leave out (more keys, paths or
+ * anchors, records too short to read) marks the mask `truncated` — never a
+ * silent cut. Undefined when there is no mask.
  */
-function maskOf(all: { name: string; type?: string; body: Block }[], flags: number): NativeMask | undefined {
+export function maskOf(all: { name: string; type?: string; body: Block }[], flags: number): NativeMask | undefined {
   const list = all.find((c) => c.type === 'MSKL');
   const on = !!all.find((c) => c.name === 'KFRS' && c.body.length >= 4 && c.body.u32(0) !== 0);
   if (!list) return undefined;
+  return maskList(list.body, on, (flags & 4) !== 0);
+}
+
+/** The keys of an `MSKL` list's body (also re-read from a kept mask's raw bytes by recovery). */
+export function maskList(body: Block, on: boolean, applyToFx: boolean): NativeMask | undefined {
   const keys: NativeMaskKey[] = [];
-  for (const k of inner(list.body).filter((c) => c.type === 'MSKK').slice(0, MASK_LIMITS.keys)) {
+  let truncated = false;
+  const allKeys = inner(body).filter((c) => c.type === 'MSKK');
+  if (allKeys.length > MASK_LIMITS.keys) truncated = true;
+  for (const k of allKeys.slice(0, MASK_LIMITS.keys)) {
     const parts = inner(k.body);
     const hd = parts.find((c) => c.name === 'MSKB' && !c.type)?.body;
-    if (!hd || !hd.has(0, 0x14)) continue;
+    if (!hd || !hd.has(0, 0x14)) { truncated = true; continue; }
     const paths: NativeMaskPath[] = [];
     const pl = parts.find((c) => c.type === 'PTHL');
-    for (const pc of pl ? inner(pl.body).filter((c) => c.type === 'PATH').slice(0, MASK_LIMITS.paths) : []) {
+    const allPaths = pl ? inner(pl.body).filter((c) => c.type === 'PATH') : [];
+    if (allPaths.length > MASK_LIMITS.paths) truncated = true;
+    for (const pc of allPaths.slice(0, MASK_LIMITS.paths)) {
       const pp = inner(pc.body);
       const ph = pp.find((c) => c.name === 'PTHB' && !c.type)?.body;
-      if (!ph || !ph.has(0, 0x2c)) continue;
+      if (!ph || !ph.has(0, 0x2c)) { truncated = true; continue; }
       const al = pp.find((c) => c.type === 'ANCL');
-      const anchors: NativeMaskAnchor[] = (al ? inner(al.body).filter((c) => c.name === 'ANCP' && c.body.has(0, 0x3c)) : []).slice(0, MASK_LIMITS.anchors).map(({ body: a }) => ({
-        id: Number(a.i64(0)), x: a.f64(0x08), y: a.f64(0x10), inX: a.f64(0x18), inY: a.f64(0x20), outX: a.f64(0x28), outY: a.f64(0x30), kind: a.i32(0x38),
+      const allAnchors = al ? inner(al.body).filter((c) => c.name === 'ANCP') : [];
+      if (allAnchors.length > MASK_LIMITS.anchors || allAnchors.some((c) => !c.body.has(0, 0x3c))) truncated = true;
+      const anchors: NativeMaskAnchor[] = allAnchors.filter((c) => c.body.has(0, 0x3c)).slice(0, MASK_LIMITS.anchors).map(({ body: a }) => ({
+        id: a.i64(0).toString(), x: a.f64(0x08), y: a.f64(0x10), inX: a.f64(0x18), inY: a.f64(0x20), outX: a.f64(0x28), outY: a.f64(0x30), kind: a.i32(0x38),
       }));
       const pf = ph.u32(0x18);
-      paths.push({ id: Number(ph.i64(0)), closed: (pf & 1) !== 0, antialias: (pf & 2) !== 0, mode: ph.i32(0x28), opacity: ph.f64(0x20), feather: ph.i32(0x1c), featherAmount: ph.f64(0x10), flags: pf, anchors });
+      paths.push({ id: ph.i64(0).toString(), closed: (pf & 1) !== 0, antialias: (pf & 2) !== 0, mode: ph.i32(0x28), opacity: ph.f64(0x20), feather: ph.i32(0x1c), featherAmount: ph.f64(0x10), flags: pf, anchors });
     }
-    keys.push({ time: Number(hd.i64(0)), curve: hd.u32(0x10), paths });
+    keys.push({ time: hd.i64(0).toString(), curve: hd.u32(0x10), paths });
   }
   // Every Pan/Crop can hold an empty mask list: only paths (or the switch on) make a mask.
   if (!keys.some((k) => k.paths.length) && !on) return undefined;
-  const bytes = list.body.bytes(0, list.body.length);
+  const bytes = body.bytes(0, body.length);
   const raw = bytes.length <= MASK_LIMITS.raw ? base64(bytes) : undefined;
-  return { enabled: on, applyToFx: (flags & 4) !== 0, keys, ...(raw ? { raw } : {}) };
+  return { enabled: on, applyToFx, keys, ...(raw ? { raw } : {}), ...(truncated ? { truncated: true } : {}) };
 }
 
 function base64(b: Uint8Array): string {

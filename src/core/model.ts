@@ -193,6 +193,77 @@ export interface PanCrop {
    * current source size. See `pancrop.ts` for the mapping.
    */
   ref?: [number, number];
+  /**
+   * The event's Bézier masks (0.2.3, format 9): in the same source
+   * coordinates as the keys (so `ref` maps them onto replaced media), on
+   * their own keyframe lane. See `mask.ts`.
+   */
+  mask?: PanMask;
+}
+
+/** What a mask path does with what is inside it. */
+export type MaskMode = 'positive' | 'negative' | 'disabled';
+/** Which way a path's edge softens: into the shape, out of it, or both ways (half each). */
+export type MaskFeather = 'none' | 'in' | 'out' | 'both';
+/**
+ * How an anchor's tangents behave when edited: `corner` has none (straight
+ * segments meet), `smooth` keeps them in line, `even` in line and equally
+ * long, `split` lets them turn apart.
+ */
+export type AnchorKind = 'corner' | 'smooth' | 'even' | 'split';
+
+/** An anchor of a mask path, in source pixels (y down), with its tangent handles relative to its point. */
+export interface MaskAnchor {
+  /**
+   * Stable within its path: the anchor with this id at two keyframes is the
+   * same point moving between them. Imported anchors keep their native id
+   * (decimal, lossless).
+   */
+  id: string;
+  x: number;
+  y: number;
+  /** The incoming handle (toward the previous anchor), relative to the point; 0, 0 is none. */
+  ix: number;
+  iy: number;
+  /** The outgoing handle (toward the next anchor), relative to the point. */
+  ox: number;
+  oy: number;
+  kind: AnchorKind;
+}
+
+/** One mask path at one keyframe: a cubic Bézier path and how it masks. */
+export interface MaskPath {
+  /** Stable across keyframes (imported paths keep their native id, decimal). */
+  id: string;
+  /** An open path masks nothing (it is being drawn, or was left open). */
+  closed: boolean;
+  mode: MaskMode;
+  /** How much of what the path masks it masks (0–1). */
+  opacity: number;
+  feather: MaskFeather;
+  /** How far the edge softens, as a fraction of the reference picture's shorter side (0–0.5; VEGAS's Feather % / 100). */
+  featherAmount: number;
+  antialias: boolean;
+  anchors: MaskAnchor[];
+}
+
+/** The masks at one keyframe of the Mask lane (animation time, as Pan/Crop keys). */
+export interface MaskKey {
+  time: Ticks;
+  interp: Interp;
+  span?: Span;
+  /** In order: each path adds to or takes from what the ones before it left. */
+  paths: MaskPath[];
+}
+
+/** An event's Pan/Crop masks (0.2.3). */
+export interface PanMask {
+  /** The Mask lane's switch: off, the event shows unmasked (the paths stay). */
+  enabled: boolean;
+  /** On: the event's effects after Pan/Crop work inside the mask only, the rest of the picture is as without them. Off: the mask cuts what shows of the event. */
+  applyToFx: boolean;
+  /** Sorted by time; at least one. A single key is a static mask. */
+  keys: MaskKey[];
 }
 
 export interface TextStyle {
@@ -327,7 +398,11 @@ export interface NativeEventInfo {
   records?: NativeRecord[];
   /** Short codes of native properties SandBox could not represent (see the import report). */
   notes?: string[];
-  /** The Pan/Crop mask (0.2.2), kept for a future mask editor; not applied. */
+  /**
+   * The Pan/Crop mask as the native file holds it (0.2.2). Since 0.2.3 a
+   * mask SandBox can represent is also mapped to the editable `PanCrop.mask`
+   * (`mapped` says when); this record stays as the native provenance.
+   */
   mask?: NativeMask;
 }
 
@@ -487,17 +562,40 @@ export interface NativeMask {
   keys: NativeMaskKey[];
   /** The MSKL list as stored (base64), when within the bound. */
   raw?: string;
+  /**
+   * The reader's bounds left part of the mask out (more keys, paths or
+   * anchors than kept, or records too short to read): the decoded keys are
+   * incomplete (0.2.3). `raw` still holds everything when it is present.
+   */
+  truncated?: boolean;
+  /**
+   * When this native mask was mapped to the event's editable mask (0.2.3):
+   * at import, or by Re-evaluate Native Compatibility. Absent: never mapped
+   * (a 0.2.2 import, or a mask SandBox could not represent). A mapped mask
+   * that the event no longer has was removed by the user and is never
+   * brought back by recovery.
+   */
+  mapped?: 'import' | 'recovered';
+  /** What the mapping could not carry exactly (for the reports): e.g. 'topology', 'anchor-kind'. */
+  mappedNotes?: string[];
+  /**
+   * The animation time of native time 0 (the event's animation origin when
+   * it was imported), so the keys keep their place after trims and splits
+   * (format 9). Absent in 0.2.2 imports, where recovery infers it.
+   */
+  base?: number;
 }
 
 export interface NativeMaskKey {
-  /** Native time (100 ns units, event time). */
-  time: number;
+  /** Native time (100 ns units from the event's animation origin), decimal: lossless for any 64-bit value (format 9; numbers before). */
+  time: string;
   curve: number;
   paths: NativeMaskPath[];
 }
 
 export interface NativeMaskPath {
-  id: number;
+  /** Native path id (64-bit), decimal: lossless (format 9; format 8 kept a number, exact only up to 2^53). */
+  id: string;
   closed: boolean;
   antialias: boolean;
   /** 0 disabled, 1 positive, 2 negative (older files: below 0, from flag 4). */
@@ -511,7 +609,8 @@ export interface NativeMaskPath {
 }
 
 export interface NativeMaskAnchor {
-  id: number;
+  /** Native anchor id (64-bit), decimal: lossless. */
+  id: string;
   x: number;
   y: number;
   /** The incoming and outgoing tangent ends (absolute, as stored). */

@@ -13,7 +13,10 @@
  *   not rendered; carried at import; recovered later (Re-evaluate); carried
  *   and since removed by the user (its SandBox effect is gone, the native
  *   settings remain kept).
- * - What the project keeps without applying — Pan/Crop masks, custom
+ * - Pan/Crop masks (0.2.3) from the native record and the event's editable
+ *   mask: applied (at import or recovered later), switched off, removed by
+ *   the user, kept unapplied, or kept beside a mask of the event's own.
+ * - What the project keeps without applying — custom
  *   compositor classes, unread track motion parts, unknown track switches,
  *   envelopes SandBox does not have, alternative takes — is read from the
  *   kept data.
@@ -29,6 +32,7 @@
 import type { Id, NativeRecord, OriginalFinding, OriginalImport, Project, Track } from '../model.ts';
 import type { CompatItem, CompatLocation, CompatStatus, ImportReport } from './import.ts';
 import { videoFxIdentity } from './catalog.ts';
+import { maskFindings, maskShape } from './nativeMask.ts';
 
 export const ORIGINAL_SCHEMA = 1;
 /** Places kept per original finding. */
@@ -119,6 +123,29 @@ function effectIds(p: Project): Set<Id> {
   return ids;
 }
 
+/**
+ * An original finding as it applies now, with how its count is known; null
+ * when it no longer applies (every place it had, all recorded, is gone).
+ * Findings without places (the project as a whole) keep their count.
+ */
+export function carriedFinding(f: OriginalFinding, eventPlace: ReadonlyMap<Id, CompatLocation>, trackIndex: ReadonlyMap<Id, number>): CompatItem | null {
+  const places = f.places ?? [];
+  const alive = places.filter((x) => (x.event ? eventPlace.has(x.event) : x.track ? trackIndex.has(x.track) : false));
+  const where = alive.map((x) => (x.event ? eventPlace.get(x.event)! : { track: trackIndex.get(x.track!)!, ...(x.time !== undefined ? { time: x.time } : {}) }));
+  const base = { code: f.code, status: f.status as CompatStatus, area: f.area as CompatItem['area'], title: f.title, ...(f.native ? { native: f.native } : {}), where };
+  if (!places.length) return { ...base, count: f.count };
+  if (places.length >= f.count) return alive.length ? { ...base, count: alive.length } : null;
+  const removed = places.length - alive.length;
+  if (!removed) return { ...base, count: f.count, basis: 'imported' };
+  return { ...base, count: f.count - removed, basis: 'at-most', known: alive.length };
+}
+
+/** A finding's count as the reports print it: exact (`12×`), as imported (`12×*`) or a bound (`3–12×`). */
+export function countText(i: Pick<CompatItem, 'count' | 'basis' | 'known'>): string {
+  if (i.basis === 'at-most') return i.known ? `${i.known}–${i.count}×` : `≤${i.count}×`;
+  return `${i.count}×${i.basis === 'imported' ? '*' : ''}`;
+}
+
 /** The project's native compatibility as it is now; null for a project that did not come from a native file. */
 export function currentCompatibility(p: Project): CurrentReport | null {
   if (!p.native) return null;
@@ -171,29 +198,23 @@ export function currentCompatibility(p: Project): CurrentReport | null {
       const loc = { track: ti, event: e.id, time: e.start };
       for (const r of e.native?.records ?? []) record(r, 'event', loc, t);
       const mask = e.native?.mask;
-      if (mask?.keys.some((k) => k.paths.length)) {
-        const paths = new Set(mask.keys.flatMap((k) => k.paths.map((x) => x.id))).size;
-        items.add(mask.enabled ? 'pan-mask' : 'pan-mask-off', 'preserved', mask.enabled ? 'processing' : 'structure', mask.enabled ? 'Pan/Crop mask kept with the event but not applied (the event shows unmasked)' : 'Pan/Crop mask switched off: kept with the event', loc, `${mask.keys.length} keyframe${mask.keys.length === 1 ? '' : 's'}, ${paths} path${paths === 1 ? '' : 's'}`);
-      }
+      // Masks (0.2.3): applied, recovered, switched off, removed by the user, kept unapplied — from the event now.
+      if (mask) for (const f of maskFindings(mask, e.type === 'video' ? e.panCrop.mask : undefined)) items.add(f.code, f.status, f.area, f.title, loc, maskShape(mask));
       for (const n of e.native?.notes ?? []) if (n.startsWith('envelope')) items.add('event-envelope', 'unsupported', 'processing', 'Event envelope not applied (kept as a note)', loc, n);
     }
   });
 
-  // The import's other findings, while their places exist.
+  // The import's other findings, while their places exist. The original record keeps a few
+  // places per finding: when it kept them all, the count now is exact (how many remain); when it
+  // sampled them, removing unrecorded places cannot be seen, so the count is the import's
+  // (`imported`) or, once recorded places are gone, an upper bound (`at-most`) — and a finding
+  // whose recorded places are all gone may still apply to its unrecorded ones.
   const original = p.native.original ?? null;
   const gone: CurrentReport['gone'] = [];
   for (const f of original?.findings ?? []) {
-    if (RECOMPUTED.has(f.code)) continue;
-    const places = f.places ?? [];
-    const alive = places.filter((x) => (x.event ? eventPlace.has(x.event) : x.track ? trackIndex.has(x.track) : false));
-    if (places.length && !alive.length) {
-      gone.push({ title: f.title, ...(f.native ? { native: f.native } : {}), count: f.count });
-      continue;
-    }
-    const where = alive.map((x) => (x.event ? eventPlace.get(x.event)! : { track: trackIndex.get(x.track!)!, ...(x.time !== undefined ? { time: x.time } : {}) }));
-    // The original count stands unless every place was listed (then it is how many remain).
-    const count = places.length && places.length >= f.count ? alive.length : f.count;
-    const it = { code: f.code, status: f.status as CompatStatus, area: f.area as CompatItem['area'], title: f.title, ...(f.native ? { native: f.native } : {}), count, where };
+    if (RECOMPUTED.has(f.code) || f.code.startsWith('pan-mask')) continue;
+    const it = carriedFinding(f, eventPlace, trackIndex);
+    if (!it) { gone.push({ title: f.title, ...(f.native ? { native: f.native } : {}), count: f.count }); continue; }
     items.map.set(`orig|${f.code}|${f.native ?? ''}|${f.title}`, it);
   }
 
@@ -216,8 +237,9 @@ export function currentReportText(r: CurrentReport, labels: Record<CompatStatus,
     const items = r.items.filter((i) => i.status === s);
     if (!items.length) continue;
     lines.push(`${labels[s]}:`);
-    for (const i of items) lines.push(`  ${i.count}× ${i.title}${i.native ? ` [${i.native}]` : ''}`);
+    for (const i of items) lines.push(`  ${countText(i)} ${i.title}${i.native ? ` [${i.native}]` : ''}`);
   }
+  if (r.items.some((i) => i.basis)) lines.push('', '* as imported: the import recorded only some places of this finding, so places removed since cannot all be seen. A range (3–12×) or ≤12× is what can be said after some recorded places were removed.');
   if (r.gone.length) lines.push('No longer applies (the tracks or events were removed):', ...r.gone.map((g) => `  ${g.count}× ${g.title}${g.native ? ` [${g.native}]` : ''}`));
   return lines.join('\n');
 }

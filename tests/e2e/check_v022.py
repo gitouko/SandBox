@@ -4,7 +4,7 @@ Part T: tracks — the audio and video track context menus (Insert/Remove Envelo
         Switches, Duplicate Track, Track Group, Track Display Color, Set Default Track
         Properties), F2 rename, the pan slider and field, envelope points added by double-click
         and dragged (one undo step, sample-accurate mix), the mute envelope on video, event opacity
-        and gain lines (drag, reset), collapsed groups, save and reopen (format 8).
+        and gain lines (drag, reset), collapsed groups, save and reopen (format 8; 0.2.3 saves format 9, and its mask rows replace the single 'pan-mask' row).
 Part M: Track Motion — the window from the track header, typed position, a 2D Shadow, Parent Motion
         on a compositing parent, the rendered picture moves.
 Part P: user presets — Save, rename, overwrite (confirmed), apply from the organizer, delete,
@@ -286,7 +286,7 @@ def part_t(page):
     page.evaluate("async (t) => { await window.sandbox.workspace.openText(t, 'v022.sbx'); }", saved)
     back = page.evaluate(TRACKS)
     same = [ (t.get('envelopes'), t.get('pan'), t.get('panType'), t.get('invertPhase'), t.get('color'), t.get('groupId')) for t in back] == [ (t.get('envelopes'), t.get('pan'), t.get('panType'), t.get('invertPhase'), t.get('color'), t.get('groupId')) for t in doc['project']['tracks']]
-    check(f'T save and reopen keep envelopes, pan, pan type, polarity, colors and groups (format {doc["version"]})', doc['version'] == 8 and same and page.evaluate("() => window.sandbox.app.project.trackGroups?.length") == 1)
+    check(f'T save and reopen keep envelopes, pan, pan type, polarity, colors and groups (format {doc["version"]})', doc['version'] >= 8 and same and page.evaluate("() => window.sandbox.app.project.trackGroups?.length") == 1)
 
 
 def fx_of(page, event_id):
@@ -546,7 +546,7 @@ def part_r(page):
         page.locator('.report-dialog button', has_text='Export JSON').click()
         page.locator('.dialog button', has_text='Save JSON').click()
     doc = json.loads(open(dl.value.path(), encoding='utf-8').read())
-    check('R the JSON export has both reports, the fingerprint and no folders', doc['schema'] == 2 and doc['original']['source'] == 'kept with the project' and doc['native']['fingerprint'] and doc['current']['effects']['recovered'] == 5 and 'Users' not in json.dumps(doc), json.dumps(doc['current']['effects']))
+    check('R the JSON export has both reports, the fingerprint and no folders', doc['schema'] == 3 and doc['original']['source'] == 'kept with the project' and doc['native']['fingerprint'] and doc['current']['effects']['recovered'] == 5 and 'Users' not in json.dumps(doc), json.dumps(doc['current']['effects']))
     close_dialogs(page)
     # File › New Project: the report belonged to the imported project, so its menu item is off.
     page.once('dialog', lambda d: d.accept())  # "Unsaved changes will be lost": yes
@@ -566,7 +566,7 @@ def part_n(page):
         return
     expect = {
         'scan.veg': lambda k, c: k.get('linear-blur', 0) >= 200 and k.get('track-eq', 0) == 10 and k.get('track-gate', 0) == 10 and k.get('track-compressor', 0) == 10,
-        'THE EPICNESS OF FLIPPY VEG FILE.veg': lambda k, c: k.get('gaussian-blur', 0) == 5 and any(i[0] == 'pan-mask' and i[2] == 7 for i in c['items']) and any(i[0] == 'composite-custom' and i[2] == 4 for i in c['items']),
+        'THE EPICNESS OF FLIPPY VEG FILE.veg': lambda k, c: k.get('gaussian-blur', 0) == 5 and sum(i[2] for i in c['items'] if str(i[0]).startswith('pan-mask')) == 7 and any(i[0] == 'composite-custom' and i[2] == 4 for i in c['items']),
         'X Goes Crazy.veg': lambda k, c: k.get('linear-blur', 0) == 3 and k.get('gaussian-blur', 0) == 1,
         'CoolVEGReplace.veg': lambda k, c: True,
     }

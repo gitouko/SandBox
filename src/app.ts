@@ -44,7 +44,7 @@ import { readVeg } from './core/veg/read.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.2';
+export const APP_VERSION = '0.2.3';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 

@@ -18,6 +18,8 @@ const FADE_CURVES: FadeCurve[] = ['linear', 'fast', 'slow', 'smooth', 'sharp'];
 import { videoLayers, audioParts, audioFadeGain } from '../src/core/timeline.ts';
 import type { AudioEvent } from '../src/core/model.ts';
 import { S, sampleProject } from './helpers.ts';
+import { affineAbout, createMask, ellipsePath, rectanglePath, transformPath, writeMaskAt } from '../src/core/mask.ts';
+import type { VideoEvent } from '../src/core/model.ts';
 
 const F = S / 30;
 
@@ -69,6 +71,15 @@ function step(p: Project, r: ReturnType<typeof rng>, clip: { c: E.Clipboard | nu
       ['drop transition', () => { const e = r.pick(evs); return E.dropTransition(p, e.id, e.start + r.int(Math.max(1, e.length)), createTransition(r.pick(TRANSITION_KINDS)), S).project; }],
       ['effect', () => E.addEffect(p, ids(), 'hsl').project],
     );
+    const visual = evs.filter((e): e is VideoEvent => e.type === 'video');
+    if (visual.length) {
+      // 0.2.3: Pan/Crop masks (a new mask, or a key written at a random animation time) go through
+      // every other edit too (split, trim, paste, rate…); every state must still save and reopen exactly.
+      ops.push(
+        ['mask', () => { const e = r.pick(visual); const x = r.int(800), y = r.int(400); return E.updateEvent<VideoEvent>(p, e.id, (v) => ({ ...v, panCrop: { ...v.panCrop, mask: createMask(v.offset + r.int(3) * F, [rectanglePath('r', x, y, x + 1 + r.int(600), y + 1 + r.int(300)), { ...ellipsePath('o', 10, 20, 300 + r.int(500), 200 + r.int(300)), mode: r.pick(['positive', 'negative', 'disabled'] as const), feather: r.pick(['none', 'in', 'out', 'both'] as const), featherAmount: r.int(50) / 100 }]) } })); }],
+        ['mask key', () => { const e = r.pick(visual); if (!e.panCrop.mask) return p; return E.updateEvent<VideoEvent>(p, e.id, (v) => ({ ...v, panCrop: { ...v.panCrop, mask: writeMaskAt(v.panCrop.mask!, v.offset + r.int(90) * F, (ps) => ps.map((q) => transformPath({ ...q, opacity: r.int(101) / 100 }, affineAbout(320, 180, 0.5 + r.next(), 0.5 + r.next(), r.int(360), r.int(40) - 20, r.int(40) - 20)))) } })); }],
+      );
+    }
     const pairs: [TimelineEvent, TimelineEvent][] = [];
     for (const tr of p.tracks) for (let i = 1; i < tr.events.length; i++) pairs.push([tr.events[i - 1], tr.events[i]]);
     if (pairs.length) {

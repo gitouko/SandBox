@@ -21,7 +21,8 @@
  */
 
 import type { App } from '../app.ts';
-import type { GeneratedSource, Id, Project, TextStyle, VideoEvent } from '../core/model.ts';
+import type { GeneratedSource, Id, MaskKey, MaskPath, Project, TextStyle, VideoEvent } from '../core/model.ts';
+import { addMaskKey, evalMask, writeMaskAt } from '../core/mask.ts';
 import { findEvent, isText, sourceSize } from '../core/model.ts';
 import { PAN_CROP, chainOrder, moveChainItem, removeEffect, updateEvent } from '../core/edit.ts';
 import { EFFECT_INFO } from '../core/effects.ts';
@@ -151,7 +152,9 @@ export class EventWindow {
     if (this.tab !== 'gen' && !order.includes(this.tab)) this.tab = PAN_CROP;
     if (this.tab === 'gen' && e.source.kind !== 'generated') this.tab = PAN_CROP;
     const gen = e.source.kind === 'generated' ? e.source.generator : '';
-    const structure = `${e.id}|${this.tab}|${gen}|${order.join()}|${e.effects.map((fx) => `${fx.kind}:${fx.bypass ? 1 : 0}`).join()}`;
+    // The Mask lane's rows follow its paths (0.2.3).
+    const maskPaths = [...new Set(e.panCrop.mask?.keys.flatMap((k) => k.paths.map((p) => p.id)) ?? [])].join(',');
+    const structure = `${e.id}|${this.tab}|${gen}|${order.join()}|${e.effects.map((fx) => `${fx.kind}:${fx.bypass ? 1 : 0}`).join()}|${e.panCrop.mask ? 'm' : ''}${maskPaths}`;
     if (structure !== this.structure && idle) {
       this.structure = structure;
       const asset = e.source.kind === 'media' ? this.app.project.assets[e.source.assetId] : null;
@@ -236,7 +239,7 @@ export class EventWindow {
       rows.push({ id: 'gen', label: GENERATOR_INFO[g].name, children: paramRows(access) });
     }
     for (const item of chainOrder(e)) {
-      if (item === PAN_CROP) { rows.push(this.panRow()); continue; }
+      if (item === PAN_CROP) { rows.push(this.panRow(), this.maskRow(e)); continue; }
       const fx = e.effects.find((f) => f.id === item)!;
       const info = EFFECT_INFO[fx.kind];
       const access: ParamAccess = {
@@ -308,6 +311,51 @@ export class EventWindow {
         flip('flipH', 'Flip horizontal'),
         flip('flipV', 'Flip vertical'),
       ],
+    };
+  }
+
+  /**
+   * The Mask lane (0.2.3): its own keys (each holding every path's state),
+   * the Mask switch in its label column, and per path the curves of its
+   * opacity and feather amount with typed fields at the cursor. Paths are
+   * found by id at every time, never by position.
+   */
+  private maskRow(e: VideoEvent): Row {
+    const track: KeyTrack = {
+      id: 'mask', kind: 'mask',
+      get: (ev) => ev.panCrop.mask?.keys ?? null,
+      set: (ev, keys) => (ev.panCrop.mask ? { ...ev, panCrop: { ...ev.panCrop, mask: { ...ev.panCrop.mask, keys: keys as MaskKey[] } } } : ev),
+      addAt: (keys, at) => addMaskKey({ enabled: true, applyToFx: false, keys: keys as MaskKey[] }, at).keys,
+      minKeys: 1,
+    };
+    const ids = [...new Set(e.panCrop.mask?.keys.flatMap((k) => k.paths.map((p) => p.id)) ?? [])];
+    const pathAt = (ev: VideoEvent, t: Ticks, id: string): MaskPath | undefined => (ev.panCrop.mask ? evalMask(ev.panCrop.mask, t).find((p) => p.id === id) : undefined);
+    const value = (id: string, n: number, key: 'opacity' | 'featherAmount', label: string, max: number): Row => ({
+      id: `mask:${id}:${key}`,
+      label: `Path ${n} ${label}`,
+      curve: { at: (ev: VideoEvent, t: Ticks) => pathAt(ev, t, id)?.[key] ?? 0, unit: '%', digits: 1, scale: 100, min: 0, max },
+      control: (view) => {
+        const field = numberControl(`Path ${n} ${label}`, 0, { step: key === 'opacity' ? 1 : 0.5, digits: 1, unit: '%', min: 0, max: max * 100, onInput: (v, final) => view.edit(`Mask ${label.toLowerCase()}`, (ev) => {
+          const m = ev.panCrop.mask;
+          if (!m) return ev;
+          return { ...ev, panCrop: { ...ev.panCrop, mask: writeMaskAt(m, view.at(ev), (paths) => paths.map((p) => (p.id === id ? { ...p, [key]: v / 100 } : p))) } };
+        }, final), onCancel: () => view.cancelEdit() });
+        field.el.classList.add('key-value');
+        return { el: field.el, update: (ev, at) => field.set((pathAt(ev, at, id)?.[key] ?? 0) * 100) };
+      },
+    });
+    return {
+      id: 'mask',
+      label: 'Mask',
+      title: 'The Mask lane: its keyframes hold every mask path\'s shape and settings; the switch turns masking on or off',
+      track,
+      control: (view) => {
+        const input = h('input', { type: 'checkbox', class: 'key-value', 'aria-label': 'Mask on' });
+        input.addEventListener('change', () => view.edit(input.checked ? 'Mask on' : 'Mask off', (ev) => (ev.panCrop.mask ? { ...ev, panCrop: { ...ev.panCrop, mask: { ...ev.panCrop.mask, enabled: input.checked } } } : ev), true));
+        return { el: input, update: (ev) => { input.checked = !!ev.panCrop.mask?.enabled; input.disabled = !ev.panCrop.mask; } };
+      },
+      children: ids.slice(0, 16).flatMap((id, i) => [value(id, i + 1, 'opacity', 'opacity', 1), value(id, i + 1, 'featherAmount', 'feather', 0.5)]),
+      open: false,
     };
   }
 

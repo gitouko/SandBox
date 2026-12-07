@@ -483,6 +483,35 @@ void main() {
   o = vec4(min(vec3(a), max(vec3(0.0), r.rgb)), a);
 }`;
 
+/**
+ * Pan/Crop masks (0.2.3): the event's processed picture (u_tex) kept as far
+ * as the mask's coverage says, the coverage being a picture of the source
+ * (u_mask, source pixels, edges clamped) placed by the event's Pan/Crop
+ * (u_m, u_mo: frame px → source px). Cut: the picture times the coverage.
+ * Apply to FX: the picture before its effects after Pan/Crop (u_plain), with
+ * the processed picture mixed in as far as the coverage says. Premultiplied
+ * throughout, so both are linear in the coverage. `maskPixel` is the CPU
+ * reference.
+ */
+export const MASK = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform sampler2D u_plain;
+uniform sampler2D u_mask;
+uniform float u_scale;
+uniform mat2 u_m;
+uniform vec2 u_mo;
+uniform vec2 u_src;
+uniform int u_fx;
+out vec4 o;
+void main() {
+  vec2 q = u_m * (gl_FragCoord.xy / u_scale) + u_mo;
+  float k = clamp(texture(u_mask, q / u_src).r, 0.0, 1.0);
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  vec4 c = texelFetch(u_tex, at, 0);
+  o = u_fx == 1 ? mix(texelFetch(u_plain, at, 0), c, k) : c * k;
+}`;
+
 /** Copies a same-size layer, scaled by an opacity. */
 export const COPY = `#version 300 es
 precision highp float;

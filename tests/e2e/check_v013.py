@@ -148,6 +148,9 @@ with sync_playwright() as p:
     page.locator(f'.fx-chain .chain-item[data-id="{fx}"]').click()
     page.wait_for_timeout(300)
     labels = page.locator('.key-labels .key-row .key-label').all_inner_texts()
+    # Since 0.2.3 Pan/Crop's Mask lane follows it (as in VEGAS's Pan/Crop window), mask or not.
+    if labels[1:2] == ['Mask']:
+        labels = labels[:1] + labels[2:]
     check('3. the hierarchy lists Pan/Crop, the effect and its parameters (center with X and Y)', labels[:2] == ['Pan/Crop', 'Vignette'] and labels[2:9] == ['Outer radius', 'Inner radius', 'Aspect', 'Center', 'X', 'Y', 'Rotation'], ' | '.join(labels[:14]))
     e0 = page.evaluate(EV, ev)
     t_key = e0['start'] + int(0.5 * TPS)

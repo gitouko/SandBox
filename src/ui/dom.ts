@@ -70,6 +70,14 @@ const PATHS: Record<string, string> = {
   ungroup: 'M2 2.5h5v5H2zM9 8.5h5v5H9zM2.5 13.5l11-11',
   stretch: 'M1.5 8h13M1.5 8l2.5-2.5M1.5 8l2.5 2.5M14.5 8L12 5.5M14.5 8L12 10.5M6 4.5l1 2-1 2 1 2-1 2M10 4.5l-1 2 1 2-1 2 1 2',
   fxOff: 'M3 13l3-10h5M4.5 8h4M9 9l4 4M13 9l-4 4M1.5 1.5l13 13',
+  maskEdit: 'M4 2.5l8 5.5-3.5.8 2 3.7-1.6.9-2-3.7L4 12z',
+  maskPen: 'M3 13l1.5-4.5L10 3l3 3-5.5 5.5zM8.5 4.5l3 3M3 13l3-1',
+  maskAdd: 'M2 12c3-8 9-8 12 0M8 2.5v5M5.5 5h5',
+  maskRemove: 'M2 12c3-8 9-8 12 0M5.5 5h5',
+  maskTangent: 'M2.5 11.5h11M8 11.5V4M4.5 4h7M4.5 4h.01M11.5 4h.01',
+  maskRect: 'M2.5 3.5h11v9h-11z',
+  maskEllipse: 'M8 3c3.6 0 6 2.2 6 5s-2.4 5-6 5-6-2.2-6-5 2.4-5 6-5z',
+  maskTransform: 'M3 5.5v-2.5h2.5M10.5 3h2.5v2.5M13 10.5v2.5h-2.5M5.5 13H3v-2.5M8 5v6M5 8h6',
 };
 
 export function icon(name: keyof typeof PATHS | string, size = 16): SVGSVGElement {
