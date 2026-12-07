@@ -6,6 +6,18 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 7 (SandBox 0.2.1) adds: Audio Event FX (`effects` on audio events,
+ * evaluated in the event's own time) and the Distortion, ExpressFX
+ * Distortion and Pitch Shift audio effects (Pitch Shift on events only);
+ * video Media FX on media entries (`effects` on assets, evaluated in media
+ * time) and an entry's own name when it reads a replacement file
+ * (`original`); Preserve Pitch per audio event (`preservePitch: false` when
+ * off); the source clock kept on its own (`sourceStart` without a rate);
+ * curve parameters; and frame rates with any decimal value (rational).
+ * Version 6 files keep exactly what they meant: no event or media effects,
+ * pitch preserved, and a standalone source clock dropped (it was the
+ * animation clock then).
+ *
  * Version 6 (SandBox 0.2.0) adds what importing native (VEGAS) projects
  * needs: playback rates and reverse playback on events (`rate`, `reverse`,
  * with the source clock `sourceStart`), unresolved assets that came from a
@@ -50,24 +62,24 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 6,
+ * version 2. They are never rewritten by opening. Saving writes version 7,
  * which older SandBox versions refuse rather than misread.
  */
 
 import type { Asset, AudioEvent, Crop, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
-import { eventEnd, sortEvents } from './model.ts';
-import { AUDIO_EFFECT_INFO, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
+import { MAX_OFX_KEYS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
+import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
 import { isGridUnit, isRulerFormat, wholeCount } from './timing.ts';
 import { INTERPS, type Interp, type KeyBase } from './anim.ts';
-import { EFFECT_INFO, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, upgradeParams, type Effect } from './effects.ts';
+import { EFFECT_INFO, EFFECT_SINCE, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, upgradeParams, type Effect, type EffectKind } from './effects.ts';
 import { isGeneratorKind, sanitizeGeneratorChannels, sanitizeGeneratorParams } from './generators.ts';
 import type { Channels, ParamKey } from './params.ts';
 import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './transitions.ts';
 import { rateProblem, type Ticks } from './time.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 6;
+export const FORMAT_VERSION = 7;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -254,6 +266,14 @@ function validateAsset(v: unknown, path: string, version: number): Asset {
     if (a.origin !== undefined) asset.origin = str(a.origin, `${path}.origin`, 4096);
     if (a.unresolved !== undefined && bool(a.unresolved, `${path}.unresolved`)) asset.unresolved = true;
   }
+  if (version >= 7) {
+    if (a.original !== undefined) asset.original = str(a.original, `${path}.original`, 1024);
+    if (a.effects !== undefined) {
+      if (!asset.video) fail(`${path}.effects`, 'Media FX need media with a picture');
+      const fx = chain(a.effects, `${path}.effects`, (x, q) => validateEffect(x, q, version));
+      if (fx.length) asset.effects = fx;
+    }
+  }
   return asset;
 }
 
@@ -357,7 +377,8 @@ function validateChannels(v: unknown, path: string, version: number): Channels {
 
 function validateEffect(v: unknown, path: string, version: number): Effect {
   const f = obj(v, path);
-  const kind = isEffectKind(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${Object.keys(EFFECT_INFO).join(', ')}`);
+  const allowed = (Object.keys(EFFECT_INFO) as EffectKind[]).filter((k) => version >= (EFFECT_SINCE[k] ?? 0));
+  const kind = isEffectKind(f.kind) && allowed.includes(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${allowed.join(', ')}`);
   const raw = obj(f.params, `${path}.params`);
   const params = sanitizeEffectParams(kind, version < 3 ? upgradeParams(kind, raw) : raw);
   const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params } as Effect;
@@ -375,10 +396,13 @@ function validateEffect(v: unknown, path: string, version: number): Effect {
   return fx;
 }
 
-function validateAudioEffect(v: unknown, path: string, version: number): AudioEffect {
+/** The format version that introduced each audio effect. */
+const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7 };
+
+function validateAudioEffect(v: unknown, path: string, version: number, scope: 'track' | 'event' = 'track'): AudioEffect {
   const f = obj(v, path);
-  // The Parametric EQ is a format 5 effect.
-  const kind = isAudioEffectKind(f.kind) && (version >= 5 || f.kind !== 'eq') ? f.kind : fail(`${path}.kind`, `expected one of ${Object.keys(AUDIO_EFFECT_INFO).filter((k) => version >= 5 || k !== 'eq').join(', ')}`);
+  const allowed = Object.keys(AUDIO_EFFECT_INFO).filter((k) => version >= (AUDIO_FX_SINCE[k] ?? 0) && (scope === 'event' || !EVENT_ONLY_AUDIO_FX.includes(k as AudioEffect['kind'])));
+  const kind = isAudioEffectKind(f.kind) && allowed.includes(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${allowed.join(', ')}`);
   const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params: sanitizeAudioEffectParams(kind, obj(f.params, `${path}.params`)) } as AudioEffect;
   if (f.anim !== undefined) {
     const anim = sanitizeAudioChannels(kind, validateChannels(f.anim, `${path}.anim`, version));
@@ -432,12 +456,12 @@ function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
 
 interface Flags { crossfadeIn: boolean; crossfadeOut: boolean }
 
-/** Playback rates an event may have (VEGAS allows 0.25–4 for events; velocity envelopes reach further). */
-export const MIN_RATE = 1 / 64;
-export const MAX_RATE = 64;
+export { MAX_RATE, MIN_RATE } from './model.ts';
 /** Native records: at most this many per owner, and this many base64 characters of data each. */
 export const MAX_NATIVE_RECORDS = 256;
 export const MAX_NATIVE_DATA = 96 * 1024;
+/** Longest text parameter kept in a native record (Color Curves' settings run to a few kilobytes). */
+export const MAX_NATIVE_TEXT = 16 * 1024;
 
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
@@ -472,12 +496,41 @@ function validateNativeRecord(v: unknown, path: string): NativeRecord {
       if (n.length > 128) fail(`${path}.params`, 'parameter name too long');
       const x = po[n];
       if (typeof x === 'number' && Number.isFinite(x)) params[n] = x;
-      else if (typeof x === 'string' && x.length <= 4096) params[n] = x;
+      else if (typeof x === 'string' && x.length <= MAX_NATIVE_TEXT) params[n] = x;
       else if (Array.isArray(x) && x.length <= 64 && x.every((y) => typeof y === 'number' && Number.isFinite(y))) params[n] = x as number[];
       else fail(`${path}.params.${n}`, 'expected a number, text or a list of numbers');
     }
     r.params = params;
   }
+  if (o.ofxKeys !== undefined) {
+    const ko = obj(o.ofxKeys, `${path}.ofxKeys`);
+    const names = Object.keys(ko);
+    if (names.length > 512) fail(`${path}.ofxKeys`, 'too many parameters');
+    let total = 0;
+    const out: NonNullable<NativeRecord['ofxKeys']> = {};
+    for (const n of names) {
+      if (n.length > 128) fail(`${path}.ofxKeys`, 'parameter name too long');
+      const list = arr(ko[n], `${path}.ofxKeys.${n}`);
+      total += list.length;
+      if (total > MAX_OFX_KEYS) fail(`${path}.ofxKeys`, 'too many keyframes');
+      out[n] = list.map((k, i) => {
+        const q = `${path}.ofxKeys.${n}[${i}]`;
+        const kk = obj(k, q);
+        const value = arr(kk.value, `${q}.value`);
+        if (value.length > 16) fail(`${q}.value`, 'too many numbers');
+        return { time: int(kk.time, `${q}.time`), frame: num(kk.frame, `${q}.frame`, -1e9, 1e9), interp: int(kk.interp, `${q}.interp`, -1000, 1000), value: value.map((x, j) => num(x, `${q}.value[${j}]`, -1e12, 1e12)) };
+      });
+    }
+    r.ofxKeys = out;
+  }
+  if (o.rate !== undefined) {
+    const rr = arr(o.rate, `${path}.rate`);
+    if (rr.length !== 2) fail(`${path}.rate`, 'expected two numbers');
+    r.rate = [int(rr[0], `${path}.rate[0]`, 1, 1e9), int(rr[1], `${path}.rate[1]`, 1, 1e9)];
+  }
+  if (o.beforePanCrop !== undefined && bool(o.beforePanCrop, `${path}.beforePanCrop`)) r.beforePanCrop = true;
+  if (o.instance !== undefined) r.instance = int(o.instance, `${path}.instance`, -0x80000000, 0xffffffff);
+  if (o.mapped !== undefined) r.mapped = id(o.mapped, `${path}.mapped`);
   return r;
 }
 
@@ -534,11 +587,10 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
   if (version >= 6) {
     const rate = e.rate === undefined ? 1 : num(e.rate, `${path}.rate`, MIN_RATE, MAX_RATE);
     const reverse = e.reverse !== undefined && bool(e.reverse, `${path}.reverse`);
-    if (rate !== 1 || reverse) {
-      base.sourceStart = int(e.sourceStart, `${path}.sourceStart`);
-      if (rate !== 1) base.rate = rate;
-      if (reverse) base.reverse = true;
-    }
+    // Format 6 kept the source clock only with a rate or reverse; format 7 keeps it on its own too.
+    if (rate !== 1 || reverse || (version >= 7 && e.sourceStart !== undefined)) base.sourceStart = int(e.sourceStart, `${path}.sourceStart`);
+    if (rate !== 1) base.rate = rate;
+    if (reverse) base.reverse = true;
     if (e.native !== undefined) base.native = validateNativeEvent(e.native, `${path}.native`);
   }
   // Fades of split-chain members may reach past their own event (version 5); before, they were limited to it.
@@ -569,7 +621,12 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
       for (const key of ['fadeInCurve', 'fadeOutCurve'] as const) if (e[key] !== undefined) audio[key] = oneOf(e[key], `${path}.${key}`, FADE_CURVES);
     }
     if (version >= 6 && e.channels !== undefined) audio.channels = oneOf(e.channels, `${path}.channels`, ['left', 'right', 'combine', 'swap'] as const);
-    return audio;
+    if (version >= 7 && e.preservePitch !== undefined && !bool(e.preservePitch, `${path}.preservePitch`)) audio.preservePitch = false;
+    if (version >= 7 && e.effects !== undefined) {
+      const fx = chain(e.effects, `${path}.effects`, (x, q) => validateAudioEffect(x, q, version, 'event'));
+      if (fx.length) audio.effects = fx;
+    }
+    return withClock(audio);
   }
   const source = validateSource(e.source, `${path}.source`, assets, version);
   if (source.kind === 'media' && !assets[source.assetId].video) fail(`${path}.source`, 'video events need media with a picture');
@@ -595,7 +652,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
       if (len) out[key] = len;
     }
   }
-  return out;
+  return withClock(out);
 }
 
 /**

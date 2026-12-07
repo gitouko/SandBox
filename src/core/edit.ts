@@ -6,9 +6,10 @@
  */
 
 import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
-import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceLimit, sourceRange, sourceSize } from './model.ts';
+import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
+import type { AudioEffect } from './audioEffects.ts';
 import { insertTrackAt, moveTrackFamily, normalizeCompositing, promoteChildren } from './compositing.ts';
 import { GENERATOR_INFO, generatorDefaults, sanitizeGeneratorParams, type GeneratorKind } from './generators.ts';
 import { keyAllAt, type Params } from './params.ts';
@@ -230,7 +231,7 @@ export function moveEvents(p: Project, ids: Iterable<Id>, delta: Ticks, trackShi
 export function contentRoom(p: Project, e: TimelineEvent): [number, number] {
   const limit = sourceLimit(p, e);
   if (!Number.isFinite(limit)) return [Infinity, Infinity];
-  if (!isRetimed(e)) return [e.offset, limit - e.offset - e.length];
+  if (!isRetimed(e)) return [sourceBase(e), limit - sourceBase(e) - e.length];
   const rate = e.rate ?? 1;
   const [lo, hi] = sourceRange(e);
   // Forward: the start reads the low end; reversed: the high end.
@@ -285,7 +286,7 @@ export function slipEvents(p: Project, ids: Iterable<Id>, delta: Ticks): { proje
   for (const e of events) {
     const [left, right] = contentRoom(p, e);
     // A plain event never reads before its source's start, even from looping media (0.1.x behavior).
-    lo = Math.max(lo, isRetimed(e) ? -left : -e.offset);
+    lo = Math.max(lo, isRetimed(e) ? -left : -sourceBase(e));
     hi = Math.min(hi, right);
   }
   if (lo > hi) return { project: p, applied: 0 };
@@ -293,6 +294,90 @@ export function slipEvents(p: Project, ids: Iterable<Id>, delta: Ticks): { proje
   if (!d) return { project: p, applied: 0 };
   const media = new Set(events.map((e) => e.id));
   return { project: mapEvents(p, media, (e) => advanceContent(e, d)), applied: d };
+}
+
+// Playback rate, reverse and time stretch (0.2.1)
+
+const clampRate = (r: number) => Math.min(MAX_RATE, Math.max(MIN_RATE, r));
+
+/**
+ * Sets the playback rate of events (and their groups), keeping their length:
+ * the source clock keeps its place at the event's start, and the event reads
+ * `length × rate` of its source from there (past the media's end a picture
+ * holds its last frame and sound is silent, as in VEGAS). Invalid rates
+ * (not finite, not positive) change nothing; others are limited to
+ * `MIN_RATE`…`MAX_RATE`.
+ */
+export function setRate(p: Project, ids: Iterable<Id>, rate: number): Project {
+  if (!Number.isFinite(rate) || rate <= 0) return p;
+  const r = clampRate(rate);
+  return mapEvents(p, expandGroups(p, ids), (e) => {
+    if ((e.rate ?? 1) === r) return e;
+    return withClock({ ...e, sourceStart: sourceBase(e), rate: r });
+  });
+}
+
+/**
+ * Plays events (and their groups) backward or forward again over the same
+ * source interval: reversing starts the source clock at the other end of what
+ * the event reads, so reversing twice restores it exactly. Keyframes are not
+ * reversed (they belong to the event's time, not the source's).
+ */
+export function setReverse(p: Project, ids: Iterable<Id>, reverse: boolean): Project {
+  return mapEvents(p, expandGroups(p, ids), (e) => {
+    if (!!e.reverse === reverse) return e;
+    const end = sourceBase(e) + sourceDelta(e, e.length);
+    return withClock({ ...e, sourceStart: end, reverse });
+  });
+}
+
+/** Whether rated audio events keep their pitch (true) or let it follow the rate (false). Video events are left alone. */
+export function setPreservePitch(p: Project, ids: Iterable<Id>, preserve: boolean): Project {
+  return mapEvents(p, new Set(ids), (e) => {
+    if (e.type !== 'audio' || (e.preservePitch ?? true) === preserve) return e;
+    const { preservePitch: _old, ...rest } = e;
+    return preserve ? rest as AudioEvent : { ...rest, preservePitch: false };
+  });
+}
+
+/**
+ * Time stretch/compress: moves the start or end edge of events (and their
+ * groups) by one common delta while each keeps reading the same source
+ * interval, so its rate becomes (source span) / (new length). The delta is
+ * clamped so every event keeps at least one frame and a rate within the
+ * limits. Generated media has no source to keep and is simply trimmed.
+ */
+export function stretchEvents(p: Project, ids: Iterable<Id>, edge: 'start' | 'end', delta: Ticks): Project {
+  const set = expandGroups(p, ids);
+  const events = allEvents(p, set);
+  if (!events.length || !delta) return p;
+  const min = minEventLength(p);
+  let lo = -Infinity;
+  let hi = Infinity;
+  for (const e of events) {
+    // Length bounds: at least a frame, and the rate it implies within the limits.
+    const span = Math.abs(sourceDelta(e, e.length));
+    const media = e.source.kind === 'media';
+    const shortest = Math.max(min, media ? Math.ceil(span / MAX_RATE) : min);
+    const longest = media ? Math.floor(span / MIN_RATE) : Infinity;
+    // `delta` grows the length at the end edge and shrinks it at the start edge.
+    const grow = edge === 'end' ? 1 : -1;
+    const a = (shortest - e.length) * grow;
+    const b = (longest - e.length) * grow;
+    lo = Math.max(lo, Math.min(a, b));
+    hi = Math.min(hi, Math.max(a, b));
+    if (edge === 'start') lo = Math.max(lo, -e.start);
+  }
+  if (lo > hi) return p;
+  const d = Math.min(hi, Math.max(lo, delta));
+  if (!d) return p;
+  return stampCrossfades(p, mapEvents(p, set, (e) => {
+    const length = edge === 'end' ? e.length + d : e.length - d;
+    const start = edge === 'end' ? e.start : e.start + d;
+    if (e.source.kind !== 'media') return edge === 'end' ? { ...e, length } : { ...advanceContent(e, d), start, length };
+    const span = Math.abs(sourceDelta(e, e.length));
+    return withClock({ ...e, start, length, sourceStart: sourceBase(e), rate: clampRate(span / length) });
+  }), set);
 }
 
 // Splitting
@@ -933,35 +1018,58 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
 }
 
 /**
- * Replaces asset `id` by `found` (a new asset with its own id) in every event
- * using it, as one edit. Timing, offsets, keyframes, effects, gain, pitch,
- * groups and crossfades stay. Pan/Crop keys keep the coordinates of the
- * source they were made for (`PanCrop.ref`), which the renderer maps onto the
- * new picture; replacing back to that size drops the reference again. The
- * old asset leaves the project (undo brings it back).
+ * Binds the logical media entry `id` to another file (`found`, a probe of
+ * it), as one edit (0.2.1: the entry keeps its id). Its events keep timing,
+ * offsets, rates, keyframes, effects, gain, pitch, groups and crossfades; the
+ * entry keeps its own Media FX, its native origin and its original name.
+ * Pan/Crop keys keep the coordinates of the source they were made for
+ * (`PanCrop.ref`), which the renderer maps onto the new picture; replacing
+ * back to that size drops the reference again. Other entries, even ones
+ * reading the same file, are untouched.
  */
 export function replaceAsset(p: Project, id: Id, found: Asset, loop: boolean): Project {
   const old = p.assets[id];
   if (!old) return p;
-  const asset: Asset = { ...found };
-  if (loop) asset.loop = true;
+  const asset = bindAsset(old, found);
+  if (loop && asset.kind !== 'image' && asset.duration > 0) asset.loop = true;
   else delete asset.loop;
-  const { [id]: _old, ...rest } = p.assets;
-  const assets = { ...rest, [asset.id]: asset };
+  return rebind(p, old, asset);
+}
+
+/** Replaces several entries by one file (each keeps its own id and settings); one edit. */
+export function replaceAssets(p: Project, ids: readonly Id[], found: Asset, loop: boolean): Project {
+  return ids.reduce((q, id) => replaceAsset(q, id, found, loop), p);
+}
+
+/** `old` (a logical entry) bound to the file `found` describes: identity from the file, the rest from the entry. */
+function bindAsset(old: Asset, found: Asset): Asset {
+  const asset: Asset = { ...found, id: old.id };
+  delete asset.unresolved;
+  delete asset.loop;
+  delete asset.original;
+  delete asset.origin;
+  delete asset.effects;
+  if (old.origin) asset.origin = old.origin;
+  const original = old.original ?? (old.origin ? undefined : old.name);
+  if (original !== undefined && original !== asset.name) asset.original = original;
+  if (old.effects?.length && asset.video) asset.effects = old.effects;
+  return asset;
+}
+
+/** The project with entry `old` replaced by `asset` (same id), Pan/Crop references kept in the old picture size. */
+function rebind(p: Project, old: Asset, asset: Asset): Project {
+  const id = old.id;
   const oldSize: [number, number] | null = old.video ? [old.video.width, old.video.height] : null;
   const newSize: [number, number] | null = asset.video ? [asset.video.width, asset.video.height] : null;
-  const ids = new Set(p.tracks.flatMap((t) => t.events.filter((e) => e.source.kind === 'media' && e.source.assetId === id).map((e) => e.id)));
-  const project = mapEvents({ ...p, assets }, ids, (e) => {
-    if (e.type === 'audio') return { ...e, source: { kind: 'media', assetId: asset.id } };
-    let panCrop = e.panCrop;
-    const ref = panCrop.ref ?? oldSize;
-    if (ref && newSize) {
-      const { ref: _r, ...pc } = panCrop;
-      panCrop = ref[0] === newSize[0] && ref[1] === newSize[1] ? pc : { ...pc, ref: [ref[0], ref[1]] };
-    }
-    return { ...e, source: { kind: 'media', assetId: asset.id }, panCrop };
+  const project = { ...p, assets: { ...p.assets, [id]: asset } };
+  if (!oldSize || !newSize) return project;
+  const ids = new Set(p.tracks.flatMap((t) => t.events.filter((e) => e.type === 'video' && e.source.kind === 'media' && e.source.assetId === id).map((e) => e.id)));
+  return mapEvents(project, ids, (e) => {
+    if (e.type !== 'video') return e;
+    const ref = e.panCrop.ref ?? oldSize;
+    const { ref: _r, ...pc } = e.panCrop;
+    return { ...e, panCrop: ref[0] === newSize[0] && ref[1] === newSize[1] ? pc : { ...pc, ref: [ref[0], ref[1]] } };
   });
-  return project;
 }
 
 /**
@@ -973,21 +1081,9 @@ export function replaceAsset(p: Project, id: Id, found: Asset, loop: boolean): P
 export function resolveAsset(p: Project, id: Id, found: Asset): Project {
   const old = p.assets[id];
   if (!old) return p;
-  const asset: Asset = { ...found, id };
-  if (old.origin) asset.origin = old.origin;
+  const asset = bindAsset(old, found);
   if (old.loop && asset.kind !== 'image' && asset.duration > 0) asset.loop = true;
-  delete asset.unresolved;
-  const oldSize: [number, number] | null = old.video ? [old.video.width, old.video.height] : null;
-  const newSize: [number, number] | null = asset.video ? [asset.video.width, asset.video.height] : null;
-  const ids = new Set(p.tracks.flatMap((t) => t.events.filter((e) => e.type === 'video' && e.source.kind === 'media' && e.source.assetId === id).map((e) => e.id)));
-  const project = { ...p, assets: { ...p.assets, [id]: asset } };
-  if (!oldSize || !newSize) return project;
-  return mapEvents(project, ids, (e) => {
-    if (e.type !== 'video') return e;
-    const ref = e.panCrop.ref ?? oldSize;
-    const { ref: _r, ...pc } = e.panCrop;
-    return { ...e, panCrop: ref[0] === newSize[0] && ref[1] === newSize[1] ? pc : { ...pc, ref: [ref[0], ref[1]] } };
-  });
+  return rebind(p, old, asset);
 }
 
 /** Turns looping on or off; off is refused (null) while events read past the end of the file. */
@@ -1117,4 +1213,30 @@ export function setOutputEffects(p: Project, effects: Effect[]): Project {
   if (effects.length) return { ...p, outputEffects: effects };
   const { outputEffects: _o, ...rest } = p;
   return rest;
+}
+
+/** Replaces an audio event's Audio Event FX (an empty chain is not stored). */
+export function setEventAudioEffects(p: Project, eventId: Id, effects: AudioEffect[]): Project {
+  return updateEvent<TimelineEvent>(p, eventId, (e) => {
+    if (e.type !== 'audio') return e;
+    if (effects.length) return { ...e, effects };
+    const { effects: _e, ...rest } = e;
+    return rest;
+  });
+}
+
+/** Adds effects (fresh copies, new ids) to the end of each audio event's chain. */
+export function addEventAudioEffects(p: Project, ids: readonly Id[], effects: readonly AudioEffect[]): Project {
+  const set = new Set(ids);
+  return mapEvents(p, set, (e) => (e.type === 'audio' ? { ...e, effects: [...(e.effects ?? []), ...effects.map((fx) => ({ ...structuredClone(fx), id: newId() }))] } : e));
+}
+
+/** Replaces a media entry's Media FX (video; an empty chain is not stored). Every event of the entry shows them. */
+export function setAssetEffects(p: Project, assetId: Id, effects: Effect[]): Project {
+  const a = p.assets[assetId];
+  if (!a) return p;
+  let next: Asset;
+  if (effects.length) next = { ...a, effects };
+  else { const { effects: _e, ...rest } = a; next = rest; }
+  return { ...p, assets: { ...p.assets, [assetId]: next } };
 }

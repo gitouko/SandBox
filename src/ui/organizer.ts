@@ -17,6 +17,7 @@
 import type { App } from '../app.ts';
 import { COMPONENTS, PITCH_SHIFT_ID, TYPE_LABELS, type Component, type ComponentType, type Preset } from '../core/components.ts';
 import { createEffect, isEffectKind } from '../core/effects.ts';
+import { isAudioEffectKind } from '../core/audioEffects.ts';
 import { GENERATOR_INFO, isGeneratorKind, type GeneratorKind } from '../core/generators.ts';
 import { defaultPanState, placement } from '../core/pancrop.ts';
 import { createTransition, isTransitionKind } from '../core/transitions.ts';
@@ -33,7 +34,7 @@ const favoritesLoaded = store.loadPref<string[]>('organizerFavorites').then((f) 
 
 const HINTS: Record<ComponentType, string> = {
   'video-fx': 'Double-click a preset (or Apply) to add it to the selected video events, or drag it onto an event.',
-  'audio-fx': 'Double-click a preset (or Apply) to set the pitch of the selected audio events, or drag it onto an audio event.',
+  'audio-fx': 'Double-click a preset (or Apply) to add it to the Audio Event FX of the selected audio events (Event Pitch sets their own pitch), or drag it onto an audio event.',
   transition: 'Drag onto an overlap, a cut or an event edge; double-click (or Apply) to use it on the selected events\' existing fades.',
   generator: 'Double-click a preset (or Apply) to add it at the cursor, or drag it onto a video track.',
 };
@@ -51,6 +52,8 @@ export class Organizer {
   private chosen: string | null = null;
   /** Opens Event FX for an event (after adding an effect or a generator). */
   onOpenEvent: ((id: string, tab?: string) => void) | null = null;
+  /** Opens an audio event's Audio Event FX. */
+  onOpenAudioFx: ((eventId: string) => void) | null = null;
 
   constructor(app: App, type: ComponentType) {
     this.app = app;
@@ -170,6 +173,9 @@ export class Organizer {
       if (added) this.onOpenEvent?.(added.eventId, added.fxId);
     } else if (c.type === 'audio-fx' && c.id === PITCH_SHIFT_ID) {
       app.applyPitch(Number(p.params.cents));
+    } else if (c.type === 'audio-fx' && isAudioEffectKind(c.id)) {
+      const added = app.addAudioEffect(c.id, undefined, structuredClone(p.params));
+      if (added) this.onOpenAudioFx?.(added.eventId);
     } else if (c.type === 'transition' && isTransitionKind(c.id)) {
       app.transitionSelected(createTransition(c.id, p.params, p.interp));
     } else if (c.type === 'generator' && isGeneratorKind(c.id)) {
@@ -226,6 +232,17 @@ function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset): void {
   const g = canvas.getContext('2d')!;
   g.fillStyle = '#111316';
   g.fillRect(0, 0, canvas.width, canvas.height);
+  if (c.type === 'audio-fx' && c.id !== PITCH_SHIFT_ID) {
+    g.fillStyle = '#9fd6c4';
+    g.font = 'bold 14px system-ui, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(c.name, canvas.width / 2, canvas.height / 2 - 8);
+    g.font = '10px system-ui, sans-serif';
+    g.fillStyle = '#9aa1ab';
+    g.fillText(p.name, canvas.width / 2, canvas.height / 2 + 12);
+    return;
+  }
   if (c.type === 'audio-fx') {
     const cents = Number(p.params.cents);
     g.fillStyle = '#9fd6c4';

@@ -70,22 +70,36 @@ timeline toolbar, Auto Ripple (three modes), Ignore Event Grouping, Bypass All A
 Start/End, event channel modes, custom frame rates (exact ones), WAV and FLAC renders. Evidence
 and limits: [status.md](status.md); format notes: [veg-format.md](veg-format.md).
 
-## 0.2.x: the rest of the 0.2.0 scope
+## 0.2.1: core VEGAS FX compatibility and media processing (done)
 
-- Frame rates whose frames are not a whole number of ticks (23, 29 fps…): frame boundaries rounded
-  per frame (`round(n × 141120000 × den / num)`), which touches every frame computation.
-- Ordered Audio Event FX (processing the preserved chains), event envelopes, region import.
-- Time Stretch/Compress edit tool; track context menus as in VEGAS; Window Layouts; the expanded
-  Video Preview toolbar; an independent output frame rate in Render As.
+Done: Event FX, Pan/Crop and Properties reachable on events inside transitions; logical media
+entries with stable identities (replace one entry, the selection or a whole file's group; grouped
+and individual Project Media views; Media FX per entry); user-facing playback rate and reverse
+(Event Properties, context menu, indicators, multi-event, undo) with source-anchor invariants;
+the Time Stretch/Compress tool (Ctrl+drag an edge or the toolbar tool) with Preserve Pitch; ordered
+Audio Event FX with Distortion, ExpressFX Distortion and the Pitch Shift plug-in; video Color
+Curves, Convolution Kernel, Mirror, Spherize and Bump Map; any decimal frame rate up to 240 fps
+with rounded frame boundaries; named OFX keyframes and carried effects kept in native records;
+Re-evaluate Native Compatibility; JSON report export; format 7. Evidence and limits:
+[status.md](status.md).
+
+## 0.2.x: what is still open from the 0.2.0 and 0.2.1 scopes
+
+- Event envelopes, region import, track envelopes.
+- Track context menus as in VEGAS; Window Layouts; the expanded Video Preview toolbar; an
+  independent output frame rate in Render As (carried forward from 0.2.0, not started).
 - MP3 render (needs the owner's approval of `@mediabunny/mp3-encoder`); WMV and AVI have no
   browser writer and stay listed as unavailable.
-- More native effects mapped by identity (each needs a measured parameter correspondence).
+- More native effects mapped by identity (each needs a measured parameter correspondence); Custom
+  track compositing plug-ins; VEGAS's Time Stretch modes for Pitch Shift's Preserve duration.
+- Comparing the 0.2.1 effects and the audio plug-ins with VEGAS renders (none was compared).
 
 ## 0.2.x: more Video FX, transitions, generators and audio effects
 
 - Each new component is a definition in `core/components.ts` plus its parameter list, CPU reference,
-  GPU shader, presets and a GPU-vs-reference check. Candidates: blur, sharpen, levels/curves, color
-  correction, chroma key, mirror, mosaic, glow, distortion; more wipes; noise and pattern generators.
+  GPU shader, presets and a GPU-vs-reference check. Candidates: blur, sharpen, levels, color
+  correction, chroma key, mosaic, glow, Deform, Swirl, Radial Pixelate; more wipes; noise and pattern
+  generators (Color Curves, Mirror, Spherize, Convolution Kernel and Bump Map came in 0.2.1).
 - Audio effects build on the Audio Track FX chain (0.1.4); stateful ones follow the block-independence
   rule in AGENTS.md.
 

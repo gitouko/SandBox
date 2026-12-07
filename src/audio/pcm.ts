@@ -48,7 +48,9 @@ export class PcmCache {
   }
 
   /** Ensures chunks covering native sample frames [i0, i1) are loaded. */
-  load(assetId: Id, i0: number, i1: number): Promise<void> {
+  load(asset: Id, i0: number, i1: number): Promise<void> {
+    // Decoded samples belong to the physical source, shared by the entries that read it.
+    const assetId = this.library.resource(asset);
     const rate = this.rateOf(assetId);
     if (!rate) return Promise.resolve();
     const len = this.chunkLength(rate);
@@ -58,7 +60,7 @@ export class PcmCache {
   }
 
   private key(assetId: Id, index: number, generation = this.library.generation(assetId)): string {
-    return `${assetId}@${generation}:${index}`;
+    return `${this.library.resource(assetId)}@${generation}:${index}`;
   }
 
   private loadChunk(assetId: Id, index: number, rate: number): Promise<void> {
@@ -134,7 +136,8 @@ export class PcmCache {
     this.resident = 0;
   }
 
-  forget(assetId: Id): void {
+  forget(asset: Id): void {
+    const assetId = this.library.resource(asset);
     for (const [key, c] of this.chunks) if (key.startsWith(`${assetId}@`)) { this.chunks.delete(key); this.resident -= c.l.length; }
     this.sinks.delete(assetId);
   }

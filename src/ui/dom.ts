@@ -68,6 +68,7 @@ const PATHS: Record<string, string> = {
   trimEnd: 'M9 2.5h2v11H9M7 8H1.5M4.5 5.5L7 8l-2.5 2.5',
   ripple: 'M1.5 4.5h5v7h-5zM9 8h5.5M12 5.5L14.5 8 12 10.5',
   ungroup: 'M2 2.5h5v5H2zM9 8.5h5v5H9zM2.5 13.5l11-11',
+  stretch: 'M1.5 8h13M1.5 8l2.5-2.5M1.5 8l2.5 2.5M14.5 8L12 5.5M14.5 8L12 10.5M6 4.5l1 2-1 2 1 2-1 2M10 4.5l-1 2 1 2-1 2 1 2',
   fxOff: 'M3 13l3-10h5M4.5 8h4M9 9l4 4M13 9l-4 4M1.5 1.5l13 13',
 };
 
@@ -125,6 +126,8 @@ export interface NumberOptions {
   /** A scrub ended with Esc or a canceled pointer: undo what it did. Without it the start value is restored through `onInput`. */
   onCancel?: () => void;
   title?: string;
+  /** A shorter visible label where the full one (kept for assistive technology) would crowd a row. */
+  short?: string;
 }
 
 /** A finite number from typed text ("1,5" is 1.5); empty or malformed text is no value. */
@@ -202,7 +205,7 @@ export function numberControl(label: string, value: number, opts: NumberOptions)
   });
   input.addEventListener('change', commit);
   input.addEventListener('blur', restore);
-  const lab = h('span', { class: 'field-label', title: opts.title ?? 'Drag to adjust' }, label);
+  const lab = h('span', { class: 'field-label', title: opts.title ?? 'Drag to adjust' }, opts.short ?? label);
   lab.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || input.disabled) return;
     e.preventDefault();

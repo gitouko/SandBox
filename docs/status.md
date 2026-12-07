@@ -1,8 +1,94 @@
 # Status and continuation
 
-Updated: 2026-12-06, at the end of the Prototype 0.2.0 session.
+Updated: 2026-12-06, at the end of the Prototype 0.2.1 session ("Core VEGAS FX Compatibility & Media Processing").
 
 ## Where things stand
+
+- **Version:** 0.2.1 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.1`).
+- **Base:** GitHub `gitouko/SandBox` at `9f4d158` ("v0.2.0"), continued in place (no restart, same architecture). The work is uncommitted in the agent's workspace and delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/`.
+- **Project format 7.** 0.2.1 opens formats 1–6 unchanged in meaning and saves format 7, which 0.2.0 refuses with its "newer SandBox" message. Opening never rewrites a file; saving over an older-format file asks first.
+- **Dependencies:** unchanged; no new or upgraded dependency. **No third-party code copied.** BananaV (revision `b90f413…`) was consulted for facts about VEGAS's files and plug-ins only (listed in [veg-format.md](veg-format.md) and `THIRD_PARTY_NOTICES.md`); every 0.2.1 effect's processing is SandBox's own.
+
+## What 0.2.1 changed
+
+| Area | 0.2.0 | 0.2.1 |
+|---|---|---|
+| Events inside transitions | Event FX, Pan/Crop and Properties hard to reach on a crossfaded event (the transition took the clicks) | **Head buttons** (PC, fx) on every video event and fx on audio events; one context menu with the transition's items *and* Event FX…, Event Pan/Crop…, Media FX…, Properties… |
+| Media identity | Replacing media made a new asset id | **Logical entries** keep their id when their file is replaced or located (name kept in `original`); entries reading one file share decoders and caches but never merge |
+| Project Media | One flat list | **Grouped** (by file; expand to the entries) and **Individual** views, remembered; replace one entry, the selection or a whole group; **Media Properties**; **Media FX** |
+| Playback rate and reverse | Only from imported projects | **Event Properties › Playback** (typed rate ×, what a change keeps — length or source span —, Reverse, Preserve Pitch, Normal Speed), **context menu** (Reverse, Normal Speed, Preserve Pitch), **label indicators** (×rate, ◂, tape), multi-event, one undo step each |
+| Source anchoring | Reset to rate 1 could jump the source | Invariants (tested): rate changes, reverse and Normal Speed never move the source at the event's start; reversing twice restores the event exactly; splits, trims, slips and replacement keep the mapping |
+| Time stretch | — | **Time Stretch/Compress**: Ctrl+drag an edge, or the bottom toolbar's stretch tool: rate = source span / new length (1/64–64); audio keeps its pitch unless **Preserve Pitch** is off (tape-like) |
+| Audio Event FX | Kept, not processed | **Processed in order** on the event's own sound (before its gain and fades): Distortion, ExpressFX Distortion, **Pitch Shift** (the plug-in: tape-like or Preserve duration, separate from the event's own pitch, which keeps −24…+24 st), Gain, Pan, Parametric EQ; split chains sound as one; Bypass All includes them; Distortion and ExpressFX Distortion also as Track FX |
+| Video FX | HSL Adjust, Invert, Vignette | **Color Curves** (R, G, B, A with Bézier handles; graph editor + typed fields), **Convolution Kernel**, **Mirror**, **Spherize**, **Bump Map** — CPU reference + GLSL, presets, typed fields, Live Preview |
+| Media FX | — | Effects owned by a media entry, shown by all its events before their Event FX and Pan/Crop, animated in media time (chain window, owner "Media FX") |
+| Frame rates | Exact rates only (e.g. 29.97 meant NTSC; 23 or 29 refused) | **Any decimal rate 1–240 fps** (29.97 is exactly 2997/100; fractions too); frame boundaries `round(n × 141120000 × q/p)` everywhere (stepping, snapping, quantizing, rulers, keyframes, rendering, import) |
+| Native import | Mapped HSL Adjust and Invert | Also the five video effects and three audio plug-ins; every native effect keeps its record (carried ones marked `mapped`), with **named OFX keyframes** (bounded); Custom track compositing identified (its compositor class kept); animated Pan/Crop flips flip where the size crosses zero |
+| Recovery | — | **File › Re-evaluate Native Compatibility** (also in the import report): carries kept records SandBox can now render, at their native place (Pan/Crop side included), no duplicates, never re-adding what the user removed, one undo step; reports what remains |
+| Report | Text copy | Also **Export JSON…** (saved locally; folders left out unless asked) |
+| Format | 6 | 7 |
+
+UI fixes found by the new checks: the Project Media view buttons overlapped (22 px each; clicking "Grouped" chose "Individual"). The transition's first menu item keeps 0.2.0's name, *Transition Properties…*; the transition types moved into a *Transition Type* submenu because the event's own items now follow in the same menu.
+
+## Verified here (Linux VM, headless Chrome with software WebGL)
+
+- `npm test`: **253 tests pass** (new: `rates`, `retime021`, `eventFx`, `recover`, `v021misc`; updated expectations in `edit`, `projectFile`, `retime` where 0.2.1 changed behaviour on purpose). The random-edit fuzz passes **300 seeds**. `npm run check` and `npm run build` pass.
+- **`check_v021.py`: 44/44** through the real interface (parts A–G, see AGENTS.md), including: the transitional event's fx button and menu; rate 2 from Event Properties keeping the length and source anchor; Reverse twice and Normal Speed restoring the event exactly; Ctrl+drag stretch (rate × length = span), undo, save/reopen in format 7; Distortion from the organizer changing the mix; Pitch Shift tape +12 st → 440 Hz from 220 Hz and silence after half the event; Preserve duration → 440 Hz to the end; **the WAV render equals the mix with Audio Event FX** (within 16-bit rounding: 1.5·10⁻⁵); Bypass All; grouped/individual views after Replace Media; Mirror as Media FX on one entry only; 29.97, 23.5, 239.99 and 240 typed (frames step to the rounded boundaries), 241 refused; the five effects from the organizer; the curve editor; all four `.veg` projects; JSON export without folder names; Re-evaluate on a 0.2.0-style copy of THE EPICNESS OF FLIPPY restoring **the same effects in the same chain order and Pan/Crop place on every track and event**, in one undo step.
+- **GPU vs CPU reference** (`check_effects.py`): all rows pass, including 14 new ones (the five effects with several settings each, a three-effect chain, Mirror and Spherize before Pan/Crop).
+- **Older suites, unchanged results:** 0.2.0 (52/52), 0.1.4 part A against a 0.1.3 build on the owner's `test 0.1.3.sbx` (**all 304 preview frames identical RGB**, renders within encoder noise, **audio identical**), 0.1.4 part B, 0.1.3 and 0.1.2 suites, features, timeline, export, Pan/Crop, integrity, lifecycle, rotation, A/V sync. Two old expectations were updated because 0.2.1 changed them on purpose: `check_v013` 10 (the context menu now has *Preserve Pitch*, a playback switch, not a pitch command) and `check_v012` 11 (Replace Media keeps the entry's id).
+- **0.2.0 → 0.2.1 parity:** `check_v015.py` with the 0.2.0 build in place of 0.1.4: a project with 0.1.4's features made and saved by 0.2.0 shows **all 40 preview frames identical** in 0.2.1, saves as format 7 and reopens to itself; part B passes. (Its first check fails as expected: 0.2.0 saves format 6, not 4.)
+- **Not run here:** `check_format1.py` (needs a 0.1.1 build; this clone's history starts at 0.1.3), `check_legacy.py` (needs a 0.1.2 build and the owner's replacement media), `check_owner_project.py` (the owner's baseline renders are not in this workspace), `check_v015.py` part A against 0.1.4 (no 0.1.4 build; run against the 0.2.0 build instead, see below).
+
+### The owner's `.veg` projects, compared with the 0.2.0 reports
+
+Findings counted per status (instances), 0.2.0 → 0.2.1:
+
+| Project | Implemented | Inferred | Partial | Preserved | Unsupported |
+|---|---|---|---|---|---|
+| THE EPICNESS OF FLIPPY | 709 → 2,897 | 87 → 143 | 0 → 270 | 3,074 → 886 | 11 → 11 |
+| X Goes Crazy | 282 → 611 | 63 → 67 | 0 → 1 | 372 → 43 | — |
+| CoolVEGReplace | 506 → 512 | 0 → 2 | 1 → 5 | 32 → 26 | 1 → 1 |
+| scan (VEGAS 8) | 14,195 → 14,195 | 270 → 270 | 1 → 1 | 254 → 254 | 5 → 5 |
+
+Now carried across the four projects: 1,644 Distortion (1,330 in THE EPICNESS OF FLIPPY, 314 in X Goes Crazy), 708 Pitch Shift, 2 ExpressFX Distortion; 62 Color Curves, 49 Convolution Kernel, 34 Mirror, 13 Spherize, 11 Bump Map. "Partial" is mostly Pitch Shift with Preserve duration (SandBox's pitch processor instead of VEGAS's stretch modes) and chains that mix carried and kept plug-ins. Still preserved, largest: `{F4205AB4…}` (686, see the research notes in [veg-format.md](veg-format.md): probably Deform), `{8DBE8301…}` (214, VEGAS 8, unknown), audio plug-ins SandBox lacks (Chorus, Vibrato, Flange, Delay, VEGAS's default track plug-ins). The full 0.2.1 reports were delivered next to the 0.2.0 ones.
+
+## Decisions made without the owner's guidance
+
+1. **Preserve Pitch defaults on** for every audio event (and imported rated audio); off gives tape-like speed and pitch.
+2. **Rate limits 1/64–64×** for typed rates and stretches (0.2.0's import limits).
+3. **A rate change keeps the length by default** (VEGAS's Playback rate behaviour); the other choice keeps the source span. Reading past the media's end is allowed and noted (the last frame holds; sound is silent there).
+4. **Keyframes are not reversed** with the event (they stay in event time); a stretch keeps the event's offset.
+5. **Decimal rates are exact** (29.97 = 2997/100, not 30000/1001); the NTSC rates stay in the list.
+6. **Audio Event FX run before the event's gain and fades**, the event's channels before the chain.
+7. **Pitch Shift without Preserve duration**: the event keeps its length; a raised sound ends early (silence), a lowered one is cut at the event's end. Effects before a Pitch Shift are automated in its input time. Pitch Shift parameters are not animatable; it is event-only.
+8. **Distortion and ExpressFX Distortion processing** are SandBox's own readings of the plug-ins' settings (curves in dB per half-wave; drive/bend/hard clip/mix). The ExpressFX default is not the identity.
+9. **Color Curves' channel order (R, G, B, A)** inferred from two preset names; handles taken from the stored offsets. Curves are static (not animatable).
+10. **Mirror, Spherize, Bump Map geometry**: my reading of VEGAS's parameters (side kept, bulge/pinch profile, light model with intensity × 4). Not measured against VEGAS.
+11. **Animated Pan/Crop flips** interpolate the signed size (the picture flips at the zero crossing).
+12. **Re-evaluate placement**: native positions when they can be matched; effects the user added at the end are taken to come after the native chain; otherwise appended (reported). Removed carried effects are never re-added.
+13. **Every native effect keeps a record** (also carried ones), so projects grow somewhat (records are bounded).
+14. **Factory preset values** for Distortion, ExpressFX Distortion, Pitch Shift, Color Curves and Convolution Kernel were taken from the owner's corpus and BananaV's research tables (VEGAS's own values).
+15. **Organizer naming**: the old "Pitch Shift" entry (the events' own pitch) is now **Event Pitch**; "Pitch Shift" is the plug-in.
+
+## For the owner
+
+- **Approval asked:** reusing BananaV's *facts* (record layouts, parameter ranges, preset values, mode names) as described in `THIRD_PARTY_NOTICES.md`; no code was copied or translated. If you want stricter separation, the three audio record layouts and the preset tables are the parts to re-derive.
+- **Please check by eye/ear in the app:** the five video effects and the two distortions against VEGAS on your projects (none was compared with a VEGAS render); the Grouped/Individual media views; the stretch tool feel; Event Properties' Playback section.
+- **Carried forward from 0.2.0's list:** done now — rounded frame rates, Audio Event FX processing, the Time Stretch tool. **Still not done:** track context menus as in VEGAS, Window Layouts, the expanded Video Preview toolbar, an independent output frame rate in Render As, MP3 render (needs approval of `@mediabunny/mp3-encoder`), event/track envelopes, region import.
+
+## Not verified / open
+
+- Nothing in 0.2.1 has been compared with VEGAS output (effects, audio plug-ins, Color Curves shapes, Pan/Crop flip timing, Custom compositing).
+- Not carried yet: OFX keyframes of Color Curves, Convolution weights and Spherize size (first values used; reported); VEGAS's Time Stretch modes; `{F4205AB4…}`, `{8DBE8301…}` and the Custom compositor `{C8C5F00A…}` (identities unknown).
+- Performance: a 4 s segment of Audio Event FX costs about 10 ms per Distortion/EQ and 13 ms per ExpressFX Distortion on this VM (computed when playback first reaches it, or ahead through `prepare`); dense projects (THE EPICNESS OF FLIPPY: 1,330 distorted events) were imported in the checks but neither played back in real time nor rendered here.
+
+---
+
+# Record of 0.2.0 (kept for reference)
+
+Written at the end of the Prototype 0.2.0 session; superseded where 0.2.1 above says so.
+
+### Where things stood at 0.2.0
 
 - **Version:** 0.2.0 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.0`).
 - **Base:** GitHub `gitouko/SandBox` at `b46263d` ("v0.1.5"). 0.2.0 is uncommitted work on a local branch `v0.2.0-work` in the agent's workspace, delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/` (`veg/` for the projects).
@@ -10,7 +96,7 @@ Updated: 2026-12-06, at the end of the Prototype 0.2.0 session.
 - **Dependencies:** unchanged (`mediabunny` 1.66.5 — its built-in WAV and FLAC writers are used, no extension; `typescript` 7.0.2, `vite` 8.4.1, `@types/node` 24.19.4; vendored Signalsmith Stretch and Linear). No new or upgraded dependency. **No third-party code copied**: BananaV (revision `b90f413…`) was consulted for format facts only, each marked in [veg-format.md](veg-format.md).
 - **Mission and release strategy:** [roadmap.md](roadmap.md).
 
-## What 0.2.0 changed
+### What 0.2.0 changed
 
 | Area | 0.1.5 | 0.2.0 |
 |---|---|---|
@@ -32,7 +118,7 @@ Updated: 2026-12-06, at the end of the Prototype 0.2.0 session.
 
 Tracks (order, names, video/audio), events (start, length, offset, takes with the active one, groups), media and subclips (reversed ones play backward), generated Solid Color and Text, Pan/Crop (position, size, rotation, flips, keep aspect, keys with curves), fades and crossfades with their curves, event level and normalize gain, opacity, pitch, playback rate, compositing mode, level and parent/child depth, audio track volume and pan, HSL Adjust and Invert (OFX) and the legacy Invert (inferred), markers, tempo and meter, project size, rate and sample rate. Kept and reported but not rendered: other Video FX, Audio Event and Track FX chains, envelopes, masks, Track Motion, regions, the Test Pattern generator.
 
-## Verification evidence
+### Verification evidence
 
 Environment: Linux VM, headless Chrome with **software WebGL** (SwiftShader), 2 vCPUs, Node 22.
 
@@ -64,7 +150,7 @@ Environment: Linux VM, headless Chrome with **software WebGL** (SwiftShader), 2 
 - **X Goes Crazy.veg** (Pro 11.1, 2 tracks, 628 events, 2 rated): 5 implemented, 34 preserved (313 Distortion, Mirror, Radial Pixelate, Color Curves, Swirl…), 2 inferred.
 - **scan.veg** (VEGAS 8.0, 24 tracks, 7,943 events, 6,119 rated): 6 implemented, 10 preserved, 3 inferred (rated audio stretch methods 2 and 3, the legacy Invert), 1 partial, 2 unsupported.
 
-## Not verified
+### Not verified
 
 - Anything on the owner's hardware (RTX 4070, Windows 11, Chrome and Edge): GPU parity, real-GPU playback and render speed, real file pickers.
 - **Against VEGAS itself:** no imported project was compared with a VEGAS render. In particular: the shapes of the native fade and keyframe curves, the legacy Invert, the rated-audio stretch (pitch kept, inferred from the method field), the audio pan law, Text sizes, Pan/Crop smoothness. The event channel values other than Both (from research; no corpus project uses them).
@@ -72,7 +158,7 @@ Environment: Linux VM, headless Chrome with **software WebGL** (SwiftShader), 2 
 - FLAC rendering (this headless Chrome has no FLAC encoder; the option says so). Listening to WAV renders.
 - Frame rates such as 23 or 29 fps (refused).
 
-## Decisions made without explicit owner guidance
+### Decisions made without explicit owner guidance
 
 1. **Located media keeps the native identity.** A file located for a native path becomes that asset in place (same id), any file is accepted, and a different picture size is absorbed by keeping the native size as the Pan/Crop reference.
 2. **Times are not snapped** except within one 100 ns unit of a frame boundary (VEGAS's own rounding); everything else keeps its exact value.
@@ -86,13 +172,13 @@ Environment: Linux VM, headless Chrome with **software WebGL** (SwiftShader), 2 
 10. **Snapping and automatic crossfades** moved from the top toolbar to the bottom timeline toolbar (as in VEGAS); quantize and metronome stay on top.
 11. **Effect identity** is never taken from a preset name; the one native GUID mapped without an OFX id (legacy Invert) is reported as inferred.
 
-## Known limitations
+### Known limitations
 
 - Import: only HSL Adjust and Invert are rendered; other native effects, Audio Event/Track FX chains, envelopes, masks, Track Motion and regions are preserved and reported. VEGAS 8 to Pro 12 only.
 - Rates whose frames are not a whole number of ticks (rounded frame boundaries) are not implemented yet.
 - Not done from the 0.2.0 scope: ordered Audio Event FX processing, the Time Stretch/Compress tool, VEGAS-style track context menus, Window Layouts, the expanded Video Preview toolbar, an output frame rate independent of the project's, MP3 (needs approval of `@mediabunny/mp3-encoder`). See [roadmap.md](roadmap.md).
 
-## Next actions
+### Next actions
 
 1. **Owner check** in Chrome, then Edge: `npm install`, `npm run dev`, `http://localhost:5173`. Work on copies.
    - File › Import VEGAS Project: open each of your four `.veg` files. Read the report, filter it, step through a few findings with ‹ ›. Use Locate Media to point each at its media (or any file) and play.

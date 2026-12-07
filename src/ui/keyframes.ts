@@ -29,7 +29,7 @@ import type { App } from '../app.ts';
 import type { VideoEvent } from '../core/model.ts';
 import { animTime, eventEnd } from '../core/model.ts';
 import { INTERPS, INTERP_LABELS, clampKeyShift, keyBefore, removeKeys, setInterp, shiftKeys, type Interp, type KeyBase } from '../core/anim.ts';
-import { formatTimecode, frameTicks, parseTimecode, snapToFrame, type Ticks } from '../core/time.ts';
+import { floorToFrame, formatTimecode, frameAt, frameStart, framesToTicks, isExactRate, longestFrame, nominalFrameTicks, parseTimecode, snapToFrame, ticksToFrames, type Ticks } from '../core/time.ts';
 import { store } from '../persist/store.ts';
 import { checkControl, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
 import { showMenu, type MenuItem } from './menu.ts';
@@ -165,10 +165,10 @@ export class KeyframeView {
     const rate = () => app.project.settings.rate;
     this.timeField = numberControl('Key time', 0, {
       step: 1, digits: 0, integer: true,
-      format: (v) => formatTimecode(v * frameTicks(rate()), rate()),
-      parse: (t) => { const v = parseTimecode(t, rate()); return v === null ? null : v / frameTicks(rate()); },
+      format: (v) => formatTimecode(framesToTicks(v, rate()), rate()),
+      parse: (t) => { const v = parseTimecode(t, rate()); return v === null ? null : ticksToFrames(v, rate()); },
       title: 'Time of the selected keyframes from the start of the event (timecode, or seconds); drag to move them frame by frame',
-      onInput: (frames, final) => this.moveSelectedTo(frames * frameTicks(rate()), final),
+      onInput: (frames, final) => this.moveSelectedTo(framesToTicks(frames, rate()), final),
       onCancel: () => this.cancelEdit(),
     });
     this.interp = h('select', { 'aria-label': 'Interpolation of the selected keyframes', title: 'How values travel from the selected keyframes to the next ones' },
@@ -325,8 +325,7 @@ export class KeyframeView {
 
   /** The event's last frame on the timeline's frame grid (its start if it is shorter than a frame). */
   private lastFrame(e: VideoEvent): Ticks {
-    const ft = this.frame();
-    return Math.max(e.start, Math.floor((eventEnd(e) - 1) / ft) * ft);
+    return Math.max(e.start, floorToFrame(eventEnd(e) - 1, this.app.project.settings.rate));
   }
 
   /** Animation time edited at the cursor, clamped into the event's frames: keys always land on a rendered frame. */
@@ -337,9 +336,11 @@ export class KeyframeView {
   private setCursor(t: Ticks): void {
     const e = this.event();
     if (!e) return;
-    const ft = this.frame();
+    const rate = this.app.project.settings.rate;
     const clamped = Math.min(this.lastFrame(e), Math.max(e.start, t));
-    const snapped = Math.max(e.start, e.start + Math.floor((clamped - e.start) / ft) * ft);
+    // Frames counted from the event's start (whole-tick rates), else the project's own frames.
+    const ft = isExactRate(rate) ? this.frame() : 0;
+    const snapped = Math.max(e.start, ft ? e.start + Math.floor((clamped - e.start) / ft) * ft : floorToFrame(clamped, rate));
     if (prefs.sync) this.app.seek(snapped);
     else { this.localTime = snapped; this.onCursor?.(); }
     this.requestDraw();
@@ -356,8 +357,16 @@ export class KeyframeView {
 
   // View
 
+  /** The cursor moved by `n` frames: whole frames from it (whole-tick rates), else to the project's frame boundaries. */
+  private stepFrames(n: number): Ticks {
+    const rate = this.app.project.settings.rate;
+    const t = this.time();
+    return isExactRate(rate) ? t + n * this.frame() : frameStart(frameAt(t, rate) + n, rate);
+  }
+
+  /** The longest frame (frames of rates that are not whole ticks differ by one tick). */
   private frame(): Ticks {
-    return frameTicks(this.app.project.settings.rate);
+    return longestFrame(this.app.project.settings.rate);
   }
 
   private fit(): void {
@@ -701,7 +710,7 @@ export class KeyframeView {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.fillStyle = '#1e2124';
     g.fillRect(0, 0, w, hgt);
-    const ft = frameTicks(this.app.project.settings.rate);
+    const ft = nominalFrameTicks(this.app.project.settings.rate);
     const pxPerFrame = (ft / this.span) * w;
     const scrollY = this.labels.scrollTop;
     g.save();
@@ -846,7 +855,7 @@ export class KeyframeView {
   private drawRuler(w: number): void {
     const g = this.g;
     const rate = this.app.project.settings.rate;
-    const ft = frameTicks(rate);
+    const ft = nominalFrameTicks(rate);
     g.fillStyle = '#24272b';
     g.fillRect(0, 0, w, RULER);
     g.fillStyle = '#383d44';
@@ -860,12 +869,12 @@ export class KeyframeView {
     g.fillStyle = '#9aa1ab';
     const f0 = Math.floor(this.v0 / ft / minor) * minor;
     for (let f = f0; ; f += minor) {
-      const x = this.xOf(f * ft);
+      const x = this.xOf(framesToTicks(f, rate));
       if (x > w) break;
       if (x < 0) continue;
       const isMajor = Math.round(f) % major === 0;
       g.fillRect(Math.round(x), isMajor ? RULER - 9 : RULER - 4, 1, isMajor ? 8 : 3);
-      if (isMajor && x < w - 40) g.fillText(formatTimecode(Math.round(f) * ft, rate), x + 3, 10);
+      if (isMajor && x < w - 40) g.fillText(formatTimecode(frameStart(Math.round(f), rate), rate), x + 3, 10);
     }
   }
 
@@ -1036,7 +1045,6 @@ export class KeyframeView {
     if (!e) return;
     const ctrl = ev.ctrlKey || ev.metaKey;
     const run = (fn: () => void) => { ev.preventDefault(); ev.stopPropagation(); fn(); };
-    const ft = this.frame();
     const k = ev.key.toLowerCase();
     if (ev.key === 'Escape' && this.gesture) run(() => this.cancelGesture(false));
     else if (ev.key === 'Delete' || ev.key === 'Backspace') run(() => this.deleteSelected());
@@ -1045,8 +1053,8 @@ export class KeyframeView {
     else if (ctrl && k === 'v') run(() => this.paste());
     else if (ctrl && k === 'd') run(() => this.duplicate());
     else if (ctrl && k === 'a') run(() => this.selectAllInFocus());
-    else if (ev.key === 'ArrowLeft') run(() => this.setCursor(this.time() - (ev.shiftKey ? 10 : 1) * ft));
-    else if (ev.key === 'ArrowRight') run(() => this.setCursor(this.time() + (ev.shiftKey ? 10 : 1) * ft));
+    else if (ev.key === 'ArrowLeft') run(() => this.setCursor(this.stepFrames(-(ev.shiftKey ? 10 : 1))));
+    else if (ev.key === 'ArrowRight') run(() => this.setCursor(this.stepFrames(ev.shiftKey ? 10 : 1)));
     else if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') run(() => this.moveFocus(ev.key === 'ArrowUp' ? -1 : 1));
     else if (ev.key === 'PageUp') run(() => this.jump(-1));
     else if (ev.key === 'PageDown') run(() => this.jump(1));

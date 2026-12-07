@@ -122,8 +122,9 @@ export interface Peaks {
 }
 
 interface Entry {
+  /** The physical source: the file the logical media entries bound to it read. */
   media: LoadedMedia;
-  /** Distinguishes successive attachments of one asset, so results computed for older media are discarded. */
+  /** Distinguishes successive attachments, so results computed for older media are discarded. */
   generation: number;
   thumb: Promise<void> | null;
   thumbReady: ImageBitmap | null;
@@ -132,47 +133,126 @@ interface Entry {
 }
 
 /**
- * Runtime handles of the project's assets and the data derived from them.
- * Thumbnails and peaks belong to one attachment of an asset: attaching or
- * releasing media discards them (closing bitmaps) and any computation still
- * running for the previous media. Offline assets cache nothing, so a request
- * made before media reconnects simply runs again afterwards.
+ * The physical identity of an asset's media: its size and content fingerprint
+ * (null for an unresolved native asset, whose file is not known yet). Logical
+ * media entries with the same identity read one physical source.
+ */
+export function physicalKey(a: Pick<Asset, 'size' | 'fingerprint' | 'unresolved'>): string | null {
+  return a.unresolved || !a.fingerprint ? null : `f:${a.size}:${a.fingerprint}`;
+}
+
+/**
+ * Runtime handles of the project's media and the data derived from them.
+ *
+ * Two levels (0.2.1): logical media entries (the project's assets, each with
+ * its own id, Media FX and looping) are bound to physical sources (opened
+ * files, keyed by `physicalKey`). Entries bound to the same file share its
+ * decoder input, thumbnail, waveform and, through `resource`, the decoded
+ * frames and samples the caches keep; they never share editing state.
+ *
+ * Thumbnails and peaks belong to one attachment of a source: attaching or
+ * dropping it discards them (closing bitmaps) and any computation still
+ * running for the previous media. A source no entry is bound to any more
+ * (a replacement that undo may bring back) stays open until the project is
+ * closed or the entries using it are removed. Offline entries cache nothing.
  */
 export class MediaLibrary {
-  private entries = new Map<Id, Entry>();
+  private sources = new Map<string, Entry>();
+  private bound = new Map<Id, string>();
   private generations = 0;
   /** Called when media attaches or detaches and when a thumbnail or waveform becomes ready. */
   onChange: ((id: Id) => void) | null = null;
 
+  /** The physical source `id` reads: an asset id (through its binding) or a source key. */
+  private entry(id: Id): Entry | undefined {
+    const key = this.bound.get(id);
+    return key ? this.sources.get(key) : this.sources.get(id);
+  }
+
   get(id: Id): LoadedMedia | undefined {
-    return this.entries.get(id)?.media;
+    return this.entry(id)?.media;
   }
 
   has(id: Id): boolean {
-    return this.entries.has(id);
+    return !!this.entry(id);
   }
 
   /** Identity of the media currently attached to `id`; 0 when offline. */
   generation(id: Id): number {
-    return this.entries.get(id)?.generation ?? 0;
+    return this.entry(id)?.generation ?? 0;
   }
 
-  attach(id: Id, media: LoadedMedia): void {
-    this.drop(id);
-    this.entries.set(id, { media, generation: ++this.generations, thumb: null, thumbReady: null, peaks: null, peaksReady: null });
+  /**
+   * The key decoded data of `id` is cached under: its physical source, so
+   * entries reading one file share decoded frames and samples (the asset id
+   * itself when offline).
+   */
+  resource(id: Id): Id {
+    return this.bound.get(id) ?? id;
+  }
+
+  /** Asset ids bound to a physical source (grouped Project Media). */
+  boundTo(key: string): Id[] {
+    return [...this.bound].filter(([, k]) => k === key).map(([id]) => id);
+  }
+
+  /**
+   * Binds `id` to the physical source `key`, attaching `media` for it. When
+   * the source is already open, `media` is redundant and closed: the entry
+   * shares the open one. Without a key the entry gets a source of its own.
+   */
+  attach(id: Id, media: LoadedMedia, key = `a:${id}`): void {
+    const open = this.sources.get(key);
+    if (open) {
+      if (open.media !== media) closeMedia(media);
+    } else {
+      this.sources.set(key, { media, generation: ++this.generations, thumb: null, thumbReady: null, peaks: null, peaksReady: null });
+    }
+    const was = this.bound.get(id);
+    this.bound.set(id, key);
+    if (was && was !== key && !this.boundTo(was).length && !was.startsWith('f:')) this.drop(was);
     this.onChange?.(id);
   }
 
-  release(id: Id): void {
-    if (this.drop(id)) this.onChange?.(id);
+  /** Whether a physical source is open (it may serve an entry later, e.g. after undo). */
+  isOpen(key: string): boolean {
+    return this.sources.has(key);
   }
 
-  private drop(id: Id): boolean {
-    const e = this.entries.get(id);
+  /**
+   * Follows the project's bindings: each asset reads the open source of its
+   * identity, or is offline. Undo and redo of a replacement change identities
+   * without attaching anything; this keeps the bindings in step.
+   */
+  sync(assets: Readonly<Record<Id, Asset>>): void {
+    let changed = false;
+    for (const a of Object.values(assets)) {
+      const key = physicalKey(a);
+      const was = this.bound.get(a.id);
+      if (key && this.sources.has(key)) {
+        if (was !== key) { this.bound.set(a.id, key); changed = true; }
+      } else if (was && was.startsWith('f:')) {
+        this.bound.delete(a.id);
+        changed = true;
+      }
+    }
+    if (changed) this.onChange?.('');
+  }
+
+  /** Unbinds `id`; its source closes when no other entry reads it. */
+  release(id: Id): void {
+    const key = this.bound.get(id);
+    if (!key) return;
+    this.bound.delete(id);
+    if (!this.boundTo(key).length) this.drop(key);
+    this.onChange?.(id);
+  }
+
+  private drop(key: string): boolean {
+    const e = this.sources.get(key);
     if (!e) return false;
-    this.entries.delete(id);
-    e.media.input?.dispose();
-    e.media.image?.close();
+    this.sources.delete(key);
+    closeMedia(e.media);
     e.thumbReady?.close();
     e.thumbReady = null;
     e.peaksReady = null;
@@ -180,7 +260,10 @@ export class MediaLibrary {
   }
 
   clear(): void {
-    for (const id of [...this.entries.keys()]) this.release(id);
+    for (const key of [...this.sources.keys()]) this.drop(key);
+    const ids = [...this.bound.keys()];
+    this.bound.clear();
+    for (const id of ids) this.onChange?.(id);
   }
 
   /**
@@ -188,10 +271,10 @@ export class MediaLibrary {
    * The bitmap stays owned by the library: draw it right away, don't keep it.
    */
   thumbnail(id: Id): ImageBitmap | null {
-    const e = this.entries.get(id);
+    const e = this.entry(id);
     if (!e) return null;
     e.thumb ??= this.makeThumbnail(e).then((bmp) => {
-      if (this.entries.get(id) !== e) { bmp?.close(); return; }
+      if (![...this.sources.values()].includes(e)) { bmp?.close(); return; }
       e.thumbReady = bmp;
       if (bmp) this.onChange?.(id);
     }, (err) => console.warn('Thumbnail failed', err));
@@ -227,17 +310,17 @@ export class MediaLibrary {
 
   /** Waveform peaks, or null until computed in the background (`onChange` fires then). */
   waveform(id: Id): Peaks | null {
-    const e = this.entries.get(id);
+    const e = this.entry(id);
     if (!e) return null;
-    e.peaks ??= this.computePeaks(id, e).then((peaks) => {
-      if (!peaks || this.entries.get(id) !== e) return;
+    e.peaks ??= this.computePeaks(e).then((peaks) => {
+      if (!peaks || ![...this.sources.values()].includes(e)) return;
       e.peaksReady = peaks;
       this.onChange?.(id);
     }, (err) => console.warn('Waveform failed', err));
     return e.peaksReady;
   }
 
-  private async computePeaks(id: Id, e: Entry): Promise<Peaks | null> {
+  private async computePeaks(e: Entry): Promise<Peaks | null> {
     const audio = e.media.audio;
     if (!audio) return null;
     const rate = 200;
@@ -262,8 +345,14 @@ export class MediaLibrary {
       }
       sample.close();
       // Leaving the loop ends the decode; the media was replaced or released.
-      if (this.entries.get(id) !== e) return null;
+      if (![...this.sources.values()].includes(e)) return null;
     }
     return { rate, data };
   }
+}
+
+/** Closes what a probe opened (decoder input, image). */
+export function closeMedia(media: LoadedMedia): void {
+  media.input?.dispose();
+  media.image?.close();
 }

@@ -32,6 +32,8 @@ interface Base {
   label: string;
   /** Hover help. */
   help?: string;
+  /** Never animated (0.2.1): e.g. settings that change an effect's timing. */
+  fixed?: boolean;
 }
 
 export interface NumberDef extends Base {
@@ -58,10 +60,52 @@ export interface BoolDef extends Base { type: 'bool' }
 export interface ChoiceDef extends Base { type: 'choice'; options: { value: string; label: string }[] }
 export interface TextDef extends Base { type: 'text'; maxLength: number; multiline?: boolean }
 
-export type ParamDef = NumberDef | VectorDef | ColorDef | BoolDef | ChoiceDef | TextDef;
+/**
+ * A curve drawn through points (0.2.1): the value is a flat list of
+ * `stride` numbers per point, sorted by x — x and y (stride 2: straight
+ * lines between points), plus the in and out Bézier handles as offsets
+ * (stride 6: x, y, in-dx, in-dy, out-dx, out-dy). Curves are static.
+ */
+export interface CurveDef extends Base {
+  type: 'curve';
+  stride: 2 | 6;
+  x: [number, number];
+  y: [number, number];
+  minPoints: number;
+  maxPoints: number;
+  xUnit?: string;
+  yUnit?: string;
+  digits?: number;
+  /** The first point stays at the left edge and the last at the right one (both can move up and down; neither can be removed). */
+  pinned?: boolean;
+}
 
-/** Whether a parameter can have keyframes. Text never; everything else can. */
-export const animatable = (d: ParamDef): boolean => d.type !== 'text';
+export type ParamDef = NumberDef | VectorDef | ColorDef | BoolDef | ChoiceDef | TextDef | CurveDef;
+
+/** Whether a parameter can have keyframes. Text and curves never; everything else can. */
+export const animatable = (d: ParamDef): boolean => d.type !== 'text' && d.type !== 'curve' && !d.fixed;
+
+/** A curve value in range: whole points, sorted by x, x and y clamped (handles too, within the curve's span). */
+export function sanitizeCurve(d: CurveDef, v: unknown): number[] | null {
+  if (!Array.isArray(v) || v.length % d.stride || v.length / d.stride < d.minPoints || v.length / d.stride > d.maxPoints) return null;
+  if (!v.every((x) => typeof x === 'number' && Number.isFinite(x))) return null;
+  const pts: number[][] = [];
+  const span = [d.x[1] - d.x[0], d.y[1] - d.y[0]];
+  for (let i = 0; i < v.length; i += d.stride) {
+    const p = (v as number[]).slice(i, i + d.stride);
+    p[0] = clamp(p[0], d.x[0], d.x[1]);
+    p[1] = clamp(p[1], d.y[0], d.y[1]);
+    for (let k = 2; k < d.stride; k++) p[k] = clamp(p[k], -span[k % 2], span[k % 2]);
+    pts.push(p);
+  }
+  pts.sort((a, b) => a[0] - b[0]);
+  if (d.pinned) {
+    if (pts.length < 2) return null;
+    pts[0][0] = d.x[0];
+    pts[pts.length - 1][0] = d.x[1];
+  }
+  return pts.flat();
+}
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -88,6 +132,8 @@ export function sanitizeValue(d: ParamDef, v: unknown, fallback: ParamValue): Pa
       return typeof v === 'string' && d.options.some((o) => o.value === v) ? v : fallback;
     case 'text':
       return typeof v === 'string' && v.length <= d.maxLength ? v : fallback;
+    case 'curve':
+      return sanitizeCurve(d, v) ?? fallback;
   }
 }
 

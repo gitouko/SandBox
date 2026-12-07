@@ -17,12 +17,12 @@
  * frame-sized targets from a small pool that is reused from frame to frame.
  */
 
-import type { Effect } from '../core/effects.ts';
+import { CURVE_TABLE, convolutionWeights, curveTables, mirrorNormal, spherizeRadii, type Effect } from '../core/effects.ts';
 import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
 import type { Placement } from '../core/pancrop.ts';
 import type { TransitionStep } from '../core/timeline.ts';
 import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
-import { COMPOSITE, COPY, EFFECT, GENERATE, PLACE, PRESENT, TRANSITION, VERTEX } from './shaders.ts';
+import { COMPOSITE, COPY, EFFECT, GENERATE, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
 
 export type Upload = TexImageSource | VideoFrame;
 
@@ -180,6 +180,7 @@ export class Compositor {
   private gl: WebGL2RenderingContext;
   private place!: Program;
   private effect!: Program;
+  private sampleEffect!: Program;
   private copy!: Program;
   private present!: Program;
   private generator!: Program;
@@ -221,6 +222,8 @@ export class Compositor {
       this.pool = [];
       this.inUse.clear();
       this.targetSize = [0, 0];
+      this.lutTex = null;
+      this.lutFor = null;
       this.init();
       this.lost = false;
       this.onRestored?.();
@@ -233,6 +236,7 @@ export class Compositor {
     this.floatTargets = !!gl.getExtension('EXT_color_buffer_float');
     this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix']);
     this.effect = this.program(EFFECT, ['u_tex', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_color']);
+    this.sampleEffect = this.program(SAMPLE_EFFECT, ['u_tex', 'u_lut', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_c', 'u_d', 'u_k']);
     this.copy = this.program(COPY, ['u_tex', 'u_alpha']);
     this.present = this.program(PRESENT, ['u_tex', 'u_size', 'u_keepAlpha']);
     this.compositeProg = this.program(COMPOSITE, ['u_under', 'u_top', 'u_level', 'u_mode']);
@@ -771,7 +775,79 @@ export class Compositor {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
+  /** Color Curves' lookup table (RGBA32F, CURVE_TABLE × 1), uploaded when the curves change. */
+  private lutTex: WebGLTexture | null = null;
+  private lutFor: Float32Array | null = null;
+
+  private curveLut(table: Float32Array): WebGLTexture {
+    const gl = this.gl;
+    if (!this.lutTex) {
+      this.lutTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, CURVE_TABLE, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.lutTex);
+    if (this.lutFor !== table) {
+      // The table is data, not a picture: no premultiplication on upload (source uploads turn it on).
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CURVE_TABLE, 1, gl.RGBA, gl.FLOAT, table);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      this.lutFor = table;
+    }
+    return this.lutTex;
+  }
+
+  /** The 0.2.1 effects (see SAMPLE_EFFECT). */
+  private drawSampleEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    const gl = this.gl;
+    const p = this.sampleEffect;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, fx.kind === 'color-curves' ? this.curveLut(curveTables(fx.params)) : null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, src.tex);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform1i(p.u.u_lut, 1);
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
+    const [w, h] = frame;
+    if (fx.kind === 'mirror') {
+      const [nx, ny] = mirrorNormal(fx.params.angle);
+      const b = fx.params.background;
+      gl.uniform1i(p.u.u_kind, 0);
+      gl.uniform4f(p.u.u_a, fx.params.center[0] * w, fx.params.center[1] * h, nx, ny);
+      gl.uniform4f(p.u.u_b, b[0], b[1], b[2], b[3]);
+    } else if (fx.kind === 'spherize') {
+      const [rx, ry] = spherizeRadii(w, h, fx.params);
+      gl.uniform1i(p.u.u_kind, 1);
+      gl.uniform4f(p.u.u_a, fx.params.center[0] * w, fx.params.center[1] * h, rx, ry);
+      gl.uniform4f(p.u.u_b, fx.params.amount, 0, 0, 0);
+    } else if (fx.kind === 'convolution') {
+      const k = convolutionWeights(fx.params);
+      gl.uniform1i(p.u.u_kind, 2);
+      gl.uniform4f(p.u.u_a, k.offset, 0, 0, 0);
+      gl.uniform1fv(p.u.u_k, k.w);
+    } else if (fx.kind === 'bump-map') {
+      const v = fx.params;
+      gl.uniform1i(p.u.u_kind, 3);
+      gl.uniform4f(p.u.u_a, v.source[0], v.source[1], v.source[2], v.light === 'directional' ? 0 : v.light === 'spotlight' ? 1 : 2);
+      gl.uniform4f(p.u.u_b, v.destination[0], v.destination[1], v.focus, v.shininess);
+      gl.uniform4f(p.u.u_c, v.intensity, v.ambience, v.height, ({ red: 0, green: 1, blue: 2, alpha: 3 } as Record<string, number>)[v.channel] ?? 1);
+      gl.uniform4f(p.u.u_d, v.whiteIsHigh ? 1 : 0, 0, 0, 0);
+    } else {
+      gl.uniform1i(p.u.u_kind, 4);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
   private drawEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    if (fx.kind !== 'hsl' && fx.kind !== 'invert' && fx.kind !== 'vignette') { this.drawSampleEffect(dest, src, fx, frame, scale); return; }
     const gl = this.gl;
     const p = this.effect;
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);

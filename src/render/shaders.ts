@@ -107,6 +107,123 @@ void main() {
 }`;
 
 /**
+ * 0.2.1 effects (see `core/effects.ts` for the reference math): Color Curves
+ * through a lookup table (u_lut: 1024×1, RGBA = the four channels' tables,
+ * read with texelFetch and interpolated here exactly as `lookup` does), and
+ * the effects that read other pixels — Mirror, Spherize, Convolution Kernel,
+ * Bump Map — sampled bilinearly at frame-pixel positions with edges clamped
+ * to the picture (`at`). Positions are frame pixels: gl_FragCoord / u_scale
+ * (targets are y-down, so row 0 is the top).
+ */
+export const SAMPLE_EFFECT = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform sampler2D u_lut;
+uniform float u_scale;
+uniform vec2 u_frame;
+uniform int u_kind;         // 0 mirror, 1 spherize, 2 convolution, 3 bump map, 4 color curves
+uniform vec4 u_a;           // mirror: cx, cy (px), nx, ny | spherize: cx, cy (px), rx, ry | convolution: offset | bump: source xyz, light type
+uniform vec4 u_b;           // mirror: background (straight) | spherize: amount | bump: destination xy, focus, shininess
+uniform vec4 u_c;           // bump: intensity, ambience, height, channel
+uniform vec4 u_d;           // bump: white is high
+uniform float u_k[9];       // convolution weights (row-major, scaled)
+out vec4 o;
+
+vec4 at(vec2 p) {
+  vec2 size = u_frame * u_scale;
+  vec2 r = clamp(p * u_scale, vec2(0.5), size - 0.5);
+  return texture(u_tex, r / vec2(textureSize(u_tex, 0)));
+}
+vec4 straight(vec4 c) { return c.a > 1e-6 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); }
+float lut(int ch, float v) {
+  float f = clamp(v, 0.0, 1.0) * 1023.0;
+  int i = min(1022, int(floor(f)));
+  float k = f - float(i);
+  float a = texelFetch(u_lut, ivec2(i, 0), 0)[ch];
+  float b = texelFetch(u_lut, ivec2(i + 1, 0), 0)[ch];
+  return a + (b - a) * k;
+}
+float heightAt(vec2 p) {
+  vec4 s = straight(at(p));
+  int ch = int(u_c.w);
+  float v = ch == 0 ? s.r : ch == 1 ? s.g : ch == 2 ? s.b : s.a;
+  return u_d.x > 0.5 ? v : 1.0 - v;
+}
+
+void main() {
+  vec2 p = gl_FragCoord.xy / u_scale;
+  vec4 own = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0);
+  if (u_kind == 0) {
+    float d = dot(p - u_a.xy, u_a.zw);
+    if (d >= 0.0) { o = own; return; }
+    vec2 s = p - 2.0 * d * u_a.zw;
+    if (s.x < 0.0 || s.y < 0.0 || s.x > u_frame.x || s.y > u_frame.y) { o = vec4(u_b.rgb * u_b.a, u_b.a); return; }
+    o = at(s);
+    return;
+  }
+  if (u_kind == 1) {
+    vec2 dd = (p - u_a.xy) / u_a.zw;
+    float rho = length(dd);
+    if (rho >= 1.0 || rho < 1e-9) { o = own; return; }
+    float a = clamp(u_b.x, -1.0, 1.0);
+    float target = a >= 0.0 ? (2.0 / 3.14159265358979) * asin(rho) : sin(1.5707963267949 * rho);
+    float k = (rho + (target - rho) * abs(a)) / rho;
+    o = at(u_a.xy + dd * k * u_a.zw);
+    return;
+  }
+  if (u_kind == 4) {
+    vec4 s = straight(own);
+    float a = lut(3, s.a);
+    o = vec4(vec3(lut(0, s.r), lut(1, s.g), lut(2, s.b)) * a, a);
+    return;
+  }
+  if (own.a <= 0.0) { o = vec4(0.0); return; }
+  if (u_kind == 2) {
+    vec3 sum = vec3(0.0);
+    for (int j = 0; j < 9; j++) {
+      if (u_k[j] == 0.0) continue;
+      sum += straight(at(p + vec2(float(j % 3) - 1.0, float(j / 3) - 1.0))).rgb * u_k[j];
+    }
+    o = vec4(clamp(sum + u_a.x, 0.0, 1.0) * own.a, own.a);
+    return;
+  }
+  if (u_kind == 3) {
+    vec3 c = own.rgb / own.a;
+    float gx = (heightAt(p + vec2(1.0, 0.0)) - heightAt(p - vec2(1.0, 0.0))) * 0.5;
+    float gy = (heightAt(p + vec2(0.0, 1.0)) - heightAt(p - vec2(0.0, 1.0))) * 0.5;
+    float k = 8.0 * u_c.z;
+    vec3 n = normalize(vec3(-gx * k, gy * k, 1.0));
+    float half_ = max(u_frame.x, u_frame.y) * 0.5;
+    vec3 P = vec3((p.x - u_frame.x * 0.5) / half_, -(p.y - u_frame.y * 0.5) / half_, 0.0);
+    vec3 S = u_a.xyz;
+    vec3 L;
+    float spot = 1.0;
+    if (u_a.w < 0.5) L = S;
+    else {
+      L = S - P;
+      if (u_a.w < 1.5) {
+        vec3 axis = vec3(u_b.xy, 0.0) - S;
+        float al = length(axis);
+        float ll = length(L);
+        float cosA = -dot(L, axis) / (max(al, 1e-9) * max(ll, 1e-9));
+        float cone = cos(u_b.z * 0.785398163397448);
+        spot = clamp((cosA - cone) / max(1e-5, 1.0 - cone), 0.0, 1.0);
+      }
+    }
+    L = length(L) > 0.0 ? normalize(L) : vec3(0.0, 0.0, 1.0);
+    float diffuse = max(0.0, dot(n, L)) * spot;
+    vec3 H = vec3(L.xy, L.z + 1.0);
+    float nh = max(0.0, dot(n, H) / max(length(H), 1e-9));
+    float specular = u_b.w * pow(nh, 2.0 + 98.0 * u_b.w) * spot;
+    float m = u_c.y + 4.0 * u_c.x * diffuse;
+    float add = 4.0 * u_c.x * specular;
+    o = vec4(clamp(c * m + add, 0.0, 1.0) * own.a, own.a);
+    return;
+  }
+  o = own;
+}`;
+
+/**
  * Built-in generators (not text) into a frame-sized source, premultiplied.
  * u_scale: texture pixels per frame pixel on each axis.
  */

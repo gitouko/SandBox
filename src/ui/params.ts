@@ -7,11 +7,12 @@
  */
 
 import type { VideoEvent } from '../core/model.ts';
-import { animateParam, insertParamKey, paramsAt, stopParam, writeParamsAt, type Channels, type ParamDef, type ParamKey, type Params, type ParamValue } from '../core/params.ts';
+import { animatable, animateParam, insertParamKey, paramsAt, stopParam, writeParamsAt, type Channels, type ParamDef, type ParamKey, type Params, type ParamValue } from '../core/params.ts';
 import type { KeyBase } from '../core/anim.ts';
 import type { Ticks } from '../core/time.ts';
 import { checkControl, h, numberControl, type NumberControl } from './dom.ts';
 import type { KeyTrack, KeyframeView, Row } from './keyframes.ts';
+import { curveControl } from './curveEditor.ts';
 
 export interface ParamControl {
   el: HTMLElement;
@@ -70,6 +71,7 @@ export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) =
     sel.addEventListener('change', () => set(sel.value, true));
     return { el: h('label', { class: 'field' }, h('span', { class: 'field-label' }, d.label), sel), update: (v) => { if (document.activeElement !== sel) sel.value = String(v); }, busy: false };
   }
+  if (d.type === 'curve') return curveControl(d, set, cancel, reset);
   const input = d.multiline ? h('textarea', { class: 'text-input', rows: '3', spellcheck: 'false', 'aria-label': d.label }) : h('input', { type: 'text', 'aria-label': d.label, maxlength: String(d.maxLength) });
   input.addEventListener('input', () => set(input.value, false));
   input.addEventListener('change', () => set(input.value, true));
@@ -124,7 +126,7 @@ const valueAt = (a: ParamAccess, e: VideoEvent, t: Ticks, id: string): ParamValu
  * vectors and colors, whose keys are the parameter's.
  */
 export function paramRows(a: ParamAccess): Row[] {
-  return a.defs.filter((d) => d.type !== 'text').map((d): Row => {
+  return a.defs.filter(animatable).map((d): Row => {
     const rowId = `${a.id}:${d.id}`;
     const row: Row = {
       id: rowId,

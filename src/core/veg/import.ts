@@ -18,17 +18,18 @@
 
 import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
 import { DEFAULT_SETTINGS, newId, sortEvents } from '../model.ts';
-import { TICKS_PER_SECOND, frameTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
-import { createEffect, type Effect } from '../effects.ts';
-import { createAudioEffect } from '../audioEffects.ts';
+import { TICKS_PER_SECOND, frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
+import { EFFECT_INFO, type Effect } from '../effects.ts';
+import { createAudioEffect, type AudioEffect } from '../audioEffects.ts';
 import { normalizeCompositing, type CompositeMode } from '../compositing.ts';
-import type { Channels } from '../params.ts';
 import { defaultPanState } from '../pancrop.ts';
-import type { VegAudioFx, VegDocument, VegEffect, VegEvent, VegMedia, VegPanCrop, VegTrack, VegValue } from './document.ts';
+import type { VegAudioFx, VegDocument, VegEffect, VegEvent, VegMedia, VegPanCrop, VegTrack } from './document.ts';
 import { versionLabel } from './document.ts';
 import { NATIVE_CURVES } from './read.ts';
 import { DEFAULT_TRACK_AUDIO_FX, audioFxName, generatorIdentity, videoFxIdentity } from './catalog.ts';
-import { MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_RATE, MIN_RATE } from '../projectFile.ts';
+import { MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
+import { MAX_OFX_KEYS } from '../model.ts';
+import { audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx, type NativeParamKey, type NativeValue, type SandboxVideoKind } from './nativeFx.ts';
 
 export type CompatStatus = 'verified' | 'implemented' | 'partial' | 'inferred' | 'preserved' | 'unsupported' | 'unreadable';
 export type CompatArea = 'binary' | 'structure' | 'timing' | 'processing' | 'media';
@@ -93,7 +94,7 @@ export function frameAligned(u: bigint, rate: Rate): Ticks {
   const unit = UNITS * den;
   const k = scaled >= 0n ? (2n * scaled + unit) / (2n * unit) : -((-2n * scaled + unit) / (2n * unit));
   const err = k * unit - scaled;
-  if ((err < 0n ? -err : err) <= num) return Number(k) * frameTicks(rate);
+  if ((err < 0n ? -err : err) <= num) return frameStart(Number(k), rate);
   return unitsToTicks(u);
 }
 
@@ -127,19 +128,6 @@ function fadeIn(n: number): FadeCurve { return n === 2 ? 'fast' : n === -2 ? 'sl
 function fadeOutAudio(n: number): FadeCurve { return n === 2 ? 'slow' : n === -2 ? 'fast' : n === 4 ? 'smooth' : n === -4 ? 'sharp' : 'linear'; }
 /** A video exit's progress curve: a Fast fade-out progresses fast at first. */
 function fadeOutVideo(n: number): Interp { return n === 2 ? 'fast' : n === -2 ? 'slow' : n === 4 ? 'smooth' : n === -4 ? 'sharp' : 'linear'; }
-
-/** OFX parameter interpolation numbers (1 linear, 2 fast, 3 slow, 4 smooth, 5 sharp, 7–10 Bézier; others hold). */
-function ofxInterp(n: number): { interp: Interp; bezier: boolean } {
-  switch (n) {
-    case 1: return { interp: 'linear', bezier: false };
-    case 2: return { interp: 'fast', bezier: false };
-    case 3: return { interp: 'slow', bezier: false };
-    case 4: return { interp: 'smooth', bezier: false };
-    case 5: return { interp: 'sharp', bezier: false };
-    case 7: case 8: case 9: case 10: return { interp: 'linear', bezier: true };
-    default: return { interp: 'hold', bezier: false };
-  }
-}
 
 const nativeInterp = (n: number): Interp => (NATIVE_CURVES[n] ?? 'linear') as Interp;
 
@@ -182,76 +170,89 @@ function noteOn(e: TimelineEvent, code: string): void {
   e.native = { ...native, notes: [...new Set([...(native.notes ?? []), code])] };
 }
 
-function record(fx: VegEffect, kind: string, name: string, position?: number): NativeRecord {
+/**
+ * A native effect kept on its owner: its identity, settings, named OFX parameters and their
+ * keyframes (animation time from `base`, with the native frame and rate), so that a later
+ * SandBox can carry it over (Re-evaluate Native Compatibility). Bounded; anything left out is
+ * reported.
+ */
+function record(ctx: Context, fx: VegEffect, kind: string, name: string, position: number | undefined, base: Ticks, where?: CompatLocation, extra: Partial<NativeRecord> = {}): NativeRecord {
   const r: NativeRecord = { kind, plugin: fx.plugin, name, layout: fx.layout };
   if (fx.preset) r.preset = fx.preset;
   if (fx.bypass) r.bypass = true;
   if (position !== undefined) r.position = position;
+  if (fx.beforePanCrop) r.beforePanCrop = true;
+  if (fx.raw.instance !== undefined) r.instance = fx.raw.instance;
+  Object.assign(r, extra);
+  let cut = false;
   if (fx.data && fx.data.length) {
     const d = toBase64(fx.data);
     if (d.length <= MAX_NATIVE_DATA) r.data = d;
+    else cut = true;
   }
   if (fx.nativeKeys.length) {
-    const keys = fx.nativeKeys.slice(0, 4096).map((k) => ({ time: unitsToTicks(k.time), curve: k.curve, data: toBase64(k.data) })).filter((k) => k.data.length <= MAX_NATIVE_DATA);
+    const keys = fx.nativeKeys.slice(0, 4096).map((k) => ({ time: base + unitsToTicks(k.time), curve: k.curve, data: toBase64(k.data) })).filter((k) => k.data.length <= MAX_NATIVE_DATA);
     if (keys.length) r.keys = keys;
+    if (keys.length < fx.nativeKeys.length) cut = true;
   }
   if (fx.params.length) {
     const params: Record<string, number | string | number[]> = {};
-    for (const [n, v] of fx.params.slice(0, 512)) params[n.slice(0, 128)] = v.kind === 'numbers' ? v.value.slice(0, 64) : v.kind === 'text' ? v.value.slice(0, 4096) : v.value;
+    for (const [n, v] of fx.params.slice(0, 512)) {
+      if (v.kind === 'text' && v.value.length > MAX_NATIVE_TEXT) { cut = true; continue; }
+      if (v.kind === 'numbers' && v.value.length > 64) cut = true;
+      params[n.slice(0, 128)] = v.kind === 'numbers' ? v.value.slice(0, 64) : v.value;
+    }
+    if (fx.params.length > 512) cut = true;
     r.params = params;
   }
+  if (fx.keys.length) {
+    const out: NonNullable<NativeRecord['ofxKeys']> = {};
+    let total = 0;
+    for (const [n, keys] of fx.keys.slice(0, 512)) {
+      const room = MAX_OFX_KEYS - total;
+      if (room <= 0) { cut = true; break; }
+      const list = keys.slice(0, room).map((k) => ({ time: base + framesToTicks(k.frame, ctx.rate), frame: k.frame, interp: k.interpolation, value: k.value.slice(0, 16) }));
+      if (list.length < keys.length || keys.some((k) => k.value.length > 16)) cut = true;
+      total += list.length;
+      if (list.length) out[n.slice(0, 128)] = list;
+    }
+    if (Object.keys(out).length) { r.ofxKeys = out; r.rate = [ctx.rate.num, ctx.rate.den]; }
+  }
+  if (cut) ctx.report.add('native-record-bounded', 'partial', 'binary', 'Part of a kept native effect was too large to keep (its settings, keyframes or parameters were shortened)', where, { native: fx.plugin });
   return r;
 }
 
-function audioRecord(a: VegAudioFx, position: number): NativeRecord {
+/** A parsed native effect as the mapper's input: parameters by name, OFX keyframes at animation time from `base`. */
+function nativeOf(ctx: Context, fx: VegEffect, base: Ticks): NativeFx {
+  const params: Record<string, NativeValue> = {};
+  for (const [n, v] of fx.params) params[n] = v.value;
+  const keys: Record<string, NativeParamKey[]> = {};
+  for (const [n, list] of fx.keys) keys[n] = list.map((k) => ({ time: base + framesToTicks(k.frame, ctx.rate), interp: k.interpolation, value: k.value }));
+  return { plugin: fx.plugin, layout: fx.layout, bypass: fx.bypass, preset: fx.preset, params, keys, data: fx.data, nativeKeys: fx.nativeKeys.map((k) => ({ time: base + unitsToTicks(k.time), curve: k.curve, data: k.data })) };
+}
+
+/** Adds the mapper's notes to the report. */
+function noteAll(ctx: Context, notes: MapNote[], where: CompatLocation): void {
+  for (const n of notes) ctx.report.add(n.code, n.status, 'processing', n.title, where, n.native ? { native: n.native } : undefined);
+}
+
+/** A native video effect SandBox has, as its component (null: not readable). */
+function mapEffect(ctx: Context, fx: VegEffect, sandbox: SandboxVideoKind, base: Ticks, where: CompatLocation): Effect | null {
+  const notes: MapNote[] = [];
+  const e = mapVideoFx(nativeOf(ctx, fx, base), sandbox, notes);
+  noteAll(ctx, notes, where);
+  return e;
+}
+
+function audioRecord(a: VegAudioFx, position: number, mapped?: string): NativeRecord {
   const r: NativeRecord = { kind: 'audio-fx', plugin: a.plugin, name: audioFxName(a.plugin, a.name), layout: 'chain', position };
+  if (mapped) r.mapped = mapped;
   if (a.bypass) r.bypass = true;
   const d = toBase64(a.settings);
   if (d.length <= MAX_NATIVE_DATA) r.data = d;
   return r;
 }
 
-const num = (v: VegValue | undefined): number | undefined => (v && (v.kind === 'number' || v.kind === 'integer') ? v.value : undefined);
-
-/**
- * A native effect SandBox has: its parameters (and keyframes) on SandBox's
- * component. `base` is the event's animation time at its start; OFX keys
- * count project frames from there, native keys 100 ns units.
- */
-function mapEffect(ctx: Context, fx: VegEffect, sandbox: 'hsl' | 'invert', base: Ticks, where: CompatLocation): Effect | null {
-  const ft = frameTicks(ctx.rate);
-  if (fx.layout === 'ofx') {
-    const p = new Map(fx.params);
-    const k = new Map(fx.keys);
-    const names: Record<string, string> = sandbox === 'hsl' ? { AddToHue: 'hue', Saturation: 'saturation', Luminance: 'lightness' } : { BlendAmount: 'amount' };
-    const params: Record<string, number> = {};
-    const anim: Channels = {};
-    for (const [native, id] of Object.entries(names)) {
-      const v = num(p.get(native));
-      if (v !== undefined) params[id] = v;
-      const keys = k.get(native);
-      if (keys && keys.length > 1) {
-        anim[id] = keys.map((key) => {
-          const { interp, bezier } = ofxInterp(key.interpolation);
-          if (bezier) ctx.report.add('fx-bezier', 'partial', 'processing', 'Bézier keyframes became linear', where, { native: fx.plugin });
-          return { time: base + Math.round(key.frame * ft), interp, value: key.value[0] ?? 0 };
-        }).sort((a, b) => a.time - b.time).filter((x, i, a) => i === 0 || x.time !== a[i - 1].time);
-      }
-    }
-    for (const n of fx.params.map(([n]) => n)) if (!(n in names)) ctx.report.add('fx-param-unmapped', 'partial', 'processing', 'An effect parameter SandBox\'s version lacks was left out', where, { native: `${fx.plugin}: ${n}` });
-    const e = createEffect(sandbox, params as never);
-    e.bypass = fx.bypass;
-    if (Object.keys(anim).length) e.anim = anim;
-    return e;
-  }
-  // The legacy Invert: one 64-bit amount per keyframe.
-  const amount = (d: Uint8Array | undefined) => (d && d.length >= 8 ? new DataView(d.buffer, d.byteOffset, d.byteLength).getFloat64(0, true) : undefined);
-  const keys = fx.nativeKeys.map((key) => ({ time: base + unitsToTicks(key.time), interp: nativeInterp(key.curve), value: amount(key.data) })).filter((x): x is { time: number; interp: Interp; value: number } => x.value !== undefined && Number.isFinite(x.value));
-  const value = keys[0]?.value ?? amount(fx.data) ?? 1;
-  const e = createEffect('invert', { amount: Math.max(0, Math.min(1, value)) } as never);
-  if (keys.length > 1) e.anim = { amount: keys.map((x) => ({ ...x, value: Math.max(0, Math.min(1, x.value)) })).sort((a, b) => a.time - b.time).filter((x, i, a) => i === 0 || x.time !== a[i - 1].time) };
-  return e;
-}
 
 /** VEGAS Pan/Crop keys as SandBox's (source pixels, clockwise degrees, flips as flags). */
 function mapPanCrop(ctx: Context, pc: VegPanCrop | undefined, keepAspect: boolean, src: [number, number], base: Ticks, where: CompatLocation): PanCrop {
@@ -270,7 +271,7 @@ function mapPanCrop(ctx: Context, pc: VegPanCrop | undefined, keepAspect: boolea
     if (k.smoothness !== 0) ctx.report.add('pan-smoothness', 'partial', 'processing', 'Pan/Crop path smoothness is not supported (straight paths used)', where);
   }
   if (keys.length > 1) {
-    if (new Set(signs.match(/../g)).size > 1) ctx.report.add('pan-flip-animated', 'partial', 'processing', 'Pan/Crop flips that animate through zero width switch at their keyframe instead', where);
+    if (new Set(signs.match(/../g)).size > 1) ctx.report.add('pan-flip-animated', 'inferred', 'processing', 'Pan/Crop flips that animate: the size is interpolated signed (as the native keys store it), so the picture flips where it passes through zero (not yet compared with a VEGAS render)', where);
     if (pc.keys.some((k) => Math.abs(k.px - k.cx) > 1e-6 || Math.abs(k.py - k.cy) > 1e-6) && new Set(pc.keys.map((k) => k.angle)).size > 1) ctx.report.add('pan-pivot', 'partial', 'processing', 'Pan/Crop rotation about a pivot other than the box center is interpolated about the center', where);
   }
   if (!pc.fill) ctx.report.add('pan-no-fill', 'unsupported', 'processing', 'Pan/Crop with "Stretch to fill frame" off is shown filling the frame', where);
@@ -378,8 +379,23 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       else ctx.report.add('channels-unknown', 'unsupported', 'processing', 'An unknown event channel setting was played as Both', where, { native: `channels ${v.audio.channels}` });
     }
     if (v.audio && v.audio.flags & 1 && v.audio.structSize >= 0x1c) noteOn(e, 'invert-phase?');
-    v.audioFx.forEach((a, i) => records.push(audioRecord(a, i)));
-    if (v.audioFx.length) for (const a of v.audioFx) ctx.report.add('audio-event-fx', 'preserved', 'processing', 'Audio Event FX are kept but not processed', where, { native: audioFxName(a.plugin, a.name) });
+    // Audio Event FX: the plug-ins SandBox has become the event's chain, in order; every plug-in is kept as a record.
+    const chainFx: AudioEffect[] = [];
+    v.audioFx.forEach((a, i) => {
+      const name = audioFxName(a.plugin, a.name);
+      const notes: MapNote[] = [];
+      const fx = audioFxKind(a.plugin) ? mapAudioFx(a.plugin, a.settings, a.bypass, notes) : null;
+      records.push(audioRecord(a, i, fx?.id));
+      if (fx) {
+        chainFx.push(fx);
+        noteAll(ctx, notes, where);
+        ctx.report.add('audio-event-fx-mapped', 'implemented', 'processing', `Audio Event FX ${name} (SandBox's own processing; VEGAS parity not yet compared)`, where, { native: name });
+      } else ctx.report.add('audio-event-fx', 'preserved', 'processing', 'Audio Event FX SandBox does not have yet are kept but not processed', where, { native: name });
+    });
+    if (chainFx.length) {
+      e.effects = chainFx;
+      if (chainFx.length < v.audioFx.length) ctx.report.add('audio-event-fx-gaps', 'partial', 'processing', 'Some Audio Event FX chains mix plug-ins SandBox has with ones it does not: the ones it has run in their order, the others are skipped', where);
+    }
     if (v.audioFxUnread) ctx.report.add('audio-event-fx-unread', 'unreadable', 'binary', 'An Audio Event FX chain could not be read', where);
     if (retime?.rate && retime.rate !== 1) ctx.report.add('rate-audio-method', 'inferred', 'processing', 'Rated audio keeps its pitch (VEGAS stretch method field read as a pitch-preserving method; verify with a reference render)', where, { native: `method ${v.audio?.method}` });
     if (records.length) e.native = { ...e.native!, records: records.slice(0, MAX_NATIVE_RECORDS) };
@@ -407,7 +423,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       ctx.report.add('gen-text', 'partial', 'media', 'Text generated media: text, font, size, bold, italic and alignment carried over; position, color, effects and layout approximated', where, { native: ident.name });
     } else {
       source = { kind: 'generated', generator: 'solid-color', params: { color: [0, 0, 0, 0] } };
-      if (fx) records.push(record(fx, 'generator', ident.name));
+      if (fx) records.push(record(ctx, fx, 'generator', ident.name, undefined, offset, where));
       ctx.report.add('gen-unsupported', 'unsupported', 'media', 'Generated media SandBox does not have shows nothing (its settings are kept)', where, { native: ident.name });
       noteOn(base as TimelineEvent, 'generator-unsupported');
     }
@@ -442,12 +458,14 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
         if (mapped) {
           effects.push(mapped);
           if (isBefore) panCropIndex++;
-          if (ident.source === 'inferred') ctx.report.add('fx-inferred', 'inferred', 'processing', `${ident.name} applied as SandBox's ${ident.sandbox === 'invert' ? 'Invert' : 'HSL Adjust'} (identity inferred: ${ident.evidence})`, where, { native: fx.plugin });
+          // The native effect stays on the event too (its full settings), marked as carried.
+          records.push(record(ctx, fx, 'video-fx', ident.name, pos, offset, where, { mapped: mapped.id }));
+          if (ident.source === 'inferred') ctx.report.add('fx-inferred', 'inferred', 'processing', `${ident.name} applied as SandBox's ${EFFECT_INFO[ident.sandbox].name} (identity inferred: ${ident.evidence})`, where, { native: fx.plugin });
           else ctx.report.add('fx-mapped', 'implemented', 'processing', `${ident.name} (SandBox's own version; VEGAS parity not yet compared)`, where, { native: fx.plugin });
           continue;
         }
       }
-      records.push(record(fx, 'video-fx', ident.name, pos));
+      records.push(record(ctx, fx, 'video-fx', ident.name, pos, offset, where));
       const hint = ident.source === 'unknown' && fx.preset ? ` — preset "${fx.preset}"` : '';
       ctx.report.add('fx-unsupported', 'preserved', 'processing', `${ident.name}${ident.source === 'unknown' ? '' : ''}: kept, not rendered`, where, { native: `${fx.plugin}${hint}` });
     }
@@ -459,7 +477,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   if (fout) { e.fadeOut = fout; e.transitionOut = { kind: 'dissolve', interp: fadeOutVideo(v.curves[1]), params: {} }; }
   if (fin || fout) ctx.report.add('fades', 'implemented', 'processing', 'Event fades and crossfades (each event\'s own fade over the overlap)', where);
   if (v.video?.transitionIn || v.video?.transitionOut) {
-    for (const t of [v.video.transitionIn, v.video.transitionOut]) if (t) { records.push(record(t, 'transition', t.plugin)); ctx.report.add('transition', 'preserved', 'processing', 'Transition plug-ins are kept; the fade plays as a dissolve', where, { native: t.plugin }); }
+    for (const t of [v.video.transitionIn, v.video.transitionOut]) if (t) { records.push(record(ctx, t, 'transition', t.plugin, undefined, offset, where)); ctx.report.add('transition', 'preserved', 'processing', 'Transition plug-ins are kept; the fade plays as a dissolve', where, { native: t.plugin }); }
   }
   if (v.video && v.video.undersample < 1) ctx.report.add('undersample', 'unsupported', 'processing', 'Undersample rates are not supported', where, { native: String(v.video.undersample) });
   if (records.length) e.native = { ...e.native!, records: records.slice(0, MAX_NATIVE_RECORDS) };
@@ -520,7 +538,11 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       if (mode.mode !== 'source-alpha') track.compositeMode = mode.mode;
       if (mode.inferred) ctx.report.add('composite-inferred', 'inferred', 'processing', `Compositing mode number ${t.compositeMode} read as ${mode.mode}`, { track: index });
     } else {
-      ctx.report.add('composite-unknown', 'unsupported', 'processing', 'Track compositing modes SandBox could not identify use Source Alpha', { track: index }, { native: `mode ${t.compositeMode === 0xffffffff ? -1 : t.compositeMode}` });
+      if (t.compositeMode === 0xffffffff && t.compositor) {
+        // Custom compositing: a compositor plug-in (its class is kept on the track).
+        records.push({ kind: 'compositor', plugin: t.compositor, name: `Custom compositor {${t.compositor}}`, layout: 'track' });
+        ctx.report.add('composite-custom', 'unsupported', 'processing', 'Custom track compositing (a compositor plug-in) is not supported: Source Alpha is used (the plug-in\'s class is kept)', { track: index }, { native: `mode -1, compositor {${t.compositor}}` });
+      } else ctx.report.add('composite-unknown', 'unsupported', 'processing', 'Track compositing modes SandBox could not identify use Source Alpha', { track: index }, { native: `mode ${t.compositeMode === 0xffffffff ? -1 : t.compositeMode}` });
     }
     if (t.compositeLevel !== undefined) track.volume = t.compositeLevel;
     if (t.compositeDepth) track.compositeDepth = t.compositeDepth;
@@ -528,9 +550,14 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       const ident = videoFxIdentity(fx.layout, fx.plugin);
       if (ident.sandbox) {
         const e = mapEffect(ctx, fx, ident.sandbox, 0, { track: index });
-        if (e) { (track.videoEffects ??= []).push(e); ctx.report.add('track-fx-mapped', ident.source === 'inferred' ? 'inferred' : 'implemented', 'processing', `Video Track FX: ${ident.name}`, { track: index }, { native: fx.plugin }); return; }
+        if (e) {
+          (track.videoEffects ??= []).push(e);
+          records.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: index }, { mapped: e.id }));
+          ctx.report.add('track-fx-mapped', ident.source === 'inferred' ? 'inferred' : 'implemented', 'processing', `Video Track FX: ${ident.name}`, { track: index }, { native: fx.plugin });
+          return;
+        }
       }
-      records.push(record(fx, 'video-fx', ident.name, i));
+      records.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: index }));
       ctx.report.add('track-fx-unsupported', 'preserved', 'processing', `Video Track FX ${ident.name}: kept, not rendered`, { track: index }, { native: fx.preset ? `${fx.plugin} — preset "${fx.preset}"` : fx.plugin });
     });
     if (t.motion) ctx.report.add('track-motion', 'unsupported', 'processing', 'Track Motion is not supported', { track: index });
@@ -540,12 +567,28 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       track.audioEffects = [createAudioEffect('pan', { pan: t.pan, mode: 'balance-0' })];
       ctx.report.add('track-pan', 'inferred', 'processing', 'Track pan carried over as Stereo Pan/Balance (Balance 0 dB; the track\'s pan type is not read yet)', { track: index });
     }
+    // Track FX run before the track's pan (VEGAS's mixer): mapped ones go first, in chain order.
+    const mappedFx: AudioEffect[] = [];
     t.audioFx.forEach((a, i) => {
-      records.push(audioRecord(a, i));
       const name = audioFxName(a.plugin, a.name);
-      if (DEFAULT_TRACK_AUDIO_FX.has(a.plugin.toUpperCase())) ctx.report.add('track-audio-fx-default', 'preserved', 'processing', `${name} (VEGAS's default track plug-in): kept, not processed; its settings are not interpreted yet`, { track: index }, { native: name });
+      const kind = audioFxKind(a.plugin);
+      if (kind && kind !== 'pitch-shift-fx') {
+        const notes: MapNote[] = [];
+        const fx = mapAudioFx(a.plugin, a.settings, a.bypass, notes);
+        if (fx) {
+          mappedFx.push(fx);
+          records.push(audioRecord(a, i, fx.id));
+          noteAll(ctx, notes, { track: index });
+          ctx.report.add('track-audio-fx-mapped', 'implemented', 'processing', `Audio Track FX ${name} (SandBox's own processing; VEGAS parity not yet compared)`, { track: index }, { native: name });
+          return;
+        }
+      }
+      records.push(audioRecord(a, i));
+      if (kind === 'pitch-shift-fx') ctx.report.add('track-audio-fx-pitch', 'preserved', 'processing', `Audio Track FX ${name}: kept, not processed (SandBox has Pitch Shift on events only)`, { track: index }, { native: name });
+      else if (DEFAULT_TRACK_AUDIO_FX.has(a.plugin.toUpperCase())) ctx.report.add('track-audio-fx-default', 'preserved', 'processing', `${name} (VEGAS's default track plug-in): kept, not processed; its settings are not interpreted yet`, { track: index }, { native: name });
       else ctx.report.add('track-audio-fx', 'preserved', 'processing', `Audio Track FX ${name}: kept, not processed`, { track: index }, { native: name });
     });
+    if (mappedFx.length) track.audioEffects = [...mappedFx, ...(track.audioEffects ?? [])];
     if (t.audioFxUnread) ctx.report.add('track-audio-fx-unread', 'unreadable', 'binary', 'An Audio Track FX chain could not be read', { track: index });
   }
   for (const env of t.envelopes) ctx.report.add('track-envelope', 'unsupported', 'processing', 'Track envelopes are not supported', { track: index }, { native: `envelope kind ${env.kind}${env.kind === 0 ? ' (volume)' : env.kind === 1 ? ' (pan)' : ''}` });
@@ -620,9 +663,13 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
     const ident = videoFxIdentity(fx.layout, fx.plugin);
     if (ident.sandbox) {
       const e = mapEffect(ctx, fx, ident.sandbox, 0, { track: -1 });
-      if (e) { (project.outputEffects ??= []).push(e); return; }
+      if (e) {
+        (project.outputEffects ??= []).push(e);
+        outputRecords.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: -1 }, { mapped: e.id }));
+        return;
+      }
     }
-    outputRecords.push(record(fx, 'video-fx', ident.name, i));
+    outputRecords.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: -1 }));
     report.add('output-fx', 'preserved', 'processing', `Video Output FX ${ident.name}: kept, not rendered`, undefined, { native: fx.plugin });
   });
   project.native = { format: 'veg', file: file.slice(0, 1024), version: doc.version, label: versionLabel(doc.version), ...(outputRecords.length ? { records: outputRecords } : {}) };

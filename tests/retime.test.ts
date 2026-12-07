@@ -37,9 +37,10 @@ test('the source clock: plain, faster and reversed', () => {
   assert.equal(sourceTime(back, 0), 6 * S);
   assert.equal(sourceTime(back, S), 5 * S);
   assert.deepEqual(sourceRange(back), [4 * S, 6 * S]);
-  // `rate: 1` without reverse is a plain event even when a source start is present.
-  const one = first(retimed(() => ({ offset: S, length: S, rate: 1, sourceStart: 7 * S })), 'video');
-  assert.equal(sourceTime(one, 0), S);
+  // 0.2.1: the source clock stays separate at normal speed (format 6 dropped it there; see projectFile).
+  const one = first(retimed(() => ({ offset: S, length: S, sourceStart: 7 * S })), 'video');
+  assert.equal(sourceTime(one, 0), 7 * S);
+  assert.equal(sourceTime(one, S / 2), 7 * S + S / 2);
 });
 
 test('a split keeps every source position, in both directions and at any rate', () => {
@@ -91,11 +92,11 @@ test('located media replaces an unresolved asset in place: same id, origin kept,
   assert.deepEqual(events(q).map((e) => [e.id, e.start, e.length, e.offset]), events(p).map((e) => [e.id, e.start, e.length, e.offset]));
 });
 
-test('format 6 keeps rates, reverse and native records; it refuses what does not validate', () => {
+test('formats 6 and 7 keep rates, reverse and native records; they refuse what does not validate', () => {
   const p = retimed((e) => (e.type === 'audio' ? { length: 2 * S, rate: 0.5, sourceStart: S, native: { id: '42', records: [{ kind: 'audio-fx', plugin: '{8C2DA5E0-0000-0000-0000-000000000000}', name: 'Sony Chorus', layout: 'native', data: 'AAEC', keys: [{ time: 0, curve: 4, data: 'AA==' }] }], notes: ['channels'] } } : { length: 2 * S, reverse: true, sourceStart: 4 * S }));
   const text = serializeProject(p, 'test');
   assert.equal(JSON.parse(text).version, FORMAT_VERSION);
-  assert.equal(FORMAT_VERSION, 6);
+  assert.equal(FORMAT_VERSION, 7);
   assert.deepEqual(parseProject(text), JSON.parse(JSON.stringify(p)));
   const bad = (f: (d: { project: { tracks: { events: Record<string, unknown>[] }[] } }) => void, re: RegExp) => {
     const d = JSON.parse(text);
@@ -107,6 +108,15 @@ test('format 6 keeps rates, reverse and native records; it refuses what does not
   bad((d) => { audio(d).rate = 0; }, /rate/);
   bad((d) => { audio(d).rate = 1e9; }, /rate/);
   bad((d) => { audio(d).native = { records: 'x' }; }, /native/);
+  // Format 6 has a source clock only with a rate or reverse; format 7 keeps one at normal speed too.
+  const v6 = JSON.parse(text);
+  v6.version = 6;
+  audio(v6).rate = undefined;
+  audio(v6).sourceStart = 3 * S;
+  assert.equal(parseProject(JSON.stringify(v6)).tracks.flatMap((t) => t.events).find((e) => e.type === 'audio')!.sourceStart, undefined);
+  const v7 = JSON.parse(JSON.stringify(v6));
+  v7.version = 7;
+  assert.equal(parseProject(JSON.stringify(v7)).tracks.flatMap((t) => t.events).find((e) => e.type === 'audio')!.sourceStart, 3 * S);
   // A format 5 file has no rates: the fields are not read.
   const v5 = JSON.parse(text);
   v5.version = 5;

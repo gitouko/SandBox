@@ -30,6 +30,7 @@ import { activeChain, applyAudioChain, statefulChain } from '../core/audioEffect
 import { TICKS_PER_SECOND, sampleTicks, type Ticks } from '../core/time.ts';
 import type { PcmCache } from './pcm.ts';
 import { needsRun, runReady, runReadyEnd, type PitchCache } from './pitch.ts';
+import { fallbackFx, type EventFxCache } from './eventFx.ts';
 
 /** Peaks above this level (−1 dBFS) are softly limited toward full scale. */
 const CLIP_KNEE = 0.891;
@@ -160,24 +161,92 @@ export function sourceSampleAt(pcm: PcmCache, assetId: Id, rate: number, pos: nu
 }
 
 /**
+ * The interpolated value of two sample arrays at fractional index `pos` (zero outside them),
+ * through the band-limited interpolator with cutoff `cut` (exact at whole indices when 0.5).
+ */
+export function interpolateArrays(l: Float32Array, r: Float32Array, pos: number, cut: number, out: [number, number]): void {
+  let k = Math.floor(pos);
+  let phase = Math.round((pos - k) * PHASES);
+  if (phase === PHASES) { k++; phase = 0; }
+  const n = l.length;
+  if (phase === 0 && cut === 0.5) {
+    out[0] = k >= 0 && k < n ? l[k] : 0;
+    out[1] = k >= 0 && k < n ? r[k] : 0;
+    return;
+  }
+  const table = kernel(cut);
+  let sl = 0;
+  let sr = 0;
+  for (let j = 0; j < TAPS; j++) {
+    const i = k - HALF_TAPS + 1 + j;
+    if (i < 0 || i >= n) continue;
+    const w = table[phase * TAPS + j];
+    sl += l[i] * w;
+    sr += r[i] * w;
+  }
+  out[0] = sl;
+  out[1] = sr;
+}
+
+const NO_FADES: Fades = { fadeIn: 0, fadeOut: 0 };
+
+/**
+ * An event's dry sound for Audio Event FX: its source as read by the mix (rate, direction, pitch,
+ * channels) at gain 1 and without fades, added to `L`/`R` for `frames` project samples from
+ * project sample `start`. Returns true if needed audio was not ready.
+ */
+export function mixDry(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Track, e: AudioEvent, start: number, frames: number, L: Float32Array, R: Float32Array): boolean {
+  const tps = sampleTicks(p.settings.sampleRate);
+  return mixEvent(p, pcm, pitch, null, track, e, NO_FADES, 1, start * tps, tps, frames, L, R, true);
+}
+
+/** An event with Audio Event FX: its processed unit at `gain` with its fades. */
+function mixFxEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: EventFxCache, track: Track, e: AudioEvent, fades: Fades, gain: number, t0: Ticks, tps: number, frames: number, L: Float32Array, R: Float32Array): boolean | null {
+  const unit = fx.unit(p, track, e);
+  if (!unit) return null;
+  const end = e.start + e.length;
+  const i0 = Math.max(0, Math.ceil((e.start - t0) / tps));
+  const i1 = Math.min(frames, Math.ceil((end - t0) / tps));
+  if (i1 <= i0) return false;
+  const windows = audioFadeWindows(e, fades);
+  const fadeInEnd = e.start + windows.fadeIn;
+  const fadeOutStart = end - windows.fadeOut;
+  const s0 = Math.round(t0 / tps);
+  return fx.read(p, pcm, pitch, unit, s0 + i0 - unit.u0, i1 - i0, (j, l, r) => {
+    const i = i0 + j;
+    const t = t0 + i * tps;
+    let g = gain;
+    if (t < fadeInEnd || t >= fadeOutStart) g *= audioFadeGain(e, fades, t);
+    L[i] += l * g;
+    R[i] += r * g;
+  });
+}
+
+/**
  * Adds one event (at `gain`, with its fades) to `L`/`R` for `frames` project samples from tick
  * `t0`. Returns true if needed audio was not yet decoded or processed (that part is silent).
+ * An event with Audio Event FX is read from its processed unit (`eventFx.ts`); `dry` reads the
+ * source itself (gain as given, no fades) for that processing.
  */
-function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Track, e: AudioEvent, fades: Fades, gain: number, t0: Ticks, tps: number, frames: number, L: Float32Array, R: Float32Array): boolean {
+function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: EventFxCache | null, track: Track, e: AudioEvent, fades: Fades, gain: number, t0: Ticks, tps: number, frames: number, L: Float32Array, R: Float32Array, dry = false): boolean {
+  if (gain === 0) return false;
+  if (!dry && e.effects?.length) {
+    const done = mixFxEvent(p, pcm, pitch, fx ?? fallbackFx, track, e, fades, gain, t0, tps, frames, L, R);
+    if (done !== null) return done;
+  }
   const sr = p.settings.sampleRate;
   const assetId = e.source.assetId;
   const rate = pcm.rateOf(assetId);
-  if (!rate || gain === 0) return false;
+  if (!rate) return false;
   let missing = false;
   const end = e.start + e.length;
   const i0 = Math.max(0, Math.ceil((e.start - t0) / tps));
   const i1 = Math.min(frames, Math.ceil((end - t0) / tps));
   const nativeTicks = TICKS_PER_SECOND / rate;
   const windows = audioFadeWindows(e, fades);
-  const fadeInEnd = e.start + windows.fadeIn;
-  const fadeOutStart = end - windows.fadeOut;
+  const fadeInEnd = dry ? -Infinity : e.start + windows.fadeIn;
+  const fadeOutStart = dry ? Infinity : end - windows.fadeOut;
   const sameRate = rate === sr;
-  const table = kernel(sameRate ? 0.5 : CUTOFF * Math.min(1, sr / rate));
   // A pitched event reads its processed run: one buffer indexed from the run's first
   // sample, zero outside the run and missing where processing has not arrived yet.
   const processed = needsRun(e);
@@ -185,6 +254,11 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Tr
   if (processed && !run) return true;
   // A run of a retimed event is indexed in timeline time; other retimed events read their source line directly.
   const retimed = isRetimed(e);
+  // Read faster than its rate (a tape-like rate above 1), the source is band-limited below the
+  // project's Nyquist frequency as it would be at that speed.
+  const speed = retimed && !run ? Math.max(1, e.rate ?? 1) : 1;
+  const cut = sameRate && speed === 1 ? 0.5 : (CUTOFF * Math.min(1, sr / rate)) / speed;
+  const table = kernel(cut);
   const asset = p.assets[assetId];
   const loop = !run && asset?.loop ? asset.duration : 0;
   const shift = run ? run.i0 : 0;
@@ -213,7 +287,7 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Tr
   };
   for (let i = i0; i < i1; i++) {
     const t = t0 + i * tps;
-    let s = run && retimed ? t : retimed ? sourceTime(e, t) : e.offset + (t - e.start);
+    let s = run && retimed ? t : sourceTime(e, t);
     if (loop) s = ((s % loop) + loop) % loop;
     const pos = s / nativeTicks - shift;
     let k = Math.floor(pos);
@@ -221,7 +295,7 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Tr
     if (phase === PHASES) { k++; phase = 0; }
     let g = gain;
     if (t < fadeInEnd || t >= fadeOutStart) g *= audioFadeGain(e, fades, t);
-    if (sameRate && phase === 0) {
+    if (cut === 0.5 && phase === 0) {
       if (route) put(i, at(0, k), at(1, k), g);
       else { L[i] += at(0, k) * g; R[i] += at(1, k) * g; }
       continue;
@@ -271,16 +345,16 @@ const segments = new WeakMap<Track, { assets: Project['assets']; map: Map<string
 const MAX_SEGMENTS = 6;
 
 /** A track's events summed (event gain, fades; before its chain and volume) over `frames` samples from project sample `start`. */
-function mixTrack(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Track, start: number, frames: number, l: Float32Array, r: Float32Array): boolean {
+function mixTrack(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: EventFxCache | null, track: Track, start: number, frames: number, l: Float32Array, r: Float32Array): boolean {
   const tps = sampleTicks(p.settings.sampleRate);
   const t0 = start * tps;
   let missing = false;
-  for (const e of eventsInRange(track, t0, t0 + frames * tps)) missing = mixEvent(p, pcm, pitch, track, e as AudioEvent, eventFades(track, e.id), (e as AudioEvent).gain, t0, tps, frames, l, r) || missing;
+  for (const e of eventsInRange(track, t0, t0 + frames * tps)) missing = mixEvent(p, pcm, pitch, fx, track, e as AudioEvent, eventFades(track, e.id), (e as AudioEvent).gain, t0, tps, frames, l, r) || missing;
   return missing;
 }
 
 /** Segment `k` of a segment-mixed track (after its chain, before its volume). */
-function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, track: Track, k: number): Segment {
+function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: EventFxCache | null, track: Track, k: number): Segment {
   const sr = p.settings.sampleRate;
   const key = `${sr}:${k}`;
   let entry = segments.get(track);
@@ -295,7 +369,7 @@ function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, track
   const n = seg + pre;
   const inL = new Float32Array(n);
   const inR = new Float32Array(n);
-  const missing = mixTrack(p, pcm, pitch, track, a, n, inL, inR);
+  const missing = mixTrack(p, pcm, pitch, fx, track, a, n, inL, inR);
   // This segment's run (from silence at a), and the next segment's run over the samples they share.
   const runL = inL.slice();
   const runR = inR.slice();
@@ -322,7 +396,7 @@ function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, track
  * `l` and `r` (overwritten). Returns true if any needed audio was not yet
  * decoded or processed (that part is silent).
  */
-export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number, l: Float32Array, r: Float32Array, pitch: PitchCache | null = null): boolean {
+export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number, l: Float32Array, r: Float32Array, pitch: PitchCache | null = null, fx: EventFxCache | null = null): boolean {
   l.fill(0, 0, frames);
   r.fill(0, 0, frames);
   const sr = p.settings.sampleRate;
@@ -334,16 +408,16 @@ export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number
   const buses = new Map<string, { l: Float32Array; r: Float32Array }>();
   for (const { event: e, track, fades } of audioParts(p, t0, t1)) {
     if (statefulChain(track.audioEffects)) continue;
-    const fx = activeChain(track.audioEffects);
+    const chain = activeChain(track.audioEffects);
     let L = l;
     let R = r;
-    if (fx) {
+    if (chain) {
       let bus = buses.get(track.id);
       if (!bus) { bus = { l: new Float32Array(frames), r: new Float32Array(frames) }; buses.set(track.id, bus); }
       L = bus.l;
       R = bus.r;
     }
-    missing = mixEvent(p, pcm, pitch, track, e, fades, fx ? e.gain : e.gain * track.volume, t0, tps, frames, L, R) || missing;
+    missing = mixEvent(p, pcm, pitch, fx, track, e, fades, chain ? e.gain : e.gain * track.volume, t0, tps, frames, L, R) || missing;
   }
   for (const [id, bus] of buses) {
     const track = p.tracks.find((x) => x.id === id)!;
@@ -362,7 +436,7 @@ export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number
     if (!eventsInRange(track, (k0 * seg - pre) * tps, t1).length) continue;
     const v = track.volume;
     for (let k = k0; k * seg < start + frames; k++) {
-      const sg = trackSegment(p, pcm, pitch, track, k);
+      const sg = trackSegment(p, pcm, pitch, fx, track, k);
       missing = sg.missing || missing;
       const from = Math.max(start, k * seg);
       const to = Math.min(start + frames, (k + 1) * seg);

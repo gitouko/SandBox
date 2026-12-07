@@ -35,7 +35,7 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
-import { eventEnd, isRetimed } from '../core/model.ts';
+import { eventEnd, isRetimed, sourceBase } from '../core/model.ts';
 import { audioParts } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, type Ticks } from '../core/time.ts';
 import type { MediaLibrary } from '../media/library.ts';
@@ -62,11 +62,21 @@ export interface RunSpec {
   base?: number;
 }
 
-/** Whether an audio event is read through a processed run: pitched, or played at a rate other than 1. */
-export const needsRun = (e: AudioEvent): boolean => !!e.pitch || (isRetimed(e) && (e.rate ?? 1) !== 1);
+/** Whether the event's rate changes its speed but not its pitch (the rate's transposition is compensated). */
+const keepsPitch = (e: AudioEvent): boolean => (e.rate ?? 1) !== 1 && e.preservePitch !== false;
 
-/** The pitch a retimed event's resampled input is transposed by, in cents. */
-export const runCents = (e: AudioEvent): number => (isRetimed(e) && (e.rate ?? 1) !== 1 ? e.pitch - 1200 * Math.log2(e.rate!) : e.pitch);
+/**
+ * Whether an audio event is read through a processed run: pitched, or played at a rate other
+ * than 1 with its pitch preserved. A rated event whose pitch follows the rate (Preserve Pitch
+ * off) and has no pitch of its own is read straight from its source, like a tape.
+ */
+export const needsRun = (e: AudioEvent): boolean => !!e.pitch || keepsPitch(e);
+
+/**
+ * The transposition of a run's input, in cents: the event's pitch, less the rate's own
+ * transposition (1200 × log2 rate) when the pitch is preserved.
+ */
+export const runCents = (e: AudioEvent): number => (keepsPitch(e) ? e.pitch - 1200 * Math.log2(e.rate!) : e.pitch);
 
 const runCache = new WeakMap<Track, Map<Id, RunSpec>>();
 
@@ -80,7 +90,7 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
   for (const e of track.events) {
     if (e.type !== 'audio' || !needsRun(e)) continue;
     if (isRetimed(e)) { retimed.push(e); continue; }
-    const key = `${e.source.assetId}|${e.pitch}|${e.start - e.offset}`;
+    const key = `${e.source.assetId}|${e.pitch}|${e.start - sourceBase(e)}`;
     groups.set(key, [...(groups.get(key) ?? []), e]);
   }
   // Retimed events join a run when they read the same source line: same rate, direction and
@@ -88,8 +98,8 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
   for (const e of retimed) {
     const speed = e.rate ?? 1;
     const dir = e.reverse ? -1 : 1;
-    const base = e.sourceStart! - dir * speed * e.start;
-    const key = `${e.source.assetId}|r${e.pitch}|${speed}|${dir}`;
+    const base = sourceBase(e) - dir * speed * e.start;
+    const key = `${e.source.assetId}|r${runCents(e)}|${speed}|${dir}`;
     const near = [...groups.entries()].find(([k, list]) => k.startsWith(`${key}|`) && Math.abs(Number(k.slice(key.length + 1)) - base) <= 2 && list.length);
     const k = near ? near[0] : `${key}|${base}`;
     groups.set(k, [...(groups.get(k) ?? []), e]);
@@ -106,9 +116,9 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
       if (isRetimed(first)) {
         const speed = first.rate ?? 1;
         const dir = first.reverse ? -1 : 1;
-        spec = { assetId: first.source.assetId, s0: first.start, s1: end, cents: runCents(first), speed, dir, base: first.sourceStart! - dir * speed * first.start };
+        spec = { assetId: first.source.assetId, s0: first.start, s1: end, cents: runCents(first), speed, dir, base: sourceBase(first) - dir * speed * first.start };
       } else {
-        const delta = first.start - first.offset;
+        const delta = first.start - sourceBase(first);
         spec = { assetId: first.source.assetId, s0: first.start - delta, s1: end - delta, cents: first.pitch };
       }
       for (const m of members) out!.set(m.id, spec);
@@ -282,7 +292,7 @@ export class PitchCache {
       run.awaited ||= awaited;
       // Where this mix needs the run first: processing continues from there.
       const nt = TICKS_PER_SECOND / run.rate;
-      const logical = isRetimed(e) ? Math.max(t0, e.start) : e.offset + Math.max(0, t0 - e.start);
+      const logical = isRetimed(e) ? Math.max(t0, e.start) : sourceBase(e) + Math.max(0, t0 - e.start);
       const idx = Math.max(0, Math.min(run.n - 1, Math.floor(logical / nt) - run.i0));
       run.want = wantFirst.has(run) ? Math.min(run.want, idx) : idx;
       wantFirst.add(run);

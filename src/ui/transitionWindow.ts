@@ -20,7 +20,7 @@ import { setFade, setOverlap, setTransition } from '../core/edit.ts';
 import { INTERPS, INTERP_LABELS, type Interp } from '../core/anim.ts';
 import { crossfadePartner, videoFades } from '../core/timeline.ts';
 import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, type TransitionKind, type TransitionSpec } from '../core/transitions.ts';
-import { formatTimecode, frameTicks, parseTimecode, type Ticks } from '../core/time.ts';
+import { durationFrames, durationTicks, floorToFrame, formatTimecode, parseTimecode, type Ticks } from '../core/time.ts';
 import { h, numberControl } from './dom.ts';
 import { paramControl } from './params.ts';
 import { previewToggle, toolWindow } from './toolWindow.ts';
@@ -34,7 +34,6 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
   const committedSpec = (p: Project = app.project): TransitionSpec => { const r = ref(p); return (edge === 'in' ? r?.e.transition : r?.e.transitionOut) ?? createTransition('dissolve'); };
   const spec = (): TransitionSpec => pending.spec ?? committedSpec();
   const rate = () => app.project.settings.rate;
-  const ft = () => frameTicks(rate());
 
   /** The earlier event a fade-in crossfades from with the longest overlap (split chains count as one event). */
   const partner = (p: Project = app.project) => {
@@ -74,10 +73,10 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
   const status = h('p', { class: 'hint' });
   const duration = numberControl('Duration', 0, {
     step: 1, digits: 0, integer: true, min: 1,
-    format: (frames) => formatTimecode(frames * ft(), rate()),
-    parse: (t) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
+    format: (frames) => formatTimecode(durationTicks(0, frames, rate()), rate()),
+    parse: (t) => { const v = parseTimecode(t, rate()); return v === null ? null : durationFrames(0, v, rate()); },
     title: 'Length of the transition (timecode or seconds). A crossfade changes the overlap of its two events, centered on it, as far as their media allows',
-    onInput: (frames, final) => { if (final) { pending.duration = frames * ft(); propose(partner() ? 'Transition duration' : 'Fade duration'); } },
+    onInput: (frames, final) => { if (final) { pending.duration = durationTicks(0, frames, rate()); propose(partner() ? 'Transition duration' : 'Fade duration'); } },
   });
   // Scrubbing through the (proposed) transition: the cursor moves to that point of its window.
   const position = h('input', { type: 'range', min: '0', max: '1000', step: '1', value: '500', class: 'scrub', 'aria-label': 'Position in the transition', title: 'Moves the cursor through the transition, to see it at any point' });
@@ -95,7 +94,7 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
     const w = window_();
     if (!w) return;
     const t = w[0] + ((w[1] - w[0] - 1) * Number(position.value)) / 1000;
-    app.seek(Math.floor(t / ft()) * ft());
+    app.seek(floorToFrame(t, rate()));
   });
   const live = previewToggle(app);
   const controls: ((v: TransitionSpec) => void)[] = [];
@@ -142,7 +141,7 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
     for (const c of controls) c(s0);
     const shown = ref(app.viewProject) ?? r;
     const f = videoFades(shown.track, shown.e);
-    duration.set((edge === 'in' ? f.fadeIn : f.fadeOut) / ft());
+    duration.set(durationFrames(0, edge === 'in' ? f.fadeIn : f.fadeOut, rate()));
     const pr = partner();
     remove.textContent = edge === 'in' && pr ? 'Reset to Dissolve' : 'Remove fade';
     note.textContent = edge === 'out'

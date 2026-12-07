@@ -8,7 +8,7 @@
  */
 
 import type { Rate, Ticks } from './time.ts';
-import { TICKS_PER_SECOND, frameTicks } from './time.ts';
+import { TICKS_PER_SECOND, longestFrame } from './time.ts';
 import type { Effect } from './effects.ts';
 import type { Interp, Span } from './anim.ts';
 import type { GeneratorKind } from './generators.ts';
@@ -138,7 +138,24 @@ export interface Asset {
    * asset is offline and its size and duration are what the project uses.
    */
   unresolved?: boolean;
+  /**
+   * The entry's own name when it now reads another file (0.2.1): an asset is a
+   * logical media entry with a stable id; replacing its media binds it to the
+   * new file (whose name `name` then is) and keeps this, the name it was
+   * created with. Native entries are named by `origin` instead.
+   */
+  original?: string;
+  /**
+   * Video Media FX (0.2.1): effects on this entry's picture before any event
+   * reads it (before Event FX and Pan/Crop), animated in media time. They
+   * belong to the logical entry, never to the file: another entry reading the
+   * same file has its own.
+   */
+  effects?: Effect[];
 }
+
+/** The name an entry is known by: its native file, the name it was created with, or its file. */
+export const entryName = (a: Asset): string => (a.origin ? a.origin.split(/[\\/]/).pop() || a.origin : a.original ?? a.name);
 
 /** Crop as fractions of the source size: left, top, right, bottom. */
 export type Crop = [number, number, number, number];
@@ -241,8 +258,11 @@ interface EventBase {
   /** The source plays backward from `sourceStart` (VEGAS reversed subclips). */
   reverse?: boolean;
   /**
-   * Source time at the event's start when `rate` or `reverse` is set (else
-   * the source starts at `offset`, which is then both clocks at once).
+   * The source clock: source time at the event's start, when it differs from
+   * the animation clock `offset` (absent: `offset` is both). Rates and reverse
+   * playback separate the clocks, and they stay separate when the event
+   * returns to normal speed, so resetting a rate never jumps the source
+   * (0.2.1; format 6 kept it only while a rate or reverse was set).
    */
   sourceStart?: Ticks;
   /** What an imported native project held for this event that SandBox keeps but does not interpret. */
@@ -272,7 +292,25 @@ export interface NativeRecord {
   keys?: { time: Ticks; curve: number; data: string }[];
   /** Named parameters the native file states (OFX plug-ins). */
   params?: Record<string, number | string | number[]>;
+  /**
+   * Named OFX parameters' keyframes (0.2.1): animation time (ticks, like
+   * SandBox's keys), the native frame (counted from the effect's start at
+   * `rate`), the native interpolation number and the value. Bounded: at most
+   * `MAX_OFX_KEYS` keys per record, 16 numbers per value.
+   */
+  ofxKeys?: Record<string, { time: Ticks; frame: number; interp: number; value: number[] }[]>;
+  /** The native project's frame rate the OFX keyframe frames count (0.2.1). */
+  rate?: [number, number];
+  /** The effect ran before Pan/Crop in the native chain (0.2.1; event chains). */
+  beforePanCrop?: boolean;
+  /** The native plug-in instance number, as the file states it (0.2.1). */
+  instance?: number;
+  /** SandBox carries this effect as a component: the id of that effect (0.2.1). Recovery skips mapped records. */
+  mapped?: string;
 }
+
+/** At most this many OFX keyframes are kept per native record. */
+export const MAX_OFX_KEYS = 4096;
 
 export interface NativeEventInfo {
   /** The native event id (decimal). */
@@ -325,8 +363,20 @@ export interface AudioEvent extends EventBase {
   fadeOutCurve?: FadeCurve;
   /** Duration-preserving transposition in cents (100 per semitone), an integer in ±2400. */
   pitch: number;
+  /**
+   * At a playback rate other than 1, whether the sound keeps its pitch (absent: true, as every
+   * version before 0.2.1 played it). False: the pitch follows the rate, like a tape (VEGAS's
+   * "Lock to stretch"); `pitch` still transposes on top.
+   */
+  preservePitch?: boolean;
   /** Event › Channels (absent: Both). */
   channels?: AudioChannels;
+  /**
+   * Audio Event FX (0.2.1): an ordered chain on the event's own sound (after its source is read,
+   * retimed, pitched and routed by `channels`; before its gain and fades). Animated in the
+   * event's animation time. Absent: none.
+   */
+  effects?: AudioEffect[];
 }
 
 /**
@@ -418,8 +468,19 @@ export const eventEnd = (e: TimelineEvent): Ticks => e.start + e.length;
 /** Animation time at timeline time `t`: keyframes stay attached to the content through splits and trims. */
 export const animTime = (e: TimelineEvent, t: Ticks): Ticks => e.offset + (t - e.start);
 
-/** Whether the event reads its source at a playback rate or backward (its source clock is `sourceStart`). */
-export const isRetimed = (e: TimelineEvent): boolean => e.sourceStart !== undefined && ((e.rate !== undefined && e.rate !== 1) || !!e.reverse);
+/**
+ * Playback rates an event may have, typed or imported. VEGAS's Event Properties field is
+ * narrower (its exact limits are not documented in the manual SandBox has), but projects reach
+ * further through velocity envelopes and stretching; these keep YTP-style extremes editable.
+ */
+export const MIN_RATE = 1 / 64;
+export const MAX_RATE = 64;
+
+/** Whether the event reads its source at a playback rate other than 1 or backward. */
+export const isRetimed = (e: TimelineEvent): boolean => (e.rate !== undefined && e.rate !== 1) || !!e.reverse;
+
+/** Source time at the event's start (the source clock; see `sourceStart`). */
+export const sourceBase = (e: TimelineEvent): Ticks => e.sourceStart ?? e.offset;
 
 /** Source ticks advanced over `d` timeline ticks (signed: negative for reversed events). */
 export function sourceDelta(e: TimelineEvent, d: Ticks): Ticks {
@@ -429,13 +490,11 @@ export function sourceDelta(e: TimelineEvent, d: Ticks): Ticks {
 }
 
 /**
- * Source time read at timeline time `t`: a plain event reads it from its
- * offset at the timeline's pace, a retimed one from `sourceStart` at its
- * rate, backward when reversed.
+ * Source time read at timeline time `t`: from the source clock (`sourceBase`)
+ * at the event's rate, backward when reversed.
  */
 export function sourceTime(e: TimelineEvent, t: Ticks): Ticks {
-  if (!isRetimed(e)) return e.offset + (t - e.start);
-  return e.sourceStart! + sourceDelta(e, t - e.start);
+  return sourceBase(e) + sourceDelta(e, t - e.start);
 }
 
 /**
@@ -448,8 +507,7 @@ export const REVERSE_FRAME_BIAS: Ticks = 282;
 
 /** The source range [lo, hi) the event reads. */
 export function sourceRange(e: TimelineEvent): [Ticks, Ticks] {
-  if (!isRetimed(e)) return [e.offset, e.offset + e.length];
-  const a = e.sourceStart!;
+  const a = sourceBase(e);
   const b = a + sourceDelta(e, e.length);
   return a <= b ? [a, b] : [b, a];
 }
@@ -460,12 +518,25 @@ export function sourceRange(e: TimelineEvent): [Ticks, Ticks] {
  * together.
  */
 export function advanceContent<E extends TimelineEvent>(e: E, d: Ticks): E {
-  if (!isRetimed(e)) return { ...e, offset: e.offset + d };
-  return { ...e, offset: e.offset + d, sourceStart: e.sourceStart! + sourceDelta(e, d) };
+  if (e.sourceStart === undefined) return { ...e, offset: e.offset + d };
+  return withClock({ ...e, offset: e.offset + d, sourceStart: e.sourceStart + sourceDelta(e, d) });
+}
+
+/**
+ * The event in canonical form: a source clock equal to the animation clock
+ * at normal forward speed is dropped (it is the same clock), and a rate of
+ * exactly 1 is not stored. Plain events therefore save as they always did.
+ */
+export function withClock<E extends TimelineEvent>(e: E): E {
+  let out = e;
+  if (out.rate === 1) { const { rate: _r, ...rest } = out; out = rest as E; }
+  if (!out.reverse && out.reverse !== undefined) { const { reverse: _v, ...rest } = out; out = rest as E; }
+  if (out.sourceStart !== undefined && out.sourceStart === out.offset && !isRetimed(out)) { const { sourceStart: _s, ...rest } = out; out = rest as E; }
+  return out;
 }
 
 export function minEventLength(project: Project): Ticks {
-  return frameTicks(project.settings.rate);
+  return longestFrame(project.settings.rate);
 }
 
 /** Longest the event may extend from its offset; Infinity for stills, generated media and looping media. (Retimed events are limited through `sourceRange` by the editing code.) */

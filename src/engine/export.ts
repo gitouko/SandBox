@@ -21,10 +21,11 @@ import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, FlacOutputF
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { audibleTracks, videoLayers } from '../core/timeline.ts';
-import { TICKS_PER_SECOND, frameTicks, rateToFps, type Ticks } from '../core/time.ts';
+import { TICKS_PER_SECOND, ceilToFrame, frameAt, frameStart, nominalFrameTicks, rateToFps, type Ticks } from '../core/time.ts';
 import { mixInto, neededAudio } from '../audio/mixer.ts';
 import { PcmCache } from '../audio/pcm.ts';
 import { PitchCache, workerBackend } from '../audio/pitch.ts';
+import { EventFxCache } from '../audio/eventFx.ts';
 import { FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import { Compositor } from '../render/compositor.ts';
@@ -73,7 +74,7 @@ export interface RenderRange {
  * What a render covers. The whole project: frames from 0 until the last
  * event ends (the last frame may end after it) and audio samples until the
  * last event's end. A range [a, b): the frames whose start lies nearest its
- * ends, f0 = round(a / frame) up to f1 = round(b / frame), at least one
+ * ends (frame boundaries are exact at every rate, see `time.ts`), at least one
  * frame, so a frame-aligned selection renders exactly its frames (1.000 s to
  * 3.000 s at 60 fps: project frames 60 to 179, 120 frames); audio covers
  * samples round(f0 × frame / sample) up to round(f1 × frame / sample), which
@@ -81,16 +82,20 @@ export interface RenderRange {
  * rates whose frames are not whole samples, such as 29.97 fps).
  */
 export function renderRange(p: Project, range: [Ticks, Ticks] | null | undefined): RenderRange {
-  const ft = frameTicks(p.settings.rate);
+  const rate = p.settings.rate;
   const tps = TICKS_PER_SECOND / p.settings.sampleRate;
   if (!range) {
     const end = projectEnd(p);
-    const f1 = Math.ceil(end / ft);
+    const f1 = frameAt(ceilToFrame(end, rate), rate);
     return { start: 0, end, f0: 0, f1, frames: f1, s0: 0, s1: Math.round(end / tps) };
   }
-  const f0 = Math.max(0, Math.round(range[0] / ft));
-  const f1 = Math.max(f0 + 1, Math.round(range[1] / ft));
-  return { start: f0 * ft, end: f1 * ft, f0, f1, frames: f1 - f0, s0: Math.round((f0 * ft) / tps), s1: Math.round((f1 * ft) / tps) };
+  // The frame boundary nearest each end (halfway to the later one).
+  const nearest = (t: Ticks) => { const n = frameAt(t, rate); return t - frameStart(n, rate) < frameStart(n + 1, rate) - t ? n : n + 1; };
+  const f0 = Math.max(0, nearest(range[0]));
+  const f1 = Math.max(f0 + 1, nearest(range[1]));
+  const a = frameStart(f0, rate);
+  const b = frameStart(f1, rate);
+  return { start: a, end: b, f0, f1, frames: f1 - f0, s0: Math.round(a / tps), s1: Math.round(b / tps) };
 }
 
 export class ExportError extends RenderError {}
@@ -215,6 +220,7 @@ export async function runExport(
   let frames: FrameProvider | null = null;
   let pcm: PcmCache | null = null;
   let pitch: PitchCache | null = null;
+  let eventFx: EventFxCache | null = null;
   let output: Output | null = null;
   try {
     if (end <= 0) throw new ExportError('The timeline is empty.');
@@ -222,7 +228,7 @@ export async function runExport(
     const problems = exportProblems(p, library, plan.range);
     if (problems.length) throw new ExportError(`The render would not match the timeline: ${problems.join('; ')}.`);
     if (!plan.audioCodec && hasAudibleAudio(p, plan.range) && !plan.acceptSilence) throw new ExportError('This browser cannot encode audio; confirm rendering without sound first.');
-    const ft = frameTicks(rate);
+    const ft = nominalFrameTicks(rate);
     const pictures = plan.videoCodec !== null;
     const canvas = new OffscreenCanvas(width, height);
     if (pictures) {
@@ -231,6 +237,7 @@ export async function runExport(
     }
     pcm = new PcmCache(library);
     pitch = new PitchCache(library, pcm, workerBackend);
+    eventFx = new EventFxCache(library, workerBackend);
     const target: Target = file ? new StreamTarget(guardedStream(file), { chunked: true }) : new BufferTarget();
     const format = plan.container === 'mp4' ? new Mp4OutputFormat({ fastStart: file ? false : 'in-memory' })
       : plan.container === 'webm' ? new WebMOutputFormat()
@@ -247,6 +254,7 @@ export async function runExport(
     const totalSamples = r.s1;
     const mixPcm = pcm;
     const mixPitch = pitch;
+    const mixFx = eventFx;
     const addAudioUntil = async (tick: Ticks) => {
       if (!audio) return;
       const until = Math.min(totalSamples, Math.ceil((tick * sampleRate) / TICKS_PER_SECOND));
@@ -257,8 +265,9 @@ export async function runExport(
         await Promise.all(neededAudio(p, mixPcm, t0, t1).map((r) => mixPcm.load(r.assetId, r.i0, r.i1)));
         // Pitched audio is required like any other: a failure fails the render, never plays unshifted.
         await mixPitch.prepare(p, t0, t1, true).catch((e: Error) => { throw new ExportError(`${e.message} The render was stopped.`); });
+        await mixFx.prepare(p, mixPcm, mixPitch, t0, t1, true).catch((e: Error) => { throw new ExportError(`Audio Event FX: ${e.message} The render was stopped.`); });
         const data = new Float32Array(n * 2);
-        if (mixInto(p, mixPcm, audioDone, n, data.subarray(0, n), data.subarray(n), mixPitch)) throw new ExportError('Some audio could not be decoded or processed for export.');
+        if (mixInto(p, mixPcm, audioDone, n, data.subarray(0, n), data.subarray(n), mixPitch, mixFx)) throw new ExportError('Some audio could not be decoded or processed for export.');
         // The file's timestamps start at zero; the project is evaluated at its own times.
         const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: (audioDone - r.s0) / sampleRate });
         try {
@@ -283,7 +292,8 @@ export async function runExport(
     }
     for (let i = r.f0; video && compositor && frames && i < r.f1; i++) {
       aborted();
-      const t = i * ft;
+      const t = frameStart(i, rate);
+      const next = frameStart(i + 1, rate);
       await addAudioUntil(t + TICKS_PER_SECOND);
       const built = await buildFrame(p, t, library, frames, 'sequential', true);
       try {
@@ -292,8 +302,8 @@ export async function runExport(
         built.release();
       }
       if (compositor.lost) throw new ExportError('The graphics context was lost during export.');
-      await video.add((t - r.start) / TICKS_PER_SECOND, ft / TICKS_PER_SECOND);
-      frames.releaseLanes(0, new Set(videoLayers(p, t + ft).flatMap((x) => x.layers.map((l) => l.event.id))));
+      await video.add((t - r.start) / TICKS_PER_SECOND, (next - t) / TICKS_PER_SECOND);
+      frames.releaseLanes(0, new Set(videoLayers(p, next).flatMap((x) => x.layers.map((l) => l.event.id))));
       onProgress({ frame: i - r.f0 + 1, frames: r.frames, elapsedMs: performance.now() - started });
     }
     await addAudioUntil(r.end);
@@ -312,6 +322,7 @@ export async function runExport(
     frames?.dispose();
     compositor?.dispose();
     pitch?.dispose();
+    eventFx?.dispose();
     pcm?.clear();
   }
 }

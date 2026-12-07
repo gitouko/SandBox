@@ -19,12 +19,13 @@
 
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
-import { TICKS_PER_SECOND, floorToFrame, frameTicks, sampleTicks, type Ticks } from '../core/time.ts';
+import { TICKS_PER_SECOND, floorToFrame, nominalFrameTicks, sampleTicks, type Ticks } from '../core/time.ts';
 import { mixInto, neededAudio } from '../audio/mixer.ts';
 import { addClicks, type MetronomeOptions } from '../audio/metronome.ts';
 import { AudioOutput } from '../audio/output.ts';
 import type { PcmCache } from '../audio/pcm.ts';
 import type { PitchCache } from '../audio/pitch.ts';
+import type { EventFxCache } from '../audio/eventFx.ts';
 import type { FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import type { Compositor } from '../render/compositor.ts';
@@ -40,6 +41,8 @@ export interface PlayerDeps {
   frames: FrameProvider;
   pcm: PcmCache;
   pitch: PitchCache;
+  /** Audio Event FX processing. */
+  fx: EventFxCache;
   compositor: Compositor;
   /** Render pixels per frame pixel for the preview. */
   scale: () => number;
@@ -201,6 +204,7 @@ export class Player {
       loads.push(...neededAudio(p, this.deps.pcm, a, b).map((n) => this.deps.pcm.load(n.assetId, n.i0, n.i1)));
       // Pitched runs process from their start; a failure here only means that part plays silent.
       loads.push(this.deps.pitch.prepare(p, a, b).catch(() => {}));
+      loads.push(this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, a, b).catch(() => {}));
     }
     await Promise.race([Promise.all([...loads, this.draw(p, floorToFrame(start, p.settings.rate), 'sequential')]), new Promise((r) => setTimeout(r, 3000))]);
     if (generation !== this.generation) return;
@@ -256,6 +260,7 @@ export class Player {
     for (const [a, b] of this.ahead(audible, PREFETCH_SECONDS * TICKS_PER_SECOND, tps)) {
       for (const n of neededAudio(p, this.deps.pcm, a, b)) void this.deps.pcm.load(n.assetId, n.i0, n.i1);
       this.deps.pitch.prepare(p, a, b).catch(() => {});
+      this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, a, b).catch(() => {});
     }
     while (this.scheduledTo < target) {
       const l = new Float32Array(BLOCK);
@@ -265,7 +270,7 @@ export class Player {
       for (let i = 0; i < BLOCK;) {
         const s = this.projectSample(this.scheduledTo + i);
         const n = this.loopSamples ? Math.min(BLOCK - i, this.loopSamples[1] - s) : BLOCK - i;
-        missing = mixInto(p, this.deps.pcm, s, n, l.subarray(i, i + n), r.subarray(i, i + n), this.deps.pitch) || missing;
+        missing = mixInto(p, this.deps.pcm, s, n, l.subarray(i, i + n), r.subarray(i, i + n), this.deps.pitch, this.deps.fx) || missing;
         const click = this.deps.metronome?.();
         if (click) addClicks(p.settings, s, n, l.subarray(i, i + n), r.subarray(i, i + n), click, this.loopSamples ? this.loopSamples[0] : -Infinity);
         i += n;
@@ -297,7 +302,7 @@ export class Player {
     if (loop && aim >= loop[1]) aim = loop[0] + ((aim - loop[1]) % (loop[1] - loop[0]));
     const ft = floorToFrame(Math.min(end - 1, aim), p.settings.rate);
     if (!this.drawing && ft !== this.lastShown) {
-      if (this.lastShown >= 0 && ft - this.lastShown > frameTicks(p.settings.rate)) this.droppedFrames += (ft - this.lastShown) / frameTicks(p.settings.rate) - 1;
+      if (this.lastShown >= 0 && ft - this.lastShown > nominalFrameTicks(p.settings.rate) + 1) this.droppedFrames += Math.round((ft - this.lastShown) / nominalFrameTicks(p.settings.rate)) - 1;
       this.drawing = true;
       const generation = this.generation;
       void this.draw(p, ft, 'sequential').finally(() => {

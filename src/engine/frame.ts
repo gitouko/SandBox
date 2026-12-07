@@ -98,6 +98,11 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       return { ...base, key: gen.anim ? `gen:${e.id}` : `gen:${gen.generator}:${sig}`, version: sig, orientation: 0, source: () => null, generate: generatedUniforms(gen.generator, q, frame) };
     }
     const asset = p.assets[e.source.assetId];
+    // Media FX (0.2.1): the entry's own chain, at the media time this event reads, before the event's chain and Pan/Crop.
+    if (asset?.effects?.length) {
+      const mt = mediaTime(asset, sourceTime(e, t));
+      base.pre = [...asset.effects.map((fx) => effectAt(fx, mt)), ...base.pre];
+    }
     const media = library.get(e.source.assetId);
     const name = asset?.name ?? e.source.assetId;
     const at = () => formatTimecode(t, p.settings.rate);

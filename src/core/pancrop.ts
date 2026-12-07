@@ -66,14 +66,20 @@ export function evalPan(pc: PanCrop, t: Ticks): PanState {
   const b = keys[i + 1];
   const u = progress(a, (t - a.time) / (b.time - a.time));
   if (u === 0) return stateOf(a);
+  // A flip that changes between two keys (0.2.1): the size is interpolated signed, as VEGAS's keys
+  // (a negative width or height) are, so the picture flips where the size passes through zero.
+  const signed = (a0: number, af: boolean, b0: number, bf: boolean) => lerp(af ? -a0 : a0, bf ? -b0 : b0, u);
+  const sw = a.flipH !== b.flipH ? signed(a.w, a.flipH, b.w, b.flipH) : null;
+  const sh = a.flipV !== b.flipV ? signed(a.h, a.flipV, b.h, b.flipV) : null;
   return {
     x: lerp(a.x, b.x, u),
     y: lerp(a.y, b.y, u),
-    w: lerp(a.w, b.w, u),
-    h: lerp(a.h, b.h, u),
+    w: sw === null ? lerp(a.w, b.w, u) : Math.max(1e-3, Math.abs(sw)),
+    h: sh === null ? lerp(a.h, b.h, u) : Math.max(1e-3, Math.abs(sh)),
     rotation: lerp(a.rotation, b.rotation, u),
-    flipH: a.flipH,
-    flipV: a.flipV,
+    // (At the crossing itself, within rounding, the picture is not flipped yet.)
+    flipH: sw === null ? a.flipH : sw < -1e-6,
+    flipV: sh === null ? a.flipV : sh < -1e-6,
     crop: [lerp(a.crop[0], b.crop[0], u), lerp(a.crop[1], b.crop[1], u), lerp(a.crop[2], b.crop[2], u), lerp(a.crop[3], b.crop[3], u)],
   };
 }
@@ -100,7 +106,9 @@ export function setPanAt(pc: PanCrop, t: Ticks, state: PanState): PanCrop {
 /** Adds a keyframe holding the current interpolated value, without changing the motion; no-op if one exists at `t`. */
 export function addKey(pc: PanCrop, t: Ticks): PanCrop {
   if (keyIndexAt(pc, t) >= 0) return pc;
-  return { ...pc, keys: insertKey(pc.keys, t, stateOf, withState) };
+  // The new key holds exactly the state shown there (a flip crossing included: see `evalPan`).
+  const state = evalPan(pc, t);
+  return { ...pc, keys: insertKey(pc.keys, t, stateOf, withState).map((k) => (k.time === t ? withState(k, state) : k)) };
 }
 
 /** Removes the key at `t`; the last remaining key is never removed. */

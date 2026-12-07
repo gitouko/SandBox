@@ -38,7 +38,7 @@
  */
 
 import type { AudioEvent, FadeCurve, Id, Project, TimelineEvent, Track, VideoEvent } from './model.ts';
-import { eventEnd, isRetimed, sourceDelta } from './model.ts';
+import { eventEnd, sourceBase, sourceDelta } from './model.ts';
 import type { Ticks } from './time.ts';
 import { ease } from './anim.ts';
 import { compositeTree, playingVideoTracks, trackDepth } from './compositing.ts';
@@ -78,11 +78,10 @@ const indexCache = new WeakMap<Track, TrackIndex>();
 /** Same source, continuing: `b` could be the right half of a split of `a` (source time continues across the cut). */
 function continuesFrom(a: TimelineEvent, b: TimelineEvent): boolean {
   if (a.type !== b.type || eventEnd(a) !== b.start || a.offset + a.length !== b.offset) return false;
-  // Retimed halves continue when they read on at the same rate and direction (within the rounding of one split).
-  if (isRetimed(a) || isRetimed(b)) {
-    if ((a.rate ?? 1) !== (b.rate ?? 1) || !!a.reverse !== !!b.reverse || !isRetimed(a) || !isRetimed(b)) return false;
-    if (Math.abs(a.sourceStart! + sourceDelta(a, a.length) - b.sourceStart!) > 1) return false;
-  }
+  // Both clocks continue: the source at the same rate and direction (within the rounding of one split).
+  if ((a.rate ?? 1) !== (b.rate ?? 1) || !!a.reverse !== !!b.reverse) return false;
+  if (Math.abs(sourceBase(a) + sourceDelta(a, a.length) - sourceBase(b)) > 1) return false;
+  if (a.type === 'audio' && b.type === 'audio' && (a.preservePitch ?? true) !== (b.preservePitch ?? true)) return false;
   const sa = a.source;
   const sb = b.source;
   if (sa.kind !== sb.kind) return false;

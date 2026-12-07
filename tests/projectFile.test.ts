@@ -41,7 +41,8 @@ test('rejects invalid values instead of loading them', () => {
   bad((d) => { d.project.tracks[0].events[0].length = 0; }, /length/);
   bad((d) => { d.project.tracks[0].events[0].start = 1.5; }, /whole number/);
   bad((d) => { d.project.tracks[0].events[0].source.assetId = 'missing'; }, /unknown asset/);
-  bad((d) => { d.project.settings.rate = { num: 11, den: 1 }; }, /frame rate/);
+  bad((d) => { d.project.settings.rate = { num: 241, den: 1 }; }, /frame rate/);
+  bad((d) => { d.project.settings.rate = { num: 0, den: 1 }; }, /rate/);
   bad((d) => { d.project.tracks[0].events[0].panCrop.keys = []; }, /at least one keyframe/);
   bad((d) => { d.project.tracks[1].events.push(structuredClone(d.project.tracks[1].events[0])); }, /duplicate/);
   bad((d) => { d.project.tracks[0].events[0].id = '<script>'; }, /identifier/);

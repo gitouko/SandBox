@@ -7,9 +7,9 @@ import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
 import { TimelineBar } from './timelineBar.ts';
 import { RIPPLE_SCOPES } from '../core/ripple.ts';
-import { aboutDialog, eventPropertiesDialog, exportDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
+import { aboutDialog, eventPropertiesDialog, exportDialog, mediaPropertiesDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
 import { ChainWindow } from './chainWindow.ts';
-import { importReportDialog } from './importReport.ts';
+import { importReportDialog, recoveryDialog } from './importReport.ts';
 import { VegFormatError } from '../core/veg/riff.ts';
 import { ExternalPreview } from './externalPreview.ts';
 import { transitionWindow } from './transitionWindow.ts';
@@ -73,12 +73,19 @@ export class Workspace {
     // Opening keeps a selection that includes the event (effects may have just been added to all of it).
     const openEvent = (id: string, tab?: string) => { if (!app.selection.has(id)) app.select([id]); this.eventWindow.open(id, tab); };
     this.timeline.onOpenEvent = openEvent;
-    for (const o of Object.values(this.organizers)) o.onOpenEvent = openEvent;
+    for (const o of Object.values(this.organizers)) {
+      o.onOpenEvent = openEvent;
+      o.onOpenAudioFx = (id) => this.chainWindow.open({ kind: 'event', eventId: id });
+    }
     this.timeline.onTransition = (id, edge) => transitionWindow(app, id, edge);
     this.timeline.onTimeSelection = () => timeSelectionDialog(app);
     this.timeline.onRenderSelection = () => exportDialog(app, true);
     this.media.onRelink = (a) => relinkDialog(app, a);
     this.media.onReplace = (a) => void replaceMediaDialog(app, a);
+    this.media.onMediaFx = (a) => this.chainWindow.open({ kind: 'media', assetId: a.id });
+    this.media.onProperties = (a) => mediaPropertiesDialog(app, a, (x) => this.chainWindow.open({ kind: 'media', assetId: x.id }), (x) => void replaceMediaDialog(app, x));
+    this.timeline.onAudioFx = (id) => this.chainWindow.open({ kind: 'event', eventId: id });
+    this.timeline.onMediaFx = (id) => this.chainWindow.open({ kind: 'media', assetId: id });
     this.timeline.onProperties = () => eventPropertiesDialog(app);
 
     const menus: [string, () => (MenuItem | null)[]][] = [
@@ -95,6 +102,7 @@ export class Workspace {
         { label: 'Import Media…', key: 'Ctrl+I', run: () => void this.importMedia() },
         { label: 'Locate Missing Media…', run: () => relinkDialog(app), disabled: !app.missingAssets().length },
         { label: 'Native Import Report…', run: () => { if (app.importReport) importReportDialog(app, app.importReport); }, disabled: !app.importReport },
+        { label: 'Re-evaluate Native Compatibility…', run: () => recoveryDialog(app), title: 'Native effects this project keeps without rendering become SandBox effects where SandBox has them now (one undo step)' },
         null,
         { label: 'Render As…', key: 'Ctrl+M', run: () => exportDialog(app) },
         { label: 'Render Time Selection…', run: () => exportDialog(app, true), disabled: !app.timeSelection },

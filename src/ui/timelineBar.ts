@@ -10,7 +10,7 @@ import type { App } from '../app.ts';
 import { projectEnd } from '../core/model.ts';
 import { RIPPLE_SCOPES } from '../core/ripple.ts';
 import { formatRuler, parseRuler } from '../core/timing.ts';
-import { frameTicks, type Ticks } from '../core/time.ts';
+import { framesToTicks, longestFrame, ticksToFrames, type Ticks } from '../core/time.ts';
 import { h, iconButton, numberControl, type NumberControl } from './dom.ts';
 import { showMenu } from './menu.ts';
 
@@ -45,14 +45,14 @@ export class TimelineBar {
       const s = () => app.project.settings;
       const c = numberControl(label, 0, {
         step: 1, min, title,
-        format: (frames) => formatRuler(Math.round(frames * frameTicks(s().rate)), s()),
-        parse: (text) => { const t = parseRuler(text, s()); return t === null ? null : t / frameTicks(s().rate); },
-        onInput: (frames, final) => { if (final) onInput(Math.round(frames * frameTicks(s().rate))); },
+        format: (frames) => formatRuler(framesToTicks(frames, s().rate), s()),
+        parse: (text) => { const t = parseRuler(text, s()); return t === null ? null : ticksToFrames(t, s().rate); },
+        onInput: (frames, final) => { if (final) onInput(framesToTicks(frames, s().rate)); },
       });
       c.el.classList.add('time-field');
       return c;
     };
-    const ft = () => frameTicks(app.project.settings.rate);
+    const ft = () => longestFrame(app.project.settings.rate);
     const sel = () => app.timeSelection ?? [app.time, app.time];
     this.cursor = time('Cursor', 'Cursor position (type a time to go there)', (t) => app.seek(t));
     this.selStart = time('Start', 'Start of the time selection', (t) => { const [, b] = sel(); app.setTimeSelection([t, Math.max(b, t + ft())]); });
@@ -76,6 +76,7 @@ export class TimelineBar {
         iconButton('trimStart', 'Trim Start: the selected events start at the cursor (Alt+[)', () => hooks.trim('start')),
         iconButton('trimEnd', 'Trim End: the selected events end at the cursor (Alt+])', () => hooks.trim('end')),
         iconButton('split', 'Split (S)', () => app.split()),
+        toggle('stretch', 'Time Stretch/Compress tool: dragging an event edge changes its speed instead of trimming it (Ctrl+drag does it at any time)', () => pr().stretchTool, () => app.setPref('stretchTool', !pr().stretchTool)),
         sep(),
         iconButton('marker', 'Insert Marker (M)', () => app.insertMarker()),
         sep(),
@@ -83,7 +84,7 @@ export class TimelineBar {
         toggle('xfade', 'Automatic crossfades for overlaps created from now on (existing overlaps stay as they are)', () => app.project.settings.autoCrossfade, hooks.toggleCrossfades),
         h('span', { class: 'split-btn' }, ripple, rippleMode),
         toggle('ungroup', 'Ignore Event Grouping (Ctrl+Shift+U): edits act on events alone; groups are kept', () => pr().ignoreGrouping, () => app.setPref('ignoreGrouping', !pr().ignoreGrouping)),
-        toggle('fxOff', 'Bypass All Audio FX: track audio effects are left out of playback and renders', () => pr().bypassAudioFx, () => app.setPref('bypassAudioFx', !pr().bypassAudioFx)),
+        toggle('fxOff', 'Bypass All Audio FX: track and event audio effects are left out of playback and renders (pitch, speed, gain and fades stay)', () => pr().bypassAudioFx, () => app.setPref('bypassAudioFx', !pr().bypassAudioFx)),
         h('span', { class: 'spacer' }),
         this.cursor.el,
         sep(),
@@ -94,7 +95,8 @@ export class TimelineBar {
 
   render(): void {
     const app = this.app;
-    const ft = frameTicks(app.project.settings.rate);
+    const rate = app.project.settings.rate;
+    const fr = (t: Ticks) => ticksToFrames(t, rate);
     for (const [b, on] of this.switches) {
       const v = on();
       b.classList.toggle('on', v);
@@ -104,13 +106,13 @@ export class TimelineBar {
     this.playBtn.replaceChildren(iconButton(playing ? 'pause' : 'play', '', () => {}).firstChild!);
     this.playBtn.title = playing ? 'Pause (Space)' : 'Play (Space)';
     this.playBtn.setAttribute('aria-label', this.playBtn.title);
-    this.cursor.set(app.time / ft);
+    this.cursor.set(fr(app.time));
     const sel = app.timeSelection;
     for (const c of [this.selStart, this.selEnd, this.selLength]) c.setDisabled(false);
     if (sel) {
-      this.selStart.set(sel[0] / ft);
-      this.selEnd.set(sel[1] / ft);
-      this.selLength.set((sel[1] - sel[0]) / ft);
+      this.selStart.set(fr(sel[0]));
+      this.selEnd.set(fr(sel[1]));
+      this.selLength.set(fr(sel[1] - sel[0]));
     } else {
       this.selStart.setMixed('none');
       this.selEnd.setMixed('none');

@@ -19,7 +19,7 @@
 
 import type { GridSpacing, GridUnit, ProjectSettings, RulerFormat, RulerSettings } from './model.ts';
 import { DEFAULT_GRID, DEFAULT_RULER } from './model.ts';
-import { TICKS_PER_SECOND, frameTicks, formatTimecode, parseTimecode, sampleTicks, type Rate, type Ticks } from './time.ts';
+import { TICKS_PER_SECOND, frameAt, frameStart, formatTimecode, nominalFrameTicks, parseTimecode, sampleTicks, type Rate, type Ticks } from './time.ts';
 
 export const RULER_FORMATS: { value: RulerFormat; label: string }[] = [
   { value: 'time-frames', label: 'Time & Frames' },
@@ -91,7 +91,7 @@ export function unitTicks(unit: GridUnit, s: ProjectSettings): number | null {
     case 'ruler': return null;
     case 'beat': return beatTicks(r);
     case 'measure': return measureTicks(r);
-    case 'frame': return frameTicks(s.rate);
+    case 'frame': return nominalFrameTicks(s.rate);
     case 'sample': return sampleTicks(s.sampleRate);
     case 'second': return TICKS_PER_SECOND;
     case 'millisecond': return TICKS_PER_SECOND / 1000;
@@ -177,7 +177,7 @@ export function formatRuler(t: Ticks, s: ProjectSettings, format: RulerFormat = 
   const r = rulerOf(s);
   const shown = Math.max(0, t + (format === 'measures-beats' ? 0 : r.start));
   switch (format) {
-    case 'frames': return String(Math.floor(shown / frameTicks(s.rate)));
+    case 'frames': return String(frameAt(shown, s.rate));
     case 'time': {
       const ms = Math.floor((shown * 1000) / TICKS_PER_SECOND);
       return `${two(Math.floor(ms / 3_600_000))}:${two(Math.floor(ms / 60_000) % 60)}:${two(Math.floor(ms / 1000) % 60)}.${three(ms % 1000)}`;
@@ -188,7 +188,7 @@ export function formatRuler(t: Ticks, s: ProjectSettings, format: RulerFormat = 
     case 'samples': return String(Math.floor(shown / sampleTicks(s.sampleRate)));
     case 'measures-beats': return formatMeasures(shown, r);
     case 'smpte-drop':
-      if (dropFramesPerMinute(s.rate)) return formatDropFrame(Math.floor(shown / frameTicks(s.rate)), s.rate);
+      if (dropFramesPerMinute(s.rate)) return formatDropFrame(frameAt(shown, s.rate), s.rate);
       return formatTimecode(shown, s.rate);
     default: return formatTimecode(shown, s.rate);
   }
@@ -209,7 +209,7 @@ export function parseRuler(text: string, s: ProjectSettings, format: RulerFormat
   const back = (v: number | null) => (v === null || !Number.isFinite(v) ? null : v - offset);
   const count = /^\d+(\.\d+)?$/.test(t) ? Number(t) : null;
   switch (format) {
-    case 'frames': return count === null ? null : back(Math.round(count) * frameTicks(s.rate));
+    case 'frames': return count === null ? null : back(frameStart(Math.round(count), s.rate));
     case 'samples': return count === null ? null : back(Math.round(count) * sampleTicks(s.sampleRate));
     case 'milliseconds': return count === null ? null : back(Math.round(count * (TICKS_PER_SECOND / 1000)));
     case 'microseconds': return count === null ? null : back(Math.round(count * (TICKS_PER_SECOND / 1_000_000)));
@@ -226,7 +226,7 @@ export function parseRuler(text: string, s: ProjectSettings, format: RulerFormat
       const m = /^(\d+):(\d+):(\d+)[;:.](\d+)$/.exec(t);
       if (m && dropFramesPerMinute(s.rate)) {
         const n = dropFrameNumber(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]), s.rate);
-        return n === null ? null : back(n * frameTicks(s.rate));
+        return n === null ? null : back(frameStart(n, s.rate));
       }
       break;
     }

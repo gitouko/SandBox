@@ -356,7 +356,8 @@ with sync_playwright() as p:
     same = all({**a, 'source': None, 'panCrop': None} == {**b, 'source': None, 'panCrop': None} for a, b in zip(evs0, evs1) if a['source'].get('kind') == 'media')
     keys_same = all(a['panCrop']['keys'] == b['panCrop']['keys'] for a, b in zip(evs0, evs1) if a['type'] == 'video')
     refs = {tuple(b['panCrop'].get('ref', [])) for b in evs1 if b['type'] == 'video' and b['source']['kind'] == 'media'}
-    check('11. replacing keeps every event\'s timing, offsets, effects, pitch, gain and keyframes', len(new_id) == 1 and old_id not in pr['assets'] and same and keys_same and all(e['source'].get('assetId') in (None, new_id[0]) for e in evs1 if e['source']['kind'] == 'media'))
+    # 0.2.1: a media entry keeps its identity when its file is replaced (it now reads clipB.webm).
+    check('11. replacing keeps every event\'s timing, offsets, effects, pitch, gain and keyframes', not new_id and old_id in pr['assets'] and pr['assets'][old_id]['name'] == 'clipB.webm' and same and keys_same and all(e['source'].get('assetId') in (None, old_id) for e in evs1 if e['source']['kind'] == 'media'))
     check('11. Pan/Crop keeps its keys in the old picture\'s coordinates (reference size recorded)', refs == {(624, 352)}, str(refs))
     check('11. a different aspect ratio is explained before replacing', any('shape differs' in n for n in note), ' | '.join(note)[:200])
     shown = pixels_at(page, int(0.25 * TPS))  # inside the first event (the 0.1.2 fixture has a gap at 0.5 s)

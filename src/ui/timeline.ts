@@ -8,15 +8,16 @@ import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
 import { AUDIO_CHANNELS, eventEnd, findEvent, projectEnd, sourceLimit } from '../core/model.ts';
 import { rippleMove, rippleTrim } from '../core/ripple.ts';
-import { updateEvent, addTrack, expandGroups, insertText, moveEvents, moveTrack, removeTrack, setAudioFade, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
+import { PAN_CROP, setPreservePitch, setRate, setReverse, stretchEvents, updateEvent, addTrack, expandGroups, insertText, moveEvents, moveTrack, removeTrack, setAudioFade, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
 import { chainOf, crossfadePartner, explicitFades, fadeShape, fadeSpecs } from '../core/timeline.ts';
 import { formatRuler, gridLines, gridOf, measureTicks, beatTicks, nearestGrid, rulerOf, spacingTicks } from '../core/timing.ts';
 import { isEffectKind } from '../core/effects.ts';
+import { isAudioEffectKind } from '../core/audioEffects.ts';
 import { GENERATOR_INFO, isGeneratorKind } from '../core/generators.ts';
 import { componentById, PITCH_SHIFT_ID } from '../core/components.ts';
 import { eventFades, eventsInRange, videoFades } from '../core/timeline.ts';
 import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, isTransitionKind } from '../core/transitions.ts';
-import { TICKS_PER_SECOND, frameTicks, parseTimecode, snapToFrame, type Ticks } from '../core/time.ts';
+import { TICKS_PER_SECOND, nominalFrameTicks, parseTimecode, snapToFrame, type Ticks } from '../core/time.ts';
 import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMakeParent, compositingFamily, isCompositingParent, parentMode, trackDepth, trackMode, type CompositeMode } from '../core/compositing.ts';
 import { dbField, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
 import { showMenu, type MenuItem } from './menu.ts';
@@ -27,6 +28,8 @@ const MARKER_BAR = 16;
 const RULER = 44;
 const RULER_TOP = MARKER_BAR;
 const EDGE = 6;
+/** Height of an event's head strip (its name and buttons). */
+const EVENT_HEAD = 15;
 const SNAP_PX = 8;
 /** Audio fade handles: the top corners of an audio event. */
 const FADE_GRIP = 8;
@@ -108,6 +111,8 @@ interface SnapHit {
 type Drag =
   | { kind: 'move'; base: Project; ids: Id[]; x0: number; y0: number; startTrack: number; type: TrackType; started: boolean; anchor: TimelineEvent; clickT: Ticks; video: boolean; shiftClick: 'range' | 'add-range' | null }
   | { kind: 'trim'; base: Project; ids: Id[]; edge: 'start' | 'end'; x0: number; anchor: TimelineEvent; video: boolean }
+  /** Time Stretch/Compress (Ctrl+drag an edge, or the tool): the edge moves, the source read stays; a Ctrl+click without a drag toggles the selection. */
+  | { kind: 'stretch'; base: Project; ids: Id[]; edge: 'start' | 'end'; x0: number; anchor: TimelineEvent; video: boolean; started: boolean; toggle: boolean }
   /** An audio event's fade handle: the fade of every selected audio event follows. */
   | { kind: 'fade'; base: Project; ids: Id[]; edge: 'in' | 'out'; x0: number; anchor: AudioEvent }
   | { kind: 'marker'; id: Id; x0: number; base: Ticks; started: boolean; project?: Project }
@@ -229,6 +234,16 @@ export class TimelineView {
     return r ? { y: r.y, h: r.h } : null;
   }
 
+  /** An event's box and head buttons on the canvas (CSS pixels), for automated checks; null if not shown. */
+  eventBox(id: Id): { x0: number; x1: number; y: number; h: number; buttons: { which: 'fx' | 'pancrop'; x: number; y: number; w: number; h: number }[] } | null {
+    for (const r of this.rows()) {
+      const e = r.track.events.find((x) => x.id === id);
+      if (!e) continue;
+      return { x0: this.x(e.start), x1: this.x(eventEnd(e)), y: r.y, h: r.h, buttons: this.eventButtons(e, r.y + 2, this.canvas.clientWidth) };
+    }
+    return null;
+  }
+
   private rowAt(y: number) {
     return this.rows().find((r) => y >= r.y && y < r.y + r.h) ?? null;
   }
@@ -271,6 +286,30 @@ export class TimelineView {
   setVisible(seconds: number): void {
     const w = this.canvas.clientWidth || 1;
     this.zoom(w / Math.max(0.01, seconds) / this.pxPerSecond);
+  }
+
+  /**
+   * The buttons drawn at the right end of an event's head strip, where the visible part of the
+   * event is wide enough: Event FX (video and audio) and Pan/Crop (video media and generators).
+   * They are always reachable, whatever transitions or fades cover the event's body.
+   */
+  private eventButtons(e: TimelineEvent, top: number, viewW: number): { which: 'fx' | 'pancrop'; x: number; y: number; w: number; h: number }[] {
+    const x0 = Math.max(-2, this.x(e.start));
+    const x1 = Math.min(viewW + 2, this.x(eventEnd(e)));
+    const kinds: ('fx' | 'pancrop')[] = e.type === 'video' ? ['pancrop', 'fx'] : ['fx'];
+    const w = 17;
+    if (x1 - x0 < kinds.length * (w + 2) + 24) return [];
+    return kinds.map((which, i) => ({ which, x: x1 - (kinds.length - i) * (w + 2) - 1, y: top + 1, w, h: EVENT_HEAD - 2 }));
+  }
+
+  /** The event head button under the point, if any. */
+  private buttonAt(x: number, y: number): { event: TimelineEvent; which: 'fx' | 'pancrop' } | null {
+    const row = this.rowAt(y);
+    if (!row || y > row.y + 2 + EVENT_HEAD) return null;
+    const hit = this.hit(x, y);
+    if (!hit) return null;
+    const b = this.eventButtons(hit.event, row.y + 2, this.canvas.clientWidth).find((r) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
+    return b ? { event: hit.event, which: b.which } : null;
   }
 
   /** Vertical zoom of the track rows. */
@@ -494,6 +533,13 @@ export class TimelineView {
     const app = this.app;
     const row = this.rowAt(y);
     if (row) app.activeTrack = row.track.id;
+    const button = !e.shiftKey && !(e.ctrlKey || e.metaKey) ? this.buttonAt(x, y) : null;
+    if (button) {
+      this.drag = null;
+      if (!app.selection.has(button.event.id)) app.select([button.event.id]);
+      this.openEventFx(button.event, button.which);
+      return;
+    }
     const fade = !e.shiftKey && !(e.ctrlKey || e.metaKey) ? this.fadeAt(x, y) : null;
     if (fade) {
       if (!app.selection.has(fade.event.id)) app.select([fade.event.id]);
@@ -512,6 +558,14 @@ export class TimelineView {
       return;
     }
     const trackIndex = app.project.tracks.indexOf(hit.track);
+    // Time Stretch/Compress: Ctrl+drag an edge (VEGAS), or any edge drag with the tool on.
+    if (hit.zone !== 'body' && !e.shiftKey && (ctrl || app.prefs.stretchTool)) {
+      const toggle = ctrl && !app.prefs.stretchTool;
+      if (!toggle && !app.selection.has(hit.event.id)) app.select([hit.event.id]);
+      const ids = app.selection.has(hit.event.id) ? [...app.selection] : [...expandGroups(app.project, [hit.event.id])];
+      this.drag = { kind: 'stretch', base: app.project, ids, edge: hit.zone, x0: x, anchor: hit.event, video: allEventsIn(app.project, ids).some((ev) => ev.type === 'video'), started: false, toggle };
+      return;
+    }
     // Shift+click: decided on release (a range); dragging with Shift instead moves with snapping inverted.
     const shiftClick: 'range' | 'add-range' | null = e.shiftKey ? (ctrl ? 'add-range' : 'range') : null;
     if (!shiftClick) {
@@ -544,11 +598,18 @@ export class TimelineView {
     const [x, y] = this.local(e);
     const d = this.drag;
     if (!d) {
+      const button = y >= RULER ? this.buttonAt(x, y) : null;
+      if (button) {
+        this.canvas.style.cursor = 'pointer';
+        this.canvas.title = button.which === 'pancrop' ? 'Event Pan/Crop' : button.event.type === 'audio' ? 'Audio Event FX' : 'Event FX';
+        return;
+      }
       const fade = y >= RULER ? this.fadeAt(x, y) : null;
       const hit = y >= RULER && !fade ? this.hit(x, y) : null;
       const range = y >= RULER_TOP && y < RULER ? this.rangeZone(x, y) : null;
       const marker = y < MARKER_BAR ? this.markerAt(x) : null;
-      this.canvas.style.cursor = fade ? (fade.edge === 'in' ? 'ne-resize' : 'nw-resize') : hit ? (hit.zone === 'body' ? 'grab' : 'ew-resize') : marker ? 'grab' : range === 'start' || range === 'end' ? 'ew-resize' : range === 'move' ? 'grab' : y < RULER && y >= RULER_TOP ? 'text' : 'default';
+      const stretching = !!hit && hit.zone !== 'body' && (e.ctrlKey || e.metaKey || this.app.prefs.stretchTool);
+      this.canvas.style.cursor = fade ? (fade.edge === 'in' ? 'ne-resize' : 'nw-resize') : hit ? (hit.zone === 'body' ? 'grab' : stretching ? 'col-resize' : 'ew-resize') : marker ? 'grab' : range === 'start' || range === 'end' ? 'ew-resize' : range === 'move' ? 'grab' : y < RULER && y >= RULER_TOP ? 'text' : 'default';
       this.canvas.title = marker ? `Marker ${(this.app.project.markers ?? []).indexOf(marker) + 1}${marker.name ? `: ${marker.name}` : ''} at ${formatRuler(marker.time, this.app.project.settings)} (drag to move, double-click to rename, right-click for more)` : fade ? `Fade ${fade.edge}: drag to change` : '';
       return;
     }
@@ -595,6 +656,17 @@ export class TimelineView {
       const len = d.edge === 'in' ? target - s0 : s1 - target;
       // Every selected audio event gets the same fade length (limited to its own length).
       this.app.update(setAudioFade(d.base, d.ids, d.edge, Math.max(0, len)));
+    } else if (d.kind === 'stretch') {
+      if (!d.started) {
+        if (Math.abs(x - d.x0) < 3) return;
+        d.started = true;
+        this.app.begin();
+      }
+      const edgeT = d.edge === 'start' ? d.anchor.start : eventEnd(d.anchor);
+      const target = this.snap(edgeT + (x - d.x0) / this.pxPerTick, new Set(d.ids), { video: d.video, trackIds: this.tracksOf(d.base, d.ids) });
+      this.app.update(stretchEvents(d.base, d.ids, d.edge, target - edgeT));
+      const now = findEvent(this.app.project, d.anchor.id)?.event;
+      if (now) this.canvas.title = `Time stretch: ×${(now.rate ?? 1).toFixed(3)} (${formatRuler(now.length, this.app.project.settings)})`;
     } else if (d.kind === 'trim') {
       const exclude = new Set(d.ids);
       const edgeT = d.edge === 'start' ? d.anchor.start : eventEnd(d.anchor);
@@ -655,6 +727,11 @@ export class TimelineView {
       // A click without a drag positions the cursor, as before.
       if (!d.started && d.mode === 'new') app.seek(app.place(Math.max(0, this.t(d.x0))));
     } else if (d.kind === 'trim') app.end('Trim');
+    else if (d.kind === 'stretch') {
+      if (d.started) app.end('Time stretch');
+      else if (d.toggle) app.toggleSelect(d.anchor.id);
+      this.canvas.title = '';
+    }
     else if (d.kind === 'fade') app.end(d.edge === 'in' ? 'Audio fade in' : 'Audio fade out');
     else if (d.kind === 'marker') {
       if (d.started) app.end('Move marker');
@@ -679,7 +756,7 @@ export class TimelineView {
 
   private cancelDrag(): void {
     const d = this.drag;
-    if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker') && d.started))) this.app.cancel();
+    if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker' || d.kind === 'stretch') && d.started))) this.app.cancel();
     if (d?.kind === 'range' && d.started) this.app.setTimeSelection(d.base);
     this.drag = null;
     this.snapHit = null;
@@ -723,7 +800,9 @@ export class TimelineView {
   /** The transition region (a fade-in or an exit fade of a video event) under the point. */
   private transitionAt(x: number, y: number): { event: VideoEvent; edge: 'in' | 'out' } | null {
     const row = this.rowAt(y);
-    if (!row || row.track.type !== 'video' || y < row.y + 2) return null;
+    // The event's head strip always belongs to the event itself (so a fully faded event can still be
+    // selected, dragged and opened); transitions are the body below it.
+    if (!row || row.track.type !== 'video' || y < row.y + 2 + EVENT_HEAD) return null;
     const t = this.t(x);
     const slack = 3 / this.pxPerTick;
     const list = eventsInRange(row.track, t - slack, t + slack);
@@ -799,6 +878,18 @@ export class TimelineView {
   }
 
   onOpenEvent: ((id: Id, tab?: string) => void) | null = null;
+  /** Opens an audio event's Audio Event FX. */
+  onAudioFx: ((id: Id) => void) | null = null;
+  /** Opens a media entry's Media FX. */
+  onMediaFx: ((assetId: Id) => void) | null = null;
+
+  /** Event FX (video: the first effect, or Pan/Crop when there is none; audio: Audio Event FX) or Pan/Crop. */
+  openEventFx(e: TimelineEvent, which: 'fx' | 'pancrop'): void {
+    if (!this.app.selection.has(e.id)) this.app.select([e.id]);
+    if (e.type === 'audio') { this.onAudioFx?.(e.id); return; }
+    const first = e.effects.find(() => true);
+    this.onOpenEvent?.(e.id, which === 'pancrop' || !first ? PAN_CROP : first.id);
+  }
   /** Opens a track's Track FX. */
   onTrackFx: ((trackId: Id) => void) | null = null;
 
@@ -859,6 +950,9 @@ export class TimelineView {
     const row = this.rowAt(y);
     const at = app.place(Math.max(0, this.t(x)));
     const tr = this.transitionAt(x, y);
+    // A transition's commands come first, then the event's own: an event covered by fades or
+    // crossfades keeps Event FX, Pan/Crop and Properties (0.2.1).
+    const transitionItems: (MenuItem | null)[] = [];
     if (tr) {
       const { event: ev, edge } = tr;
       const spec = edge === 'in' ? ev.transition : ev.transitionOut;
@@ -866,15 +960,14 @@ export class TimelineView {
       const partner = edge === 'in' ? crossfadePartner(track, ev.id) : null;
       const partners = partner ? [partner.id] : [];
       const explicit = edge === 'in' ? ev.fadeIn : ev.fadeOut;
-      showMenu(e.clientX, e.clientY, [
-        { label: 'Transition Properties…', run: () => this.onTransition?.(ev.id, edge) },
-        null,
-        ...TRANSITION_KINDS.map((k) => ({ label: TRANSITION_INFO[k].name, checked: (spec?.kind ?? 'dissolve') === k, run: () => app.edit(`${TRANSITION_INFO[k].name} transition`, (p) => setTransition(p, ev.id, edge, k === (spec?.kind ?? 'dissolve') ? spec ?? null : createTransition(k, undefined, spec?.interp ?? 'linear'))) })),
-        null,
+      // 0.2.0's label stays; the kinds move into a submenu now that the event's items follow.
+      transitionItems.push(
+        { label: 'Transition Properties…', title: partner ? 'The crossfade' : edge === 'in' ? 'The fade in' : 'The fade out', run: () => this.onTransition?.(ev.id, edge) },
+        { label: 'Transition Type', run: () => {}, items: TRANSITION_KINDS.map((k) => ({ label: TRANSITION_INFO[k].name, checked: (spec?.kind ?? 'dissolve') === k, run: () => app.edit(`${TRANSITION_INFO[k].name} transition`, (p) => setTransition(p, ev.id, edge, k === (spec?.kind ?? 'dissolve') ? spec ?? null : createTransition(k, undefined, spec?.interp ?? 'linear'))) })) },
         ...(partners.length ? [{ label: 'Remove Crossfade (cut)', run: () => app.edit('Remove crossfade', (p) => partners.reduce((q, a) => setCrossfade(q, a, ev.id, false), p)) }] : []),
         ...(explicit ? [{ label: edge === 'in' ? 'Remove Fade In' : 'Remove Fade Out', run: () => app.edit(edge === 'in' ? 'Remove fade in' : 'Remove fade out', (p) => setFade(p, ev.id, edge, 0)) }] : []),
-      ]);
-      return;
+        null,
+      );
     }
     if (hit) {
       if (!app.selection.has(hit.event.id)) app.select([hit.event.id]);
@@ -895,7 +988,23 @@ export class TimelineView {
           }), p)),
         })),
       }, null] : [];
+      const sel = app.selectedEvents();
+      const reversed = sel.length > 0 && sel.every((x) => !!x.reverse);
+      const rated = sel.some((x) => (x.rate ?? 1) !== 1);
+      const selAudio = sel.filter((x): x is AudioEvent => x.type === 'audio');
+      const playbackItems: (MenuItem | null)[] = [
+        { label: 'Reverse', checked: reversed, run: () => app.edit(reversed ? 'Play forward' : 'Reverse', (p) => setReverse(p, sel.map((x) => x.id), !reversed)) },
+        { label: 'Normal Speed', disabled: !rated, run: () => app.edit('Normal speed', (p) => setRate(p, sel.map((x) => x.id), 1)) },
+        ...(selAudio.length ? [{ label: 'Preserve Pitch', checked: selAudio.every((x) => x.preservePitch !== false), run: () => { const on = !selAudio.every((x) => x.preservePitch !== false); app.edit(on ? 'Preserve pitch' : 'Pitch follows rate', (p) => setPreservePitch(p, selAudio.map((x) => x.id), on)); } }] : []),
+        null,
+      ];
       showMenu(e.clientX, e.clientY, [
+        ...transitionItems,
+        { label: video ? 'Event FX…' : 'Audio Event FX…', run: () => this.openEventFx(hit.event, 'fx') },
+        ...(video ? [{ label: 'Event Pan/Crop…', run: () => this.openEventFx(hit.event, 'pancrop') }] : []),
+        ...(video && hit.event.source.kind === 'media' ? [{ label: 'Media FX…', title: 'Effects on this media entry wherever it is used (before Event FX and Pan/Crop)', run: () => { const src = hit.event.source; if (src.kind === 'media') this.onMediaFx?.(src.assetId); } }] : []),
+        { label: 'Properties…', key: 'Alt+Enter', run: () => this.onProperties?.() },
+        null,
         { label: 'Split at Cursor', key: 'S', run: () => app.split() },
         { label: 'Copy', key: 'Ctrl+C', run: () => app.copy() },
         { label: 'Cut', key: 'Ctrl+X', run: () => app.cut() },
@@ -906,10 +1015,9 @@ export class TimelineView {
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selectedEvents().some((ev) => ev.groupId) },
         null,
         ...(fadeItems.length ? [...fadeItems, null] : []),
+        ...playbackItems,
         ...channelItems,
-        { label: 'Event FX and Pan/Crop…', run: () => this.onOpenEvent?.(hit.event.id), disabled: !video },
-        { label: 'Properties…', key: 'Alt+Enter', run: () => this.onProperties?.() },
-      ]);
+      ].filter((x, i, a) => x !== null || (i > 0 && a[i - 1] !== null && i < a.length - 1)));
     } else if (row) {
       showMenu(e.clientX, e.clientY, [
         { label: 'Paste Here', key: 'Ctrl+V', run: () => { app.seek(at); app.paste(); }, disabled: !app.clipboard },
@@ -1042,6 +1150,10 @@ export class TimelineView {
       if (added) this.onOpenEvent?.(added.eventId, added.fxId);
     } else if (comp.type === 'audio-fx' && id === PITCH_SHIFT_ID) {
       if (hit?.event.type === 'audio') app.applyPitch(Number(pr.params.cents), hit.event.id);
+    } else if (comp.type === 'audio-fx' && isAudioEffectKind(id)) {
+      if (hit?.event.type !== 'audio') { app.notify('Drop audio effects onto audio events.', 'warn'); return; }
+      const added = app.addAudioEffect(id, hit.event.id, structuredClone(pr.params));
+      if (added) this.onAudioFx?.(added.eventId);
     } else if (comp.type === 'transition' && isTransitionKind(id)) {
       if (hit?.event.type !== 'video') { app.notify('Drop transitions onto video events: an overlap, a cut or an event edge.', 'warn'); return; }
       const target = app.dropTransition(createTransition(id, pr.params, pr.interp), hit.event.id, snapToFrame(t, app.project.settings.rate));
@@ -1509,7 +1621,7 @@ export class TimelineView {
     }
     const steps = [1 / 30, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600];
     let step = (steps.find((x) => x * this.pxPerSecond >= minPx) ?? 3600) * TICKS_PER_SECOND;
-    const frame = frameTicks(s.rate);
+    const frame = nominalFrameTicks(s.rate);
     if (r.format === 'frames' || r.format === 'time-frames' || r.format === 'smpte-drop') {
       if (step < frame) step = frame;
       else if (step < TICKS_PER_SECOND) step = Math.max(frame, Math.round(step / frame) * frame);
@@ -1551,7 +1663,7 @@ export class TimelineView {
     const generated = e.type === 'video' && e.source.kind === 'generated' ? e.source : null;
     const isText = !!generated;
     const missing = e.source.kind === 'media' && !this.app.library.has(e.source.assetId);
-    const head = 15;
+    const head = EVENT_HEAD;
     const top = y + 2;
     const hh = rowH - 4;
     g.fillStyle = missing ? C.missing : e.type === 'audio' ? C.audio : isText ? C.text_ : C.video;
@@ -1570,11 +1682,25 @@ export class TimelineView {
     let label = generated ? (generated.generator === 'text' ? `T  ${String(generated.params.text).split('\n')[0]}` : GENERATOR_INFO[generated.generator].name) : asset?.name ?? '';
     if (missing) label = `Missing: ${label}`;
     if (e.type === 'video' && e.effects.some((fx) => !fx.bypass)) label = `fx  ${label}`;
+    if (e.type === 'audio' && e.effects?.some((fx) => !fx.bypass)) label = `fx  ${label}`;
+    if (e.type === 'video' && asset?.effects?.some((fx) => !fx.bypass)) label = `media fx  ${label}`;
     if (e.type === 'audio' && e.pitch) label = `♪ ${formatPitch(e.pitch)}  ${label}`;
+    if ((e.rate ?? 1) !== 1) label = `×${(e.rate ?? 1).toFixed(3).replace(/\.?0+$/, '')}${e.type === 'audio' && e.preservePitch === false ? ' (tape)' : ''}  ${label}`;
+    if (e.reverse) label = `◂ reversed  ${label}`;
     if (asset?.loop) label = `${label}  (looping)`;
     g.fillStyle = selected ? '#10141a' : C.text;
     g.font = '11px system-ui, sans-serif';
-    g.fillText(label, Math.max(x0, 0) + 5, top + 11);
+    const buttons = this.eventButtons(e, top, viewW);
+    g.fillText(label, Math.max(x0, 0) + 5, top + 11, Math.max(10, (buttons.length ? buttons[0].x : right) - Math.max(x0, 0) - 8));
+    for (const b of buttons) {
+      const on = b.which === 'fx' ? (e.type === 'video' ? e.effects.some((fx) => !fx.bypass) : !!e.effects?.some((fx) => !fx.bypass)) : e.type === 'video' && e.panCrop.keys.length > 1;
+      g.fillStyle = on ? C.accent : 'rgba(16,20,26,0.55)';
+      g.fillRect(b.x, b.y, b.w, b.h);
+      g.fillStyle = on ? '#10141a' : C.text;
+      g.font = 'bold 9px system-ui, sans-serif';
+      g.fillText(b.which === 'fx' ? 'fx' : 'PC', b.x + (b.which === 'fx' ? 4 : 2.5), b.y + 10);
+    }
+    g.font = '11px system-ui, sans-serif';
     // Pan/Crop keyframes, placed at their animation time within the event.
     if (e.type === 'video' && e.panCrop.keys.length > 1) {
       g.fillStyle = selected ? C.text : C.accent;

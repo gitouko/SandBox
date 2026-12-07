@@ -20,19 +20,21 @@
 
 import { History } from './core/history.ts';
 import type { Asset, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
-import { assetMismatch, createProject, DEFAULT_SETTINGS, findEvent, projectEnd, sourceRange } from './core/model.ts';
-import { grouping, trimEvents, addAsset, addEffect, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAsset, replacementPlan, resolveAsset, setAssetLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { assetMismatch, createProject, DEFAULT_SETTINGS, entryName, findEvent, projectEnd, sourceRange } from './core/model.ts';
+import { grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAssets, replacementPlan, resolveAsset, setAssetLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
 import { makeCompositingChild, makeCompositingParent, type CompositeMode, COMPOSITE_LABELS } from './core/compositing.ts';
 import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
+import { AUDIO_EFFECT_INFO, createAudioEffect, type AudioEffectKind } from './core/audioEffects.ts';
 import { GENERATOR_INFO, type GeneratorKind } from './core/generators.ts';
 import type { Params } from './core/params.ts';
 import { FORMAT_VERSION, parseProjectFile, serializeProject, validateProject, type SessionInfo } from './core/projectFile.ts';
 import { TRANSITION_INFO, type TransitionSpec } from './core/transitions.ts';
-import { TICKS_PER_SECOND, floorToFrame, frameTicks, snapToFrame, type Ticks } from './core/time.ts';
+import { TICKS_PER_SECOND, floorToFrame, snapToFrame, stepFrames, type Ticks } from './core/time.ts';
 import { PcmCache } from './audio/pcm.ts';
 import { PitchCache, workerBackend } from './audio/pitch.ts';
+import { EventFxCache } from './audio/eventFx.ts';
 import { FrameProvider } from './media/frames.ts';
-import { MediaLibrary, probeFile, ImportError, type LoadedMedia } from './media/library.ts';
+import { MediaLibrary, closeMedia, physicalKey, probeFile, ImportError, type LoadedMedia } from './media/library.ts';
 import { Compositor } from './render/compositor.ts';
 import { buildFrame } from './engine/frame.ts';
 import { Player } from './engine/player.ts';
@@ -40,8 +42,9 @@ import { store, requestPersistence } from './persist/store.ts';
 import { RIPPLE_SCOPES, rippleDelete, rippleInsert, rippleTrim, type RippleScope } from './core/ripple.ts';
 import { readVeg } from './core/veg/read.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
+import { reevaluateNative, type RecoveryResult } from './core/veg/recover.ts';
 
-export const APP_VERSION = '0.2.0';
+export const APP_VERSION = '0.2.1';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -73,8 +76,12 @@ export interface Prefs {
   /** Auto Ripple (Ctrl+L): deletes, cuts, pastes, inserts, trims and moves ripple what follows. */
   autoRipple: boolean;
   rippleScope: RippleScope;
-  /** Bypass All Audio FX: track audio effects are left out of playback and renders until turned off. */
+  /** Bypass All Audio FX: track and event audio effects are left out of playback and renders until turned off. */
   bypassAudioFx: boolean;
+  /** Time Stretch/Compress tool: dragging an event edge stretches it (as Ctrl+drag always does). */
+  stretchTool: boolean;
+  /** Project Media: entries sharing one file shown as one expandable group, or each on its own. */
+  mediaView: 'grouped' | 'individual';
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -82,6 +89,7 @@ export const DEFAULT_PREFS: Prefs = {
   quantize: true, audioOnlyFree: true, snapGrid: false, snapMarkers: true, snapAllEvents: true,
   livePreview: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
   ignoreGrouping: false, autoRipple: false, rippleScope: 'tracks', bypassAudioFx: false,
+  stretchTool: false, mediaView: 'grouped',
 };
 
 const RIPPLE_VALUES = new Set<string>(RIPPLE_SCOPES.map((r) => r.value));
@@ -96,6 +104,7 @@ function validPrefs(stored: unknown): Partial<Prefs> {
     if (typeof v === 'number' && !Number.isFinite(v)) continue;
     if (k === 'rippleScope' && !RIPPLE_VALUES.has(v as string)) continue;
     if (k === 'previewQuality' && !['auto', 'full', 'half', 'quarter'].includes(v as string)) continue;
+    if (k === 'mediaView' && v !== 'grouped' && v !== 'individual') continue;
     out[k] = v;
   }
   return out as Partial<Prefs>;
@@ -103,11 +112,23 @@ function validPrefs(stored: unknown): Partial<Prefs> {
 
 const bypassed = new WeakMap<Project, Project>();
 
-/** `p` with every audio track's effects bypassed (cached per project). */
+/**
+ * `p` with every audio effect bypassed, on tracks and on events (cached per project). Event pitch,
+ * playback rate, gain, fades and channels are the events' own properties and stay.
+ */
 function withoutAudioFx(p: Project): Project {
   let out = bypassed.get(p);
   if (!out) {
-    out = { ...p, tracks: p.tracks.map((t) => (t.audioEffects?.some((fx) => !fx.bypass) ? { ...t, audioEffects: t.audioEffects.map((fx) => ({ ...fx, bypass: true })) } : t)) };
+    const off = <F extends { bypass: boolean }>(chain: F[]) => chain.map((fx) => ({ ...fx, bypass: true }));
+    out = {
+      ...p,
+      tracks: p.tracks.map((t) => {
+        if (t.type !== 'audio') return t;
+        const events = t.events.some((e) => e.type === 'audio' && e.effects?.some((fx) => !fx.bypass)) ? t.events.map((e) => (e.type === 'audio' && e.effects?.length ? { ...e, effects: off(e.effects) } : e)) : t.events;
+        const audioEffects = t.audioEffects?.some((fx) => !fx.bypass) ? off(t.audioEffects) : t.audioEffects;
+        return events === t.events && audioEffects === t.audioEffects ? t : { ...t, events, ...(audioEffects ? { audioEffects } : {}) };
+      }),
+    };
     bypassed.set(p, out);
   }
   return out;
@@ -134,6 +155,8 @@ export class App {
   readonly frames = new FrameProvider(this.library);
   readonly pcm = new PcmCache(this.library);
   readonly pitchRuns = new PitchCache(this.library, this.pcm, workerBackend);
+  /** Audio Event FX processing (0.2.1). */
+  readonly eventFx = new EventFxCache(this.library, workerBackend);
   readonly compositor: Compositor;
   readonly player: Player;
   selection = new Set<Id>();
@@ -188,6 +211,7 @@ export class App {
       frames: this.frames,
       pcm: this.pcm,
       pitch: this.pitchRuns,
+      fx: this.eventFx,
       compositor: this.compositor,
       scale: () => this.previewScale(),
       loop: () => (this.loopPlayback ? this.timeSelection : null),
@@ -345,6 +369,8 @@ export class App {
   // Editing
 
   private afterEdit(): void {
+    // Undo and redo of a replacement change which file an entry reads.
+    this.library.sync(this.project.assets);
     // Selection may reference deleted events.
     for (const id of [...this.selection]) if (!findEvent(this.project, id)) this.selection.delete(id);
     if (this.activeTrack && !this.project.tracks.some((t) => t.id === this.activeTrack)) this.activeTrack = null;
@@ -434,8 +460,7 @@ export class App {
 
   step(frames: number): void {
     if (this.player.playing) this.player.pause();
-    const f = frameTicks(this.project.settings.rate);
-    this.seek((Math.floor(this.player.position / f) + frames) * f);
+    this.seek(stepFrames(this.player.position, frames, this.project.settings.rate));
   }
 
   // Commands
@@ -552,7 +577,41 @@ export class App {
   }
 
   /**
-   * Sets the pitch of audio events (the Pitch Shift entry of the Audio FX
+   * Adds an audio effect to the end of the Audio Event FX of the selected audio events (or of
+   * `target` alone when it is not selected; same rule as `addEffect`). One undo step. Returns the
+   * event to show and the new effect's id there.
+   */
+  addAudioEffect(kind: AudioEffectKind, target?: Id, params?: Partial<Params>): { eventId: Id; fxId: Id } | null {
+    const alone = target !== undefined && !this.selection.has(target);
+    const ids = alone ? [target] : this.selectedAudio();
+    if (!ids.length) { this.notify('Select one or more audio events first.', 'warn'); return null; }
+    const fx = createAudioEffect(kind, params);
+    const name = AUDIO_EFFECT_INFO[kind].name;
+    this.edit(ids.length > 1 ? `Add ${name} to ${ids.length} events` : `Add ${name}`, (p) => addEventAudioEffects(p, ids, [fx]));
+    if (alone) this.select([target]);
+    const eventId = target ?? ids[0];
+    const e = findEvent(this.project, eventId)?.event;
+    const fxId = e?.type === 'audio' ? e.effects?.[e.effects.length - 1]?.id : undefined;
+    return fxId ? { eventId, fxId } : null;
+  }
+
+  /**
+   * Re-evaluate Native Compatibility: native effects the project kept without rendering become
+   * SandBox components where SandBox has them now (`core/veg/recover.ts`). One undo step; null
+   * when nothing changed.
+   */
+  reevaluateNative(): RecoveryResult | null {
+    let result: RecoveryResult | null = null;
+    const changed = this.edit('Re-evaluate Native Compatibility', (p) => {
+      const r = reevaluateNative(p);
+      result = r;
+      return r.added.size ? r.project : p;
+    });
+    return changed ? result : null;
+  }
+
+  /**
+   * Sets the pitch of audio events (the Event Pitch entry of the Audio FX
    * organizer): the events' own pitch property, so it never stacks with
    * another pitch stage. Same targeting rule as `addEffect`.
    */
@@ -768,7 +827,7 @@ export class App {
           ids.push(same.id);
           continue;
         }
-        this.library.attach(asset.id, media);
+        this.library.attach(asset.id, media, physicalKey(asset) ?? undefined);
         if (handles[i]) void store.saveHandle(asset.id, handles[i]!).catch(() => {});
         assets.push(asset);
         ids.push(asset.id);
@@ -874,12 +933,13 @@ export class App {
     return true;
   }
 
-  /** Connects media to an asset, dropping everything derived from previously attached media. */
+  /** Connects media to an asset (its file, shared with entries reading the same one), dropping what was derived from its previous media. */
   private attachMedia(id: Id, media: LoadedMedia): void {
     this.frames.forget(id);
     this.pcm.forget(id);
     this.pitchRuns.forget(id);
-    this.library.attach(id, media);
+    const a = this.project.assets[id];
+    this.library.attach(id, media, (a && physicalKey(a)) ?? undefined);
     if (this.missingNotice !== null && !this.missingAssets().length) { this.dismiss(this.missingNotice); this.missingNotice = null; }
     this.player.requestRender();
     this.changed();
@@ -890,26 +950,31 @@ export class App {
   }
 
   /**
-   * Replaces the asset `id` by the probed file in every event, as one undo
-   * step. The new file becomes a new asset; the old asset's media stays
-   * attached (its decoded frames and audio are dropped), so undo and redo
-   * switch between both instantly. Returns false when the edit was refused.
+   * Binds the logical media entries `ids` to the probed file, as one undo
+   * step (0.2.1): each keeps its id, events, Media FX and native origin; only
+   * the file it reads changes. Entries not listed are untouched, even when
+   * they read the same file. The previous files stay open, so undo and redo
+   * switch instantly. Returns false when the edit was refused.
    */
-  replaceMedia(id: Id, probed: { asset: Asset; media: LoadedMedia; warnings: string[] }, handle: FileSystemFileHandle | null, loop: boolean): boolean {
-    const plan = replacementPlan(this.project, id, probed.asset);
-    if (plan.errors.length || (plan.tooShort && !loop) || !this.project.assets[id]) { discard(probed.media); return false; }
-    this.library.attach(probed.asset.id, probed.media);
-    if (!this.edit(`Replace ${this.project.assets[id].name}`, (p) => replaceAsset(p, id, probed.asset, loop))) {
-      this.library.release(probed.asset.id);
+  replaceMedia(ids: Id | readonly Id[], probed: { asset: Asset; media: LoadedMedia; warnings: string[] }, handle: FileSystemFileHandle | null, loop: boolean): boolean {
+    const list = (typeof ids === 'string' ? [ids] : [...ids]).filter((id) => this.project.assets[id]);
+    const plans = list.map((id) => replacementPlan(this.project, id, probed.asset));
+    if (!list.length || plans.some((pl) => pl.errors.length || (pl.tooShort && !loop))) { discard(probed.media); return false; }
+    const names = list.map((id) => entryName(this.project.assets[id]));
+    for (const id of list) { this.frames.forget(id); this.pcm.forget(id); this.pitchRuns.forget(id); }
+    if (!this.edit(list.length === 1 ? `Replace ${names[0]}` : `Replace ${list.length} media entries`, (p) => replaceAssets(p, list, probed.asset, loop))) {
+      discard(probed.media);
       return false;
     }
-    if (handle) void store.saveHandle(probed.asset.id, handle).catch(() => {});
-    this.frames.forget(id);
-    this.pcm.forget(id);
-    this.pitchRuns.forget(id);
+    const key = physicalKey(this.project.assets[list[0]]) ?? undefined;
+    for (const id of list) {
+      this.library.attach(id, probed.media, key);
+      if (handle) void store.saveHandle(id, handle).catch(() => {});
+    }
     for (const w of probed.warnings) this.notify(w, 'warn');
     if (this.missingNotice !== null && !this.missingAssets().length) { this.dismiss(this.missingNotice); this.missingNotice = null; }
-    this.notify(`Replaced with ${probed.asset.name}${loop ? ' (looping)' : ''}. Undo restores the previous media.`);
+    this.notify(`${list.length === 1 ? names[0] : `${list.length} entries`} now read${list.length === 1 ? 's' : ''} ${probed.asset.name}${loop ? ' (looping)' : ''}. Undo restores the previous media.`);
+    this.player.requestRender();
     return true;
   }
 
@@ -960,6 +1025,7 @@ export class App {
     this.frames.dispose();
     this.pcm.clear();
     this.pitchRuns.clear();
+    this.eventFx.clear();
     this.library.clear();
     this.selection = new Set();
     this.selectionAnchor = null;
@@ -1062,8 +1128,7 @@ export function formatPitch(cents: number): string {
 }
 
 function discard(media: LoadedMedia): void {
-  media.input?.dispose();
-  media.image?.close();
+  closeMedia(media);
 }
 
 function even(n: number): number {

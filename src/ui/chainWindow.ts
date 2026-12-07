@@ -4,6 +4,11 @@
  * the project's output (Video Output FX). Their parameters are animated in
  * project time, so moving events never moves them.
  *
+ * 0.2.1 adds two owners: an audio event (Audio Event FX, animated in the
+ * event's own time like video Event FX) and a media entry (video Media FX,
+ * animated in media time: every event of the entry shows them at its source
+ * position, before its Event FX and Pan/Crop).
+ *
  * The window reuses the Event FX window's parts: the effect editor and the
  * keyframe view work on an event, so the chain is shown to them as an event
  * that starts at project time 0 (animation time = project time) and spans the
@@ -12,11 +17,11 @@
  */
 
 import type { App } from '../app.ts';
-import type { Id, Project, Track, VideoEvent } from '../core/model.ts';
-import { projectEnd } from '../core/model.ts';
-import { setOutputEffects, setTrack } from '../core/edit.ts';
+import type { Asset, AudioEvent, Id, Project, Track, VideoEvent } from '../core/model.ts';
+import { entryName, findEvent, projectEnd } from '../core/model.ts';
+import { addEventAudioEffects, setAssetEffects, setEventAudioEffects, setOutputEffects, setTrack } from '../core/edit.ts';
 import { createEffect, effectInfo, isEffectKind, type Effect } from '../core/effects.ts';
-import { AUDIO_EFFECT_KINDS, createAudioEffect, type AudioEffect } from '../core/audioEffects.ts';
+import { AUDIO_EFFECT_KINDS, TRACK_AUDIO_FX, createAudioEffect, type AudioEffect } from '../core/audioEffects.ts';
 import { componentsOf } from '../core/components.ts';
 import { TICKS_PER_SECOND } from '../core/time.ts';
 import { h, icon, iconButton } from './dom.ts';
@@ -26,7 +31,7 @@ import { KeyframeView, type Row } from './keyframes.ts';
 import { showMenu } from './menu.ts';
 import { paramRows, type ParamAccess } from './params.ts';
 
-export type ChainOwner = { kind: 'track'; trackId: Id } | { kind: 'output' };
+export type ChainOwner = { kind: 'track'; trackId: Id } | { kind: 'output' } | { kind: 'event'; eventId: Id } | { kind: 'media'; assetId: Id };
 
 /** The id of the stand-in event the editors see. */
 const HOST_ID = 'chain';
@@ -45,7 +50,7 @@ export class ChainWindow {
   private titleText: HTMLElement;
   private keys: KeyframeView;
   private win: FloatingWindow;
-  private cached: { chain: readonly AnyFx[]; length: number; ev: VideoEvent } | null = null;
+  private cached: { chain: readonly AnyFx[]; start: number; offset: number; length: number; ev: VideoEvent } | null = null;
   private base: Project | null = null;
 
   constructor(app: App) {
@@ -99,14 +104,30 @@ export class ChainWindow {
     return o?.kind === 'track' ? p.tracks.find((t) => t.id === o.trackId) ?? null : null;
   }
 
+  /** The audio event whose Audio Event FX are shown. */
+  private audioEvent(p: Project = this.app.project): AudioEvent | null {
+    const o = this.owner;
+    if (o?.kind !== 'event') return null;
+    const e = findEvent(p, o.eventId)?.event;
+    return e?.type === 'audio' ? e : null;
+  }
+
+  /** The media entry whose Media FX are shown. */
+  private asset(p: Project = this.app.project): Asset | null {
+    const o = this.owner;
+    return o?.kind === 'media' ? p.assets[o.assetId] ?? null : null;
+  }
+
   private audio(): boolean {
-    return this.track()?.type === 'audio';
+    return this.track()?.type === 'audio' || this.owner?.kind === 'event';
   }
 
   private chainOf(p: Project): readonly AnyFx[] {
     const o = this.owner;
     if (!o) return [];
     if (o.kind === 'output') return p.outputEffects ?? [];
+    if (o.kind === 'event') return this.audioEvent(p)?.effects ?? [];
+    if (o.kind === 'media') return this.asset(p)?.effects ?? [];
     const t = p.tracks.find((x) => x.id === o.trackId);
     return (t?.type === 'audio' ? t.audioEffects : t?.videoEffects) ?? [];
   }
@@ -115,24 +136,43 @@ export class ChainWindow {
     const o = this.owner;
     if (!o) return p;
     if (o.kind === 'output') return setOutputEffects(p, chain as Effect[]);
+    if (o.kind === 'event') return setEventAudioEffects(p, o.eventId, chain as AudioEffect[]);
+    if (o.kind === 'media') return setAssetEffects(p, o.assetId, chain as Effect[]);
     const t = p.tracks.find((x) => x.id === o.trackId);
     if (!t) return p;
     return setTrack(p, t.id, t.type === 'audio' ? { audioEffects: chain as AudioEffect[] } : { videoEffects: chain as Effect[] });
   }
 
-  /** The chain as an event from project time 0 to past the project's end (animation time = project time). */
+  /**
+   * The chain as an event the editors can work on: for tracks and the output from project time 0
+   * to past the project's end (animation time = project time); for an audio event, the event's
+   * own span and clock; for a media entry, media time from 0 over the media's length.
+   */
   private eventOf(p: Project): VideoEvent | null {
-    if (!this.owner || (this.owner.kind === 'track' && !this.track(p))) return null;
+    const o = this.owner;
+    if (!o || (o.kind === 'track' && !this.track(p))) return null;
+    let start = 0;
+    let offset = 0;
+    let length = Math.max(60 * TICKS_PER_SECOND, projectEnd(p) + 10 * TICKS_PER_SECOND);
+    if (o.kind === 'event') {
+      const e = this.audioEvent(p);
+      if (!e) return null;
+      ({ start, offset, length } = e);
+    } else if (o.kind === 'media') {
+      const a = this.asset(p);
+      if (!a || a.kind !== 'video') return null;
+      length = Math.max(60 * TICKS_PER_SECOND, a.duration);
+    }
     const chain = this.chainOf(p);
-    const length = Math.max(60 * TICKS_PER_SECOND, projectEnd(p) + 10 * TICKS_PER_SECOND);
-    if (this.cached && this.cached.chain === chain && this.cached.length === length) return this.cached.ev;
+    const c = this.cached;
+    if (c && c.chain === chain && c.start === start && c.offset === offset && c.length === length) return c.ev;
     const ev: VideoEvent = {
-      id: HOST_ID, type: 'video', start: 0, length, offset: 0, groupId: null,
+      id: HOST_ID, type: 'video', start, length, offset, groupId: null,
       source: { kind: 'generated', generator: 'solid-color', params: { color: [0, 0, 0, 0] } },
       panCrop: { keepAspect: true, keys: [{ time: 0, interp: 'linear', x: 0, y: 0, w: 1, h: 1, rotation: 0, flipH: false, flipV: false, crop: [0, 0, 0, 0] }] },
       effects: chain as Effect[], opacity: 1,
     };
-    this.cached = { chain, length, ev };
+    this.cached = { chain, start, offset, length, ev };
     return ev;
   }
 
@@ -168,6 +208,15 @@ export class ChainWindow {
 
   private ownerName(): string {
     if (this.owner?.kind === 'output') return 'Video Output FX';
+    if (this.owner?.kind === 'event') {
+      const e = this.audioEvent();
+      const a = e?.source.kind === 'media' ? this.app.project.assets[e.source.assetId] : undefined;
+      return `Audio Event FX: ${a ? entryName(a) : 'event'}`;
+    }
+    if (this.owner?.kind === 'media') {
+      const a = this.asset();
+      return `Media FX: ${a ? entryName(a) : 'media'}`;
+    }
     const t = this.track();
     return t ? `${t.type === 'audio' ? 'Audio' : 'Video'} Track FX: ${t.name}` : 'Track FX';
   }
@@ -192,7 +241,10 @@ export class ChainWindow {
         const host: ChainHost = {
           event: () => this.event(),
           remove: (id) => this.commit(`Remove ${effectInfo(chain.find((f) => f.id === id)?.kind ?? '').name}`, this.chainOf(this.app.project).filter((f) => f.id !== id)),
-          where: this.owner?.kind === 'output' ? 'on the finished frame, in project time' : this.audio() ? 'on the track\'s sound before its volume, in project time' : 'on the track\'s picture before its level and compositing mode, in project time',
+          where: this.owner?.kind === 'output' ? 'on the finished frame, in project time'
+            : this.owner?.kind === 'event' ? 'on this event\'s sound before its gain and fades, in the event\'s own time'
+              : this.owner?.kind === 'media' ? 'on every event of this media, before its Event FX and Pan/Crop, in media time'
+                : this.audio() ? 'on the track\'s sound before its volume, in project time' : 'on the track\'s picture before its level and compositing mode, in project time',
         };
         const fxId = this.tab;
         this.editor = new EffectEditor(this.app, this.keys, HOST_ID, fxId, (l, f, fin) => this.edit(l, f, fin), () => this.cancelEdit(), (dir) => this.move(fxId, dir), host);
@@ -200,8 +252,10 @@ export class ChainWindow {
       } else {
         this.body.replaceChildren(h('p', { class: 'hint' }, this.owner?.kind === 'output'
           ? 'Video Output FX process the finished frame of the whole project (after every track has been composited). Add an effect to begin.'
-          : this.audio() ? 'Audio Track FX process the sum of this track\'s events before its volume. Add an effect to begin.'
-            : 'Video Track FX process everything this track shows, before its level and compositing mode. Add an effect to begin.'));
+          : this.owner?.kind === 'event' ? 'Audio Event FX process this event\'s sound, in order, before its gain and fades (and before Audio Track FX). Split parts with the same chain sound as one. Add an effect to begin.'
+            : this.owner?.kind === 'media' ? 'Media FX process the picture of this media entry wherever it is used, before each event\'s Event FX and Pan/Crop. Their keyframes follow the media\'s own time. Add an effect to begin.'
+              : this.audio() ? 'Audio Track FX process the sum of this track\'s events before its volume. Add an effect to begin.'
+                : 'Video Track FX process everything this track shows, before its level and compositing mode. Add an effect to begin.'));
       }
       this.keys.el.hidden = !chain.length;
       this.keys.setRows(this.rows(chain), this.tab ? `fx:${this.tab}` : '');
@@ -252,8 +306,17 @@ export class ChainWindow {
     const add = h('button', { class: 'chain-add', type: 'button', title: 'Add an effect to the end of the chain' }, icon('plus', 14), 'Add');
     add.addEventListener('click', () => {
       const r = add.getBoundingClientRect();
-      const kinds = this.audio() ? AUDIO_EFFECT_KINDS.map((k) => ({ id: k, name: effectInfo(k).name })) : componentsOf('video-fx').map((c) => ({ id: c.id, name: c.name }));
-      showMenu(r.left, r.bottom + 2, kinds.map((k) => ({ label: k.name, run: () => this.add(k.id) })), add);
+      const event = this.owner?.kind === 'event';
+      const kinds = this.audio() ? (event ? AUDIO_EFFECT_KINDS : TRACK_AUDIO_FX).map((k) => ({ id: k, name: effectInfo(k).name })) : componentsOf('video-fx').map((c) => ({ id: c.id, name: c.name }));
+      const items = kinds.map((k) => ({ label: k.name, run: () => this.add(k.id) }));
+      // Audio Event FX: the same effect can go to every selected audio event at once (one undo step).
+      const others = event ? this.app.selectedEvents().filter((e) => e.type === 'audio').map((e) => e.id) : [];
+      const all = others.includes((this.owner as { eventId: Id }).eventId ?? '') && others.length > 1;
+      showMenu(r.left, r.bottom + 2, all ? [
+        ...items,
+        null,
+        { label: `Add to all ${others.length} selected audio events`, run: () => {}, items: kinds.map((k) => ({ label: k.name, run: () => this.addToSelected(k.id, others) })) },
+      ] : items, add);
     });
     this.chainBar.replaceChildren(...items, add);
   }
@@ -264,6 +327,16 @@ export class ChainWindow {
     if (!fx) return;
     this.commit(`Add ${effectInfo(kind).name} (${this.ownerName()})`, [...this.chainOf(this.app.project), fx]);
     this.tab = fx.id;
+    this.structure = '';
+    this.render();
+  }
+
+  /** Adds one effect to the end of every listed audio event's chain (one undo step) and selects it here. */
+  private addToSelected(kind: string, ids: readonly Id[]): void {
+    const fx = createAudioEffect(kind as AudioEffect['kind']);
+    this.app.edit(`Add ${effectInfo(kind).name} to ${ids.length} events`, (p) => addEventAudioEffects(p, ids, [fx]));
+    const own = this.chainOf(this.app.project);
+    this.tab = own[own.length - 1]?.id ?? null;
     this.structure = '';
     this.render();
   }

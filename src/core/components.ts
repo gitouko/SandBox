@@ -19,6 +19,7 @@
 
 import type { Interp } from './anim.ts';
 import { EFFECT_INFO, type EffectKind } from './effects.ts';
+import { AUDIO_EFFECT_INFO, type AudioEffectKind } from './audioEffects.ts';
 import { GENERATOR_INFO, type GeneratorKind } from './generators.ts';
 import type { ParamDef, Params } from './params.ts';
 import { TRANSITION_INFO, type TransitionKind } from './transitions.ts';
@@ -53,6 +54,12 @@ export const TYPE_LABELS: Record<ComponentType, string> = {
 const fx = (id: EffectKind, category: string, description: string, presets: Preset[]): Component =>
   ({ id, type: 'video-fx', name: EFFECT_INFO[id].name, category, description, params: EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets] });
 
+const afx = (id: AudioEffectKind, category: string, description: string, presets: Preset[]): Component =>
+  ({ id, type: 'audio-fx', name: AUDIO_EFFECT_INFO[id].name, category, description, params: AUDIO_EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets] });
+
+/** A Distortion preset: both halves' level curves (the negative one defaults to the positive one), levels and switches. */
+const dist = (name: string, positive: number[], extra: Params = {}, negative = positive): Preset => ({ name, params: { positive, negative, ...extra } });
+
 const tr = (id: TransitionKind, category: string, description: string, presets: Preset[]): Component =>
   ({ id, type: 'transition', name: TRANSITION_INFO[id].name, category, description, params: TRANSITION_INFO[id].params, presets });
 
@@ -81,12 +88,40 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Red edges', params: { outer: 0.85, feather: 7, color: [1, 0, 0, 1] } },
     { name: 'Cover the middle', params: { outer: 0.45, inner: 0.5, feather: 4, invert: true, color: [0, 0, 0, 0.8] } },
   ]),
+  fx('color-curves', 'Color', 'Sends the red, green, blue and alpha channels each through a curve with Bézier handles. VEGAS\'s Color Curves settings; SandBox\'s own processing.', [
+    { name: 'Blues and Yellows', params: { blue: [0, 1, -0.2, 0.2, 0.2, -0.2, 1, 0, -0.2, 0.2, 0.2, -0.2] } },
+    { name: 'Negative Shadows', params: Object.fromEntries(['red', 'green', 'blue'].map((c) => [c, [0, 1, -0.2, 0, 0.0196, 0.0196, 0.1843, 0.2627, -0.1412, 0.0118, 0.1059, -0.0078, 1, 1, -0.098, -0.098, 0.2, 0]])) },
+    { name: 'Increase Contrast', params: Object.fromEntries(['red', 'green', 'blue'].map((c) => [c, [0, 0, -0.2, 0, 0.009, 0.009, 0.1961, 0, -0.051, -0.0863, 0.102, 0.1725, 0.8039, 1, -0.0902, -0.1373, 0.0941, 0.1412, 1, 1, -0.0141, -0.0141, 0, 0]])) },
+    { name: 'Night', params: { red: [0, 0, -0.2, 0, 0.2863, 0.0016, 1, 0.3784, -0.1608, -0.202, 0.2, 0], green: [0, 0, -0.2, 0, 0.2863, 0.0016, 1, 0.4902, -0.102, -0.2118, 0.2, 0], blue: [0, 0, -0.2, 0, 0.2863, 0.0016, 1, 0.6706, -0.0941, -0.2431, 0.2, 0] } },
+  ]),
+  fx('convolution', 'Stylize', 'Each pixel becomes a weighted sum of itself and its eight neighbours (a 3×3 matrix), optionally turned, normalized and offset. Edges, embossing, sharpening.', [
+    { name: 'Find Edges', params: { row1: [1, 1, 1], row2: [1, -8, 1], row3: [1, 1, 1] } },
+    { name: 'Emboss', params: { row1: [2, 0, 0], row2: [0, 0, 0], row3: [0, 0, -2], offset: 0.5 } },
+    { name: 'Bump', params: { row1: [20, 0, 0], row2: [0, 1, 0], row3: [0, 0, -20] } },
+    { name: 'Sharpen', params: { row1: [0, -1, 0], row2: [-1, 5, -1], row3: [0, -1, 0] } },
+    { name: 'Soften', params: { row1: [1, 1, 1], row2: [1, 1, 1], row3: [1, 1, 1] } },
+  ]),
+  fx('mirror', 'Distort', 'Reflects one side of a line through the picture onto the other side.', [
+    { name: 'Reflect Left', params: { angle: 90 } },
+    { name: 'Reflect Right', params: { angle: -90 } },
+    { name: 'Reflect Top', params: { angle: 0 } },
+    { name: 'Reflect Bottom', params: { angle: 180 } },
+  ]),
+  fx('spherize', 'Distort', 'Bulges the picture out (or pinches it in) inside an ellipse, as if on a sphere.', [
+    { name: 'Pinch', params: { amount: -1 } },
+    { name: 'Small bulge', params: { amount: 0.6, size: [0.5, 0.5] } },
+  ]),
+  fx('bump-map', 'Stylize', 'Lights the picture as a relief whose heights come from one of its channels: a directional light, a spotlight or an omnidirectional light.', [
+    { name: 'Spotlight', params: { light: 'spotlight', source: [-1, 1, 3], destination: [0, 0], focus: 0.8 } },
+    { name: 'Omnidirectional', params: { light: 'omni', source: [0, 0, 1.5] } },
+    { name: 'Deep relief', params: { height: 1, intensity: 0.3 } },
+  ]),
   {
     id: PITCH_SHIFT_ID,
     type: 'audio-fx',
-    name: 'Pitch Shift',
+    name: 'Event Pitch',
     category: 'Pitch',
-    description: 'Transposes audio events without changing their length. Sets the events\' own pitch (the same value as Event Properties and the = and − keys), so it never stacks with them.',
+    description: 'Transposes audio events without changing their length. Sets the events\' own pitch (the same value as Event Properties and the = and − keys), so it never stacks with them. Not an effect in the chain: for the Pitch Shift plug-in, use Pitch Shift.',
     params: [{ id: 'cents', label: 'Pitch', type: 'number', min: -2400, max: 2400, step: 1, digits: 0, unit: 'cents' }],
     presets: [
       { name: 'Up an octave', params: { cents: 1200 } },
@@ -98,6 +133,44 @@ export const COMPONENTS: readonly Component[] = [
       { name: 'Original pitch', params: { cents: 0 } },
     ],
   },
+  afx('pitch-shift-fx', 'Pitch', 'VEGAS\'s Pitch Shift plug-in as an Audio Event FX: transposes the sound in the event\'s chain, either like a tape (faster and higher, slower and lower; the event keeps its length) or with Preserve duration. Separate from the event\'s own pitch, which it adds to.', [
+    { name: 'Fifth down', params: { semitones: -7 } },
+    { name: 'Fifth up', params: { semitones: 7 } },
+    { name: 'Third down', params: { semitones: -4 } },
+    { name: 'Third up', params: { semitones: 4 } },
+    { name: 'Octave up, same length', params: { semitones: 12, preserve: true } },
+  ]),
+  afx('distortion', 'Distortion', 'Shapes each half of the wave through a level curve (input dB to output dB), with optional slew limiting and low-pass, mixed with the untouched sound. VEGAS\'s Distortion plug-in\'s settings; SandBox\'s own processing.', [
+    dist('2:1 Compression starting at -18 dB', [-84, -84, -18, -18, 0, -9]),
+    dist('Soft noise gate', [-84, -84, -50, -84, -45.4, -60, -40.6, -46, -36, -36, 0, 0]),
+    dist('Fuzz 1', [-84, -84, -44, -34, -24, -34, -24, -14, 0, 0]),
+    dist('Fuzz 2', [-84, -84, -44, -34, -24, -34, -24, -14, 0, 0], {}, [-84, -84, -34, -44, -24, -34, -14, -24, 0, 0]),
+    dist('Wet slew', [-84, -84, 0, 0], { slew: true, slewAmount: 5 }),
+    dist('Slight chip fuzz', [-84, -84, 0, 0], { slew: true, slewAmount: 25 }),
+    dist('Transistor 1', [-84, -84, -42, -66, -18, -18, 0, -8]),
+    dist('Transistor 2', [-84, -84, -36, -72, -18, -18, 0, -12]),
+    dist('Lil\' Warmer', [-84, -84, -30, -24, 0, 0], {}, [-84, -84, -18, -24, 0, 0]),
+    dist('Tube 1', [-84, -84, -71, -60, -54, -38, -30, -24, 0, -12], { dry: -5, wet: -1 }),
+    dist('Boost positive signal', [-84, -84, -29, -29, -29, -10, 0, 0], { wet: -5 }),
+  ]),
+  afx('express-distortion', 'Distortion', 'A quick distortion: drive, how hard the peaks bend, optional hard clipping and a mix with the untouched sound. VEGAS\'s ExpressFX Distortion settings; SandBox\'s own processing. A separate effect from Distortion.', [
+    { name: 'Mangle', params: { distortion: 0, slew: 1, hard: true, mix: 1 } },
+    { name: 'Fuzz', params: { distortion: 1, slew: 0.75, hard: false, mix: 0.5 } },
+    { name: 'Gristle', params: { distortion: 0.75, slew: 0.25, hard: true, mix: 0.5 } },
+    { name: 'Spaced', params: { distortion: 0.05, slew: 0, hard: false, mix: 1 } },
+  ]),
+  afx('gain', 'Level', 'Raises or lowers the event\'s sound in its chain.', [
+    { name: '−6 dB', params: { gain: -6 } },
+    { name: '+6 dB', params: { gain: 6 } },
+  ]),
+  afx('pan', 'Level', 'Pans or balances the event\'s sound in its chain.', [
+    { name: 'Left', params: { pan: -1 } },
+    { name: 'Right', params: { pan: 1 } },
+  ]),
+  afx('eq', 'EQ', 'A four-band parametric equalizer in the event\'s chain.', [
+    { name: 'Bass boost', params: { b1gain: 6 } },
+    { name: 'Telephone', params: { b1gain: -24, b2gain: -6, b3gain: 6, b4gain: -24 } },
+  ]),
   tr('dissolve', 'Fades', 'One picture fades into the other.', [
     { name: 'Linear', params: {}, interp: 'linear' },
     { name: 'Smooth', params: {}, interp: 'smooth' },

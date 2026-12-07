@@ -10,6 +10,8 @@ import type { App } from '../app.ts';
 import type { Project } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
 import { STATUS_LABELS, type CompatItem, type CompatStatus, type ImportReport } from '../core/veg/import.ts';
+import { recoverableCount } from '../core/veg/recover.ts';
+import { APP_VERSION } from '../app.ts';
 import { formatTimecode } from '../core/time.ts';
 import { h } from './dom.ts';
 import { modal, relinkDialog } from './dialogs.ts';
@@ -64,7 +66,10 @@ export function importReportDialog(app: App, report: ImportReport): void {
   d.el.classList.add('report-dialog');
   const copy = h('button', { type: 'button', onclick: () => { void navigator.clipboard?.writeText(reportText(report)).then(() => app.notify('Report copied.'), () => app.notify('The clipboard is not available here.', 'warn')); } }, 'Copy as Text');
   const locate = h('button', { type: 'button', class: missing.length ? 'primary' : '', onclick: () => { d.close(); relinkDialog(app); }, disabled: !missing.length }, missing.length ? `Locate Media (${missing.length})…` : 'All Media Located');
-  d.footer.append(copy, locate, h('button', { type: 'button', class: missing.length ? '' : 'primary', onclick: () => d.close() }, 'Close'));
+  const json = h('button', { type: 'button', title: 'Save this report as a JSON file on this computer (for a bug report). Nothing is sent anywhere.', onclick: () => diagnosticDialog(app, report) }, 'Export JSON…');
+  const recover = recoverableCount(app.project);
+  const reeval = h('button', { type: 'button', title: 'Turn kept native effects that SandBox now has into its own effects (one undo step)', disabled: !recover, onclick: () => { d.close(); recoveryDialog(app); } }, recover ? `Re-evaluate (${recover})…` : 'Nothing to Re-evaluate');
+  d.footer.append(copy, json, reeval, locate, h('button', { type: 'button', class: missing.length ? '' : 'primary', onclick: () => d.close() }, 'Close'));
   renderChips();
   renderList();
 }
@@ -98,13 +103,82 @@ function row(app: App, item: CompatItem): HTMLElement {
 export function nativeSummary(p: Project): { name: string; count: number }[] {
   const n = new Map<string, number>();
   const add = (name: string) => n.set(name, (n.get(name) ?? 0) + 1);
-  for (const r of p.native?.records ?? []) add(r.name);
+  // Records of effects SandBox carries (`mapped`) are rendered: not listed.
+  for (const r of p.native?.records ?? []) if (!r.mapped) add(r.name);
   for (const t of p.tracks) {
-    for (const r of t.native?.records ?? []) add(r.name);
+    for (const r of t.native?.records ?? []) if (!r.mapped) add(r.name);
     for (const e of t.events) {
-      for (const r of e.native?.records ?? []) add(r.kind === 'generator' ? `${r.name} (generated media)` : r.name);
+      for (const r of e.native?.records ?? []) if (!r.mapped) add(r.kind === 'generator' ? `${r.name} (generated media)` : r.name);
       for (const note of e.native?.notes ?? []) if (note.startsWith('envelope')) add('Event envelope');
     }
   }
   return [...n].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+}
+
+/**
+ * Re-evaluate Native Compatibility: runs it (one undo step) and shows what changed and what the
+ * project still keeps without rendering.
+ */
+export function recoveryDialog(app: App): void {
+  const before = recoverableCount(app.project);
+  const r = before ? app.reevaluateNative() : null;
+  const body: (HTMLElement | string)[] = [];
+  if (!r) {
+    body.push(h('p', {}, before ? 'No kept native effect could be carried over (their settings could not be read).' : 'This project keeps no native effects that SandBox has now. Nothing was changed.'));
+  } else {
+    const total = [...r.added.values()].reduce((a, b) => a + b, 0);
+    body.push(h('p', {}, `${total} native effect${total === 1 ? '' : 's'} now render${total === 1 ? 's' : ''} as SandBox effects (Edit › Undo reverts this in one step). The native settings stay saved with the project.`));
+    body.push(h('ul', {}, ...[...r.added].sort((a, b) => b[1] - a[1]).map(([name, n]) => h('li', {}, `${n}× ${name}`))));
+    if (r.appended) body.push(h('p', { class: 'hint' }, `${r.appended} were added at the end of their chain: those chains were edited, so their native place could not be matched.`));
+    if (r.unreadable.size) body.push(h('p', { class: 'hint' }, `Not readable, left as kept: ${[...r.unreadable].map(([n, c]) => `${c}× ${n}`).join(', ')}.`));
+    const partial = new Map<string, number>();
+    for (const n of r.notes) if (n.status !== 'implemented') partial.set(n.title, (partial.get(n.title) ?? 0) + 1);
+    if (partial.size) body.push(h('details', {}, h('summary', {}, 'Notes'), h('ul', {}, ...[...partial].map(([t, n]) => h('li', {}, `${n}× ${t}`)))));
+  }
+  const still = nativeSummary(app.project);
+  body.push(h('p', { class: 'hint' }, still.length ? `Still kept without rendering: ${still.slice(0, 12).map((x) => `${x.count}× ${x.name}`).join(', ')}${still.length > 12 ? ', …' : ''}.` : 'Nothing native is left unrendered.'));
+  const d = modal('Re-evaluate Native Compatibility', ...body);
+  d.footer.append(h('button', { type: 'button', class: 'primary', onclick: () => d.close() }, 'Close'));
+}
+
+/** Folders of Windows and Unix paths reduced to "…" (file names stay). */
+export function redactPaths(text: string): string {
+  return text
+    .replace(/(?:(?<![A-Za-z])[A-Za-z]:|\\\\[^\\/\s]+)\\(?:[^\\/:*?"<>|[\]{}\n]*\\)*/g, '…\\')
+    .replace(/(?:\/[^/\s[\]{}:]+)+\//g, '…/');
+}
+
+/**
+ * The report as a JSON document for a bug report, saved locally (never sent). Paths are left
+ * out unless asked for: media keep their file names, folders become "…".
+ */
+export function diagnosticJson(report: ImportReport, project: Project, includePaths: boolean): string {
+  const clean = (s: string | undefined) => (s === undefined ? undefined : includePaths ? s : redactPaths(s));
+  return JSON.stringify({
+    kind: 'sandbox-native-compatibility', app: `SandBox ${APP_VERSION}`, created: new Date().toISOString(), paths: includePaths ? 'included' : 'left out',
+    file: clean(report.file), native: { label: report.label, version: report.version },
+    counts: { tracks: report.tracks, events: report.events, skipped: report.skipped, media: report.media.length },
+    findings: report.items.map((i) => ({ code: i.code, status: i.status, area: i.area, title: clean(i.title), native: clean(i.native), count: i.count, where: i.where.map((w) => ({ track: w.track, ...(w.time !== undefined ? { time: w.time } : {}) })) })),
+    media: report.media.map((m) => ({ name: m.name, uses: m.uses, ...(includePaths ? { path: m.path } : {}) })),
+    current: { stillKept: nativeSummary(project), recoverable: recoverableCount(project) },
+  }, null, 2);
+}
+
+function diagnosticDialog(app: App, report: ImportReport): void {
+  let paths = false;
+  const box = h('input', { type: 'checkbox' }) as HTMLInputElement;
+  box.addEventListener('change', () => { paths = box.checked; });
+  const d = modal('Export Report as JSON',
+    h('p', {}, 'Saves the import report and the project\'s current native findings as a JSON file on this computer. SandBox sends nothing anywhere; share the file yourself if you want to.'),
+    h('label', { class: 'check' }, box, ' Include full media paths (they can contain your user and folder names)'));
+  const save = h('button', { type: 'button', class: 'primary', onclick: () => {
+    const blob = new Blob([diagnosticJson(report, app.project, paths)], { type: 'application/json' });
+    const a = h('a', { href: URL.createObjectURL(blob), download: `${report.file.replace(/\.[^.]+$/, '')} compatibility.json` }) as HTMLAnchorElement;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    d.close();
+  } }, 'Save JSON');
+  d.footer.append(h('button', { type: 'button', onclick: () => d.close() }, 'Cancel'), save);
 }

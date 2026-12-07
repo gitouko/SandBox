@@ -2,14 +2,14 @@
 
 import { APP_VERSION, type App } from '../app.ts';
 import type { AudioChannels, Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, projectEnd, sourceLimit } from '../core/model.ts';
-import { MAX_PASTED_EVENTS, clipSpan, expandGroups, moveEvents, pasteRepeat, setAudioFade, setPitch, slipEvents, trimEvents, updateEvent } from '../core/edit.ts';
+import { AUDIO_CHANNELS, MAX_RATE, MIN_RATE, entryName, projectEnd, sourceDelta, sourceLimit, sourceRange } from '../core/model.ts';
+import { MAX_PASTED_EVENTS, clipSpan, expandGroups, moveEvents, pasteRepeat, setAudioFade, setPitch, setPreservePitch, setRate, setReverse, slipEvents, stretchEvents, trimEvents, updateEvent } from '../core/edit.ts';
 import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, unitTicks, wholeCount } from '../core/timing.ts';
 import type { FadeCurve, GridUnit, Project, RulerFormat, RulerSettings } from '../core/model.ts';
 import { DEFAULT_GRID, DEFAULT_RULER } from '../core/model.ts';
 import { BEAT_NOTES, SAMPLE_RATES } from '../core/projectFile.ts';
 import { previewToggle } from './toolWindow.ts';
-import { PROJECT_RATES, TICKS_PER_SECOND, formatTimecode, frameTicks, parseTimecode, rateLabel, rateProblem, reduceRate, type Ticks } from '../core/time.ts';
+import { PROJECT_RATES, TICKS_PER_SECOND, durationFrames, durationTicks, formatTimecode, framesToTicks, longestFrame, parseRate, parseTimecode, rateLabel, rateProblem, reduceRate, ticksToFrames, type Rate, type Ticks } from '../core/time.ts';
 import { renderRange } from '../engine/export.ts';
 import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
@@ -298,22 +298,26 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
   const width = numberControl('Width', base.width, { step: 2, min: 16, max: 8192, digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) change({ width: even(v) }); } });
   const height = numberControl('Height', base.height, { step: 2, min: 16, max: 8192, digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) change({ height: even(v) }); } });
   const rate = h('select', { 'aria-label': 'Frame rate' }, ...PROJECT_RATES.map((r, i) => h('option', { value: String(i) }, `${rateLabel(r)} fps${r.den === 1001 ? ' (NTSC)' : ''}`)), h('option', { value: 'custom' }, 'Custom…'));
-  // A custom rate: a fraction typed as numerator and denominator (e.g. 60000/1001), up to 240 fps.
+  // A custom rate, 1 to 240 fps: a decimal taken exactly as typed (29.97 is 2997/100; NTSC 29.97 is
+  // the listed 30000/1001), or a fraction such as 60000/1001.
   const rateNote = h('span', { class: 'hint' });
-  let customRate = { ...base.rate };
-  const tryRate = (r: { num: number; den: number }) => {
-    customRate = r;
-    const problem = rateProblem(r);
-    rateNote.textContent = problem ?? `${(r.num / r.den).toFixed(3)} fps`;
+  const rateText = h('input', { type: 'text', class: 'rate-text', 'aria-label': 'Custom frame rate', spellcheck: 'false', title: 'Frames per second, up to three decimals (23.5, 29.97, 239.99) or a fraction (60000/1001). A decimal is exactly what you type: the NTSC rates are in the list.' });
+  const describeRate = (r: Rate) => `${r.num}/${r.den} = ${(r.num / r.den).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')} fps${rateProblem(r) ? '' : (TICKS_PER_SECOND * r.den) % r.num === 0 ? '' : ' (frame lengths alternate by one tick)'}`;
+  const tryRate = () => {
+    const r = parseRate(rateText.value);
+    const problem = r ? rateProblem(r) : 'Type frames per second (up to three decimals) or a fraction such as 60000/1001.';
+    rateNote.textContent = problem ?? describeRate(r!);
     rateNote.classList.toggle('note', !!problem);
-    if (!problem) change({ rate: reduceRate(r) });
+    rateText.setAttribute('aria-invalid', String(!!problem));
+    if (!problem) change({ rate: reduceRate(r!) });
   };
-  const rateNum = numberControl('Rate', base.rate.num, { step: 1, min: 1, max: 1_000_000, digits: 0, integer: true, title: 'Frames (numerator of the rate)', onInput: (v, f) => { if (f) tryRate({ num: v, den: customRate.den }); } });
-  const rateDen = numberControl('/', base.rate.den, { step: 1, min: 1, max: 1_000_000, digits: 0, integer: true, title: 'Seconds (denominator of the rate): 1001 for NTSC rates', onInput: (v, f) => { if (f) tryRate({ num: customRate.num, den: v }); } });
-  const customRow = h('div', { class: 'button-row custom-rate' }, rateNum.el, rateDen.el, rateNote);
+  rateText.addEventListener('change', tryRate);
+  rateText.addEventListener('keydown', (ev) => { ev.stopPropagation(); if (ev.key === 'Enter') tryRate(); });
+  const rateField = (r: Rate) => (r.den === 1 ? String(r.num) : Number.isInteger((r.num * 1000) / r.den) && 1000 % r.den === 0 ? String(r.num / r.den) : `${r.num}/${r.den}`);
+  const customRow = h('div', { class: 'button-row custom-rate' }, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Custom rate'), rateText), rateNote);
   customRow.hidden = PROJECT_RATES.some((r) => r.num === base.rate.num && r.den === base.rate.den);
   rate.addEventListener('change', () => {
-    if (rate.value === 'custom') { customRow.hidden = false; tryRate({ ...next.rate }); return; }
+    if (rate.value === 'custom') { customRow.hidden = false; rateText.value = rateField(next.rate); rateText.focus(); tryRate(); return; }
     change({ rate: { ...PROJECT_RATES[Number(rate.value)] } });
   });
   const quality = h('select', { 'aria-label': 'Full-resolution rendering quality' }, h('option', { value: 'good' }, 'Good (bilinear)'), h('option', { value: 'best' }, 'Best (filtered when scaling down)'));
@@ -344,10 +348,10 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
   format.addEventListener('change', () => setRuler({ format: format.value as RulerFormat }));
   const start = numberControl('Ruler start time', 0, {
     step: 1, min: 0, digits: 0, integer: true,
-    format: (frames) => formatTimecode(frames * frameTicks(next.rate), next.rate),
-    parse: (t) => { const v = parseTimecode(t, next.rate); return v === null ? null : v / frameTicks(next.rate); },
+    format: (frames) => formatTimecode(framesToTicks(frames, next.rate), next.rate),
+    parse: (t) => { const v = parseTimecode(t, next.rate); return v === null ? null : ticksToFrames(v, next.rate); },
     title: 'The time the ruler shows at the start of the project (display only; nothing moves)',
-    onInput: (frames, f) => { if (f) setRuler({ start: frames * frameTicks(next.rate) }); },
+    onInput: (frames, f) => { if (f) setRuler({ start: framesToTicks(frames, next.rate) }); },
   });
   const bpm = numberControl('Beats per minute', 120, { step: 1, min: 1, max: 1000, digits: 3, title: 'Tempo of the ruler, the musical grid and the metronome (events never move)', onInput: (v, f) => { if (f) setRuler({ bpm: v }); } });
   const perMeasure = numberControl('Beats per measure', 4, { step: 1, min: 1, max: 64, digits: 0, integer: true, onInput: (v, f) => { if (f) setRuler({ beatsPerMeasure: v }); } });
@@ -385,16 +389,15 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
     const listed = PROJECT_RATES.findIndex((r) => r.num === next.rate.num && r.den === next.rate.den);
     rate.value = listed >= 0 && customRow.hidden ? String(listed) : 'custom';
     if (listed < 0) customRow.hidden = false;
-    rateNum.set(next.rate.num);
-    rateDen.set(next.rate.den);
-    if (!rateProblem(next.rate) && rate.value === 'custom') rateNote.textContent = `${(next.rate.num / next.rate.den).toFixed(3)} fps`;
+    if (document.activeElement !== rateText) rateText.value = rateField(next.rate);
+    if (!rateProblem(next.rate) && rate.value === 'custom') rateNote.textContent = describeRate(next.rate);
     quality.value = next.quality ?? 'good';
     resample.value = next.resample ?? 'disable';
     sr.value = String(next.sampleRate);
     const r = ruler();
     format.value = r.format;
     for (const o of format.options) if (o.value === 'smpte-drop') o.disabled = !dropFramesPerMinute(next.rate);
-    start.set(r.start / frameTicks(next.rate));
+    start.set(ticksToFrames(r.start, next.rate));
     bpm.set(r.bpm);
     perMeasure.set(r.beatsPerMeasure);
     beatNote.value = String(r.beatNote);
@@ -484,11 +487,10 @@ export function eventPropertiesDialog(app: App): void {
   const focusId: Id = (app.focusEvent()?.event ?? first).id;
   const owner = {};
   /** Pending changes per field, applied in this order to the committed project. */
-  const ORDER = ['position', 'length', 'offset', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'channels'] as const;
+  const ORDER = ['position', 'length', 'offset', 'rate', 'reverse', 'preservePitch', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'channels'] as const;
   type Field = (typeof ORDER)[number];
   const pending = new Map<Field, (p: Project) => Project>();
   const rate = () => app.project.settings.rate;
-  const ft = () => frameTicks(rate());
   const focusIn = (p: Project) => p.tracks.flatMap((t) => t.events).find((e) => e.id === focusId) ?? null;
   const focus = () => focusIn(app.viewProject);
   const applyAll = (p0: Project) => ORDER.reduce((p, f) => pending.get(f)?.(p) ?? p, p0);
@@ -498,12 +500,16 @@ export function eventPropertiesDialog(app: App): void {
     refresh();
   };
   const set = (field: Field, fn: (p: Project) => Project) => { pending.set(field, fn); propose(); };
-  const timeOpts = (onTicks: (t: number) => void, title: string) => ({
+  // Positions are frame counts of the project; durations are counted from where they start (`anchor`), so
+  // at rates whose frames are not whole ticks a length of n frames still ends on a frame boundary.
+  const timeOpts = (onTicks: (t: number) => void, title: string, anchor?: () => Ticks) => ({
     step: 1, digits: 0, integer: true, title,
-    format: (frames: number) => formatTimecode(frames * ft(), rate()),
-    parse: (t: string) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
-    onInput: (frames: number, final: boolean) => { if (final) onTicks(frames * ft()); },
+    format: (frames: number) => formatTimecode(anchor ? durationTicks(anchor(), frames, rate()) : framesToTicks(frames, rate()), rate()),
+    parse: (t: string) => { const v = parseTimecode(t, rate()); return v === null ? null : anchor ? durationFrames(anchor(), v, rate()) : ticksToFrames(v, rate()); },
+    onInput: (frames: number, final: boolean) => { if (final) onTicks(anchor ? durationTicks(anchor(), frames, rate()) : framesToTicks(frames, rate())); },
   });
+  const startOf = () => focus()?.start ?? 0;
+  const endOf = () => { const e = focus(); return e ? e.start + e.length : 0; };
   const limited = (what: string) => app.notify(`${what} was limited by the source media or the start of the timeline.`, 'warn');
   // Timing: relative edits computed against the event as committed, so typing a value twice does not add up.
   const position = numberControl('Position', 0, timeOpts((t) => {
@@ -513,11 +519,35 @@ export function eventPropertiesDialog(app: App): void {
   const length = numberControl('Length', 0, { ...timeOpts((t) => {
     set('length', (p) => { const e = focusIn(p); return e ? trimEvents(p, [e.id], 'end', t - e.length) : p; });
     if (focus()?.length !== t) limited('The length');
-  }, 'Duration on the timeline; its group changes with it'), min: 1 });
+  }, 'Duration on the timeline; its group changes with it', startOf), min: 1 });
   const offset = numberControl('Source start', 0, timeOpts((t) => {
     set('offset', (p) => { const e = focusIn(p); return e ? slipEvents(p, [e.id], t - e.offset).project : p; });
     if (focus()?.offset !== t) limited('The source start');
   }, 'Where the event starts reading its source (slip): the content moves under the event, position and length stay'));
+  // Playback (0.2.1): the rate either keeps each event's length (it reads more or less of its source)
+  // or keeps the source it reads (its length changes: a time stretch from its start).
+  const keepSource = h('select', { 'aria-label': 'A rate change keeps', title: 'Keep the length: the event reads more or less of its source (VEGAS\'s Playback rate). Keep the source: the event reads the same part of its source and becomes longer or shorter (a time stretch from its start).' },
+    h('option', { value: 'length' }, 'Keep the length'), h('option', { value: 'source' }, 'Keep the source (stretch)'));
+  const rateOf = (p: Project, r: number) => {
+    const ids = pick(p).map((e) => e.id);
+    if (keepSource.value === 'length') return setRate(p, ids, r);
+    // Each event (with its group) stretched from its start to (source span) / rate.
+    return pick(p).reduce((q, e0) => {
+      const e = q.tracks.flatMap((t) => t.events).find((x) => x.id === e0.id);
+      if (!e) return q;
+      const span = Math.abs(sourceDelta(e, e.length));
+      return stretchEvents(q, [e.id], 'end', Math.round(span / r) - e.length);
+    }, p);
+  };
+  const playRate = numberControl('Playback rate', 1, {
+    step: 0.05, min: MIN_RATE, max: MAX_RATE, digits: 4, unit: '×',
+    title: `Speed at which the source plays: 1 is normal, 0.5 half speed, 2 double (${MIN_RATE.toFixed(4).replace(/0+$/, '')} to ${MAX_RATE})`,
+    onInput: (v, final) => { if (final) set('rate', (p) => rateOf(p, v)); },
+  });
+  const reverse = checkControl('Reverse', false, (v) => set('reverse', (p) => setReverse(p, pick(p).map((e) => e.id), v)), 'Plays the same part of the source backward (keyframes keep running forward)');
+  const preserve = checkControl('Preserve pitch', true, (v) => set('preservePitch', (p) => setPreservePitch(p, audioIds(p), v)), 'At a rate other than 1, keep the sound\'s pitch (on) or let it follow the speed like a tape (off). The Pitch above is applied on top either way');
+  const resetRate = h('button', { type: 'button', title: 'Normal speed, forward (the event keeps reading from where it starts)', onclick: () => { playRate.set(1); reverse.set(false); set('rate', (p) => rateOf(p, 1)); set('reverse', (p) => setReverse(p, pick(p).map((e) => e.id), false)); } }, 'Normal speed');
+  const rateNote = h('p', { class: 'hint' });
   const each = <T extends TimelineEvent>(type: T['type'], fn: (e: T) => T) => (p: Project) => pick(p).filter((e) => e.type === type).reduce((acc, e) => updateEvent<T>(acc, e.id, fn), p);
   const audioIds = (p: Project) => pick(p).filter((e) => e.type === 'audio').map((e) => e.id);
   const opacity = numberControl('Opacity', 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, final) => { if (final) set('opacity', each<VideoEvent>('video', (e) => ({ ...e, opacity: v / 100 }))); } });
@@ -528,7 +558,7 @@ export function eventPropertiesDialog(app: App): void {
     onInput: (st, final) => { if (final) set('pitch', (p) => setPitch(p, audioIds(p), Math.round(st * 100))); },
   });
   const pitchCents = h('span', { class: 'hint' });
-  const fadeField = (edge: 'in' | 'out') => numberControl(edge === 'in' ? 'Fade in' : 'Fade out', 0, { ...timeOpts((t) => set(edge === 'in' ? 'fadeIn' : 'fadeOut', (p) => setAudioFade(p, audioIds(p), edge, t)), edge === 'in' ? 'Length of the fade-in from the start of each selected audio event (0: none)' : 'Length of the fade-out to the end of each selected audio event (0: none)'), min: 0 });
+  const fadeField = (edge: 'in' | 'out') => numberControl(edge === 'in' ? 'Fade in' : 'Fade out', 0, { ...timeOpts((t) => set(edge === 'in' ? 'fadeIn' : 'fadeOut', (p) => setAudioFade(p, audioIds(p), edge, t)), edge === 'in' ? 'Length of the fade-in from the start of each selected audio event (0: none)' : 'Length of the fade-out to the end of each selected audio event (0: none)', edge === 'in' ? startOf : endOf), min: 0 });
   const fadeIn = fadeField('in');
   const fadeOut = fadeField('out');
   const curveSel = (edge: 'in' | 'out') => {
@@ -557,6 +587,10 @@ export function eventPropertiesDialog(app: App): void {
   const d = modal('Event Properties',
     info,
     h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Timing'), position.el, length.el, offset.el, timingNote),
+    h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Playback'),
+      h('div', { class: 'button-row' }, playRate.el, resetRate),
+      h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'A rate change'), keepSource),
+      reverse.el, preserve.el, rateNote),
     videoRows,
     audioRows,
     live.el,
@@ -577,22 +611,31 @@ export function eventPropertiesDialog(app: App): void {
     // Timing edits are relative moves of one event and its group; with more selected they would be ambiguous.
     const single = sel.every((x) => group.has(x.id));
     for (const c of [position, length, offset]) c.setDisabled(!single);
-    position.set(e.start / ft());
-    length.set(e.length / ft());
-    offset.set(e.offset / ft());
+    position.set(ticksToFrames(e.start, rate()));
+    length.set(durationFrames(e.start, e.length, rate()));
+    offset.set(ticksToFrames(e.offset, rate()));
     const limit = sourceLimit(app.viewProject, e);
     timingNote.textContent = single
       ? `${group.size > 1 ? `Linked: ${group.size} events change together. ` : ''}${Number.isFinite(limit) ? `Source length ${formatTimecode(limit, rate())}.` : e.source.kind === 'media' && app.project.assets[e.source.assetId]?.loop ? 'The source loops, so the event may run past its end.' : ''}`
       : 'Timing applies to one event (and its group) at a time; select a single event to edit it.';
     const videos = sel.filter((x): x is VideoEvent => x.type === 'video');
     const audios = sel.filter((x): x is AudioEvent => x.type === 'audio');
+    same(sel.map((x) => x.rate ?? 1), playRate, (v) => v);
+    reverse.set(sel.every((x) => !!x.reverse));
+    preserve.set(audios.every((x) => x.preservePitch !== false));
+    preserve.el.hidden = !audios.length;
+    const reach = sel.filter((x) => Number.isFinite(sourceLimit(app.viewProject, x)) && sourceRange(x)[1] > sourceLimit(app.viewProject, x) + TICKS_PER_SECOND / 1000);
+    rateNote.textContent = [
+      sel.some((x) => x.reverse) && !sel.every((x) => x.reverse) ? 'Some of the selected events play backward.' : '',
+      reach.length ? `${reach.length === 1 ? 'An event reads' : `${reach.length} events read`} past the end of its media: a picture holds its last frame there, sound is silent.` : '',
+    ].filter(Boolean).join(' ');
     videoRows.hidden = !videos.length;
     audioRows.hidden = !audios.length;
     same(videos.map((x) => x.opacity), opacity, (v) => v * 100);
     same(audios.map((x) => x.gain), gain, (v) => v);
     same(audios.map((x) => x.pitch), pitch, (v) => v / 100);
-    same(audios.map((x) => x.fadeIn ?? 0), fadeIn, (v) => v / ft());
-    same(audios.map((x) => x.fadeOut ?? 0), fadeOut, (v) => v / ft());
+    same(audios.map((x) => x.fadeIn ?? 0), fadeIn, (v) => durationFrames(e.start, v, rate()));
+    same(audios.map((x) => x.fadeOut ?? 0), fadeOut, (v) => durationFrames(e.start + e.length, v, rate()));
     const curves = (k: 'fadeInCurve' | 'fadeOutCurve') => [...new Set(audios.map((x) => x[k] ?? 'linear'))];
     fadeInCurve.value = curves('fadeInCurve').length === 1 ? curves('fadeInCurve')[0] : '';
     fadeOutCurve.value = curves('fadeOutCurve').length === 1 ? curves('fadeOutCurve')[0] : '';
@@ -616,13 +659,18 @@ export function eventPropertiesDialog(app: App): void {
 }
 
 /**
- * Replace Media: substitutes another file for an asset everywhere it is used,
- * keeping every event's timing, source offsets, Pan/Crop, effects, pitch,
- * gain and crossfades. Unlike relinking (the same media found again), the
- * content is meant to change. The replacement must have the streams the
- * events use; if it is shorter than the source times they read, it may loop.
+ * Replace Media: binds one or more media entries to another file, keeping
+ * every event's timing, source offsets, rates, Pan/Crop, effects, pitch, gain
+ * and crossfades, and each entry's own Media FX and identity. Entries not
+ * chosen are untouched, even when they read the same file. Unlike relinking
+ * (the same media found again), the content is meant to change. The
+ * replacement must have the streams the events use; if it is shorter than
+ * the source times they read, it may loop.
  */
-export async function replaceMediaDialog(app: App, asset: Asset): Promise<void> {
+export async function replaceMediaDialog(app: App, chosen: Asset | Asset[]): Promise<void> {
+  const entries = Array.isArray(chosen) ? chosen : [chosen];
+  const asset = entries[0];
+  if (!asset) return;
   const picker = (window as unknown as { showOpenFilePicker?: (o: object) => Promise<FileSystemFileHandle[]> }).showOpenFilePicker;
   let file: File | null = null;
   let handle: FileSystemFileHandle | null = null;
@@ -641,8 +689,14 @@ export async function replaceMediaDialog(app: App, asset: Asset): Promise<void> 
     return;
   }
   const discardProbe = () => { probed.media.input?.dispose(); probed.media.image?.close(); };
-  if (session !== app.session || !app.project.assets[asset.id]) { discardProbe(); return; }
-  const plan = app.planReplacement(asset.id, probed.asset);
+  if (session !== app.session || entries.some((a) => !app.project.assets[a.id])) { discardProbe(); return; }
+  const plans = entries.map((a) => app.planReplacement(a.id, probed.asset));
+  const plan = {
+    events: plans.reduce((n, x) => n + x.events, 0),
+    errors: [...new Set(plans.flatMap((x) => x.errors))],
+    notes: [...new Set(plans.flatMap((x) => x.notes))],
+    tooShort: plans.find((x) => x.tooShort)?.tooShort ?? null,
+  };
   const found = probed.asset;
   const describe = (a: Asset) => [
     a.video ? `${a.kind === 'image' ? 'image' : 'video'} ${a.video.width}×${a.video.height}` : 'no picture',
@@ -654,9 +708,11 @@ export async function replaceMediaDialog(app: App, asset: Asset): Promise<void> 
   const notes = h('div', { class: 'replace-notes' }, ...plan.notes.map((n: string) => h('p', { class: 'note' }, n)));
   const d = modal('Replace Media',
     h('div', { class: 'export-info' },
-      h('div', {}, h('strong', {}, asset.name), ` — ${describe(asset)}`),
+      entries.length === 1
+        ? h('div', {}, h('strong', {}, entryName(asset)), asset.name !== entryName(asset) ? ` (reads ${asset.name})` : '', ` — ${describe(asset)}`)
+        : h('div', {}, h('strong', {}, `${entries.length} media entries`), `: ${entries.slice(0, 4).map(entryName).join(', ')}${entries.length > 4 ? ', …' : ''}`),
       h('div', {}, '→ ', h('strong', {}, found.name), ` — ${describe(found)}`),
-      h('div', { class: 'hint' }, `${plan.events} event${plan.events === 1 ? '' : 's'} use this media. Their timing, source offsets, Pan/Crop, effects, pitch, gain and crossfades stay as they are.`),
+      h('div', { class: 'hint' }, `${plan.events} event${plan.events === 1 ? '' : 's'} use ${entries.length === 1 ? 'this entry' : 'these entries'}. Their timing, source offsets, rates, Pan/Crop, effects, pitch, gain and crossfades stay as they are; each entry keeps its own Media FX. Other entries reading the same file are not changed.`),
     ),
     ...plan.errors.map((e: string) => h('p', { class: 'note error' }, e)),
     notes,
@@ -671,23 +727,56 @@ export async function replaceMediaDialog(app: App, asset: Asset): Promise<void> 
   const go = () => {
     const loop = !!plan.tooShort && (loopBox.el.querySelector('input') as HTMLInputElement).checked;
     if (session !== app.session) { d.close(); return; }
-    done = app.replaceMedia(asset.id, probed, handle, loop);
+    done = app.replaceMedia(entries.map((a) => a.id), probed, handle, loop);
     d.close();
   };
   d.footer.append(button('Cancel', () => d.close()), replaceBtn);
   update();
 }
 
+/**
+ * Media Properties: what a logical media entry is and which file it reads
+ * (0.2.1). The entry's identity is its own; the file can change (Replace
+ * Media) without changing the entry, its events or its Media FX.
+ */
+export function mediaPropertiesDialog(app: App, a0: Asset, onMediaFx: (a: Asset) => void, onReplace: (a: Asset[]) => void): void {
+  const a = app.project.assets[a0.id] ?? a0;
+  const lib = app.library;
+  const events = app.project.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === a.id);
+  const sharing = Object.values(app.project.assets).filter((x) => x.id !== a.id && lib.has(x.id) && lib.resource(x.id) === lib.resource(a.id));
+  const row = (label: string, value: string) => h('div', { class: 'prop-row' }, h('span', { class: 'field-label' }, label), h('span', {}, value));
+  const fx = a.effects ?? [];
+  const d = modal('Media Properties',
+    h('div', { class: 'prop-section' },
+      row('Entry', entryName(a)),
+      a.origin ? row('VEGAS media', a.origin) : '',
+      a.original ? row('Created from', a.original) : '',
+      row('Reads', lib.has(a.id) ? a.name : `${a.name} (offline)`),
+      row('Content', `${a.kind}${a.video && a.kind !== 'audio' ? `, ${a.video.width}×${a.video.height}` : ''}${a.audio ? `, ${a.audio.sampleRate} Hz ${a.audio.channels === 1 ? 'mono' : 'stereo'}` : ''}${a.kind !== 'image' ? `, ${formatSeconds(a.duration / TICKS_PER_SECOND)}` : ''}`),
+      row('Events', String(events.length)),
+      row('Media FX', fx.length ? fx.map((f) => `${f.bypass ? '(bypassed) ' : ''}${f.kind}`).join(', ') : 'none'),
+      row('Looping', a.loop ? 'on' : 'off'),
+      sharing.length ? h('p', { class: 'hint' }, `${sharing.length} other entr${sharing.length === 1 ? 'y reads' : 'ies read'} the same file (${sharing.slice(0, 3).map(entryName).join(', ')}${sharing.length > 3 ? ', …' : ''}). They share the decoded file but not their settings.`) : '',
+    ),
+  );
+  d.footer.append(
+    button('Media FX…', () => { d.close(); onMediaFx(a); }),
+    button('Replace Media…', () => { d.close(); onReplace([a]); }),
+    button('Close', () => d.close(), 'primary'),
+  );
+  d.el.classList.add('properties');
+}
+
 /** Precise start, end and length of the time selection, and loop playback. */
 export function timeSelectionDialog(app: App): void {
   const rate = () => app.project.settings.rate;
-  const ft = () => frameTicks(rate());
-  const current = (): [Ticks, Ticks] => app.timeSelection ?? [app.time, app.time + ft() * Math.round(rate().num / rate().den)];
+  const ft = () => longestFrame(rate());
+  const current = (): [Ticks, Ticks] => app.timeSelection ?? [app.time, app.time + durationTicks(app.time, Math.round(rate().num / rate().den), rate())];
   const timeOpts = (title: string, onTicks: (t: Ticks) => void) => ({
     step: 1, digits: 0, integer: true, min: 0, title,
-    format: (frames: number) => formatTimecode(frames * ft(), rate()),
-    parse: (t: string) => { const v = parseTimecode(t, rate()); return v === null ? null : v / ft(); },
-    onInput: (frames: number, final: boolean) => { if (final) onTicks(frames * ft()); },
+    format: (frames: number) => formatTimecode(framesToTicks(frames, rate()), rate()),
+    parse: (t: string) => { const v = parseTimecode(t, rate()); return v === null ? null : ticksToFrames(v, rate()); },
+    onInput: (frames: number, final: boolean) => { if (final) onTicks(framesToTicks(frames, rate())); },
   });
   const start = numberControl('Start', 0, timeOpts('First frame of the selection', (t) => { const [, b] = current(); app.setTimeSelection([t, Math.max(b, t + ft())]); refresh(); }));
   const end = numberControl('End', 0, timeOpts('End of the selection (the first frame after it)', (t) => { const [a] = current(); app.setTimeSelection([Math.min(a, t - ft()), t]); refresh(); }));
@@ -696,11 +785,11 @@ export function timeSelectionDialog(app: App): void {
   const info = h('p', { class: 'hint' });
   const refresh = () => {
     const [a, b] = current();
-    start.set(a / ft());
-    end.set(b / ft());
-    length.set((b - a) / ft());
+    start.set(ticksToFrames(a, rate()));
+    end.set(ticksToFrames(b, rate()));
+    length.set(ticksToFrames(b, rate()) - ticksToFrames(a, rate()));
     loop.set(app.loopPlayback);
-    info.textContent = app.timeSelection ? `${(b - a) / ft()} frames. Rendering the selection evaluates the project in place: what renders is exactly that part of the full render.` : 'No selection yet: typing a value creates one.';
+    info.textContent = app.timeSelection ? `${Math.round((ticksToFrames(b, rate()) - ticksToFrames(a, rate())) * 1000) / 1000} frames. Rendering the selection evaluates the project in place: what renders is exactly that part of the full render.` : 'No selection yet: typing a value creates one.';
   };
   const d = modal('Time Selection', start.el, end.el, length.el, loop.el, info);
   d.el.classList.add('properties');

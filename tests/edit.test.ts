@@ -190,18 +190,23 @@ test('replacing media keeps every event property, records the reference size, an
   assert.ok(plan.tooShort, 'events read up to 10 s of a 4 s file');
   assert.ok(plan.notes.some((n) => n.includes('shape differs')));
   const r = replaceAsset(project, 'av', v, true);
-  assert.equal(r.assets.av, undefined);
-  assert.equal(r.assets.new.loop, true);
+  // 0.2.1: the logical entry keeps its id and its own name; it now reads the new file.
+  assert.equal(r.assets.new, undefined);
+  assert.equal(r.assets.av.name, 'new.bin');
+  assert.equal(r.assets.av.fingerprint, 'fp-new');
+  assert.equal(r.assets.av.original, 'av.bin');
+  assert.equal(r.assets.av.loop, true);
   for (const [a, b] of events(project).map((e, i) => [e, events(r)[i]] as const)) {
-    assert.deepEqual({ ...b, source: null, panCrop: null }, { ...a, source: null, panCrop: null });
-    assert.equal((b.source as { assetId: string }).assetId, 'new');
+    assert.deepEqual({ ...b, panCrop: null }, { ...a, panCrop: null });
+    assert.equal((b.source as { assetId: string }).assetId, 'av');
     if (b.type === 'video') { assert.deepEqual(b.panCrop.ref, [1920, 1080]); assert.deepEqual(b.panCrop.keys, (a as VideoEvent).panCrop.keys); }
   }
   // Replacing back to the original size drops the reference.
-  const back = replaceAsset(r, 'new', { ...asset('again', 'video', 10), loop: undefined }, false);
+  const back = replaceAsset(r, 'av', { ...asset('again', 'video', 10), loop: undefined }, false);
   assert.ok(events(back).every((e) => e.type !== 'video' || !e.panCrop.ref));
+  assert.equal(back.assets.av.original, 'av.bin', 'the entry keeps the name it was created with');
   assert.ok(replacementPlan(project, 'av', asset('mute', 'video', 20, { audio: undefined })).errors.length, 'audio events need sound');
   assert.ok(replacementPlan(project, 'av', asset('blind', 'audio', 20, { video: undefined })).errors.length, 'video events need a picture');
-  assert.equal(setAssetLoop(r, 'new', false), null, 'cannot stop looping while events read past the end');
-  assert.equal(setAssetLoop(back, 'again', true)!.assets.again.loop, true);
+  assert.equal(setAssetLoop(r, 'av', false), null, 'cannot stop looping while events read past the end');
+  assert.equal(setAssetLoop(back, 'av', true)!.assets.av.loop, true);
 });

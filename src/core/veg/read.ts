@@ -477,6 +477,8 @@ function trackOf(r: Reader, list: VegChunk, index: number): VegTrack | null {
     if (vt) r.guard(`${where} video settings`, undefined, () => {
       const v = r.block(vt);
       t.compositeMode = v.u32(0x64);
+      // Custom compositing names its compositor plug-in by class right after the level.
+      if (t.compositeMode === 0xffffffff && v.has(0x6c, 16)) { const g = v.guid(0x6c); if (g !== '00000000-0000-0000-0000-000000000000') t.compositor = g; }
       const level = v.f32(0x68);
       if (Number.isFinite(level)) t.compositeLevel = Math.max(0, Math.min(1, level));
       t.compositeDepth = Math.min(16, v.u32(0xac));

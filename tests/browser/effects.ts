@@ -6,7 +6,7 @@
  * a GPU precision problem.
  */
 import { Compositor, type LayerInput, type TrackInput } from '../../src/render/compositor.ts';
-import { animateEffect, applyChain, createEffect, effectAt, setEffectParamsAt, type Effect } from '../../src/core/effects.ts';
+import { animateEffect, applyChain, applyImage, createEffect, effectAt, setEffectParamsAt, type Effect } from '../../src/core/effects.ts';
 import { defaultPanState, mapToSource, placement, type PanState } from '../../src/core/pancrop.ts';
 import { generatePixel, generatorDefaults, type GeneratorKind } from '../../src/core/generators.ts';
 import { applyTransition, createTransition, over, type RGBA, type TransitionSpec } from '../../src/core/transitions.ts';
@@ -154,6 +154,42 @@ rows.push(...orderCases.map(([name, pre, post]) => row(name, checkOrder(pre, pos
   let diff = 0;
   for (let i = 0; i < after.length; i += 4) diff = Math.max(diff, Math.abs(after[i + 2] - before[i + 2]));
   rows.push(`<tr><td>Vignette before vs after Pan/Crop differ</td><td>${diff}</td><td></td><td class="${diff > 40 ? 'pass' : 'fail'}">${diff > 40 ? 'pass' : 'FAIL'}</td></tr>`);
+}
+
+// 0.2.1 effects: the GPU against the whole-picture reference (`applyImage`), after Pan/Crop on
+// the identity placement, and one before Pan/Crop (the reference processes the source first).
+function checkImage(effects: Effect[]): { max: number; mean: number } {
+  const layer: LayerInput = { key: 'src', version: '1', source: () => bitmap, srcSize: [W, H], orientation: 0, placement: pl, pre: [], effects, opacity: 1, mode: 'over', weight: 1 };
+  compositor.render([{ opacity: 1, layers: [layer] }], [W, H], 1);
+  let img = srcImg;
+  for (const e of effects) img = applyImage(img, e);
+  return compare((x, y) => texel(img, Math.floor(x), Math.floor(y)), W, H);
+}
+const curvesInvertBlue = fx('color-curves', { blue: [0, 1, -0.2, 0.2, 0.2, -0.2, 1, 0, -0.2, 0.2, 0.2, -0.2] });
+const v021: [string, Effect[]][] = [
+  ['Color Curves: Blues and Yellows', [curvesInvertBlue]],
+  ['Color Curves: S curve on red, alpha lowered', [fx('color-curves', { red: [0, 0, -0.2, 0, 0.3, 0, 1, 1, -0.3, 0, 0.2, 0], alpha: [0, 0, -0.2, 0, 0.2, 0.1, 1, 0.6, -0.2, -0.1, 0.2, 0] })]],
+  ['Convolution: Find Edges', [fx('convolution', { row1: [1, 1, 1], row2: [1, -8, 1], row3: [1, 1, 1] })]],
+  ['Convolution: Emboss, offset 0.5', [fx('convolution', { row1: [2, 0, 0], row2: [0, 0, 0], row3: [0, 0, -2], offset: 0.5 })]],
+  ['Convolution: Sharpen turned 30°, scale 0.8', [fx('convolution', { row1: [0, -1, 0], row2: [-1, 5, -1], row3: [0, -1, 0], rotation: 30, normalize: false, scale: 0.8 })]],
+  ['Mirror: Reflect Left', [fx('mirror', { angle: 90 })]],
+  ['Mirror: 30° off center, red background', [fx('mirror', { angle: 30, center: [0.3, 0.7], background: [1, 0, 0, 1] })]],
+  ['Spherize: bulge', [fx('spherize', { amount: 1, center: [0.6, 0.45] })]],
+  ['Spherize: pinch, ellipse', [fx('spherize', { amount: -0.7, size: [0.8, 0.5], proportional: false })]],
+  ['Bump Map: default', [fx('bump-map', {})]],
+  ['Bump Map: spotlight, red channel, black high', [fx('bump-map', { light: 'spotlight', destination: [0.2, -0.1], focus: 0.9, channel: 'red', whiteIsHigh: false, height: 1 })]],
+  ['Bump Map: omnidirectional', [fx('bump-map', { light: 'omni', source: [0.3, 0.2, 1] })]],
+  ['Chain: Mirror then Color Curves then Convolution', [fx('mirror', { angle: -90 }), curvesInvertBlue, fx('convolution', { row1: [0, -1, 0], row2: [-1, 5, -1], row3: [0, -1, 0] })]],
+];
+rows.push(...v021.map(([name, effects]) => row(name, checkImage(effects))));
+{
+  // Before Pan/Crop on the identity placement: the same picture.
+  const effects = [fx('mirror', { angle: 0 }), fx('spherize', { amount: 0.8 })];
+  const layer: LayerInput = { key: 'src', version: '1', source: () => bitmap, srcSize: [W, H], orientation: 0, placement: pl, pre: effects, effects: [], opacity: 1, mode: 'over', weight: 1 };
+  compositor.render([{ opacity: 1, layers: [layer] }], [W, H], 1);
+  let img = srcImg;
+  for (const e of effects) img = applyImage(img, e);
+  rows.push(row('Mirror and Spherize before Pan/Crop', compare((x, y) => texel(img, Math.floor(x), Math.floor(y)), W, H)));
 }
 
 // Generators

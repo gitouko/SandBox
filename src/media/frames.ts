@@ -80,7 +80,9 @@ export class FrameProvider {
   }
 
   /** Frame for forward playback or export on the lane `key` (normally the event id). */
-  async sequential(key: string, assetId: Id, t: number): Promise<VideoSample | null> {
+  async sequential(key: string, asset: Id, t: number): Promise<VideoSample | null> {
+    // Decoders and frames belong to the physical source, shared by the entries that read it.
+    const assetId = this.library.resource(asset);
     let lane = this.lanes.get(key);
     if (lane?.busy) await lane.busy.catch(() => {});
     lane = this.lanes.get(key);
@@ -171,7 +173,8 @@ export class FrameProvider {
    * Random-access frame: null when the file has no frame at `t` (before its
    * first frame), SUPERSEDED when a newer request for the same file replaced it.
    */
-  exact(assetId: Id, t: number, channel = 'preview'): Promise<VideoSample | null | typeof SUPERSEDED> {
+  exact(asset: Id, t: number, channel = 'preview'): Promise<VideoSample | null | typeof SUPERSEDED> {
+    const assetId = this.library.resource(asset);
     if (!this.sink(assetId)) return Promise.resolve(null);
     const hit = this.cache.get(assetId)?.find((s) => covers(s, t));
     if (hit) return Promise.resolve(hit.clone());
@@ -218,7 +221,8 @@ export class FrameProvider {
   }
 
   /** Drops everything held for an asset (relinked or removed media). */
-  forget(assetId: Id): void {
+  forget(asset: Id): void {
+    const assetId = this.library.resource(asset);
     for (const [key, l] of this.lanes) if (l.assetId === assetId) this.closeLane(key);
     for (const s of this.cache.get(assetId) ?? []) s.close();
     this.cache.delete(assetId);

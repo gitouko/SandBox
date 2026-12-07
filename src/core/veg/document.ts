@@ -133,6 +133,8 @@ export interface VegTrack {
   volume?: number;
   pan?: number;
   compositeMode?: number;
+  /** Custom compositing (mode 0xFFFFFFFF): the compositor plug-in's class, from the video track block (0x6C). */
+  compositor?: string;
   compositeLevel?: number;
   compositeDepth?: number;
   effects: VegEffect[];

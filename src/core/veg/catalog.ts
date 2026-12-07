@@ -21,8 +21,8 @@ export type IdentitySource = 'file' | 'bananav' | 'inferred' | 'unknown';
 export interface VideoFxIdentity {
   name: string;
   source: IdentitySource;
-  /** SandBox's component and how the native parameters map to it. */
-  sandbox?: 'hsl' | 'invert';
+  /** SandBox's component and how the native parameters map to it (`nativeFx.ts`). */
+  sandbox?: 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map';
   /** Why an inferred identity is believed, for the report. */
   evidence?: string;
 }
@@ -31,11 +31,11 @@ export interface VideoFxIdentity {
 const OFX: Record<string, VideoFxIdentity> = {
   hsladjust: { name: 'HSL Adjust', source: 'file', sandbox: 'hsl' },
   invert: { name: 'Invert', source: 'file', sandbox: 'invert' },
-  colorcurves: { name: 'Color Curves', source: 'file' },
-  convolutionkernel: { name: 'Convolution Kernel', source: 'file' },
-  mirror: { name: 'Mirror', source: 'file' },
-  spherize: { name: 'Spherize', source: 'file' },
-  bumpmapfilter: { name: 'Bump Map', source: 'file' },
+  colorcurves: { name: 'Color Curves', source: 'file', sandbox: 'color-curves' },
+  convolutionkernel: { name: 'Convolution Kernel', source: 'file', sandbox: 'convolution' },
+  mirror: { name: 'Mirror', source: 'file', sandbox: 'mirror' },
+  spherize: { name: 'Spherize', source: 'file', sandbox: 'spherize' },
+  bumpmapfilter: { name: 'Bump Map', source: 'file', sandbox: 'bump-map' },
   gaussianblur: { name: 'Gaussian Blur', source: 'file' },
   cookiecutter: { name: 'Cookie Cutter', source: 'file' },
   radialpixelate: { name: 'Radial Pixelate', source: 'file' },

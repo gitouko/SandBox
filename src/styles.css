@@ -361,3 +361,12 @@ kbd { font: 11px var(--mono); background: var(--input); border: 1px solid var(--
 .report-where { margin-left: 4px; }
 .relink-item .media-name { display: flex; flex-direction: column; min-width: 0; }
 .relink-origin { font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Project Media views (0.2.1) */
+.view-switch { display: inline-flex; margin-left: 6px; }
+.view-switch .view-btn { width: auto; height: 22px; padding: 2px 8px; font-weight: 500; }
+.view-switch .view-btn.on { color: var(--accent); background: rgba(118, 157, 220, 0.14); border-color: rgba(118, 157, 220, 0.4); }
+.media-item.selected { background: #2b3647; }
+.media-item.member { padding-left: 34px; border-left: 2px solid var(--line); }
+.media-group .expander { flex: none; width: 18px; padding: 0; background: none; border: none; color: var(--text); }
+.media-name .badge { margin-left: 6px; padding: 0 4px; font-size: 10px; background: var(--accent); color: #10141a; }
