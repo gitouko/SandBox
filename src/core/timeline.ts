@@ -42,6 +42,7 @@ import { eventEnd, sourceBase, sourceDelta } from './model.ts';
 import type { Ticks } from './time.ts';
 import { ease } from './anim.ts';
 import { compositeTree, playingVideoTracks, trackDepth } from './compositing.ts';
+import { activeEnvelope, envelopeAt } from './envelopes.ts';
 import { isDissolve, transitionProgress, type TransitionSpec } from './transitions.ts';
 
 /** The chain a split event belongs to: its fade windows are anchored to the chain, not the event. */
@@ -393,6 +394,18 @@ export function audibleTracks(p: Project, type: Track['type']): Track[] {
   return tracks.filter((t) => (solo ? t.solo : !t.mute));
 }
 
+/** A video track's composite level at `t`: its Level (the trim) times its Composite Level envelope. */
+export function trackLevelAt(track: Track, t: Ticks): number {
+  const env = activeEnvelope(track.envelopes, 'level');
+  return env ? track.volume * envelopeAt(env, t) : track.volume;
+}
+
+/** Whether the track's mute envelope mutes it at `t` (the static mute is separate: `audibleTracks`, `playingVideoTracks`). */
+export function envelopeMuted(track: Track, t: Ticks): boolean {
+  const env = activeEnvelope(track.envelopes, 'mute');
+  return !!env && envelopeAt(env, t) < 0.5;
+}
+
 /** A video track's layers at one time, and its compositing children (bottom first, as they are drawn). */
 export interface TrackLayers {
   track: Track;
@@ -415,10 +428,11 @@ export function videoTree(p: Project, t: Ticks): TrackLayers[] {
     const out: TrackLayers[] = [];
     for (const n of nodes) {
       const track = n.item;
-      if (!playing.has(track.id)) continue;
+      // A mute envelope at 0 takes the track out here, with its children, as the static mute does.
+      if (!playing.has(track.id) || envelopeMuted(track, t)) continue;
       const children = build(n.children);
       const layers: VideoLayer[] = [];
-      if (track.volume > 0) for (const e of activeEvents(track, t)) layers.push(videoLayer(track, e as VideoEvent, t));
+      if (trackLevelAt(track, t) > 0) for (const e of activeEvents(track, t)) layers.push(videoLayer(track, e as VideoEvent, t));
       if (layers.length || children.length) out.push({ track, layers, children });
     }
     return out;

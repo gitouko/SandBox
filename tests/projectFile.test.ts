@@ -189,3 +189,23 @@ test('version 3 values are validated', () => {
   s.session = { timeSelection: [5, 2] };
   assert.deepEqual(parseProjectFile(JSON.stringify(s)).session, {});
 });
+
+test('format 7 Convolution rows and Spherize size become separate parameters, keys split exactly', async () => {
+  const { createEffect } = await import('../src/core/effects.ts');
+  const { parseProjectFile, serializeProject } = await import('../src/core/projectFile.ts');
+  const base = richProject();
+  const doc = JSON.parse(serializeProject(base, 'test'));
+  doc.version = 7;
+  const v = doc.project.tracks.find((t: { type: string }) => t.type === 'video');
+  const conv = { ...createEffect('convolution'), params: { row1: [1, 2, 3], row2: [4, 5, 6], row3: [7, 8, 9], rotation: 0, scale: 1, offset: 0, normalize: false }, anim: { row2: [{ time: 0, interp: 'smooth', span: [0, 0.5], value: [4, 5, 6] }, { time: 1000, interp: 'linear', value: [0, 0, 0] }] } };
+  const sph = { ...createEffect('spherize'), params: { center: [0.5, 0.5], amount: 1, size: [0.3, 0.7], proportional: false } };
+  v.videoEffects = [conv, sph];
+  const p = parseProjectFile(JSON.stringify(doc)).project;
+  const [c, s] = p.tracks.find((t) => t.type === 'video')!.videoEffects!;
+  assert.deepEqual(['r1c1', 'r1c2', 'r1c3', 'r2c1', 'r2c2', 'r2c3', 'r3c1', 'r3c2', 'r3c3'].map((k) => (c.params as Record<string, number>)[k]), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(c.anim?.r2c2, [{ time: 0, interp: 'smooth', span: [0, 0.5], value: 5 }, { time: 1000, interp: 'linear', value: 0 }]);
+  assert.deepEqual(Object.keys(c.anim!).sort(), ['r2c1', 'r2c2', 'r2c3']);
+  assert.deepEqual([(s.params as Record<string, number>).width, (s.params as Record<string, number>).height], [0.3, 0.7]);
+  // Saved again as format 8, it reopens to itself.
+  assert.deepEqual(parseProjectFile(serializeProject(p, 'test')).project, p);
+});

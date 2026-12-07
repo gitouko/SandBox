@@ -26,7 +26,8 @@
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
 import { isRetimed, sourceTime } from '../core/model.ts';
 import { audibleTracks, audioFadeGain, audioFadeWindows, audioParts, eventFades, eventsInRange, type Fades } from '../core/timeline.ts';
-import { activeChain, applyAudioChain, statefulChain } from '../core/audioEffects.ts';
+import { activeChain, applyAudioChain, panCenterIsIdentity, panInto, statefulChain } from '../core/audioEffects.ts';
+import { activeEnvelope, envelopeRun } from '../core/envelopes.ts';
 import { TICKS_PER_SECOND, sampleTicks, type Ticks } from '../core/time.ts';
 import type { PcmCache } from './pcm.ts';
 import { needsRun, runReady, runReadyEnd, type PitchCache } from './pitch.ts';
@@ -95,6 +96,21 @@ export interface NeededRange { assetId: Id; i0: number; i1: number }
  * Native sample ranges the mix of [t0, t1) reads, for prefetching. Pitched
  * events are left out: their runs load what they process (`PitchCache`).
  */
+/**
+ * The time range whose pitched runs and Audio Event FX must be prepared so
+ * that [t0, t1) can be mixed: wider than it when a segment-mixed track (a
+ * stateful Track FX chain) plays there, because its segments and pre-roll
+ * read beyond the range (0.2.2: scan.veg's Track EQ made a render fail).
+ */
+export function prepareRange(p: Project, t0: Ticks, t1: Ticks): [Ticks, Ticks] {
+  const sr = p.settings.sampleRate;
+  const tps = sampleTicks(sr);
+  const seg = eqLengths(sr);
+  const ext0 = Math.max(0, (Math.floor(Math.floor(t0 / tps) / seg.seg) * seg.seg - seg.pre) * tps);
+  const ext1 = (Math.ceil(Math.ceil(t1 / tps) / seg.seg) * seg.seg) * tps;
+  return audioParts(p, ext0, ext1).some(({ track }) => statefulChain(track.audioEffects)) ? [ext0, ext1] : [t0, t1];
+}
+
 export function neededAudio(p: Project, pcm: PcmCache, t0: Ticks, t1: Ticks): NeededRange[] {
   const out: NeededRange[] = [];
   // Segment-mixed tracks read their whole segments and pre-roll.
@@ -370,6 +386,8 @@ function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: E
   const inL = new Float32Array(n);
   const inR = new Float32Array(n);
   const missing = mixTrack(p, pcm, pitch, fx, track, a, n, inL, inR);
+  // Polarity comes before the Track FX.
+  if (track.invertPhase) for (let i = 0; i < n; i++) { inL[i] = -inL[i]; inR[i] = -inR[i]; }
   // This segment's run (from silence at a), and the next segment's run over the samples they share.
   const runL = inL.slice();
   const runR = inR.slice();
@@ -392,6 +410,59 @@ function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: E
 }
 
 /**
+ * Whether a track's sound needs its own bus for what comes after its events:
+ * polarity, an active volume, pan or mute envelope, or a pan that changes
+ * the sound (0.2.2).
+ */
+export function trackNeedsPost(track: Track): boolean {
+  if (track.invertPhase) return true;
+  const env = track.envelopes;
+  if (env && (activeEnvelope(env, 'volume') || activeEnvelope(env, 'pan') || activeEnvelope(env, 'mute'))) return true;
+  const mode = track.panType ?? 'balance-0';
+  return (track.pan ?? 0) !== 0 || !panCenterIsIdentity(mode);
+}
+
+const postScratch: { vol: Float32Array; pan: Float32Array; mute: Float32Array } = { vol: new Float32Array(0), pan: new Float32Array(0), mute: new Float32Array(0) };
+const grow = (a: Float32Array, n: number): Float32Array => (a.length >= n ? a : new Float32Array(n));
+const panM = new Float64Array(4);
+
+/**
+ * A track bus after its Track FX, added into `l`/`r`: the volume (trim ×
+ * envelope), the mute envelope, then the pan (trim + envelope, clamped) by
+ * the track's pan type — every sample evaluated, so automation never steps
+ * (`envelopes.ts` for how trims and envelopes combine).
+ */
+function addTrackOut(track: Track, start: number, frames: number, tps: number, inL: Float32Array, inR: Float32Array, inOffset: number, l: Float32Array, r: Float32Array, at: number): void {
+  const t0 = start * tps;
+  const env = track.envelopes;
+  const vol = activeEnvelope(env, 'volume');
+  const pan = activeEnvelope(env, 'pan');
+  const mute = activeEnvelope(env, 'mute');
+  const trim = track.volume;
+  const panTrim = track.pan ?? 0;
+  const mode = track.panType ?? 'balance-0';
+  if (vol) { postScratch.vol = grow(postScratch.vol, frames); envelopeRun(vol, t0, tps, postScratch.vol, frames); }
+  if (mute) { postScratch.mute = grow(postScratch.mute, frames); envelopeRun(mute, t0, tps, postScratch.mute, frames); }
+  if (pan) { postScratch.pan = grow(postScratch.pan, frames); envelopeRun(pan, t0, tps, postScratch.pan, frames); }
+  const V = postScratch.vol;
+  const M = postScratch.mute;
+  const P = postScratch.pan;
+  const panning = !!pan || panTrim !== 0 || !panCenterIsIdentity(mode);
+  if (panning && !pan) panInto(panTrim, mode, panM);
+  for (let i = 0; i < frames; i++) {
+    let g = trim;
+    if (vol) g *= V[i];
+    if (mute) g *= M[i];
+    const a = inL[inOffset + i] * g;
+    const b = inR[inOffset + i] * g;
+    if (!panning) { l[at + i] += a; r[at + i] += b; continue; }
+    if (pan) panInto(panTrim + P[i], mode, panM);
+    l[at + i] += panM[0] * a + panM[1] * b;
+    r[at + i] += panM[2] * a + panM[3] * b;
+  }
+}
+
+/**
  * Mixes `frames` project samples starting at project sample `start` into
  * `l` and `r` (overwritten). Returns true if any needed audio was not yet
  * decoded or processed (that part is silent).
@@ -408,7 +479,7 @@ export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number
   const buses = new Map<string, { l: Float32Array; r: Float32Array }>();
   for (const { event: e, track, fades } of audioParts(p, t0, t1)) {
     if (statefulChain(track.audioEffects)) continue;
-    const chain = activeChain(track.audioEffects);
+    const chain = activeChain(track.audioEffects) || trackNeedsPost(track);
     let L = l;
     let R = r;
     if (chain) {
@@ -421,12 +492,9 @@ export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number
   }
   for (const [id, bus] of buses) {
     const track = p.tracks.find((x) => x.id === id)!;
-    applyAudioChain(track.audioEffects!, start, frames, tps, bus.l, bus.r);
-    const v = track.volume;
-    for (let i = 0; i < frames; i++) {
-      l[i] += bus.l[i] * v;
-      r[i] += bus.r[i] * v;
-    }
+    if (track.invertPhase) for (let i = 0; i < frames; i++) { bus.l[i] = -bus.l[i]; bus.r[i] = -bus.r[i]; }
+    if (activeChain(track.audioEffects)) applyAudioChain(track.audioEffects, start, frames, tps, bus.l, bus.r);
+    addTrackOut(track, start, frames, tps, bus.l, bus.r, 0, l, r, 0);
   }
   // Segment-mixed tracks: silent exactly when nothing plays from the first segment's pre-roll on.
   const { seg, pre } = eqLengths(sr);
@@ -434,16 +502,12 @@ export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number
     if (track.volume <= 0 || !statefulChain(track.audioEffects)) continue;
     const k0 = Math.floor(start / seg);
     if (!eventsInRange(track, (k0 * seg - pre) * tps, t1).length) continue;
-    const v = track.volume;
     for (let k = k0; k * seg < start + frames; k++) {
       const sg = trackSegment(p, pcm, pitch, fx, track, k);
       missing = sg.missing || missing;
       const from = Math.max(start, k * seg);
       const to = Math.min(start + frames, (k + 1) * seg);
-      for (let n = from; n < to; n++) {
-        l[n - start] += sg.l[n - k * seg] * v;
-        r[n - start] += sg.r[n - k * seg] * v;
-      }
+      if (to > from) addTrackOut(track, from, to - from, tps, sg.l, sg.r, from - k * seg, l, r, from - start);
     }
   }
   for (let i = 0; i < frames; i++) {

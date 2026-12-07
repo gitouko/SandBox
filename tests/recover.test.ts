@@ -32,14 +32,24 @@ test('VEGAS Mirror, Spherize, Convolution Kernel and Bump Map settings read into
   assert.ok(Math.abs((q(m).center as number[])[1] - 0.2) < 1e-12, 'OFX y up becomes y down');
   assert.deepEqual(m.anim?.angle?.map((k) => [k.time, k.interp, k.value]), [[0, 'linear', 0], [S, 'smooth', 180]]);
   const s = mapVideoFx(ofx('spherize', { Center: [0.6087, 0.4448], Amount: 1, Scaling: 1, ScalingHorizontal: 0.5789, ScalingVertical: 0.5789, ScalingProportional: 1 }), 'spherize', notes)!;
-  assert.deepEqual(q(s).size, [0.5789, 0.5789]);
+  assert.deepEqual([q(s).width, q(s).height], [0.5789, 0.5789]);
   assert.equal(q(s).proportional, true);
   const c = mapVideoFx(ofx('convolutionkernel', { Row1: 0, Row1Column1: 1, Row1Column2: 1, Row1Column3: 1, Row2: 0, Row2Column1: 1, Row2Column2: -8, Row2Column3: 1, Row3: 0, Row3Column1: 1, Row3Column2: 1, Row3Column3: 1, Rotation: 0, Scale: 1, Offset: 0, AutoNormalize: 1 }), 'convolution', notes)!;
-  assert.deepEqual([q(c).row1, q(c).row2, q(c).row3], [[1, 1, 1], [1, -8, 1], [1, 1, 1]]);
+  assert.deepEqual(['r1c1', 'r1c2', 'r1c3', 'r2c1', 'r2c2', 'r2c3', 'r3c1', 'r3c2', 'r3c3'].map((k) => q(c)[k]), [1, 1, 1, 1, -8, 1, 1, 1, 1]);
   const b = mapVideoFx(ofx('bumpmapfilter', { Location: 0, LocationSrc: [-1, 1, 3], LocationDst: [0, 0], Type: 1, Intensity: 0.25, Focus: 0.5, Ambience: 0.1, Shininess: 0.5, BumpHeight: 0.5, BumpChannel: 2, WhiteIsHigh: 0 }), 'bump-map', notes)!;
   assert.equal(q(b).light, 'spotlight');
   assert.equal(q(b).channel, 'blue');
   assert.equal(q(b).whiteIsHigh, false);
+  // 0.2.2: weights and sizes keep their own keyframe timing (no shared vector keys).
+  const k2 = (t: number, v: number) => ({ time: t, interp: 1, value: [v] });
+  const anim = mapVideoFx(ofx('convolutionkernel', { Row1Column1: 1, Row2Column2: 1 }, { Row1Column1: [k2(0, 1), k2(S, 3)], Row2Column2: [k2(0, 1), k2(S / 2, 2), k2(2 * S, 4)] }), 'convolution', notes)!;
+  assert.deepEqual(anim.anim?.r1c1?.map((k) => [k.time, k.value]), [[0, 1], [S, 3]]);
+  assert.deepEqual(anim.anim?.r2c2?.map((k) => [k.time, k.value]), [[0, 1], [S / 2, 2], [2 * S, 4]]);
+  assert.equal(anim.anim?.r1c2, undefined);
+  const sz = mapVideoFx(ofx('spherize', { ScalingHorizontal: 0.5, ScalingVertical: 0.4, ScalingProportional: 0 }, { ScalingHorizontal: [k2(0, 0.5), k2(S, 1)], ScalingVertical: [k2(0, 0.4), k2(S / 3, 0.2)] }), 'spherize', notes)!;
+  assert.deepEqual(sz.anim?.width?.map((k) => k.time), [0, S]);
+  assert.deepEqual(sz.anim?.height?.map((k) => k.time), [0, S / 3]);
+  assert.ok(!notes.some((n) => n.code === 'fx-keys-static'), 'nothing was left static');
   // The UI group fields (Row1, Scaling, Location) are not reported as missing parameters.
   assert.deepEqual(notes.filter((n) => n.code === 'fx-param-unmapped'), []);
 });
@@ -151,6 +161,12 @@ test('effects the user added after the native ones stay after them; unmatched pl
   const q = reevaluateNative(replaced);
   assert.deepEqual(video(q.project).effects.map((f: Effect) => f.kind), ['invert', 'vignette', 'spherize']);
   assert.equal(q.appended, 1, 'Spherize could not be placed by position');
+  // 0.2.2: the caller can leave such effects as kept records instead of appending them.
+  const kept = reevaluateNative(replaced, { appendUnmatched: false });
+  assert.deepEqual(video(kept.project).effects.map((f: Effect) => f.kind), ['invert', 'vignette']);
+  assert.equal(kept.appended, 0);
+  assert.deepEqual([...kept.skipped], [[[...q.added.keys()][0], 1]]);
+  assert.equal(recoverableCount(kept.project), recoverableCount(replaced), 'the skipped record is still recoverable later');
 });
 
 test('audio records become Audio Event FX; Pitch Shift stays a record on tracks', () => {

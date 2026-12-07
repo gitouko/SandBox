@@ -92,11 +92,11 @@ test('located media replaces an unresolved asset in place: same id, origin kept,
   assert.deepEqual(events(q).map((e) => [e.id, e.start, e.length, e.offset]), events(p).map((e) => [e.id, e.start, e.length, e.offset]));
 });
 
-test('formats 6 and 7 keep rates, reverse and native records; they refuse what does not validate', () => {
+test('formats 6 and later keep rates, reverse and native records; they refuse what does not validate', () => {
   const p = retimed((e) => (e.type === 'audio' ? { length: 2 * S, rate: 0.5, sourceStart: S, native: { id: '42', records: [{ kind: 'audio-fx', plugin: '{8C2DA5E0-0000-0000-0000-000000000000}', name: 'Sony Chorus', layout: 'native', data: 'AAEC', keys: [{ time: 0, curve: 4, data: 'AA==' }] }], notes: ['channels'] } } : { length: 2 * S, reverse: true, sourceStart: 4 * S }));
   const text = serializeProject(p, 'test');
   assert.equal(JSON.parse(text).version, FORMAT_VERSION);
-  assert.equal(FORMAT_VERSION, 7);
+  assert.ok(FORMAT_VERSION >= 7);
   assert.deepEqual(parseProject(text), JSON.parse(JSON.stringify(p)));
   const bad = (f: (d: { project: { tracks: { events: Record<string, unknown>[] }[] } }) => void, re: RegExp) => {
     const d = JSON.parse(text);

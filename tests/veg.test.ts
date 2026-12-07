@@ -66,7 +66,7 @@ const G = {
 const U = 10_000_000n; // 100 ns units per second
 
 /** A project file: header (VEGAS 8 sizes unless `modern`), one media, one video and one audio track with the given events. */
-function project(opts: { modern?: boolean; fps?: number; events?: { kind: 2 | 3; start: bigint; length: bigint; offset: bigint; rate?: number; pitch?: number; fx?: Uint8Array; id?: bigint }[]; groups?: bigint[][]; damageEvent?: boolean } = {}): Uint8Array {
+function project(opts: { modern?: boolean; fps?: number; motion?: Uint8Array; parentMotion?: Uint8Array; flags?: [number, number]; envelopes?: { track: 2 | 3; kind: number; points: [bigint, number, number][] }[]; events?: { kind: 2 | 3; start: bigint; length: bigint; offset: bigint; rate?: number; pitch?: number; fx?: Uint8Array; id?: bigint }[]; groups?: bigint[][]; damageEvent?: boolean } = {}): Uint8Array {
   const modern = !!opts.modern;
   const fps = opts.fps ?? 30000 / 1001;
   const w = new W();
@@ -82,7 +82,19 @@ function project(opts: { modern?: boolean; fps?: number; events?: { kind: 2 | 3;
   w.list(G.tracks);
   for (const kind of [3, 2] as const) {
     w.list(G.track);
-    w.block(G.trackHeader, new S(modern ? 0x38 : 0x34).u32(0, modern ? 0x38 : 0x34).u32(0x0c, kind).bytes);
+    w.block(G.trackHeader, new S(modern ? 0x38 : 0x34).u32(0, modern ? 0x38 : 0x34).u32(4, opts.flags?.[kind === 3 ? 0 : 1] ?? 0).u32(0x0c, kind).bytes);
+    const envs = (opts.envelopes ?? []).filter((e) => e.track === kind);
+    if (envs.length) {
+      w.list('84701B5D-6863-11D2-86FD-00C04F8EDB8A');
+      for (const e of envs) {
+        const b = new S(0x4c).u32(0, 0x4c).u32(8, e.kind).u32(0x18, e.points.length).u32(0x34, 0x38);
+        for (const [t, v, c] of e.points) b.raw(new S(0x38).i64(0, t).f32(8, v).u32(0x0c, c).bytes);
+        w.block('84701B5C-6863-11D2-86FD-00C04F8EDB8A', b.bytes);
+      }
+      w.end();
+    }
+    if (kind === 3 && opts.motion) { w.list('D24DF987-1842-4A39-B079-9E4379485A38'); w.block('CD6915D8-117A-45D6-8CCD-BE37A6C3BC9D', opts.motion); w.end(); }
+    if (kind === 3 && opts.parentMotion) { w.list('B12F5229-C44C-413E-84BD-A6EFF5746218'); w.block('CD6915D8-117A-45D6-8CCD-BE37A6C3BC9D', opts.parentMotion); w.end(); }
     w.list(G.trackHeader);
     for (const [i, e] of (opts.events ?? []).entries()) {
       if (e.kind !== kind) continue;
@@ -278,3 +290,95 @@ for (const [name, x] of Object.entries(EXPECT)) {
     assert.deepEqual(back, p);
   });
 }
+
+/**
+ * A Track Motion record as scan.veg's (header 36 bytes, aspect at 0x14, three lists): position
+ * keys of 0xDC bytes, halo keys of 0xD8. Each key: [time, curve, pivot, position, size (half
+ * extents), angle in radians, smoothness | color, blur, intensity].
+ */
+function motionRecord(flags: number, aspect: number, lists: { time: bigint; curve: number; pivot?: number[]; pos: number[]; size: number[]; angle: number; smooth?: number; color?: number[]; blur?: number; intensity?: number }[][]): Uint8Array {
+  const out = new S(36).u32(0, 36).u32(4, flags).u32(8, 2).f64(0x14, aspect).u32(0x1c, lists.length).u32(0x20, 1);
+  lists.forEach((keys, l) => {
+    out.raw(new S(4).u32(0, keys.length).bytes);
+    for (const k of keys) {
+      const size = l ? 0xd8 : 0xdc;
+      const r = new S(size).u32(0, size).u32(4, k.curve).i64(8, k.time);
+      const v4 = (at: number, v: number[]) => { v.forEach((x, i) => r.f64(at + 8 * i, x)); };
+      v4(0x10, [...(k.pivot ?? [0, 0]), 0, 1]); v4(0x30, [...k.pos, 0, 1]); v4(0x50, [...k.size, 0.05, 1]); v4(0x70, [0, 0, k.angle, 1]); v4(0x90, [1, 0, 0, 0]);
+      if (l) { const c = k.color ?? [0, 0, 0, 1]; c.forEach((x, i) => r.f32(0xb0 + 4 * i, x)); r.f64(0xc0, k.blur ?? 0).f64(0xc8, k.intensity ?? 0).f64(0xd0, k.smooth ?? 0); }
+      else r.f64(0xb0, k.smooth ?? 0);
+      out.raw(r.bytes);
+    }
+  });
+  return out.raw([0, 0, 0, 0]).bytes;
+}
+
+test('Track Motion: the record is read by its sizes and carried in frame fractions, y up, angles counterclockwise', () => {
+  const a = 16 / 9;
+  const motion = motionRecord(0x09, a, [
+    [{ time: 0n, curve: 4, pos: [0.5 * a, -0.5], size: [0.5 * a, 0.5], angle: Math.PI / 6, pivot: [0.1 * a, 0.2], smooth: 0.25 }, { time: 2n * U, curve: 0, pos: [0, 0], size: [-a, 1], angle: 0 }],
+    [{ time: 0n, curve: 0, pos: [0.05, -0.05], size: [1, 1], angle: 0, color: [0.2, 0.4, 0.6, 1], blur: 0.3, intensity: 0.75 }],
+    [{ time: 0n, curve: 0, pos: [0, 0], size: [1.05, 1.05], angle: 0, color: [0, 1, 1, 1], blur: 0.05, intensity: 0 }],
+  ]);
+  const doc = readVeg(project({ motion }));
+  const vm = doc.tracks[0].motion!;
+  assert.ok(vm.exact, 'every list and key consumed');
+  assert.equal(vm.lists.map((l) => l.length).join(), '2,1,1');
+  const { project: p, report } = importVeg(doc, 'm.veg');
+  const m = p.tracks[0].motion!;
+  const k = m.keys[0];
+  const close = (x: number, y: number) => assert.ok(Math.abs(x - y) < 1e-9, `${x} ≠ ${y}`);
+  close(k.x, 0.25); close(k.y, -0.25); close(k.w, 0.5); close(k.h, 0.5); close(k.rotation, 30); close(k.px, 0.05); close(k.py, 0.1);
+  assert.equal(k.interp, 'smooth');
+  assert.equal(k.smoothness, 25);
+  assert.equal(m.keys[1].time, 2 * TICKS_PER_SECOND);
+  close(m.keys[1].w, -1);
+  assert.ok(m.shadow?.on && !m.glow?.on, 'flags 0x08: shadow on; 0x10 clear: glow off');
+  assert.deepEqual(m.shadow!.keys[0].color.map((x) => Math.round(x * 10) / 10), [0.6, 0.4, 0.2, 1], 'blue, green, red, alpha in the file');
+  close(m.shadow!.keys[0].intensity, 0.75);
+  const record = p.tracks[0].native!.records!.find((r) => r.kind === 'track-motion')!;
+  assert.equal(record.mapped, 'motion', 'the record is kept and marked carried');
+  const codes = report.items.map((i) => `${i.code}:${i.status}`);
+  assert.ok(codes.includes('track-motion:inferred') && codes.includes('track-motion-halo:inferred') && codes.includes('track-motion-smoothness:partial'), codes.join());
+  assert.deepEqual(parseProjectFile(serializeProject(p, 'test')).project, p);
+});
+
+test('Track Motion: a record that does not fit is kept unapplied and reported; Parent Motion is read too', () => {
+  const good = motionRecord(0x01, 16 / 9, [[{ time: 0n, curve: 0, pos: [0, 0.5], size: [16 / 9, 1], angle: 0 }]]);
+  const bad = good.slice(0, good.length - 40);
+  const { project: p, report } = importVeg(readVeg(project({ motion: bad, parentMotion: good })), 'm.veg');
+  assert.equal(p.tracks[0].motion, undefined);
+  assert.ok(Math.abs(p.tracks[0].parentMotion!.keys[0].y - 0.25) < 1e-9);
+  assert.ok(report.items.some((i) => i.code === 'track-motion-unread' && i.status === 'unsupported'));
+  assert.equal(p.tracks[0].native!.records!.filter((r) => r.kind === 'track-motion').length, 2, 'both records kept');
+});
+
+test('native track envelopes (volume, pan, composite level, mute), the mute switch; unknown kinds and bits reported', () => {
+  const doc = readVeg(project({
+    flags: [0x11, 0x100000],
+    envelopes: [
+      { track: 2, kind: 0, points: [[0n, 1, 4], [2n * U, 0.5, 4]] },
+      { track: 2, kind: 1, points: [[0n, 0, 4], [U, -0.5, 1], [3n * U, 1.5, -2]] },
+      { track: 2, kind: 7, points: [[0n, 1, 4]] },
+      { track: 3, kind: 29, points: [[0n, 1, 0], [U, 0.25, 4]] },
+      { track: 3, kind: 31, points: [[0n, 1, 4], [U, 0, 4]] },
+      { track: 3, kind: 0, points: [[0n, 1, 4]] },
+    ],
+  }));
+  const { project: p, report } = importVeg(doc, 'env.veg');
+  const [video, audio] = p.tracks;
+  assert.equal(video.mute, true, 'bit 0');
+  assert.equal(audio.mute, false);
+  const vol = audio.envelopes!.find((e) => e.kind === 'volume')!;
+  assert.deepEqual(vol.points.map((x) => [x.time, x.value, x.interp]), [[0, 1, 'smooth'], [2 * TICKS_PER_SECOND, 0.5, 'smooth']]);
+  const pan = audio.envelopes!.find((e) => e.kind === 'pan')!;
+  assert.deepEqual(pan.points.map((x) => [x.value, x.interp]), [[0, 'smooth'], [-0.5, 'linear'], [1, 'slow']], 'clamped to ±100 %');
+  assert.deepEqual(video.envelopes!.map((e) => e.kind), ['level', 'mute']);
+  assert.deepEqual(video.envelopes![0].points.map((x) => [x.value, x.interp]), [[1, 'hold'], [0.25, 'smooth']]);
+  assert.deepEqual(video.envelopes![1].points.map((x) => [x.value, x.interp]), [[1, 'hold'], [0, 'hold']]);
+  const codes = report.items.map((i) => i.code);
+  assert.ok(codes.includes('track-mute') && codes.includes('track-envelope-clamped'));
+  assert.equal(report.items.filter((i) => i.code === 'track-envelope').length, 2, 'kind 7 and a volume envelope on a video track');
+  const flags = report.items.filter((i) => i.code === 'track-flags').map((i) => i.native);
+  assert.deepEqual(flags, ['0x10', '0x100000'], 'bit 0 is interpreted, the rest noted');
+});

@@ -27,6 +27,10 @@ import { rasterizeText, textKey } from '../render/text.ts';
 import { generatedUniforms } from '../engine/frame.ts';
 import { store } from '../persist/store.ts';
 import { h, icon } from './dom.ts';
+import { showMenu } from './menu.ts';
+import { promptName } from './trackUi.ts';
+import { deleteUserPreset, exportUserPresets, importUserPresets, onUserPresetsChange, renameUserPreset, userPresetsOf, type UserPreset } from '../persist/userPresets.ts';
+import type { App as AppT } from '../app.ts';
 import { AUDIO_TYPE, FX_MIME, GEN_TYPE, TRANSITION_TYPE } from './timeline.ts';
 
 let favorites = new Set<string>();
@@ -65,8 +69,21 @@ export class Organizer {
     this.list = h('div', { class: 'org-list', role: 'listbox', 'aria-label': TYPE_LABELS[type] });
     this.presets = h('div', { class: 'org-presets', role: 'list', 'aria-label': 'Presets' });
     this.desc = h('div', { class: 'org-desc' });
+    const top = h('div', { class: 'org-top' }, this.search);
+    if (type === 'video-fx' || type === 'audio-fx') {
+      const more = h('button', { type: 'button', class: 'org-more', title: 'User presets: back up or restore', 'aria-label': 'User preset backup' }, icon('menu', 14));
+      more.addEventListener('click', () => {
+        const r = more.getBoundingClientRect();
+        showMenu(r.left, r.bottom + 2, [
+          { label: 'Export User Presets…', title: 'Saves every user preset (Video FX, Audio FX and Track Motion) to a file', run: () => exportPresetsFile(app) },
+          { label: 'Import User Presets…', title: 'Adds the presets of a backup file (ones with the same name are kept unless you choose to replace them)', run: () => importPresetsFile(app) },
+        ], more);
+      });
+      top.append(more);
+      onUserPresetsChange(() => this.renderList());
+    }
     this.el = h('div', { class: 'organizer', 'data-type': type },
-      h('div', { class: 'org-top' }, this.search),
+      top,
       this.cats,
       h('div', { class: 'org-main' }, this.list, this.presets),
       this.desc,
@@ -80,12 +97,17 @@ export class Organizer {
     return COMPONENTS.filter((c) => c.type === this.type);
   }
 
+  /** The user presets of a component (Video FX and Audio FX only; 0.2.2). */
+  private userPresets(c: Component): UserPreset[] {
+    return c.type === 'video-fx' || c.type === 'audio-fx' ? userPresetsOf(c.type, c.id) : [];
+  }
+
   private visible(): Component[] {
     const q = this.search.value.trim().toLowerCase();
     return this.components().filter((c) => {
       if (this.category === 'Favorites' && !favorites.has(c.id)) return false;
       if (this.category !== 'All' && this.category !== 'Favorites' && c.category !== this.category) return false;
-      return !q || `${c.name} ${c.description} ${c.category} ${c.presets.map((p) => p.name).join(' ')}`.toLowerCase().includes(q);
+      return !q || `${c.name} ${c.description} ${c.category} ${c.presets.map((p) => p.name).join(' ')} ${this.userPresets(c).map((p) => p.name).join(' ')}`.toLowerCase().includes(q);
     });
   }
 
@@ -143,6 +165,7 @@ export class Organizer {
       this.desc.replaceChildren(h('span', { class: 'hint' }, HINTS[this.type]));
       return;
     }
+    const users = this.userPresets(c);
     this.presets.replaceChildren(...c.presets.map((p, i) => {
       const canvas = h('canvas', { class: 'org-thumb', width: String(THUMB[0]), height: String(THUMB[1]), 'aria-hidden': 'true' });
       const tile = h('div', { class: 'org-preset', role: 'listitem', tabindex: '0', draggable: 'true', title: `${c.name}: ${p.name}` }, canvas, h('span', { class: 'org-preset-name' }, p.name));
@@ -151,14 +174,32 @@ export class Organizer {
       tile.addEventListener('dragstart', (e) => this.drag(e, c, i));
       requestAnimationFrame(() => drawPreview(canvas, c, p));
       return tile;
+    }), ...users.map((u) => {
+      // User presets (0.2.2): after the factory ones, marked, dragged by their stable id.
+      const p: Preset = { name: u.name, params: u.params };
+      const canvas = h('canvas', { class: 'org-thumb', width: String(THUMB[0]), height: String(THUMB[1]), 'aria-hidden': 'true' });
+      const tile = h('div', { class: 'org-preset user', role: 'listitem', tabindex: '0', draggable: 'true', 'data-preset': u.id, title: `${c.name}: ${u.name} (user preset; right-click to rename or delete)` }, canvas, h('span', { class: 'org-preset-name' }, h('span', { class: 'org-user-mark', 'aria-label': 'User preset' }, 'U'), u.name));
+      tile.addEventListener('dblclick', () => this.apply(c, p));
+      tile.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.apply(c, p); } });
+      tile.addEventListener('dragstart', (e) => this.drag(e, c, 0, u.id));
+      tile.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        showMenu(e.clientX, e.clientY, [
+          { label: 'Apply', run: () => this.apply(c, p) },
+          { label: 'Rename…', run: () => promptName('Rename Preset', 'Name', u.name, (name) => { const r = renameUserPreset(u.id, name); if (!r.ok) this.app.notify(r.reason === 'factory' ? 'Factory presets are protected: choose another name.' : r.reason === 'exists' ? 'A user preset with that name exists.' : 'That name cannot be used.', 'warn'); }) },
+          { label: 'Delete', run: () => { if (confirm(`Delete the user preset "${u.name}"? Effects that already use its values keep them.`)) deleteUserPreset(u.id); } },
+        ], tile);
+      });
+      requestAnimationFrame(() => drawPreview(canvas, c, p, `${c.id}#u:${u.id}:${JSON.stringify(u.params)}`));
+      return tile;
     }));
     const apply = h('button', { type: 'button', class: 'primary', onclick: () => this.apply(c, c.presets[0]) }, icon('plus', 14), 'Apply');
     this.desc.replaceChildren(h('div', { class: 'org-desc-name' }, c.name, h('span', { class: 'hint' }, ` · ${c.category}`)), h('div', {}, c.description), h('div', { class: 'org-desc-row' }, h('span', { class: 'hint' }, HINTS[this.type]), apply));
   }
 
-  private drag(e: DragEvent, c: Component, preset: number): void {
+  private drag(e: DragEvent, c: Component, preset: number, user?: string): void {
     const dt = e.dataTransfer!;
-    dt.setData(FX_MIME, JSON.stringify({ id: c.id, preset }));
+    dt.setData(FX_MIME, JSON.stringify(user ? { id: c.id, preset, user } : { id: c.id, preset }));
     if (c.type === 'generator') dt.setData(GEN_TYPE, '');
     if (c.type === 'audio-fx') dt.setData(AUDIO_TYPE, '');
     if (c.type === 'transition') dt.setData(TRANSITION_TYPE, '');
@@ -228,7 +269,7 @@ function layerOf(key: string, src: OffscreenCanvas): LayerInput {
 }
 
 /** Renders a preset's preview with the real compositor (cached), and draws it into `canvas`. */
-function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset): void {
+function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset, cacheKey?: string): void {
   const g = canvas.getContext('2d')!;
   g.fillStyle = '#111316';
   g.fillRect(0, 0, canvas.width, canvas.height);
@@ -255,7 +296,7 @@ function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset): void {
     g.fillText(cents ? `×${(2 ** (cents / 1200)).toFixed(3)} frequency` : 'original pitch', canvas.width / 2, canvas.height / 2 + 16);
     return;
   }
-  const key = `${c.id}#${c.presets.indexOf(p)}`;
+  const key = cacheKey ?? `${c.id}#${c.presets.indexOf(p)}`;
   let img = previews.get(key);
   if (!img) {
     if (previewer === undefined) {
@@ -299,4 +340,37 @@ function checker(): OffscreenCanvas {
   for (let y = 0; y < 18; y++) for (let x = 0; x < 32; x++) { g.fillStyle = (x + y) % 2 ? '#2a2d31' : '#1f2124'; g.fillRect(x * 10, y * 10, 10, 10); }
   checkerPic = c;
   return c;
+}
+
+// User preset backup (0.2.2): a JSON file the user saves and opens; nothing leaves the browser otherwise.
+
+function exportPresetsFile(app: AppT): void {
+  const blob = new Blob([exportUserPresets()], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'SandBox user presets.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  app.notify('User presets exported.');
+}
+
+function importPresetsFile(app: AppT): void {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  input.addEventListener('change', () => {
+    const f = input.files?.[0];
+    if (!f) return;
+    void f.text().then((text) => {
+      try {
+        const dry = importUserPresets(text, false, true);
+        const replace = dry.conflicts > 0 && confirm(`${dry.conflicts} preset${dry.conflicts === 1 ? ' has' : 's have'} the name of one of your user presets. Replace yours with the backup's? (Cancel keeps yours.)`);
+        const r = importUserPresets(text, replace);
+        app.notify(`Imported ${r.added} preset${r.added === 1 ? '' : 's'}${r.replaced ? `, replaced ${r.replaced}` : ''}${r.skipped ? `, skipped ${r.skipped}` : ''}.`);
+      } catch (e) {
+        app.notify((e as Error).message, 'error');
+      }
+    });
+  });
+  input.click();
 }

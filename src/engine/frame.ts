@@ -17,9 +17,10 @@ import { effectAt, type Effect } from '../core/effects.ts';
 import { generatorParamsAt } from '../core/generators.ts';
 import type { Params } from '../core/params.ts';
 import { panAt, placement } from '../core/pancrop.ts';
-import { videoTree, type TrackLayers, type VideoLayer } from '../core/timeline.ts';
+import { motionAt } from '../core/motion.ts';
+import { trackLevelAt, videoTree, type TrackLayers, type VideoLayer } from '../core/timeline.ts';
 import { formatTimecode, rateToFps, ticksToSeconds, type Ticks } from '../core/time.ts';
-import { SUPERSEDED, type FrameProvider } from '../media/frames.ts';
+import { SUPERSEDED, newFrameBatch, type FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import type { Generated, LayerInput, TrackInput } from '../render/compositor.ts';
 import { rasterizeText, textKey } from '../render/text.ts';
@@ -66,6 +67,8 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
   const frame: [number, number] = [p.settings.width, p.settings.height];
   const owned: { close(): void }[] = [];
   let current = true;
+  // One picture's exact requests share a batch, so they never supersede each other.
+  const batch = newFrameBatch();
   const projectFps = rateToFps(p.settings.rate);
   const blendFrames = p.settings.resample === 'frame-blend';
 
@@ -123,7 +126,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const seconds = ticksToSeconds(mediaTime(asset, sourceTime(e, t) - (e.reverse ? REVERSE_FRAME_BIAS : 0)));
     let sample: VideoSample | null;
     try {
-      const got = mode === 'exact' ? await frames.exact(asset.id, seconds, channel) : await frames.sequential(e.id, asset.id, seconds);
+      const got = mode === 'exact' ? await frames.exact(asset.id, seconds, channel, batch) : await frames.sequential(e.id, asset.id, seconds);
       if (got === SUPERSEDED) { current = false; return null; }
       sample = got;
     } catch (err) {
@@ -157,7 +160,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       try {
         if (mode === 'sequential') next = frames.sequentialNext(e.id);
         else {
-          const got = await frames.exact(asset.id, s.timestamp + Math.max(s.duration, 1e-6) + EPS, `${channel}-blend`);
+          const got = await frames.exact(asset.id, s.timestamp + Math.max(s.duration, 1e-6) + EPS, `${channel}-blend`, batch);
           next = got === SUPERSEDED ? null : got;
         }
       } catch { next = null; }
@@ -191,11 +194,16 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       kids.push(r.value);
     }
     const track = node.track;
-    const out: TrackInput = { opacity: track.volume, layers: inputs };
+    const out: TrackInput = { opacity: trackLevelAt(track, t), layers: inputs };
     if (track.compositeMode) out.mode = track.compositeMode;
     if (kids.length) { out.children = kids; if (track.parentMode) out.parentMode = track.parentMode; }
     // Track FX are animated in project time: moving events does not move them.
     if (track.videoEffects?.length) out.effects = track.videoEffects.map((fx) => effectAt(fx, t));
+    // Track and Parent Motion too; neutral motion is left out (the direct path stays).
+    const motion = motionAt(track.motion, t);
+    if (motion) out.motion = motion;
+    const parent = kids.length ? motionAt(track.parentMotion, t) : null;
+    if (parent) out.parentMotion = parent;
     return out;
   };
 

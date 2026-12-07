@@ -10,11 +10,13 @@ import type { App } from '../app.ts';
 import type { Project } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
 import { STATUS_LABELS, type CompatItem, type CompatStatus, type ImportReport } from '../core/veg/import.ts';
-import { recoverableCount } from '../core/veg/recover.ts';
+import { recoverableCount, reevaluateNative } from '../core/veg/recover.ts';
+import { currentCompatibility, currentReportText } from '../core/veg/current.ts';
 import { APP_VERSION } from '../app.ts';
 import { formatTimecode } from '../core/time.ts';
 import { h } from './dom.ts';
 import { modal, relinkDialog } from './dialogs.ts';
+import { previewToggle } from './toolWindow.ts';
 
 const STATUS_HELP: Record<CompatStatus, string> = {
   verified: 'Compared with VEGAS output.',
@@ -41,37 +43,93 @@ export function reportText(r: ImportReport): string {
   return lines.join('\n');
 }
 
-export function importReportDialog(app: App, report: ImportReport): void {
-  const counts = new Map<CompatStatus, number>();
-  for (const i of report.items) counts.set(i.status, (counts.get(i.status) ?? 0) + 1);
+/** The kept Original Import Report as report items (places resolved to the current tracks where they still exist). */
+function originalItems(p: Project): CompatItem[] {
+  const index = new Map(p.tracks.map((t, i) => [t.id, i]));
+  return (p.native?.original?.findings ?? []).map((f) => ({
+    code: f.code, status: f.status as CompatStatus, area: f.area as CompatItem['area'], title: f.title, ...(f.native ? { native: f.native } : {}), count: f.count,
+    where: (f.places ?? []).filter((x) => (x.track && index.has(x.track)) || (x.event && findEvent(p, x.event))).map((x) => ({ track: x.track ? index.get(x.track)! : -1, ...(x.event ? { event: x.event } : {}), ...(x.time !== undefined ? { time: x.time } : {}) })),
+  }));
+}
+
+/**
+ * Native Compatibility Report (0.2.2): two views of an imported project.
+ * Original Import — what the import found (this session's full report, or
+ * the record kept with the project). Current Compatibility — the project as
+ * it is now (`currentCompatibility`), refreshed while the dialog is open.
+ */
+export function importReportDialog(app: App, report: ImportReport | null, view: 'original' | 'current' = report ? 'original' : 'current'): void {
+  const p0 = app.project;
+  if (!report && !p0.native) return;
   let filter: CompatStatus | 'all' = 'all';
   const list = h('div', { class: 'report-list', role: 'list' });
   const chips = h('div', { class: 'report-chips', role: 'toolbar', 'aria-label': 'Filter by status' });
-  const renderChips = () => chips.replaceChildren(...(['all', ...ORDER] as const).filter((s) => s === 'all' || counts.get(s)).map((s) => {
-    const b = h('button', { type: 'button', class: `org-cat${filter === s ? ' on' : ''}`, title: s === 'all' ? 'Every finding' : STATUS_HELP[s], onclick: () => { filter = s; renderChips(); renderList(); } },
-      s === 'all' ? `All ${report.items.length}` : `${STATUS_LABELS[s]} ${counts.get(s)}`);
-    return b;
-  }));
-  const renderList = () => {
-    const items = report.items.filter((i) => filter === 'all' || i.status === filter);
-    list.replaceChildren(...items.map((i) => row(app, i)));
+  const summary = h('div', { class: 'export-info' });
+  const tabOriginal = h('button', { type: 'button', class: 'org-cat', role: 'tab' }, 'Original Import');
+  const tabCurrent = h('button', { type: 'button', class: 'org-cat', role: 'tab' }, 'Current Compatibility');
+  const tabs = h('div', { class: 'report-tabs', role: 'tablist', 'aria-label': 'Report' }, tabOriginal, tabCurrent);
+  let items: CompatItem[] = [];
+  const renderChips = () => {
+    const counts = new Map<CompatStatus, number>();
+    for (const i of items) counts.set(i.status, (counts.get(i.status) ?? 0) + 1);
+    if (filter !== 'all' && !counts.get(filter)) filter = 'all';
+    chips.replaceChildren(...(['all', ...ORDER] as const).filter((s) => s === 'all' || counts.get(s)).map((s) => h('button', { type: 'button', class: `org-cat${filter === s ? ' on' : ''}`, title: s === 'all' ? 'Every finding' : STATUS_HELP[s], onclick: () => { filter = s; renderChips(); renderList(); } },
+      s === 'all' ? `All ${items.length}` : `${STATUS_LABELS[s]} ${counts.get(s)}`)));
   };
-  const missing = report.media.filter((m) => !app.library.has(m.assetId) && app.project.assets[m.assetId]);
-  const summary = h('div', { class: 'export-info' },
-    h('div', {}, h('b', {}, report.file), ` — ${report.label}`),
-    h('div', {}, `${report.tracks} tracks, ${report.events} events${report.skipped ? `, ${report.skipped} not represented` : ''}; ${report.media.length} media file${report.media.length === 1 ? '' : 's'}${missing.length ? `, ${missing.length} still to locate` : ''}.`),
-    h('div', { class: 'hint' }, 'The VEGAS file was only read; it was not changed. Save the project to keep it as a SandBox project (.sbx). Kept (preserved) native settings are saved with it.'),
-  );
-  const d = modal('Native Import Report', summary, chips, list);
+  const renderList = () => list.replaceChildren(...items.filter((i) => filter === 'all' || i.status === filter).map((i) => row(app, i)));
+  const render = () => {
+    const p = app.project;
+    tabOriginal.classList.toggle('on', view === 'original');
+    tabCurrent.classList.toggle('on', view === 'current');
+    tabOriginal.setAttribute('aria-selected', String(view === 'original'));
+    tabCurrent.setAttribute('aria-selected', String(view === 'current'));
+    if (view === 'original') {
+      const orig = p.native?.original;
+      items = report ? report.items : originalItems(p);
+      const missing = report ? report.media.filter((m) => !app.library.has(m.assetId) && app.project.assets[m.assetId]) : [];
+      summary.replaceChildren(
+        h('div', {}, h('b', {}, report?.file ?? p.native?.file ?? ''), ` — ${report?.label ?? p.native?.label ?? ''}`),
+        report
+          ? h('div', {}, `${report.tracks} tracks, ${report.events} events${report.skipped ? `, ${report.skipped} not represented` : ''}; ${report.media.length} media file${report.media.length === 1 ? '' : 's'}${missing.length ? `, ${missing.length} still to locate` : ''}.`)
+          : orig ? h('div', {}, `Imported by ${orig.app}: ${orig.counts.tracks} tracks, ${orig.counts.events} events${orig.counts.skipped ? `, ${orig.counts.skipped} not represented` : ''}, ${orig.counts.media} media files.${orig.fingerprint ? ` Native file: ${orig.fingerprint.size.toLocaleString()} bytes, FNV-1a ${orig.fingerprint.fnv1a}.` : ''}`)
+            : h('div', { class: 'warn-text' }, 'The original import findings were not kept: this project was imported by a SandBox version before 0.2.2. The Current Compatibility view still lists what the project holds.'),
+        h('div', { class: 'hint' }, 'What the import found, as it was: later edits and recovery do not change this view. The VEGAS file was only read, never changed.'),
+      );
+    } else {
+      const cur = currentCompatibility(p);
+      items = cur?.items ?? [];
+      summary.replaceChildren(
+        h('div', {}, h('b', {}, cur?.file ?? ''), ` — ${cur?.label ?? ''} — as the project is now`),
+        cur ? h('div', {}, `${cur.counts.tracks} tracks, ${cur.counts.events} events, ${cur.counts.media} media entries. Native effects: ${cur.effects.carried} carried at import, ${cur.effects.recovered} recovered later, ${cur.effects.removed} carried and since removed, ${cur.effects.kept} kept without rendering.`) : '',
+        cur && !cur.original ? h('div', { class: 'warn-text' }, 'This project was imported before 0.2.2: findings that left nothing in the project (unsupported properties) were not kept and cannot be listed. What the project still holds is listed below.') : '',
+        cur?.gone.length ? h('details', {}, h('summary', {}, `${cur.gone.length} original finding${cur.gone.length === 1 ? '' : 's'} no longer apply (their tracks or events were removed)`), h('ul', {}, ...cur.gone.map((g) => h('li', {}, `${g.count}× ${g.title}`)))) : '',
+        h('div', { class: 'hint' }, 'Computed from the project itself, so it follows your edits, recovery and relinking, and is the same after saving and reopening.'),
+      );
+    }
+    renderChips();
+    renderList();
+  };
+  tabOriginal.addEventListener('click', () => { view = 'original'; render(); });
+  tabCurrent.addEventListener('click', () => { view = 'current'; render(); });
+  const d = modal('Native Compatibility Report', tabs, summary, chips, list);
   d.el.classList.add('report-dialog');
-  const copy = h('button', { type: 'button', onclick: () => { void navigator.clipboard?.writeText(reportText(report)).then(() => app.notify('Report copied.'), () => app.notify('The clipboard is not available here.', 'warn')); } }, 'Copy as Text');
+  // The current view follows the project while the dialog is open.
+  let queued = false;
+  const unsubscribe = app.subscribe(() => { if (view !== 'current' || queued) return; queued = true; requestAnimationFrame(() => { queued = false; render(); }); });
+  const prevClose = d.onClose;
+  d.onClose = () => { unsubscribe(); prevClose?.(); };
+  const copy = h('button', { type: 'button', onclick: () => {
+    const cur = currentCompatibility(app.project);
+    const text = view === 'current' && cur ? currentReportText(cur, STATUS_LABELS) : report ? reportText(report) : cur ? currentReportText(cur, STATUS_LABELS) : '';
+    void navigator.clipboard?.writeText(text).then(() => app.notify('Report copied.'), () => app.notify('The clipboard is not available here.', 'warn'));
+  } }, 'Copy as Text');
+  const missing = report ? report.media.filter((m) => !app.library.has(m.assetId) && app.project.assets[m.assetId]) : [];
   const locate = h('button', { type: 'button', class: missing.length ? 'primary' : '', onclick: () => { d.close(); relinkDialog(app); }, disabled: !missing.length }, missing.length ? `Locate Media (${missing.length})…` : 'All Media Located');
-  const json = h('button', { type: 'button', title: 'Save this report as a JSON file on this computer (for a bug report). Nothing is sent anywhere.', onclick: () => diagnosticDialog(app, report) }, 'Export JSON…');
+  const json = h('button', { type: 'button', title: 'Save both reports as a JSON file on this computer (for a bug report). Nothing is sent anywhere.', onclick: () => diagnosticDialog(app, report) }, 'Export JSON…');
   const recover = recoverableCount(app.project);
   const reeval = h('button', { type: 'button', title: 'Turn kept native effects that SandBox now has into its own effects (one undo step)', disabled: !recover, onclick: () => { d.close(); recoveryDialog(app); } }, recover ? `Re-evaluate (${recover})…` : 'Nothing to Re-evaluate');
-  d.footer.append(copy, json, reeval, locate, h('button', { type: 'button', class: missing.length ? '' : 'primary', onclick: () => d.close() }, 'Close'));
-  renderChips();
-  renderList();
+  d.footer.append(copy, json, reeval, ...(report ? [locate] : []), h('button', { type: 'button', class: missing.length ? '' : 'primary', onclick: () => d.close() }, 'Close'));
+  render();
 }
 
 function row(app: App, item: CompatItem): HTMLElement {
@@ -116,29 +174,61 @@ export function nativeSummary(p: Project): { name: string; count: number }[] {
 }
 
 /**
- * Re-evaluate Native Compatibility: runs it (one undo step) and shows what changed and what the
- * project still keeps without rendering.
+ * Re-evaluate Native Compatibility: a proposal, not a change. It lists what
+ * would be carried and where native places cannot be matched, previews the
+ * result (Live Preview), and commits only on Apply, as one undo step. Cancel,
+ * Esc or closing leaves the project as it was.
  */
 export function recoveryDialog(app: App): void {
-  const before = recoverableCount(app.project);
-  const r = before ? app.reevaluateNative() : null;
-  const body: (HTMLElement | string)[] = [];
-  if (!r) {
-    body.push(h('p', {}, before ? 'No kept native effect could be carried over (their settings could not be read).' : 'This project keeps no native effects that SandBox has now. Nothing was changed.'));
-  } else {
+  const owner = {};
+  let append = false;
+  const label = 'Re-evaluate Native Compatibility';
+  const plan = () => reevaluateNative(app.project, { appendUnmatched: append });
+  const body = h('div', { class: 'recovery-body' });
+  const apply = h('button', { type: 'button', class: 'primary' }, 'Apply');
+  const list = (m: Map<string, number>) => h('ul', {}, ...[...m].sort((a, b) => b[1] - a[1]).map(([name, n]) => h('li', {}, `${n}× ${name}`)));
+  const render = () => {
+    const r = plan();
     const total = [...r.added.values()].reduce((a, b) => a + b, 0);
-    body.push(h('p', {}, `${total} native effect${total === 1 ? '' : 's'} now render${total === 1 ? 's' : ''} as SandBox effects (Edit › Undo reverts this in one step). The native settings stay saved with the project.`));
-    body.push(h('ul', {}, ...[...r.added].sort((a, b) => b[1] - a[1]).map(([name, n]) => h('li', {}, `${n}× ${name}`))));
-    if (r.appended) body.push(h('p', { class: 'hint' }, `${r.appended} were added at the end of their chain: those chains were edited, so their native place could not be matched.`));
-    if (r.unreadable.size) body.push(h('p', { class: 'hint' }, `Not readable, left as kept: ${[...r.unreadable].map(([n, c]) => `${c}× ${n}`).join(', ')}.`));
+    const parts: (HTMLElement | string)[] = [];
+    if (!total) {
+      parts.push(h('p', {}, recoverableCount(app.project) ? 'No kept native effect can be carried over as things are (see below).' : 'This project keeps no native effects that SandBox has now. Nothing would change.'));
+    } else {
+      parts.push(h('p', {}, `${total} kept native effect${total === 1 ? '' : 's'} would render as SandBox effect${total === 1 ? '' : 's'}. Nothing changes until you choose Apply (one undo step); the native settings stay saved with the project.`), list(r.added));
+    }
+    if (r.appended) parts.push(h('p', { class: 'warn-text' }, `${r.appended} of them would go to the end of their chain: those chains were edited, so their native place cannot be matched.`));
+    const unmatched = r.skipped.size ? r.skipped : null;
+    if (unmatched || r.appended) {
+      const n = unmatched ? [...unmatched.values()].reduce((a, b) => a + b, 0) : r.appended;
+      const box = h('input', { type: 'checkbox', checked: append }) as HTMLInputElement;
+      box.addEventListener('change', () => { append = box.checked; render(); });
+      parts.push(h('label', { class: 'check' }, box, ` Also carry the ${n} effect${n === 1 ? '' : 's'} whose native place cannot be matched (at the end of their chain)`));
+      if (unmatched) parts.push(h('details', {}, h('summary', {}, 'Left as kept records'), list(unmatched)));
+    }
+    if (r.unreadable.size) parts.push(h('p', { class: 'hint' }, `Not readable, left as kept: ${[...r.unreadable].map(([n, c]) => `${c}× ${n}`).join(', ')}.`));
     const partial = new Map<string, number>();
     for (const n of r.notes) if (n.status !== 'implemented') partial.set(n.title, (partial.get(n.title) ?? 0) + 1);
-    if (partial.size) body.push(h('details', {}, h('summary', {}, 'Notes'), h('ul', {}, ...[...partial].map(([t, n]) => h('li', {}, `${n}× ${t}`)))));
-  }
-  const still = nativeSummary(app.project);
-  body.push(h('p', { class: 'hint' }, still.length ? `Still kept without rendering: ${still.slice(0, 12).map((x) => `${x.count}× ${x.name}`).join(', ')}${still.length > 12 ? ', …' : ''}.` : 'Nothing native is left unrendered.'));
-  const d = modal('Re-evaluate Native Compatibility', ...body);
-  d.footer.append(h('button', { type: 'button', class: 'primary', onclick: () => d.close() }, 'Close'));
+    if (partial.size) parts.push(h('details', {}, h('summary', {}, 'Notes on what would be carried'), h('ul', {}, ...[...partial].map(([t, n]) => h('li', {}, `${n}× ${t}`)))));
+    const still = nativeSummary(r.project);
+    parts.push(h('p', { class: 'hint' }, still.length ? `Kept without rendering afterwards: ${still.slice(0, 12).map((x) => `${x.count}× ${x.name}`).join(', ')}${still.length > 12 ? ', …' : ''}.` : 'Nothing native would be left unrendered.'));
+    body.replaceChildren(...parts);
+    apply.disabled = !total;
+    if (total) app.propose(owner, label, (p) => { const x = reevaluateNative(p, { appendUnmatched: append }); return x.added.size ? x.project : p; });
+    else app.withdraw(owner);
+  };
+  const d = modal(label, body);
+  const toggle = previewToggle(app);
+  const cancel = () => { app.withdraw(owner); d.close(); };
+  apply.addEventListener('click', () => {
+    const r = plan();
+    const total = [...r.added.values()].reduce((a, b) => a + b, 0);
+    if (app.applyProposal(owner)) app.notify(`${total} native effect${total === 1 ? '' : 's'} now render${total === 1 ? 's' : ''} as SandBox effects. Edit › Undo reverts this in one step.`);
+    d.close();
+  });
+  d.onCancel = cancel;
+  d.onClose = () => app.withdraw(owner);
+  d.footer.append(toggle.el, h('button', { type: 'button', onclick: cancel }, 'Cancel'), apply);
+  render();
 }
 
 /** Folders of Windows and Unix paths reduced to "…" (file names stay). */
@@ -152,28 +242,35 @@ export function redactPaths(text: string): string {
  * The report as a JSON document for a bug report, saved locally (never sent). Paths are left
  * out unless asked for: media keep their file names, folders become "…".
  */
-export function diagnosticJson(report: ImportReport, project: Project, includePaths: boolean): string {
+export function diagnosticJson(report: ImportReport | null, project: Project, includePaths: boolean): string {
   const clean = (s: string | undefined) => (s === undefined ? undefined : includePaths ? s : redactPaths(s));
+  const cur = currentCompatibility(project);
+  const orig = project.native?.original;
+  const finding = (i: CompatItem) => ({ code: i.code, status: i.status, area: i.area, title: clean(i.title), native: clean(i.native), count: i.count, where: i.where.map((w) => ({ track: w.track, ...(w.time !== undefined ? { time: w.time } : {}) })) });
   return JSON.stringify({
-    kind: 'sandbox-native-compatibility', app: `SandBox ${APP_VERSION}`, created: new Date().toISOString(), paths: includePaths ? 'included' : 'left out',
-    file: clean(report.file), native: { label: report.label, version: report.version },
-    counts: { tracks: report.tracks, events: report.events, skipped: report.skipped, media: report.media.length },
-    findings: report.items.map((i) => ({ code: i.code, status: i.status, area: i.area, title: clean(i.title), native: clean(i.native), count: i.count, where: i.where.map((w) => ({ track: w.track, ...(w.time !== undefined ? { time: w.time } : {}) })) })),
-    media: report.media.map((m) => ({ name: m.name, uses: m.uses, ...(includePaths ? { path: m.path } : {}) })),
-    current: { stillKept: nativeSummary(project), recoverable: recoverableCount(project) },
+    kind: 'sandbox-native-compatibility', schema: 2, app: `SandBox ${APP_VERSION}`, created: new Date().toISOString(), paths: includePaths ? 'included' : 'left out',
+    file: clean(report?.file ?? project.native?.file), native: { label: report?.label ?? project.native?.label, version: report?.version ?? project.native?.version, fingerprint: orig?.fingerprint ?? null },
+    original: report
+      ? { source: 'this session', importedBy: `SandBox ${APP_VERSION}`, counts: { tracks: report.tracks, events: report.events, skipped: report.skipped, media: report.media.length }, findings: report.items.map(finding) }
+      : orig ? { source: 'kept with the project', importedBy: orig.app, counts: orig.counts, findings: originalItems(project).map(finding) } : { source: 'not kept (imported before SandBox 0.2.2)' },
+    media: report ? report.media.map((m) => ({ name: m.name, uses: m.uses, ...(includePaths ? { path: m.path } : {}) })) : undefined,
+    current: cur ? {
+      counts: cur.counts, effects: cur.effects, recoverable: recoverableCount(project), stillKept: nativeSummary(project),
+      findings: cur.items.map(finding), noLongerApplies: cur.gone.map((g) => ({ title: clean(g.title), count: g.count })),
+    } : null,
   }, null, 2);
 }
 
-function diagnosticDialog(app: App, report: ImportReport): void {
+function diagnosticDialog(app: App, report: ImportReport | null): void {
   let paths = false;
   const box = h('input', { type: 'checkbox' }) as HTMLInputElement;
   box.addEventListener('change', () => { paths = box.checked; });
   const d = modal('Export Report as JSON',
-    h('p', {}, 'Saves the import report and the project\'s current native findings as a JSON file on this computer. SandBox sends nothing anywhere; share the file yourself if you want to.'),
+    h('p', {}, 'Saves the original import report and the current compatibility report as a JSON file on this computer. SandBox sends nothing anywhere; share the file yourself if you want to.'),
     h('label', { class: 'check' }, box, ' Include full media paths (they can contain your user and folder names)'));
   const save = h('button', { type: 'button', class: 'primary', onclick: () => {
     const blob = new Blob([diagnosticJson(report, app.project, paths)], { type: 'application/json' });
-    const a = h('a', { href: URL.createObjectURL(blob), download: `${report.file.replace(/\.[^.]+$/, '')} compatibility.json` }) as HTMLAnchorElement;
+    const a = h('a', { href: URL.createObjectURL(blob), download: `${(report?.file ?? app.project.native?.file ?? 'project').replace(/\.[^.]+$/, '').replace(/^.*[\\/]/, '')} compatibility.json` }) as HTMLAnchorElement;
     document.body.append(a);
     a.click();
     a.remove();

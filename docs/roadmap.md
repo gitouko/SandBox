@@ -83,23 +83,51 @@ with rounded frame boundaries; named OFX keyframes and carried effects kept in n
 Re-evaluate Native Compatibility; JSON report export; format 7. Evidence and limits:
 [status.md](status.md).
 
-## 0.2.x: what is still open from the 0.2.0 and 0.2.1 scopes
+## 0.2.2: advanced track processing and legacy compatibility (done)
 
-- Event envelopes, region import, track envelopes.
-- Track context menus as in VEGAS; Window Layouts; the expanded Video Preview toolbar; an
-  independent output frame rate in Render As (carried forward from 0.2.0, not started).
+Done: Grouped Project Media with the entries' commands; waveforms of retimed, reversed and looped
+audio from the source clock; source-end marks; 2D Track Motion and Parent Motion with 2D Shadow and
+2D Glow (window, workspace, lanes, keyframes, presets), native Track Motion records; Re-evaluate as a
+previewed proposal (Cancel restores); persistent user presets for Video FX, Audio FX and Track
+Motion (organizers, rename, overwrite with confirmation, delete, backup); the Infrared Color Curves
+preset and a compact Color Curves editor; event opacity and gain lines; expanded Video and Audio
+track context menus, F2 rename, Duplicate Track, organizational track groups, display colors,
+Default Track Properties, track switches (Mute, Solo, Invert Phase), Audio Pan Type and a static
+pan control; track volume, pan, composite level and mute envelopes (native ones mapped); Gaussian
+Blur, Linear Blur and Deform; Track Noise Gate, Track Compressor and Track EQ (VEGAS's default track
+plug-ins carried); Convolution Kernel and Spherize parts animated separately; native mask data
+kept; the Original Import and Current Compatibility reports; format 8. Evidence and limits:
+[status.md](status.md).
+
+## Proposed 0.2.3: advanced masking and animation
+
+- Bézier mask editing (anchors, tangents, rectangle and ellipse tools, several paths, positive and
+  negative, feathering, antialiasing, Apply to FX, animated paths, Live Preview), then applying the
+  native masks 0.2.2 keeps (their geometry and keyframes are already preserved).
+- Color Curves topology animation (evidence-dependent).
+- 3D Track Motion (the native records' 3D parts are kept and reported).
+
+## 0.2.x: what is still open from the 0.2.0–0.2.2 scopes
+
+- Event envelopes (velocity, transition progress), region import.
+- Window Layouts; the expanded Video Preview toolbar; an independent output frame rate in Render As;
+  track meters.
 - MP3 render (needs the owner's approval of `@mediabunny/mp3-encoder`); WMV and AVI have no
   browser writer and stay listed as unavailable.
-- More native effects mapped by identity (each needs a measured parameter correspondence); Custom
-  track compositing plug-ins; VEGAS's Time Stretch modes for Pitch Shift's Preserve duration.
-- Comparing the 0.2.1 effects and the audio plug-ins with VEGAS renders (none was compared).
+- More native effects mapped by identity (each needs a measured parameter correspondence): the
+  legacy Deform record's value order; Swirl, Light Rays, Soft Contrast, Gradient Map and the other
+  named legacy plug-ins; the Custom compositor `{C8C5F00A…}` (unidentified); VEGAS's Time Stretch
+  modes for Pitch Shift's Preserve duration; the native track pan type.
+- Comparing the 0.2.1 and 0.2.2 effects, Track Motion, envelopes and the audio plug-ins with VEGAS
+  renders (none was compared; the owner's VEGAS is needed).
 
 ## 0.2.x: more Video FX, transitions, generators and audio effects
 
 - Each new component is a definition in `core/components.ts` plus its parameter list, CPU reference,
   GPU shader, presets and a GPU-vs-reference check. Candidates: blur, sharpen, levels, color
-  correction, chroma key, mosaic, glow, Deform, Swirl, Radial Pixelate; more wipes; noise and pattern
-  generators (Color Curves, Mirror, Spherize, Convolution Kernel and Bump Map came in 0.2.1).
+  correction, chroma key, mosaic, glow, Swirl, Radial Pixelate, Unsharp Mask; more wipes; noise and
+  pattern generators (Color Curves, Mirror, Spherize, Convolution Kernel and Bump Map came in 0.2.1;
+  Gaussian Blur, Linear Blur and Deform in 0.2.2).
 - Audio effects build on the Audio Track FX chain (0.1.4); stateful ones follow the block-independence
   rule in AGENTS.md.
 

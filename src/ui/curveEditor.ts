@@ -22,7 +22,16 @@ export interface CurveControl {
   readonly busy: boolean;
 }
 
-export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) => void, cancel: () => void, reset?: ParamValue): CurveControl {
+export interface CurveControlOptions {
+  /** The curve's color (the active channel). */
+  color?: string;
+  /** Curves drawn faintly behind (Show Other Channel Curves). */
+  others?: () => { color: string; v: ParamValue }[];
+  /** No title above the graph (a panel names the channel). */
+  bare?: boolean;
+}
+
+export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) => void, cancel: () => void, reset?: ParamValue, opts: CurveControlOptions = {}): CurveControl & { redraw(): void } {
   const bezier = d.stride === 6;
   let pts: CurvePoint[] = [];
   let sel = 0;
@@ -102,7 +111,20 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
     g.setLineDash([3, 3]);
     g.beginPath(); g.moveTo(sx(d.x[0]), sy(d.y[0])); g.lineTo(sx(d.x[1]), sy(d.y[1])); g.stroke();
     g.setLineDash([]);
-    g.strokeStyle = line;
+    for (const o of opts.others?.() ?? []) {
+      const op = curvePoints(o.v as number[], d.stride);
+      g.strokeStyle = o.color;
+      g.globalAlpha = 0.55;
+      g.lineWidth = 1;
+      g.beginPath();
+      for (let px = PAD; px <= W - PAD; px++) {
+        const y = sy(curveAt(op, vx(px), bezier));
+        if (px === PAD) g.moveTo(px, y); else g.lineTo(px, y);
+      }
+      g.stroke();
+      g.globalAlpha = 1;
+    }
+    g.strokeStyle = opts.color ?? line;
     g.lineWidth = 2;
     g.beginPath();
     for (let px = PAD; px <= W - PAD; px++) {
@@ -111,7 +133,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
     }
     g.stroke();
     pts.forEach((p, i) => {
-      g.fillStyle = i === sel ? line : '#ddd';
+      g.fillStyle = i === sel ? opts.color ?? line : '#ddd';
       g.fillRect(sx(p.x) - 4, sy(p.y) - 4, 8, 8);
     });
     const p = pts[sel];
@@ -190,7 +212,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
   });
   const fields = h('div', { class: 'param-row vector' }, fx.el, fy.el, ...handleFields.map((f) => f.el));
   const el = h('div', { class: 'curve-editor' },
-    h('div', { class: 'field-label' }, d.label),
+    opts.bare ? '' : h('div', { class: 'field-label' }, d.label),
     canvas,
     h('div', { class: 'curve-tools' }, count, remove, reset !== undefined ? resetButton : ''),
     fields);
@@ -204,5 +226,65 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
       syncFields();
     },
     get busy() { return drag !== null; },
+    redraw: () => draw(),
+  };
+}
+
+/**
+ * The compact Color Curves editor (0.2.2): one graph with a channel choice —
+ * RGB (the three color curves together, while they are equal), Red, Green,
+ * Blue, Alpha — Show Other Channel Curves, and the selected point's typed
+ * position and handles. It edits the effect's four curve parameters (the
+ * same representation and processing as before).
+ */
+export function colorCurvesControl(defs: readonly CurveDef[], set: (patch: Record<string, ParamValue>, label: string, final: boolean) => void, cancel: () => void, defaults: Record<string, ParamValue>): { el: HTMLElement; update(params: Record<string, ParamValue>): void; readonly busy: boolean } {
+  const COLORS: Record<string, string> = { rgb: '#e5e7ea', red: '#ff6b6b', green: '#5fd38d', blue: '#6fa8ff', alpha: '#b8b8b8' };
+  const def = (id: string) => defs.find((x) => x.id === id)!;
+  let values: Record<string, ParamValue> = {};
+  let channel = 'rgb';
+  let showOthers = true;
+  let first = true;
+  const equalRgb = () => JSON.stringify(values.red) === JSON.stringify(values.green) && JSON.stringify(values.green) === JSON.stringify(values.blue);
+  const otherCurves = (active: string) => () => (showOthers ? ['red', 'green', 'blue', 'alpha'].filter((c) => c !== active && !(active === 'rgb' && c !== 'alpha')).map((c) => ({ color: COLORS[c], v: values[c] })) : []);
+  const controls = new Map<string, ReturnType<typeof curveControl>>();
+  for (const id of ['rgb', 'red', 'green', 'blue', 'alpha']) {
+    const d = id === 'rgb' ? { ...def('red'), id: 'rgb', label: 'RGB' } : def(id);
+    const c = curveControl(d, (v, final) => {
+      if (id === 'rgb') set({ red: v, green: structuredClone(v), blue: structuredClone(v) }, 'RGB curve', final);
+      else set({ [id]: v }, `${d.label} curve`, final);
+    }, cancel, id === 'rgb' ? defaults.red : defaults[id], { color: COLORS[id], others: otherCurves(id), bare: true });
+    c.el.hidden = true;
+    controls.set(id, c);
+  }
+  const select = h('select', { 'aria-label': 'Color Curves channel', title: 'The curve to edit; RGB edits red, green and blue together' },
+    ...[['rgb', 'RGB'], ['red', 'Red'], ['green', 'Green'], ['blue', 'Blue'], ['alpha', 'Alpha']].map(([v, l]) => h('option', { value: v }, l)));
+  const others = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Show other channel curves' });
+  const note = h('p', { class: 'hint' });
+  const show = () => {
+    for (const [id, c] of controls) c.el.hidden = id !== channel;
+    const rgbLocked = channel === 'rgb' && !equalRgb();
+    controls.get('rgb')!.el.classList.toggle('locked', rgbLocked);
+    note.textContent = rgbLocked ? 'Red, green and blue have different curves: choose one channel to edit it (editing RGB would make them the same).' : channel === 'rgb' ? 'RGB edits red, green and blue together.' : '';
+    controls.get(channel)!.redraw();
+  };
+  select.addEventListener('change', () => { channel = select.value; show(); });
+  select.addEventListener('keydown', (e) => e.stopPropagation());
+  others.addEventListener('change', () => { showOthers = others.checked; for (const c of controls.values()) c.redraw(); });
+  const el = h('div', { class: 'color-curves' },
+    h('div', { class: 'button-row' }, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Channel'), select), h('label', { class: 'check' }, others, 'Show other channel curves')),
+    ...[...controls.values()].map((c) => c.el),
+    note);
+  return {
+    el,
+    update(params) {
+      values = params;
+      controls.get('rgb')!.update(params.red);
+      for (const id of ['red', 'green', 'blue', 'alpha']) controls.get(id)!.update(params[id]);
+      // An effect whose three color curves differ opens on Red (RGB can only show them).
+      if (first && !equalRgb()) { channel = 'red'; select.value = 'red'; }
+      first = false;
+      show();
+    },
+    get busy() { return [...controls.values()].some((c) => c.busy); },
   };
 }

@@ -17,12 +17,13 @@
  * frame-sized targets from a small pool that is reused from frame to frame.
  */
 
-import { CURVE_TABLE, convolutionWeights, curveTables, mirrorNormal, spherizeRadii, type Effect } from '../core/effects.ts';
+import { CURVE_TABLE, convolutionWeights, curveTables, gaussianSigmas, linearBlurLine, mirrorNormal, spherizeRadii, type Effect } from '../core/effects.ts';
 import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
 import type { Placement } from '../core/pancrop.ts';
 import type { TransitionStep } from '../core/timeline.ts';
 import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
-import { COMPOSITE, COPY, EFFECT, GENERATE, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
+import { BLUR, COMPOSITE, COPY, EFFECT, GENERATE, HALO, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
+import { affinePlacement, boxMatrix, compose, haloMatrix, haloSigma, isIdentityBox, type HaloLook, type MotionAt } from '../core/motion.ts';
 
 export type Upload = TexImageSource | VideoFrame;
 
@@ -71,6 +72,10 @@ export interface TrackInput {
   effects?: readonly Effect[];
   /** Compositing children, bottom first. */
   children?: TrackInput[];
+  /** Track Motion at the frame's time (0.2.2): moves the track's picture (after Track FX) before it composites; absent when neutral. */
+  motion?: MotionAt;
+  /** Parent Motion at the frame's time (0.2.2): moves a parent's finished group before it composites; absent when neutral. */
+  parentMotion?: MotionAt;
 }
 
 export interface RenderOptions {
@@ -186,6 +191,8 @@ export class Compositor {
   private generator!: Program;
   private transition!: Program;
   private compositeProg!: Program;
+  private blurProg!: Program;
+  private haloProg!: Program;
   /** Free frame-sized targets; acquired for groups, mode composites and effect chains, returned after the frame. */
   private pool: Target[] = [];
   private inUse = new Set<Target>();
@@ -218,6 +225,7 @@ export class Compositor {
     canvas.addEventListener('webglcontextrestored', () => {
       this.textures.clear();
       this.sourceTargets.clear();
+      this.scratchTargets.clear();
       this.targets = [];
       this.pool = [];
       this.inUse.clear();
@@ -242,6 +250,8 @@ export class Compositor {
     this.compositeProg = this.program(COMPOSITE, ['u_under', 'u_top', 'u_level', 'u_mode']);
     this.generator = this.program(GENERATE, ['u_kind', 'u_frame', 'u_scale', 'u_c1', 'u_c2', 'u_a', 'u_b']);
     this.transition = this.program(TRANSITION, ['u_a', 'u_b', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_kind', 'u_p', 'u_frame', 'u_scale', 'u_q0', 'u_q1']);
+    this.blurProg = this.program(BLUR, ['u_tex', 'u_size', 'u_dir', 'u_sigma', 'u_edge', 'u_orig', 'u_pick', 'u_usePick']);
+    this.haloProg = this.program(HALO, ['u_tex', 'u_color', 'u_amount']);
     this.vao = gl.createVertexArray()!;
   }
 
@@ -527,26 +537,163 @@ export class Compositor {
       const fx = (track.effects ?? []).filter((e) => !e.bypass);
       if (track.children?.length) {
         // The children over transparency, the parent's picture into that group by its mode,
-        // then the group onto what is below by the parent composite mode.
+        // then the group (moved by Parent Motion) onto what is below by the parent composite mode.
         let group = this.acquire();
         this.clear(group, 0);
         group = this.drawTracks(track.children, group, frame, scale);
         if (track.layers.length) {
           let pic = this.trackPicture(track, frame, scale, null)!;
           if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
+          if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale);
           group = this.composite(group, pic, mode, track.opacity);
         }
+        if (track.parentMotion) group = this.applyMotion(group, track.parentMotion, frame, scale);
         acc = this.composite(acc, group, track.parentMode ?? 'source-alpha', 1);
         this.releaseTarget(group);
         continue;
       }
-      const direct = mode === 'source-alpha' && !fx.length && track.opacity >= 1 && track.layers.every((l) => l.mode === 'over');
+      const direct = mode === 'source-alpha' && !fx.length && !track.motion && track.opacity >= 1 && track.layers.every((l) => l.mode === 'over');
       if (direct) { this.trackPicture(track, frame, scale, acc); continue; }
       let pic = this.trackPicture(track, frame, scale, null)!;
       if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
+      if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale);
       acc = this.composite(acc, pic, mode, track.opacity);
     }
     return acc;
+  }
+
+  /**
+   * Track or Parent Motion (0.2.2): the picture moved by its box, with its
+   * glow and shadow under it. Returns a pooled target (`src` is released
+   * when it came from the pool). An identity box with no halo never gets here.
+   */
+  private applyMotion(src: Target, mo: MotionAt, frame: [number, number], scale: number): Target {
+    const gl = this.gl;
+    gl.disable(gl.BLEND);
+    gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
+    const box = boxMatrix(mo.box, frame);
+    const plain = { srcSize: frame, orientation: 0 as const };
+    const moveInto = (dest: Target, from: Target, m: Parameters<typeof affinePlacement>[0]) => {
+      this.clear(dest, 0);
+      const placement = affinePlacement(m, frame);
+      if (placement) this.drawPlace(dest, from.tex, { ...plain, placement } as LayerInput, scale, 1);
+    };
+    let moved = src;
+    if (!isIdentityBox(mo.box)) {
+      moved = this.acquire();
+      moveInto(moved, src, box);
+    }
+    const halos = [mo.glow, mo.shadow].filter((x): x is HaloLook => !!x && x.intensity > 0 && x.color[3] > 0);
+    if (!halos.length) {
+      if (moved !== src) this.releaseTarget(src);
+      return moved;
+    }
+    const out = this.acquire();
+    this.clear(out, 0);
+    const mask = this.acquire();
+    const tmp = this.acquire();
+    for (const look of halos) {
+      // The halo is the source picture moved by the box and then by the halo's own map.
+      moveInto(mask, src, compose(haloMatrix(mo.box, look, frame), box));
+      const sigma = haloSigma(look.blur, frame[0]) * scale;
+      this.drawBlur(tmp, mask, [1, 0], sigma, false);
+      this.drawBlur(mask, tmp, [0, 1], sigma, false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      const p = this.haloProg;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
+      gl.useProgram(p.prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, mask.tex);
+      gl.uniform1i(p.u.u_tex, 0);
+      const [r, g, b, a] = look.color;
+      gl.uniform4f(p.u.u_color, r * a, g * a, b * a, a);
+      gl.uniform1f(p.u.u_amount, Math.min(1, Math.max(0, look.intensity)));
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.disable(gl.BLEND);
+    }
+    this.releaseTarget(tmp);
+    this.releaseTarget(mask);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.drawCopy(out, moved, 1);
+    gl.disable(gl.BLEND);
+    this.releaseTarget(moved);
+    if (moved !== src) this.releaseTarget(src);
+    return out;
+  }
+
+  /**
+   * One Gaussian pass of `sigma` render pixels along `dir` (transparent
+   * outside, or edge pixels with `clampEdges`), in the current viewport's
+   * size. With `pick`, channels marked 0 keep `orig`'s values.
+   */
+  private drawBlur(dest: Target, src: Target, dir: [number, number], sigma: number, clampEdges: boolean, pick?: { orig: Target; mask: [number, number, number, number] }): void {
+    const gl = this.gl;
+    const p = this.blurProg;
+    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, pick?.orig.tex ?? src.tex);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, src.tex);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform1i(p.u.u_orig, 1);
+    gl.uniform2f(p.u.u_size, vp[2], vp[3]);
+    gl.uniform2f(p.u.u_dir, dir[0], dir[1]);
+    gl.uniform1f(p.u.u_sigma, sigma);
+    gl.uniform1i(p.u.u_edge, clampEdges ? 1 : 0);
+    gl.uniform4fv(p.u.u_pick, pick?.mask ?? [1, 1, 1, 1]);
+    gl.uniform1i(p.u.u_usePick, pick ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  /** Scratch targets of a given size (Gaussian Blur's middle pass), the two most recent sizes kept. */
+  private scratchTargets = new Map<string, Target>();
+  private scratch(w: number, h: number): Target {
+    const key = `${w}x${h}`;
+    let t = this.scratchTargets.get(key);
+    if (t) this.scratchTargets.delete(key);
+    else t = this.makeTarget(w, h);
+    this.scratchTargets.set(key, t);
+    for (const [k, old] of this.scratchTargets) {
+      if (this.scratchTargets.size <= 2) break;
+      this.deleteTarget(old);
+      this.scratchTargets.delete(k);
+    }
+    return t;
+  }
+
+  /** Gaussian Blur and Linear Blur (0.2.2): passes of the shared blur, sized by the picture's longer side in render pixels. */
+  private drawBlurEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    const gl = this.gl;
+    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
+    const [w, h] = [frame[0] * scale, frame[1] * scale];
+    if (fx.kind === 'linear-blur') {
+      const line = linearBlurLine(fx.params, w, h);
+      if (!line) { this.drawCopyOpaque(dest, src); return; }
+      this.drawBlur(dest, src, line.dir, line.sigma, true);
+      return;
+    }
+    if (fx.kind !== 'gaussian-blur') return;
+    const s = gaussianSigmas(fx.params, w, h);
+    if (!s) { this.drawCopyOpaque(dest, src); return; }
+    const mid = this.scratch(vp[2], vp[3]);
+    const q = fx.params;
+    const all = q.red && q.green && q.blue && q.alpha;
+    this.drawBlur(mid, src, [1, 0], s[0], true);
+    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    this.drawBlur(dest, mid, [0, 1], s[1], true, all ? undefined : { orig: src, mask: [q.red ? 1 : 0, q.green ? 1 : 0, q.blue ? 1 : 0, q.alpha ? 1 : 0] });
+  }
+
+  private drawCopyOpaque(dest: Target, src: Target): void {
+    this.gl.disable(this.gl.BLEND);
+    this.drawCopy(dest, src, 1);
   }
 
   /**
@@ -837,6 +984,12 @@ export class Compositor {
       gl.uniform4f(p.u.u_b, v.destination[0], v.destination[1], v.focus, v.shininess);
       gl.uniform4f(p.u.u_c, v.intensity, v.ambience, v.height, ({ red: 0, green: 1, blue: 2, alpha: 3 } as Record<string, number>)[v.channel] ?? 1);
       gl.uniform4f(p.u.u_d, v.whiteIsHigh ? 1 : 0, 0, 0, 0);
+    } else if (fx.kind === 'deform') {
+      const v = fx.params;
+      gl.uniform1i(p.u.u_kind, 5);
+      gl.uniform4f(p.u.u_b, v.background[0], v.background[1], v.background[2], v.background[3]);
+      gl.uniform4f(p.u.u_c, v.curveLeft, v.curveRight, v.curveTop, v.curveBottom);
+      gl.uniform1fv(p.u.u_k, [v.amount, v.centerImage ? 1 : 0, v.squeezeLeft, v.squeezeRight, v.squeezeTop, v.squeezeBottom, v.shearHorizontal, v.shearVertical, 0]);
     } else {
       gl.uniform1i(p.u.u_kind, 4);
     }
@@ -847,6 +1000,7 @@ export class Compositor {
   }
 
   private drawEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    if (fx.kind === 'gaussian-blur' || fx.kind === 'linear-blur') { this.drawBlurEffect(dest, src, fx, frame, scale); return; }
     if (fx.kind !== 'hsl' && fx.kind !== 'invert' && fx.kind !== 'vignette') { this.drawSampleEffect(dest, src, fx, frame, scale); return; }
     const gl = this.gl;
     const p = this.effect;
@@ -917,6 +1071,8 @@ export class Compositor {
     for (const t of this.targets) this.deleteTarget(t);
     for (const t of [...this.pool, ...this.inUse]) this.deleteTarget(t);
     for (const pair of this.sourceTargets.values()) for (const t of pair) this.deleteTarget(t);
+    for (const t of this.scratchTargets.values()) this.deleteTarget(t);
+    this.scratchTargets.clear();
     this.textures.clear();
     this.sourceTargets.clear();
     this.targets = [];

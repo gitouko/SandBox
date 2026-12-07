@@ -6,9 +6,11 @@
 
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, eventEnd, findEvent, projectEnd, sourceLimit } from '../core/model.ts';
+import { AUDIO_CHANNELS, eventEnd, findEvent, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
+import { waveRange } from '../media/peaks.ts';
+import { isNeutralMotion } from '../core/motion.ts';
 import { rippleMove, rippleTrim } from '../core/ripple.ts';
-import { PAN_CROP, setPreservePitch, setRate, setReverse, stretchEvents, updateEvent, addTrack, expandGroups, insertText, moveEvents, moveTrack, removeTrack, setAudioFade, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
+import { PAN_CROP, contentRoom, setPreservePitch, setRate, setReverse, stretchEvents, updateEvent, expandGroups, insertText, moveEvents, moveTrack, setAudioFade, setEventLevels, setTrackGroup, updateTrackEnvelope, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
 import { chainOf, crossfadePartner, explicitFades, fadeShape, fadeSpecs } from '../core/timeline.ts';
 import { formatRuler, gridLines, gridOf, measureTicks, beatTicks, nearestGrid, rulerOf, spacingTicks } from '../core/timing.ts';
 import { isEffectKind } from '../core/effects.ts';
@@ -19,8 +21,13 @@ import { eventFades, eventsInRange, videoFades } from '../core/timeline.ts';
 import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, isTransitionKind } from '../core/transitions.ts';
 import { TICKS_PER_SECOND, nominalFrameTicks, parseTimecode, snapToFrame, type Ticks } from '../core/time.ts';
 import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMakeParent, compositingFamily, isCompositingParent, parentMode, trackDepth, trackMode, type CompositeMode } from '../core/compositing.ts';
-import { dbField, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
+import { dbField, fmt, h, icon, iconButton, numberControl, parseNumber, type NumberControl } from './dom.ts';
+import { PAN_MODES, PAN_MODE_LABELS } from '../core/audioEffects.ts';
 import { showMenu, type MenuItem } from './menu.ts';
+import { ENVELOPE_COLORS, envelopeFromUnit, envelopePointDialog, envelopeUnit, envelopeValueAt, formatEnvelopeValue, trackMenuItems } from './trackUi.ts';
+import { ENVELOPE_INFO, addEnvelopePoint, createEnvelope, envelopeAt, removeEnvelopePoints, setEnvelopeInterp, setEnvelopePoint, type EnvelopeKind } from '../core/envelopes.ts';
+import { INTERPS, INTERP_LABELS } from '../core/anim.ts';
+import { userPresetById } from '../persist/userPresets.ts';
 
 /** The marker bar above the ruler. */
 const MARKER_BAR = 16;
@@ -42,14 +49,21 @@ export const AUDIO_TYPE = 'application/x-sandbox-kind-audio';
 export const TRANSITION_TYPE = 'application/x-sandbox-kind-transition';
 /** Bottom of the time selection bar at the top of the ruler. */
 const SEL_BAR = RULER_TOP + 9;
+/** A track row in a collapsed track group. */
+const COLLAPSED_ROW = 22;
+/** Envelope point handles (half size) and how near the pointer must be to a point or a line. */
+const ENV_POINT = 3.5;
+const ENV_NEAR = 5;
 
 /** A component dragged from the organizer. */
-export function readComponent(data: string): { id: string; preset: number } | null {
+export function readComponent(data: string): { id: string; preset: number; user?: string } | null {
   if (!data) return null;
   if (isEffectKind(data)) return { id: data, preset: 0 };
   try {
-    const v = JSON.parse(data) as { id?: unknown; preset?: unknown };
-    return typeof v.id === 'string' && componentById(v.id) ? { id: v.id, preset: Number.isInteger(v.preset) ? (v.preset as number) : 0 } : null;
+    const v = JSON.parse(data) as { id?: unknown; preset?: unknown; user?: unknown };
+    if (typeof v.id !== 'string' || !componentById(v.id)) return null;
+    // A user preset travels by its stable id (0.2.2), never by its place in a list.
+    return { id: v.id, preset: Number.isInteger(v.preset) ? (v.preset as number) : 0, ...(typeof v.user === 'string' ? { user: v.user } : {}) };
   } catch { return null; }
 }
 
@@ -92,7 +106,7 @@ const C = {
 
 /** Row heights: a video track has a third row for compositing (mode, parent/child). */
 export const VIDEO_TRACK_HEIGHT = 84;
-export const AUDIO_TRACK_HEIGHT = 54;
+export const AUDIO_TRACK_HEIGHT = 74;
 const trackHeight = (t: Track) => (t.type === 'video' ? VIDEO_TRACK_HEIGHT : AUDIO_TRACK_HEIGHT);
 /** Indentation of a compositing child's header per level. */
 const INDENT = 10;
@@ -119,7 +133,11 @@ type Drag =
   | { kind: 'scrub' }
   | { kind: 'band'; x0: number; y0: number; x1: number; y1: number; additive: boolean; base: Set<Id> }
   /** Time selection on the ruler: created from `anchor`, an edge resized, or moved whole. */
-  | { kind: 'range'; mode: 'new' | 'start' | 'end' | 'move'; x0: number; anchor: Ticks; started: boolean; base: [Ticks, Ticks] | null };
+  | { kind: 'range'; mode: 'new' | 'start' | 'end' | 'move'; x0: number; anchor: Ticks; started: boolean; base: [Ticks, Ticks] | null }
+  /** A track envelope point (0.2.2): its time between its neighbors and its value. */
+  | { kind: 'env'; base: Project; trackId: Id; env: EnvelopeKind; time0: Ticks; x0: number; y0: number; started: boolean; lo: Ticks; hi: Ticks }
+  /** An event's opacity (video) or gain (audio) line (0.2.2): every selected event of its type follows. */
+  | { kind: 'level'; base: Project; ids: Id[]; video: boolean; y0: number; u0: number; gain0: number; span: number; anchor: TimelineEvent; started: boolean };
 
 export class TimelineView {
   /** Zoom controls, shown by the timeline toolbar under the track headers. */
@@ -138,6 +156,8 @@ export class TimelineView {
   /** Vertical zoom of the track rows (1 = normal heights). */
   private vScale = 1;
   private dropHint: { trackIndex: number; t: Ticks } | null = null;
+  /** The event whose level line the pointer is over (its handle is drawn). */
+  private hoverLevel: Id | null = null;
   private headerSig = '';
   /** A track being dragged by its header: insertion before row `to` (0…n). */
   private trackDrag: { id: Id; from: number; to: number; pointerId: number; y0: number; started: boolean; el: HTMLElement; timer: number; lastY: number } | null = null;
@@ -215,6 +235,8 @@ export class TimelineView {
   }
 
   private rowH(t: Track): number {
+    // A collapsed organizational group shows its tracks as compact rows.
+    if (t.groupId && this.app.viewProject.trackGroups?.find((g) => g.id === t.groupId)?.collapsed) return COLLAPSED_ROW;
     return Math.round(trackHeight(t) * this.vScale);
   }
 
@@ -229,9 +251,9 @@ export class TimelineView {
   }
 
   /** Where a track's row is on the canvas (CSS pixels), for tools and automated checks; null if absent. */
-  trackRow(id: Id): { y: number; h: number } | null {
+  trackRow(id: Id): { y: number; h: number; x0: number; pxPerSecond: number } | null {
     const r = this.rows().find((x) => x.track.id === id);
-    return r ? { y: r.y, h: r.h } : null;
+    return r ? { y: r.y, h: r.h, x0: this.x(0), pxPerSecond: this.pxPerTick * TICKS_PER_SECOND } : null;
   }
 
   /** An event's box and head buttons on the canvas (CSS pixels), for automated checks; null if not shown. */
@@ -548,6 +570,22 @@ export class TimelineView {
       this.drag = { kind: 'fade', base: app.project, ids, edge: fade.edge, x0: x, anchor: fade.event };
       return;
     }
+    const env = !e.shiftKey && !(e.ctrlKey || e.metaKey) ? this.envAt(x, y) : null;
+    if (env?.point !== undefined) {
+      const pts = env.track.envelopes!.find((v) => v.kind === env.kind)!.points;
+      const i = pts.findIndex((q) => q.time === env.point);
+      this.drag = { kind: 'env', base: app.project, trackId: env.track.id, env: env.kind, time0: env.point, x0: x, y0: y, started: false, lo: i > 0 ? pts[i - 1].time + 1 : 0, hi: i < pts.length - 1 ? pts[i + 1].time - 1 : Infinity };
+      return;
+    }
+    const level = !env && !e.shiftKey && !(e.ctrlKey || e.metaKey) ? this.levelAt(x, y) : null;
+    if (level) {
+      if (!app.selection.has(level.event.id)) app.select([level.event.id]);
+      const video = level.event.type === 'video';
+      const ids = app.selectedEvents().filter((ev) => (ev.type === 'video') === video).map((ev) => ev.id);
+      const gain0 = level.event.type === 'audio' ? level.event.gain : 1;
+      this.drag = { kind: 'level', base: app.project, ids, video, y0: y, u0: level.u, gain0, span: level.span, anchor: level.event, started: false };
+      return;
+    }
     const hit = this.hit(x, y);
     const ctrl = e.ctrlKey || e.metaKey;
     if (!hit) {
@@ -604,6 +642,21 @@ export class TimelineView {
         this.canvas.title = button.which === 'pancrop' ? 'Event Pan/Crop' : button.event.type === 'audio' ? 'Audio Event FX' : 'Event FX';
         return;
       }
+      const env = y >= RULER ? this.envAt(x, y) : null;
+      if (env) {
+        const v = env.point !== undefined ? env.track.envelopes!.find((q) => q.kind === env.kind)!.points.find((q) => q.time === env.point)!.value : envelopeValueAt(env.track, env.kind, this.t(x));
+        this.canvas.style.cursor = env.point !== undefined ? 'move' : 'copy';
+        this.canvas.title = `${ENVELOPE_INFO[env.kind].label}: ${formatEnvelopeValue(env.kind, v)}${env.point !== undefined ? ' (drag to move; double-click to type it; right-click for more)' : ' (double-click to add a point)'}`;
+        return;
+      }
+      const lvl = y >= RULER ? this.levelAt(x, y) : null;
+      if (lvl) {
+        this.canvas.style.cursor = 'ns-resize';
+        this.canvas.title = `${lvl.event.type === 'video' ? 'Opacity' : 'Gain'}: ${this.levelText(lvl.event)} (drag to change; double-click the line to reset)`;
+        if (this.hoverLevel !== lvl.event.id) { this.hoverLevel = lvl.event.id; this.draw(); }
+        return;
+      }
+      if (this.hoverLevel) { this.hoverLevel = null; this.draw(); }
       const fade = y >= RULER ? this.fadeAt(x, y) : null;
       const hit = y >= RULER && !fade ? this.hit(x, y) : null;
       const range = y >= RULER_TOP && y < RULER ? this.rangeZone(x, y) : null;
@@ -614,6 +667,39 @@ export class TimelineView {
       return;
     }
     this.shiftHeld = e.shiftKey;
+    if (d.kind === 'env') {
+      if (!d.started) {
+        if (Math.abs(x - d.x0) < 3 && Math.abs(y - d.y0) < 3) return;
+        d.started = true;
+        this.app.begin();
+      }
+      const r = this.rows().find((q) => q.track.id === d.trackId);
+      if (!r) return;
+      const { top, bottom } = this.envLane(r);
+      const value = envelopeFromUnit(d.env, (bottom - y) / (bottom - top));
+      // Alt keeps the time (value only).
+      const t = e.altKey ? d.time0 : Math.round(Math.min(d.hi, Math.max(d.lo, this.snap(Math.max(0, d.time0 + (x - d.x0) / this.pxPerTick), new Set()))));
+      this.app.update(updateTrackEnvelope(d.base, d.trackId, d.env, (v) => setEnvelopePoint(v, d.time0, { time: t, value })));
+      this.canvas.title = `${ENVELOPE_INFO[d.env].label}: ${formatEnvelopeValue(d.env, envelopeFromUnit(d.env, (bottom - y) / (bottom - top)))} at ${formatRuler(t, this.app.project.settings)}`;
+      this.draw();
+      return;
+    }
+    if (d.kind === 'level') {
+      if (!d.started) {
+        if (Math.abs(y - d.y0) < 2) return;
+        d.started = true;
+        this.app.begin();
+      }
+      // Fine adjustment with Ctrl: a tenth of the movement.
+      const du = ((d.y0 - y) / d.span) * (e.ctrlKey || e.metaKey ? 0.1 : 1);
+      const u = Math.min(1, Math.max(0, d.u0 + du));
+      if (d.video) this.app.update(setEventLevels(d.base, d.ids, { video: true, delta: u - d.u0 }));
+      else this.app.update(setEventLevels(d.base, d.ids, d.u0 > 0 ? { video: false, factor: u / d.u0 } : { video: false, factor: 1, absolute: u }));
+      const now = findEvent(this.app.project, d.anchor.id)?.event;
+      if (now) this.canvas.title = `${d.video ? 'Opacity' : 'Gain'}: ${this.levelText(now)}`;
+      this.draw();
+      return;
+    }
     if (d.kind === 'range') {
       if (!d.started && Math.abs(x - d.x0) < 3) return;
       d.started = true;
@@ -723,6 +809,18 @@ export class TimelineView {
     this.shiftHeld = false;
     if (!d) return;
     const app = this.app;
+    if (d.kind === 'env') {
+      if (d.started) app.end(`${ENVELOPE_INFO[d.env].label} envelope point`);
+      this.canvas.title = '';
+      this.draw();
+      return;
+    }
+    if (d.kind === 'level') {
+      if (d.started) app.end(d.video ? 'Event opacity' : 'Event gain');
+      this.canvas.title = '';
+      this.draw();
+      return;
+    }
     if (d.kind === 'range') {
       // A click without a drag positions the cursor, as before.
       if (!d.started && d.mode === 'new') app.seek(app.place(Math.max(0, this.t(d.x0))));
@@ -756,7 +854,7 @@ export class TimelineView {
 
   private cancelDrag(): void {
     const d = this.drag;
-    if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker' || d.kind === 'stretch') && d.started))) this.app.cancel();
+    if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker' || d.kind === 'stretch' || d.kind === 'env' || d.kind === 'level') && d.started))) this.app.cancel();
     if (d?.kind === 'range' && d.started) this.app.setTimeSelection(d.base);
     this.drag = null;
     this.snapHit = null;
@@ -784,10 +882,145 @@ export class TimelineView {
       if (y < SEL_BAR) this.app.setTimeSelection([0, projectEnd(this.app.project)]);
       return;
     }
+    const env = this.envAt(x, y);
+    if (env) {
+      if (env.point !== undefined) envelopePointDialog(this.app, env.track.id, env.kind, env.point);
+      else { const t = this.app.place(Math.max(0, this.t(x))); this.app.edit(`Add ${ENVELOPE_INFO[env.kind].label.toLowerCase()} point`, (p) => updateTrackEnvelope(p, env.track.id, env.kind, (v) => addEnvelopePoint(v, t))); }
+      return;
+    }
+    const lvl = this.levelAt(x, y);
+    if (lvl) {
+      const video = lvl.event.type === 'video';
+      const ids = this.app.selection.has(lvl.event.id) ? this.app.selectedEvents().filter((ev) => (ev.type === 'video') === video).map((ev) => ev.id) : [lvl.event.id];
+      this.app.edit(video ? 'Reset opacity' : 'Reset gain', (p) => setEventLevels(p, ids, video ? { video: true, delta: 1 } : { video: false, factor: 1, absolute: 1 }));
+      return;
+    }
     const tr = this.transitionAt(x, y);
     if (tr) { this.onTransition?.(tr.event.id, tr.edge); return; }
     const hit = this.hit(x, y);
     if (hit?.event.type === 'video') this.onOpenEvent?.(hit.event.id);
+  }
+
+  // Track envelopes and event level lines (0.2.2)
+
+  /** The band of a row an envelope uses: its value range from bottom to top. */
+  private envLane(r: { y: number; h: number }): { top: number; bottom: number } {
+    return { top: r.y + 5, bottom: r.y + r.h - 5 };
+  }
+
+  private envY(kind: EnvelopeKind, v: number, r: { y: number; h: number }): number {
+    const { top, bottom } = this.envLane(r);
+    return bottom - envelopeUnit(kind, v) * (bottom - top);
+  }
+
+  /** A visible envelope's point (its time) or line under the pointer, nearest first. */
+  private envAt(x: number, y: number): { track: Track; kind: EnvelopeKind; point?: Ticks } | null {
+    const r = this.rowAt(y);
+    if (!r || r.h < 24) return null;
+    const envs = (r.track.envelopes ?? []).filter((e) => !e.hidden);
+    if (!envs.length) return null;
+    let best: { track: Track; kind: EnvelopeKind; point?: Ticks; d: number } | null = null;
+    for (const e of envs) {
+      for (const p of e.points) {
+        const px = this.x(p.time);
+        if (Math.abs(px - x) > ENV_NEAR + 1) continue;
+        const d = Math.hypot(px - x, this.envY(e.kind, p.value, r) - y);
+        if (d <= ENV_NEAR + 1 && (!best || d < best.d)) best = { track: r.track, kind: e.kind, point: p.time, d };
+      }
+    }
+    if (best) return best;
+    const t = this.t(x);
+    for (const e of envs) {
+      const d = Math.abs(this.envY(e.kind, envelopeAt(e, t), r) - y);
+      if (d <= ENV_NEAR - 1 && (!best || d < best.d)) best = { track: r.track, kind: e.kind, d };
+    }
+    return best;
+  }
+
+  /** An event's level line: opacity (video) or gain (audio, the top is 0 dB; louder stays at the top). */
+  private levelOf(e: TimelineEvent, r: { y: number; h: number }): { y: number; u: number; top: number; span: number } {
+    const top = r.y + 2 + EVENT_HEAD;
+    const span = Math.max(1, r.h - 4 - EVENT_HEAD);
+    const u = e.type === 'video' ? e.opacity : Math.min(1, e.gain);
+    return { y: top + (1 - u) * span, u, top, span };
+  }
+
+  private levelAt(x: number, y: number): { event: TimelineEvent; u: number; span: number } | null {
+    const r = this.rowAt(y);
+    if (!r || r.h < 30) return null;
+    const t = this.t(x);
+    for (const e of eventsInRange(r.track, t, t + 1).reverse()) {
+      const x0 = this.x(e.start);
+      const x1 = this.x(eventEnd(e));
+      // Clear of the trim edges and the fade handles; too narrow an event uses Event Properties instead.
+      if (x1 - x0 < 2 * (EDGE + FADE_GRIP) + 6 || x < x0 + EDGE + FADE_GRIP || x > x1 - EDGE - FADE_GRIP) continue;
+      const l = this.levelOf(e, r);
+      if (Math.abs(y - l.y) <= 3) return { event: e, u: l.u, span: l.span };
+    }
+    return null;
+  }
+
+  private levelText(e: TimelineEvent): string {
+    if (e.type === 'video') return `${fmt(e.opacity * 100, 1)} %`;
+    return e.gain <= 0 ? '-inf dB (silent)' : `${e.gain > 1 ? '+' : ''}${fmt(20 * Math.log10(e.gain), 2)} dB`;
+  }
+
+  private drawEnvelopes(r: { track: Track; y: number; h: number }, w: number): void {
+    const envs = (r.track.envelopes ?? []).filter((e) => !e.hidden);
+    if (!envs.length || r.h < 24) return;
+    const g = this.g;
+    for (const e of envs) {
+      g.strokeStyle = ENVELOPE_COLORS[e.kind];
+      g.fillStyle = ENVELOPE_COLORS[e.kind];
+      g.lineWidth = 1.5;
+      g.beginPath();
+      const discrete = ENVELOPE_INFO[e.kind].discrete;
+      let prevY: number | null = null;
+      for (let x = 0; x <= w; x += 2) {
+        const yy = this.envY(e.kind, envelopeAt(e, this.t(x)), r);
+        if (prevY === null) g.moveTo(x, yy);
+        else if (discrete && yy !== prevY) { g.lineTo(x, prevY); g.lineTo(x, yy); }
+        else g.lineTo(x, yy);
+        prevY = yy;
+      }
+      g.stroke();
+      g.lineWidth = 1;
+      for (const p of e.points) {
+        const px = this.x(p.time);
+        if (px < -ENV_POINT || px > w + ENV_POINT) continue;
+        const py = this.envY(e.kind, p.value, r);
+        g.fillRect(Math.round(px - ENV_POINT), Math.round(py - ENV_POINT), ENV_POINT * 2, ENV_POINT * 2);
+      }
+      g.font = '10px system-ui, sans-serif';
+      g.fillText(ENVELOPE_INFO[e.kind].label + (e.kind === 'pan' ? ' (R top)' : ''), 4, this.envY(e.kind, envelopeAt(e, this.t(4)), r) - 4);
+    }
+  }
+
+  private envelopeMenu(e: MouseEvent, env: { track: Track; kind: EnvelopeKind; point?: Ticks }, x: number): void {
+    const app = this.app;
+    const id = env.track.id;
+    const label = ENVELOPE_INFO[env.kind].label;
+    const t = app.place(Math.max(0, this.t(x)));
+    const items: (MenuItem | null)[] = [];
+    if (env.point !== undefined) {
+      const at = env.point;
+      const point = env.track.envelopes!.find((v) => v.kind === env.kind)!.points.find((q) => q.time === at)!;
+      items.push(
+        { label: 'Edit Point…', run: () => envelopePointDialog(app, id, env.kind, at) },
+        { label: 'Delete Point', disabled: env.track.envelopes!.find((v) => v.kind === env.kind)!.points.length < 2, run: () => app.edit(`Delete ${label.toLowerCase()} point`, (p) => updateTrackEnvelope(p, id, env.kind, (v) => removeEnvelopePoints(v, new Set([at])))) },
+        { label: 'Reset Point', title: 'Back to the neutral value', run: () => app.edit(`Reset ${label.toLowerCase()} point`, (p) => updateTrackEnvelope(p, id, env.kind, (v) => setEnvelopePoint(v, at, { value: ENVELOPE_INFO[env.kind].initial }))) },
+        ...(ENVELOPE_INFO[env.kind].discrete ? [] : [{ label: 'Curve', run: () => {}, items: INTERPS.map((i) => ({ label: INTERP_LABELS[i], checked: point.interp === i, run: () => app.edit('Envelope curve', (p) => updateTrackEnvelope(p, id, env.kind, (v) => setEnvelopeInterp(v, new Set([at]), i))) })) }]),
+        null,
+      );
+    } else {
+      items.push({ label: 'Add Point', run: () => app.edit(`Add ${label.toLowerCase()} point`, (p) => updateTrackEnvelope(p, id, env.kind, (v) => addEnvelopePoint(v, t))) }, null);
+    }
+    items.push(
+      { label: 'Reset All', title: 'One neutral point: the envelope changes nothing', run: () => app.edit(`Reset ${label.toLowerCase()} envelope`, (p) => updateTrackEnvelope(p, id, env.kind, (v) => ({ ...createEnvelope(env.kind, v.points[0]?.time ?? 0), ...(v.hidden ? { hidden: true } : {}) }))) },
+      { label: 'Hide Envelope', title: 'Hidden envelopes still apply', run: () => app.edit('Hide envelope', (p) => updateTrackEnvelope(p, id, env.kind, (v) => ({ ...v, hidden: true }))) },
+      { label: 'Remove Envelope', run: () => app.edit(`Remove ${label.toLowerCase()} envelope`, (p) => updateTrackEnvelope(p, id, env.kind, () => null)) },
+    );
+    showMenu(e.clientX, e.clientY, items);
   }
 
   /** Opens a transition's properties: the fade-in (`in`) or the exit fade (`out`) of a video event. */
@@ -892,6 +1125,7 @@ export class TimelineView {
   }
   /** Opens a track's Track FX. */
   onTrackFx: ((trackId: Id) => void) | null = null;
+  onTrackMotion: ((trackId: Id, parent: boolean) => void) | null = null;
 
   /** An inline field over the marker's tag: Enter renames, Esc keeps the name. */
   renameMarker(id: Id): void {
@@ -945,6 +1179,8 @@ export class TimelineView {
     const [x, y] = this.local(e);
     if (y < MARKER_BAR) { this.markerMenu(e, x); return; }
     if (y < RULER) { this.rulerMenu(e); return; }
+    const env = this.envAt(x, y);
+    if (env) { this.envelopeMenu(e, env, x); return; }
     const hit = this.hit(x, y);
     const app = this.app;
     const row = this.rowAt(y);
@@ -1039,15 +1275,17 @@ export class TimelineView {
   }
 
   private trackMenuItems(track: Track) {
-    const app = this.app;
-    const index = app.project.tracks.indexOf(track);
-    return [
-      { label: 'Insert Video Track', run: () => app.edit('Insert video track', (p) => addTrack(p, 'video', index).project) },
-      { label: 'Insert Audio Track', run: () => app.edit('Insert audio track', (p) => addTrack(p, 'audio', index + 1).project) },
-      { label: 'Move Track Up', run: () => app.edit('Move track', (p) => moveTrack(p, track.id, index - 1)), disabled: index === 0 },
-      { label: 'Move Track Down', run: () => app.edit('Move track', (p) => moveTrack(p, track.id, index + 1)), disabled: index === app.project.tracks.length - 1 },
-      { label: 'Delete Track', run: () => app.edit('Delete track', (p) => removeTrack(p, track.id)) },
-    ];
+    return trackMenuItems(this.app, track, {
+      rename: (id) => this.startRename(id),
+      trackFx: (id) => this.onTrackFx?.(id),
+      trackMotion: (id, parent) => this.onTrackMotion?.(id, parent),
+    });
+  }
+
+  /** Rename (F2, the track menu, a double-click on the name): an inline field in the track's header. */
+  startRename(trackId: Id): void {
+    const el = this.headers.querySelector<HTMLElement>(`.track-header[data-track="${CSS.escape(trackId)}"] .track-name`);
+    el?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   }
 
   private wheel(e: WheelEvent): void {
@@ -1100,7 +1338,7 @@ export class TimelineView {
     const [x, y] = this.local(e);
     const comp = readComponent(dt.getData(FX_MIME));
     if (comp) {
-      this.dropComponent(comp.id, comp.preset, x, y, e.shiftKey);
+      this.dropComponent(comp.id, comp.preset, x, y, e.shiftKey, comp.user);
       this.draw();
       return;
     }
@@ -1137,11 +1375,13 @@ export class TimelineView {
    * preset onto an audio event (likewise), a transition onto an overlap, a
    * cut or an event edge, a generator onto a video track at the drop time.
    */
-  private dropComponent(id: string, preset: number, x: number, y: number, shift = false): void {
+  private dropComponent(id: string, preset: number, x: number, y: number, shift = false, user?: string): void {
     const app = this.app;
     const comp = componentById(id);
     if (!comp) return;
-    const pr = comp.presets[preset] ?? comp.presets[0];
+    const u = user ? userPresetById(user) : undefined;
+    if (user && !u) app.notify('That user preset no longer exists; the effect\'s default settings are used.', 'warn');
+    const pr = u && u.component === id ? { name: u.name, params: u.params } : comp.presets[preset] ?? comp.presets[0];
     const hit = this.hit(x, y);
     const t = Math.max(0, this.t(x));
     if (comp.type === 'video-fx' && isEffectKind(id)) {
@@ -1170,7 +1410,7 @@ export class TimelineView {
   render(): void {
     // Headers rebuild only when what they show changes, and never during an edit: that
     // would replace the slider, field or header being dragged. The end of the edit renders again.
-    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${(t.videoEffects ?? t.audioEffects ?? []).map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}`).join('/') + `|${this.app.activeTrack}`;
+    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${(t.videoEffects ?? t.audioEffects ?? []).map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
     if (sig !== this.headerSig && !this.app.history.inTransaction && !this.trackDrag) {
       this.headerSig = sig;
       this.renderHeaders();
@@ -1284,6 +1524,50 @@ export class TimelineView {
     })), anchor, { onClose: () => app.withdraw(owner) });
   }
 
+  /**
+   * An audio track's static pan (the trim on a pan envelope): a slider and a
+   * typed field in %, a drag one undo step, double-click to center,
+   * right-click for the pan type.
+   */
+  private panRow(track: Track): HTMLElement {
+    const app = this.app;
+    const label = 'Track pan';
+    const slider = h('input', { type: 'range', min: '-1', max: '1', step: '0.01', value: String(track.pan ?? 0), class: 'track-level', 'aria-label': label, title: `${label} (${PAN_MODE_LABELS[track.panType ?? 'balance-0']}): double-click to center, right-click for the pan type` });
+    let base: Project | null = null;
+    const set = (v: number, final: boolean) => {
+      const from = base ?? app.project;
+      const next = setTrack(from, track.id, { pan: Math.max(-1, Math.min(1, v)) });
+      if (base) { app.update(next); if (final) { base = null; app.end(label); } }
+      else if (final) app.edit(label, () => next);
+      else { base = app.project; app.begin(); app.update(next); }
+    };
+    const field = numberControl('Pan', (track.pan ?? 0) * 100, {
+      step: 1, min: -100, max: 100, digits: 0, unit: '%', title: 'Track pan: −100 % left, 0 center, 100 % right (type a value or drag)',
+      format: (v) => (Math.abs(v) < 0.5 ? 'C' : `${Math.round(Math.abs(v))}${v < 0 ? 'L' : 'R'}`),
+      parse: (t) => {
+        if (/^\s*(c|center)\s*$/i.test(t)) return 0;
+        const m = /^\s*(\d+(?:[.,]\d+)?)\s*([lr])\s*$/i.exec(t);
+        return m ? Number(m[1].replace(',', '.')) * (m[2].toLowerCase() === 'l' ? -1 : 1) : parseNumber(t);
+      },
+      onInput: (v, f) => set(v / 100, f), onCancel: () => { base = null; app.cancel(); },
+    });
+    field.el.classList.add('track-level-field');
+    slider.addEventListener('pointerdown', (ev) => { if (app.history.inTransaction) return; slider.setPointerCapture(ev.pointerId); base = app.project; app.begin(); });
+    slider.addEventListener('input', () => { set(Number(slider.value), false); field.set(Number(slider.value) * 100); });
+    const end = (commit: boolean) => { if (!base) return; base = null; if (commit) app.end(label); else app.cancel(); };
+    slider.addEventListener('pointerup', () => end(true));
+    slider.addEventListener('lostpointercapture', () => end(true));
+    slider.addEventListener('pointercancel', () => end(false));
+    slider.addEventListener('change', () => { if (base) set(Number(slider.value), true); });
+    slider.addEventListener('dblclick', () => { end(true); app.edit('Center pan', (p) => setTrack(p, track.id, { pan: 0 })); });
+    slider.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      showMenu(ev.clientX, ev.clientY, PAN_MODES.map((m) => ({ label: PAN_MODE_LABELS[m], checked: (track.panType ?? 'balance-0') === m, run: () => app.edit(`Pan type: ${PAN_MODE_LABELS[m]}`, (p) => setTrack(p, track.id, { panType: m })) })));
+    });
+    return h('div', { class: 'track-bottom track-pan' }, slider, field.el);
+  }
+
   private renderHeaders(): void {
     const app = this.app;
     this.headers.replaceChildren(...app.project.tracks.map((track, index) => {
@@ -1361,16 +1645,34 @@ export class TimelineView {
           b.addEventListener('click', () => this.compositeMenu(b, track.id, which === 'parent'));
           return b;
         };
+        const moving = !isNeutralMotion(track.motion);
+        const parentMoving = !isNeutralMotion(track.parentMotion);
         rows.push(h('div', { class: 'track-tools' },
           modeBtn('track'),
           ...(parent ? [modeBtn('parent')] : []),
           h('span', { class: 'spacer' }),
+          h('button', { class: `toggle${moving ? ' on' : ''}`, type: 'button', title: `Track Motion${moving ? ' (on)' : ''}`, 'aria-label': 'Track Motion', onclick: () => this.onTrackMotion?.(track.id, false) }, '⤧'),
+          ...(parent ? [h('button', { class: `toggle${parentMoving ? ' on' : ''}`, type: 'button', title: `Parent Motion: moves the whole compositing group${parentMoving ? ' (on)' : ''}`, 'aria-label': 'Parent Motion', onclick: () => this.onTrackMotion?.(track.id, true) }, '⇱')] : []),
           h('button', { class: 'toggle', type: 'button', title: 'Make compositing parent: one level out (its children come with it)', 'aria-label': 'Make compositing parent', disabled: !canMakeParent(app.project, track.id), onclick: () => app.makeParent(track.id) }, '⇤'),
           h('button', { class: 'toggle', type: 'button', title: 'Make compositing child of the track above (Ctrl: with its own children)', 'aria-label': 'Make compositing child', disabled: !canMakeChild(app.project, track.id), onclick: (ev: Event) => app.makeChild(track.id, (ev as MouseEvent).ctrlKey || (ev as MouseEvent).metaKey) }, '⇥'),
         ));
       }
       rows.push(h('div', { class: 'track-bottom' }, level, field.el));
-      const el = h('div', { class: `track-header ${track.type}${app.activeTrack === track.id ? ' active' : ''}${depth ? ' child' : ''}`, style: `height:${this.rowH(track)}px;padding-left:${depth * INDENT}px` }, ...rows);
+      if (!video) rows.push(this.panRow(track));
+      const group = track.groupId ? app.project.trackGroups?.find((g) => g.id === track.groupId) : undefined;
+      const firstOfGroup = !!group && app.project.tracks.find((t) => t.groupId === group.id) === track;
+      if (group && firstOfGroup) {
+        const n = app.project.tracks.filter((t) => t.groupId === group.id).length;
+        rows.unshift(h('div', { class: 'track-group-bar', title: `Track group "${group.name}" (${n} track${n === 1 ? '' : 's'}; organization only, it never changes the output)` },
+          h('button', { type: 'button', class: 'toggle', 'aria-label': group.collapsed ? 'Expand track group' : 'Collapse track group', 'aria-expanded': String(!group.collapsed), onclick: () => app.edit(group.collapsed ? 'Expand track group' : 'Collapse track group', (p) => setTrackGroup(p, group.id, { collapsed: !group.collapsed })) }, group.collapsed ? '▸' : '▾'),
+          h('span', { class: 'track-group-name' }, group.name),
+          h('span', { class: 'track-group-count' }, `${n}`),
+        ));
+      }
+      const collapsed = !!group?.collapsed;
+      const envs = track.envelopes ?? [];
+      if (envs.length) name.title = `Double-click to rename. Envelopes: ${envs.map((e) => `${ENVELOPE_INFO[e.kind].label}${e.hidden ? ' (hidden)' : ''}`).join(', ')}`;
+      const el = h('div', { class: `track-header ${track.type}${app.activeTrack === track.id ? ' active' : ''}${depth ? ' child' : ''}${collapsed ? ' collapsed' : ''}${group ? ' grouped' : ''}`, 'data-track': track.id, style: `height:${this.rowH(track)}px;padding-left:${depth * INDENT}px${track.color ? `;border-left-color:${track.color}` : ''}` }, ...rows);
       el.addEventListener('pointerdown', (ev) => {
         app.activeTrack = track.id;
         this.headers.querySelectorAll('.track-header').forEach((x) => x.classList.toggle('active', x === el));
@@ -1422,6 +1724,7 @@ export class TimelineView {
     for (const r of this.rows()) {
       if (r.y > hgt || r.y + r.h < RULER) continue;
       this.drawRow(r.track, r.y, r.h, t0, t1, w);
+      this.drawEnvelopes(r, w);
     }
 
     const sel = this.app.timeSelection;
@@ -1668,6 +1971,8 @@ export class TimelineView {
     const hh = rowH - 4;
     g.fillStyle = missing ? C.missing : e.type === 'audio' ? C.audio : isText ? C.text_ : C.video;
     g.fillRect(left, top, right - left, hh);
+    // The track's display color (presentation only): a band along the event's bottom.
+    if (track.color && !missing) { g.fillStyle = track.color; g.fillRect(left, top + hh - 3, right - left, 3); }
     g.fillStyle = e.type === 'audio' ? C.audioHead : isText ? C.textHead : C.videoHead;
     if (selected) g.fillStyle = C.accent;
     g.fillRect(left, top, right - left, head);
@@ -1717,12 +2022,16 @@ export class TimelineView {
       }
     }
     // Loop boundaries of looping media: where the source wraps to the file's start.
+    // Placed through the source clock, so retimed and reversed events mark where they really wrap.
     if (asset?.loop && asset.duration > 0) {
       g.fillStyle = 'rgba(229,231,234,0.55)';
-      for (let s = Math.ceil((e.offset + 1) / asset.duration) * asset.duration; s < e.offset + e.length; s += asset.duration) {
-        const lx = this.x(e.start + s - e.offset);
-        if (lx < left - 1) continue;
-        if (lx > right + 1) break;
+      const [lo, hi] = sourceRange(e);
+      const base = sourceBase(e);
+      const speed = (e.rate ?? 1) * (e.reverse ? -1 : 1);
+      const first = Math.floor(lo / asset.duration) + 1;
+      for (let k = first, n = 0; k * asset.duration < hi && n < 4096; k++, n++) {
+        const lx = this.x(e.start + (k * asset.duration - base) / speed);
+        if (lx < left - 1 || lx > right + 1) continue;
         for (let yy = top + head; yy < top + hh; yy += 4) g.fillRect(Math.round(lx), yy, 1, 2);
       }
     }
@@ -1795,6 +2104,22 @@ export class TimelineView {
         g.fillRect(this.x(s1 - x.fout) - 3, top, 5, 5);
       }
     }
+    // The opacity (video) or gain (audio) line: drawn where it is not at its default, and while hovered or dragged (0.2.2).
+    if (rowH >= 30) {
+      const lv = this.levelOf(e, { y, h: rowH });
+      const off = e.type === 'video' ? e.opacity !== 1 : e.gain !== 1;
+      const active = this.hoverLevel === e.id || (this.drag?.kind === 'level' && this.drag.ids.includes(e.id));
+      if (off || active) {
+        g.fillStyle = active ? '#ffe28c' : 'rgba(255,226,140,0.75)';
+        g.fillRect(left, Math.round(lv.y), right - left, active ? 2 : 1);
+        if (active || right - left > 60) {
+          g.font = '10px system-ui, sans-serif';
+          const txt = `${e.type === 'video' ? 'Opacity' : 'Gain'} ${this.levelText(e)}`;
+          const tx = Math.max(left + 4, Math.min(right - g.measureText(txt).width - 4, x0 + 4));
+          g.fillText(txt, tx, Math.min(top + hh - 3, lv.y + 11));
+        }
+      }
+    }
     g.restore();
     if (this.proposedIds?.has(e.id)) {
       // Proposed (not yet applied): a dashed outline.
@@ -1805,9 +2130,8 @@ export class TimelineView {
       g.strokeRect(x0 + 1, top + 1, Math.max(1, x1 - x0 - 2), hh - 2);
       g.restore();
     }
-    // Source end reached: a notch on the event's right edge.
-    const limit = sourceLimit(p, e);
-    if (Number.isFinite(limit) && e.offset + e.length >= limit) {
+    // Source end reached (the end cannot extend: forward at the file's end, reversed at its start): a notch on the right edge.
+    if (contentRoom(p, e)[1] <= 0) {
       g.fillStyle = 'rgba(0,0,0,0.35)';
       g.fillRect(x1 - 3, top, 3, hh);
     }
@@ -1825,6 +2149,12 @@ export class TimelineView {
     this.g.drawImage(b, x + 1, y, w, hh);
   }
 
+  /**
+   * The event's source sound, where and as its source clock reads it (rate,
+   * reverse, looping): each pixel shows the peaks of the source interval its
+   * timeline interval plays, scaled by the event's gain. Not the processed
+   * sound: pitch and Audio Event FX are not reflected.
+   */
   private drawWave(e: TimelineEvent, x0: number, y: number, hh: number, left: number, right: number): void {
     if (e.source.kind !== 'media' || hh < 8) return;
     const peaks = this.app.library.waveform(e.source.assetId);
@@ -1832,24 +2162,16 @@ export class TimelineView {
     const g = this.g;
     const mid = y + hh / 2;
     g.fillStyle = C.wave;
-    const secPerPx = 1 / this.pxPerSecond;
     const gain = e.type === 'audio' ? e.gain : 1;
-    const asset = this.app.project.assets[e.source.assetId];
-    const loop = asset?.loop ? asset.duration : 0;
+    const asset = this.app.viewProject.assets[e.source.assetId];
     for (let px = Math.floor(left); px < right; px++) {
-      let src = e.offset + (px - x0) / this.pxPerTick;
-      if (loop) src = ((src % loop) + loop) % loop;
-      const s0 = src / TICKS_PER_SECOND;
-      const b0 = Math.max(0, Math.floor(s0 * peaks.rate));
-      const b1 = Math.max(b0 + 1, Math.floor((s0 + secPerPx) * peaks.rate));
-      let lo = 0;
-      let hi = 0;
-      for (let b = b0; b < b1 && b * 2 + 1 < peaks.data.length; b++) {
-        lo = Math.min(lo, peaks.data[b * 2]);
-        hi = Math.max(hi, peaks.data[b * 2 + 1]);
-      }
-      const a = Math.max(-1, lo * gain) * (hh / 2);
-      const b = Math.min(1, hi * gain) * (hh / 2);
+      const t0 = Math.max(0, Math.round((px - x0) / this.pxPerTick));
+      const t1 = Math.min(e.length, Math.round((px + 1 - x0) / this.pxPerTick));
+      if (t1 <= t0) continue;
+      const r = waveRange(e, asset, peaks, t0, t1);
+      if (!r) continue;
+      const a = Math.max(-1, r[0] * gain) * (hh / 2);
+      const b = Math.min(1, r[1] * gain) * (hh / 2);
       g.fillRect(px, mid - b, 1, Math.max(1, b - a));
     }
   }

@@ -1,15 +1,139 @@
 # Status and continuation
 
-Updated: 2026-12-06, at the end of the Prototype 0.2.1 session ("Core VEGAS FX Compatibility & Media Processing").
+Updated: 2026-12-07, at the end of the Prototype 0.2.2 session ("Advanced Track Processing & Legacy Compatibility").
 
 ## Where things stand
+
+- **Version:** 0.2.2 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.2`).
+- **Base:** 0.2.1 (`9c7d176`), continued in place (same architecture). The work is committed in the agent's clone as stage commits after `9c7d176` and delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/`.
+- **Project format 8.** 0.2.2 opens formats 1–7 unchanged in meaning and saves format 8, which 0.2.1 refuses with its "newer SandBox" message. Opening never rewrites a file; saving over an older-format file asks first. Native `.veg` files are only read.
+- **Dependencies:** unchanged; no new or upgraded dependency. **No third-party code copied.** BananaV (revision `b90f413…`) was consulted for facts about VEGAS's files only (listed in [veg-format.md](veg-format.md) and `THIRD_PARTY_NOTICES.md`); every 0.2.2 effect, motion and envelope computation is SandBox's own.
+
+## What 0.2.2 changed
+
+| Area | 0.2.1 | 0.2.2 |
+|---|---|---|
+| Grouped Project Media | Grouped view without the entries' commands (switch to Individual for them) | The file row has them: Add at Cursor, Replace All / Selected / One Entry, Locate File, Media FX per entry (and copy between entries), Media Properties, Loop, Remove Unused Entries; each acts on explicit entries, never a merged identity |
+| Waveforms | Drawn from the event's offset at rate 1 (wrong for rated, reversed, looped audio) | Read from the **source clock** (every pixel's interval through `sourceTime`) from a min/max peak pyramid |
+| Source end | — | A notch on an event's right edge when it cannot extend (the file's end, or its start when reversed) |
+| Track Motion | — | **2D Track Motion** window: typed box, orientation, rotation about a movable centre, workspace handles, keyframes with curves, Live Preview; **Parent Motion** on compositing parents; **2D Shadow** and **2D Glow** lanes with their own keys; presets; native Track Motion records read |
+| Re-evaluate | Applied at once | A **previewed proposal**: the project shows the result, Cancel restores it exactly, Apply is one undo step |
+| Presets | Factory only | **User presets** for Video FX, Audio FX and Track Motion: save, overwrite (asks), rename, delete, drag from the organizer by id, backup export/import; stored in the browser, never in projects |
+| Color Curves | One graph of four curves | **Compact editor** (channel choice, other curves faint, typed point fields; RGB edits all three when they match) and the **Infrared** factory preset |
+| Event lines | — | **Opacity** (video) and **gain** (audio) lines in the event body: drag (Ctrl fine), double-click resets, the selection follows, one undo step |
+| Tracks | Rename, mute/solo, compositing | **Context menus** as in VEGAS (envelopes, switches, pan type, Duplicate Track, groups, colors, Default Track Properties…), F2 rename, a **pan control**, **Invert Phase**, **organizational track groups** (collapse; no effect on output), **display colors** |
+| Automation | — | Track **volume, pan, composite level and mute envelopes** (VEGAS units; per-sample in the mixer; hold/linear/fast/slow/smooth/sharp curves); points added by double-click, dragged, typed (Live Preview), removed; native envelopes mapped |
+| Video FX | 0.2.1's set | **Gaussian Blur, Linear Blur, Deform** (CPU reference + GLSL, presets, typed fields) |
+| Audio Track FX | Distortions, EQ, Pan, Gain | **Track Noise Gate, Track EQ, Track Compressor** (stateful, block-independent); VEGAS's three default track plug-ins carried from `.veg` |
+| Animation | Convolution Kernel weights and Spherize size: first value only | Their parts animate separately (native keys carried) |
+| Native data | Masks reported unsupported | **Masks kept** (keys, paths, anchors, feathering, modes; bounded) and reported; track envelopes, switches (Mute bit), Invert Phase, pan, Track Motion and the three track plug-ins read |
+| Reports | One report, rewritten by Re-evaluate | **Original Import** (kept as imported, with the source's size and hash) and **Current Compatibility** (computed from the project now); render disclosure and JSON export (schema 2) use the current one; `File › Native Compatibility Report…` shows both, also after reopening |
+| Format | 7 | 8 |
+
+Defects found and fixed during verification (each has a check): the Track Motion lane checkbox toggled twice (a click on its label bubbled to the lane); **a 3 s region of scan.veg could not be rendered** ("Some audio could not be decoded or processed": a track with Track EQ/Compressor/Gate mixes in segments with pre-roll that read past the block, but its pitched events were prepared only for the block; now the prepared range covers the segments, in export and playback); **the paused preview stayed undrawn after a seek when three or more events read one file at different times** (the per-file request slot let one picture's requests supersede each other; reproduced in the 0.2.1 build too, so it predates 0.2.2; now a picture's requests form one batch and only a newer picture supersedes them, and the per-file frame cache grows to the number of times one picture reads, at most 24).
+
+## Verified here (Linux VM, headless Chrome with software WebGL)
+
+Every result below was produced in this session on the final code (2026-12-07), not carried over.
+
+- `npm run check` and `npm run build` pass. **`npm test`: 302 tests pass** (new: `motion`, `newfx`, `tracks022`, `presets`, `current`, `waveform`; extended: `veg`, `projectFile`, `recover`, `retime`). **The random-edit fuzz passes 300 seeds** (`FUZZ_SEEDS=300`).
+- **`check_v022.py`: 84/84** through the real interface: **T** track menus (envelopes, pan type, switches, Duplicate Track, groups, colors, Default Track Properties), F2 rename, the pan field, envelope points added by double-click, dragged and typed with the mix following per sample, event opacity and gain lines, a video mute envelope, save and reopen; **M** Track Motion (typed box, rotation, 2D Shadow and Glow, keyframes on Position and Shadow, Parent Motion, Duplicate Track) with MP4 renders read back by ffmpeg; **P** user presets (save, overwrite with confirmation, protected factory names, rename, drag by id, reload, export, delete, import; Track Motion presets); **C** compact Color Curves and Infrared; **G** Grouped Project Media commands on three entries bound to one file; **R** Re-evaluate on THE EPICNESS OF FLIPPY (preview, Cancel restores, Apply is one undo step), the Original and Current reports across save and reopen, and no stale report after New Project; **N** the four `.veg` projects' 0.2.2 mappings; **S** a paused picture with three events reading one file at different times drawn at every seek.
+- **GPU vs CPU references** (`check_effects.py`): all rows pass, including the 0.2.2 rows (Gaussian and Linear Blur, Deform, Track Motion boxes, Shadow and Glow).
+- **Older suites, current build:** `check_v021` 45/45, `check_v020` 52/52, `check_export` (12, every failure path), `check_integrity` (19), `check_features` and `check_timeline` (all checks true, including "scrub: the latest position wins"), `check_rotation`, `check_sync_scale` (A/V offset 0.0 ms). **With the owner's own projects** (`test 0.1.2.sbx`, `test 0.1.3.sbx`, staged from the owner's folder into the git-ignored media folder): `check_pancrop` 47 passed, `check_lifecycle` 16 passed (12 reopen-and-relink cycles: no JS heap growth), `check_v012` 68 passed, `check_v013` 46 passed, `check_v014` part B 56 passed; no failures.
+- **0.2.1 → 0.2.2 parity** (`check_v015.py` with the 0.2.1 build): a project made and saved by 0.2.1 shows **all 40 preview frames identical** in 0.2.2, saves as format 8 and reopens to itself; part B passes. (Its first check fails as expected: it expects the 0.1.4-era format.)
+- **Renders read back independently** with ffmpeg in `check_v022` part M (Track Motion region and whole project) and `check_v013` (29.97 fps region: 30 frames).
+
+### The owner's `.veg` projects, compared with the 0.2.1 reports
+
+Findings counted per status (instances), 0.2.1 → 0.2.2 (same report semantics; the full 0.2.2 reports are delivered next to the 0.2.1 ones):
+
+| Project | Tracks, events | Implemented | Inferred | Partial | Preserved | Unsupported |
+|---|---|---|---|---|---|---|
+| THE EPICNESS OF FLIPPY (VEGAS 11.1) | 7, 1,455 | 2,897 → 2,908 | 143 → 143 | 270 → 270 | 886 → 882 | 11 → 4 |
+| X Goes Crazy (11.1) | 2, 628 | 611 → 618 | 67 → 67 | 1 → 1 | 43 → 36 | — |
+| CoolVEGReplace (12) | 7, 774 | 512 → 524 | 2 → 2 | 5 → 5 | 26 → 14 | 1 → 1 |
+| scan (VEGAS 8) | 24, 7,943 | 14,195 → 14,225 | 270 → 500 | 1 → 1 | 254 → 10 | 5 → 0 |
+
+- **Newly carried:** Gaussian Blur (5, Flippy), Linear Blur (3, X Goes Crazy; 214 legacy records in scan, inferred), VEGAS's default track plug-ins as Track Noise Gate / EQ / Compressor (6 Flippy, 3 X Goes Crazy, 12 CoolVEGReplace, 30 scan; 10 of scan's Track EQ records have an older layout, read as inferred), scan's Track Motion (1, with its 2D Shadow) and four track pan envelopes (inferred: all at the centre), track pans (3, as Balance 0 dB).
+- **Masks:** Flippy's 7 masked events moved from Unsupported to Preserved (kept with the event, not applied: they show unmasked).
+- **Still kept, not rendered (largest):** Flippy's 685 legacy Deform records (named, value order unknown), unidentified legacy plug-ins (Newspaper 21, `{11C9191D…}` 19, Afterlife 15, …), Swirl, Light Rays, Soft Contrast, Gradient Map (legacy, named only); X Goes Crazy's Radial Pixelate, Cookie Cutter, TV Simulator, Pinch/Punch, Pixelate, Glow, Film Effects; CoolVEGReplace's Starburst, Swirl and four unidentified plug-ins, ExpressFX Chorus, Vibrato; scan's Reverb and Smooth/Enhance (track plug-ins). Unsupported: Flippy's 4 Custom-compositor tracks (Source Alpha used), CoolVEGReplace's Sony Test Pattern generator.
+- **Partial:** Pitch Shift's Preserve duration (SandBox's pitch processor, 264 + 3), mixed Audio FX chains, scan's text generator.
+
+### Research outcomes
+
+- **Flippy's custom compositor `{C8C5F00A-EA00-429D-8611-9B07E90692D1}`: not identified.** The four track blocks are 0xB4 bytes each (mode −1, level 1, the class at 0x6C, nothing else non-zero); no other chunk names the class or holds compositor settings; BananaV reads only modes 1, 2, 3, 12 and treats the rest as Source Alpha; a web search found nothing. Kept, Source Alpha used, disclosed in reports and before rendering. Needs a controlled VEGAS sample (see "For the owner").
+- **Legacy Deform `{F4205AB4…}`: identity confirmed by name only** (a public VEGAS plug-in list), not mapped: ten values in −1…1 match the OFX Deform's parameter count, but their order cannot be established from the corpus.
+- **Legacy Linear Blur `{8DBE8301…}`** (scan, 214): mapped as an **inferred** identity (two numbers shaped like Angle and Amount; no source names the class).
+- **scan's Track Motion:** the identity box with an invisible 2D Shadow (intensity 0); carried, changes nothing.
+- **scan's track pan envelopes:** four, every point at the centre; carried (the sign convention is not exercised by the corpus).
+- **Track switches:** header bit 0 = Mute (BananaV's tests; **inferred**: no corpus track has it); bits 0x10 and 0x100000 seen, meaning unknown, kept and reported; Solo not found; Invert Phase read from the audio settings (all zero in the corpus); the track pan type is not stored where SandBox reads (Balance 0 dB used, reported).
+- **Masks:** layout read (research from BananaV, confirmed on Flippy's 7 masks: one keyframe, one closed antialiased positive path of 17 anchors, feather 0.02 both ways).
+
+### Dense projects
+
+Measured with `measure_v022.py` on this VM (headless Chrome, **software WebGL** through SwiftShader, no GPU; numbers are not RTX 4070 figures). The owner's media are not in this workspace, so every media entry was relinked to `fredcrazy.mp4` (one 31 s file read by every event: a worst case for shared decoding). "Densest" is the second with the most events.
+
+| Project | Import ms | Densest | Timeline draw ms, whole / 10 s view (median / p90) | Seek to drawn frame ms (median / p90, 30 seeks) | 10 s mix at the densest point ms (× real time) | 6 s playback from Space | 3 s MP4 region render | Edit of every event, ms (edit / undo) | JS heap MB: before → loaded → closed |
+|---|---|---|---|---|---|---|---|---|---|
+| CoolVEGReplace | 70 | 5 events at 15 s | 0.8 / 1.4; 1.6 / 3.4 | 50 / 86 | 152 (66×) | clock 5.92 s in 6.07 s; 4 frames dropped; no silent block | 1.9 s (37 fps) | 774 events: 5.5 / 0.3 | 3.2 → 6.1 → 7.4 |
+| THE EPICNESS OF FLIPPY | 286 | 4 at 24 s | 0.6 / 1.1; 2.0 / 25 | 53 / 114 | 391 (26×) | 5.85 s in 6.01 s; 150 of ~180 frames dropped; no silent block | 35.4 s (2.5 fps) | 1,455: 12.5 / 0.0 | 7.4 → 12.9 → 12.5 |
+| X Goes Crazy | 78 | 2 at 0 s | 3.4 / 29; 2.5 / 24 | 48 / 94 | 57 (176×) | 5.88 s in 6.05 s; 141 dropped; no silent block | 41.9 s (2.2 fps) | 628: 10.5 / 0.1 | 12.5 → 14.3 → 14.0 |
+| scan (VEGAS 8) | 428 | 16 at 14 s | 3.8 / 26; 0.9 / 2.2 | 138 / 384 | 578 (17×) | 5.86 s in 6.08 s; 164 dropped; no silent block | 80.7 s (1.1 fps) | 7,943: 17.6 / 0.0 | 14.0 → 19.7 → 18.2 |
+
+- **Audio keeps up everywhere:** every mix runs well faster than real time (17× at scan's densest point; its rendered 3 s region holds 806 events, 103 of them pitched and 28 rated), and no playback poll found a silent block.
+- **Video does not keep up here:** in software WebGL the dense projects show 2–5 of every 30 frames during playback and render at 1–2.5 fps. This VM cannot say what the RTX 4070 does; the owner-side procedure below measures it.
+- **scan's region render failed before this session's fix** (see the defects above); it now completes. Whole-project renders of the four dense projects were not run here (Flippy's 3 s took 35 s; scan's 41 s project would take about 18 minutes).
+- **Undo:** one edit moving all 7,943 of scan's events is one step, 17.6 ms; undo and redo are pointer swaps (under 0.5 ms).
+- **Memory (JS heap only, after a forced garbage collection; decoded frames, GPU textures and audio buffers are outside it):** closing a project with New Project releases what it added (three Flippy open/play/close cycles: 3.1 MB fresh, 5.8–6.5 MB after each close, no growth trend; one reading of 10.4 MB while the closed project's background work finished). The table's "closed" column includes the previous projects' leftovers because the four were measured in sequence.
+- **Compositing cost** (one 1920×1080 clip, preview canvas 768×432, redraws of a cached frame with a read-back, mean of 40): plain 6.5 ms; identity Track Motion 7.0 ms (fast path: same picture); a moved and rotated box 10.3 ms; + 2D Shadow 59 ms; + 2D Glow 119 ms (each halo is two Gaussian passes and a tint; software GL). **Audio:** a 10 s mix of one track 60 ms; with 200-point volume and pan envelopes and a mute envelope 84 ms (both over 100× real time).
+
+**Owner-side check on the Dell G16 (Chrome or Edge):** `npm run build`; put the four `.veg` files in `tests/e2e/media/veg/` and `fredcrazy.mp4` in `tests/e2e/media/`; install Python and Playwright (`pip install playwright`); run `set CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe` then `python tests/e2e/measure_v022.py` (it writes `tests/e2e/out/measure_v022.json`). The harness launches Chrome with software WebGL (`--use-angle=swiftshader`); for GPU figures remove those two flags in `harness.py`'s `launch` for that run. By hand: import THE EPICNESS OF FLIPPY with its media found, play from 0:20 for ten seconds with the preview at Auto and note whether audio stays continuous and the picture keeps up; render 0:20–0:23 as MP4 and time it.
+
+## Decisions made without the owner's guidance
+
+1. **Static track controls are trims of their envelopes:** volume multiplies (dB add), pan adds and clamps, composite level multiplies (my reading of the VEGAS manual).
+2. **Track mute bit applied** although no corpus track has it (BananaV's VEGAS samples); unknown header bits are reported, never applied.
+3. **Imported pan uses Balance 0 dB** (the native pan type is not found); new tracks take the pan type from Default Track Properties.
+4. **Track Motion units** (frame fractions, y up, counter-clockwise, signed sizes for flips) are SandBox's conversion of the native layout; 3D parts are kept, not applied; **Shadow/Glow blur** is SandBox's model (σ from the blur percentage and the frame width).
+5. **The Custom compositor stays Source Alpha** (no guessed compositor); the render dialog discloses it.
+6. **Masks are kept, not applied** (0.2.3 scope); masked events show unmasked and are disclosed.
+7. **Legacy Linear Blur mapped as inferred; legacy Deform not mapped** (value order unknown); SandBox's Deform follows the OFX parameters.
+8. **Track Gate/EQ/Compressor processing** is SandBox's own from the parameters' meaning (gate detector with a 20 ms peak hold; compressor with soft knee from the parameters; EQ biquads); a neutral chain costs nothing. scan's older Track EQ records are read with the later layout (inferred).
+9. **User presets live in the browser** (IndexedDB), never in projects; backups are explicit JSON files. Applying a preset sets values at the keyframe cursor (animation is never removed). Factory names are protected.
+10. **Event line drags:** the selection follows (opacity by the same amount, gain by the same factor).
+11. **Track groups are organizational only** (no output effect); Default Track Properties apply to new tracks only.
+12. **The Original Import report is bounded** (1,000 findings, 16 places each) and fingerprinted (FNV-1a, size); the Current report is recomputed, never stored.
+13. **Segment-mixed tracks prepare their pitched runs over the segment reach** (slightly more work ahead of playback and render; correctness over cost).
+14. **The exact-frame cache per file grows with one picture's needs** (up to 24 frames), trading memory for not re-decoding every layer on each redraw.
+
+## For the owner
+
+- **Approval asked:** reusing BananaV's *facts* for 0.2.2 (track plug-in record layouts, mask layout, envelope kinds, Track Motion layout, the track mute bit, the blur range-to-sigma relation), as listed in `THIRD_PARTY_NOTICES.md`; no code copied or translated.
+- **Controlled VEGAS samples that would settle open questions:** a track with the Custom compositor `{C8C5F00A…}` in a fresh project (and the compositor's name in VEGAS's dialog); legacy Deform with one parameter changed at a time; a muted track and a soloed track; a track per pan type; a pan envelope at full left; a masked event with two paths and an animated mask; renders of each for comparison.
+- **Please check in the app (none was compared with VEGAS):** Track Motion, Shadow and Glow on your projects; the three blurs and Deform; the track plug-ins' sound; envelopes' feel; the compact Color Curves editor; the Grouped media commands.
+- **Owner-side performance check (your Dell G16 / RTX 4070):** see "Dense projects" above.
+
+## Not verified / open
+
+- Nothing in 0.2.2 was compared with VEGAS output (imported Track Motion's units and directions, Shadow/Glow, blur radii, Deform's geometry, the track plug-ins' sound, envelope curve shapes, the inferred legacy Linear Blur).
+- Masks are not applied; 3D Track Motion is not applied; event envelopes, region import, the native pan type and the Custom compositor remain open (see [roadmap.md](roadmap.md)).
+- **Not run here:** `check_v014.py` part A, `check_legacy.py` and `check_format1.py` (they compare with 0.1.1–0.1.3 builds, which would have to be rebuilt from history; the step that matters for this release, 0.2.1 → 0.2.2, was checked with `check_v015.py` against the 0.2.1 build instead), `check_owner_project.py` (its baseline renders have other names in the owner's folder).
+- **Performance on real hardware is unmeasured:** every figure above is software WebGL; dense projects did not play in real time here (picture), audio did. Shadow and Glow cost tens of milliseconds per preview frame in software GL; whether that matters on the RTX 4070 is for the owner-side check.
+
+---
+
+# Record of 0.2.1 (kept for reference)
+
+Written at the end of the Prototype 0.2.1 session; superseded where 0.2.2 above says so.
+
+### Where things stood at 0.2.1
 
 - **Version:** 0.2.1 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.1`).
 - **Base:** GitHub `gitouko/SandBox` at `9f4d158` ("v0.2.0"), continued in place (no restart, same architecture). The work is uncommitted in the agent's workspace and delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/`.
 - **Project format 7.** 0.2.1 opens formats 1–6 unchanged in meaning and saves format 7, which 0.2.0 refuses with its "newer SandBox" message. Opening never rewrites a file; saving over an older-format file asks first.
 - **Dependencies:** unchanged; no new or upgraded dependency. **No third-party code copied.** BananaV (revision `b90f413…`) was consulted for facts about VEGAS's files and plug-ins only (listed in [veg-format.md](veg-format.md) and `THIRD_PARTY_NOTICES.md`); every 0.2.1 effect's processing is SandBox's own.
 
-## What 0.2.1 changed
+### What 0.2.1 changed
 
 | Area | 0.2.0 | 0.2.1 |
 |---|---|---|
@@ -30,7 +154,7 @@ Updated: 2026-12-06, at the end of the Prototype 0.2.1 session ("Core VEGAS FX C
 
 UI fixes found by the new checks: the Project Media view buttons overlapped (22 px each; clicking "Grouped" chose "Individual"). The transition's first menu item keeps 0.2.0's name, *Transition Properties…*; the transition types moved into a *Transition Type* submenu because the event's own items now follow in the same menu.
 
-## Verified here (Linux VM, headless Chrome with software WebGL)
+### Verified here (Linux VM, headless Chrome with software WebGL)
 
 - `npm test`: **253 tests pass** (new: `rates`, `retime021`, `eventFx`, `recover`, `v021misc`; updated expectations in `edit`, `projectFile`, `retime` where 0.2.1 changed behaviour on purpose). The random-edit fuzz passes **300 seeds**. `npm run check` and `npm run build` pass.
 - **`check_v021.py`: 44/44** through the real interface (parts A–G, see AGENTS.md), including: the transitional event's fx button and menu; rate 2 from Event Properties keeping the length and source anchor; Reverse twice and Normal Speed restoring the event exactly; Ctrl+drag stretch (rate × length = span), undo, save/reopen in format 7; Distortion from the organizer changing the mix; Pitch Shift tape +12 st → 440 Hz from 220 Hz and silence after half the event; Preserve duration → 440 Hz to the end; **the WAV render equals the mix with Audio Event FX** (within 16-bit rounding: 1.5·10⁻⁵); Bypass All; grouped/individual views after Replace Media; Mirror as Media FX on one entry only; 29.97, 23.5, 239.99 and 240 typed (frames step to the rounded boundaries), 241 refused; the five effects from the organizer; the curve editor; all four `.veg` projects; JSON export without folder names; Re-evaluate on a 0.2.0-style copy of THE EPICNESS OF FLIPPY restoring **the same effects in the same chain order and Pan/Crop place on every track and event**, in one undo step.
@@ -39,7 +163,7 @@ UI fixes found by the new checks: the Project Media view buttons overlapped (22 
 - **0.2.0 → 0.2.1 parity:** `check_v015.py` with the 0.2.0 build in place of 0.1.4: a project with 0.1.4's features made and saved by 0.2.0 shows **all 40 preview frames identical** in 0.2.1, saves as format 7 and reopens to itself; part B passes. (Its first check fails as expected: 0.2.0 saves format 6, not 4.)
 - **Not run here:** `check_format1.py` (needs a 0.1.1 build; this clone's history starts at 0.1.3), `check_legacy.py` (needs a 0.1.2 build and the owner's replacement media), `check_owner_project.py` (the owner's baseline renders are not in this workspace), `check_v015.py` part A against 0.1.4 (no 0.1.4 build; run against the 0.2.0 build instead, see below).
 
-### The owner's `.veg` projects, compared with the 0.2.0 reports
+#### The owner's `.veg` projects, compared with the 0.2.0 reports
 
 Findings counted per status (instances), 0.2.0 → 0.2.1:
 
@@ -52,7 +176,7 @@ Findings counted per status (instances), 0.2.0 → 0.2.1:
 
 Now carried across the four projects: 1,644 Distortion (1,330 in THE EPICNESS OF FLIPPY, 314 in X Goes Crazy), 708 Pitch Shift, 2 ExpressFX Distortion; 62 Color Curves, 49 Convolution Kernel, 34 Mirror, 13 Spherize, 11 Bump Map. "Partial" is mostly Pitch Shift with Preserve duration (SandBox's pitch processor instead of VEGAS's stretch modes) and chains that mix carried and kept plug-ins. Still preserved, largest: `{F4205AB4…}` (686, see the research notes in [veg-format.md](veg-format.md): probably Deform), `{8DBE8301…}` (214, VEGAS 8, unknown), audio plug-ins SandBox lacks (Chorus, Vibrato, Flange, Delay, VEGAS's default track plug-ins). The full 0.2.1 reports were delivered next to the 0.2.0 ones.
 
-## Decisions made without the owner's guidance
+### Decisions made without the owner's guidance
 
 1. **Preserve Pitch defaults on** for every audio event (and imported rated audio); off gives tape-like speed and pitch.
 2. **Rate limits 1/64–64×** for typed rates and stretches (0.2.0's import limits).
@@ -70,13 +194,13 @@ Now carried across the four projects: 1,644 Distortion (1,330 in THE EPICNESS OF
 14. **Factory preset values** for Distortion, ExpressFX Distortion, Pitch Shift, Color Curves and Convolution Kernel were taken from the owner's corpus and BananaV's research tables (VEGAS's own values).
 15. **Organizer naming**: the old "Pitch Shift" entry (the events' own pitch) is now **Event Pitch**; "Pitch Shift" is the plug-in.
 
-## For the owner
+### For the owner
 
 - **Approval asked:** reusing BananaV's *facts* (record layouts, parameter ranges, preset values, mode names) as described in `THIRD_PARTY_NOTICES.md`; no code was copied or translated. If you want stricter separation, the three audio record layouts and the preset tables are the parts to re-derive.
 - **Please check by eye/ear in the app:** the five video effects and the two distortions against VEGAS on your projects (none was compared with a VEGAS render); the Grouped/Individual media views; the stretch tool feel; Event Properties' Playback section.
 - **Carried forward from 0.2.0's list:** done now — rounded frame rates, Audio Event FX processing, the Time Stretch tool. **Still not done:** track context menus as in VEGAS, Window Layouts, the expanded Video Preview toolbar, an independent output frame rate in Render As, MP3 render (needs approval of `@mediabunny/mp3-encoder`), event/track envelopes, region import.
 
-## Not verified / open
+### Not verified / open
 
 - Nothing in 0.2.1 has been compared with VEGAS output (effects, audio plug-ins, Color Curves shapes, Pan/Crop flip timing, Custom compositing).
 - Not carried yet: OFX keyframes of Color Curves, Convolution weights and Spherize size (first values used; reported); VEGAS's Time Stretch modes; `{F4205AB4…}`, `{8DBE8301…}` and the Custom compositor `{C8C5F00A…}` (identities unknown).

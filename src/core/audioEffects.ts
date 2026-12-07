@@ -47,6 +47,7 @@ import { TICKS_PER_SECOND, type Ticks } from './time.ts';
 export type GainParams = { gain: number };
 export type PanParams = { pan: number; mode: PanMode };
 export type PanMode = 'balance-0' | 'balance-3' | 'balance-6' | 'constant-power' | 'add-channels';
+export const PAN_MODES: readonly PanMode[] = ['balance-0', 'balance-3', 'balance-6', 'constant-power', 'add-channels'];
 /** Four bands, each on/off, frequency (Hz), gain (dB) and width (octaves). */
 export type EqParams = Record<`b${1 | 2 | 3 | 4}${'on' | 'freq' | 'gain' | 'width'}`, number | boolean>;
 
@@ -57,8 +58,16 @@ export type DistortionParams = { dry: number; wet: number; positive: number[]; n
 export type ExpressDistortionParams = { distortion: number; slew: number; hard: boolean; mix: number };
 /** Pitch Shift (the plug-in, not the event's own pitch): semitones and cents, optionally keeping the duration. */
 export type PitchShiftParams = { semitones: number; cents: number; accuracy: number; antiAlias: boolean; preserve: boolean; mode: string };
+/** Track Noise Gate: opens above the threshold (dB), opening over the attack and closing over the release (ms). */
+export type GateParams = { threshold: number; attack: number; release: number };
+/** Track Compressor: input and output gain (dB), threshold (dB), ratio (x:1), attack and release (ms), auto gain compensation, smooth saturation (a soft knee). */
+export type CompressorParams = { input: number; output: number; threshold: number; ratio: number; attack: number; release: number; autoGain: boolean; smooth: boolean };
+/** Track EQ: four bands, each on/off, a mode (low shelf, band, high shelf), frequency (Hz), gain (dB), bandwidth (octaves, bands) and rolloff (dB per octave, shelves). */
+export type TrackEqParams = Record<`b${1 | 2 | 3 | 4}${'on' | 'mode' | 'freq' | 'gain' | 'width' | 'rolloff'}`, number | boolean | string>;
+
 export type AudioEffect = Instance<'gain', GainParams> | Instance<'pan', PanParams> | Instance<'eq', EqParams>
-  | Instance<'distortion', DistortionParams> | Instance<'express-distortion', ExpressDistortionParams> | Instance<'pitch-shift-fx', PitchShiftParams>;
+  | Instance<'distortion', DistortionParams> | Instance<'express-distortion', ExpressDistortionParams> | Instance<'pitch-shift-fx', PitchShiftParams>
+  | Instance<'track-gate', GateParams> | Instance<'track-compressor', CompressorParams> | Instance<'track-eq', TrackEqParams>;
 export type AudioEffectKind = AudioEffect['kind'];
 
 export interface AudioEffectInfo { name: string; params: ParamDef[]; defaults: Params }
@@ -69,6 +78,14 @@ export const EQ_BANDS: readonly { label: string; kind: 'low' | 'peak' | 'high'; 
   { label: 'Low-mid', kind: 'peak', freq: 400 },
   { label: 'High-mid', kind: 'peak', freq: 2500 },
   { label: 'High shelf', kind: 'high', freq: 8000 },
+];
+
+/** Track EQ's bands at first (VEGAS's: a low shelf, two bands, a high shelf). */
+export const TRACK_EQ_BANDS: readonly { mode: 'low' | 'band' | 'high'; freq: number; rolloff: string }[] = [
+  { mode: 'low', freq: 100, rolloff: '12' },
+  { mode: 'band', freq: 300, rolloff: '6' },
+  { mode: 'band', freq: 1000, rolloff: '6' },
+  { mode: 'high', freq: 5000, rolloff: '12' },
 ];
 
 /** Level curves of Distortion: input level to output level in dB, −84 dB standing for silence. */
@@ -146,6 +163,44 @@ export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
     ],
     defaults: { semitones: 0, cents: 0, accuracy: 2, antiAlias: false, preserve: false, mode: 'a01' },
   },
+  'track-gate': {
+    name: 'Track Noise Gate',
+    params: [
+      { id: 'threshold', label: 'Threshold level', type: 'number', min: -80, max: 0, step: 0.1, digits: 1, unit: 'dB', help: 'Sound below this level is silenced; at −80 dB (the lowest) the gate stays open' },
+      { id: 'attack', label: 'Attack time', type: 'number', min: 0, max: 500, step: 1, digits: 0, unit: 'ms', help: 'How long the gate takes to open' },
+      { id: 'release', label: 'Release time', type: 'number', min: 1, max: 5000, step: 1, digits: 0, unit: 'ms', help: 'How long the gate takes to close' },
+    ],
+    defaults: { threshold: -80, attack: 3, release: 100 },
+  },
+  'track-compressor': {
+    name: 'Track Compressor',
+    params: [
+      { id: 'input', label: 'Input gain', type: 'number', min: -60, max: 20, step: 0.1, digits: 1, unit: 'dB' },
+      { id: 'output', label: 'Output gain', type: 'number', min: -60, max: 20, step: 0.1, digits: 1, unit: 'dB' },
+      { id: 'threshold', label: 'Threshold', type: 'number', min: -60, max: 0, step: 0.1, digits: 1, unit: 'dB', help: 'Levels above this are reduced' },
+      { id: 'ratio', label: 'Amount (x:1)', type: 'number', min: 1, max: 500, step: 0.1, digits: 1, help: 'Each this many dB above the threshold come out as 1 dB; 1 changes nothing' },
+      { id: 'attack', label: 'Attack', type: 'number', min: 0, max: 500, step: 1, digits: 0, unit: 'ms', help: 'How fast the level detector follows rising sound' },
+      { id: 'release', label: 'Release', type: 'number', min: 0, max: 5000, step: 1, digits: 0, unit: 'ms', help: 'How fast it follows falling sound' },
+      { id: 'autoGain', label: 'Auto gain compensation', type: 'bool', help: 'Raises the output by what full-scale sound loses' },
+      { id: 'smooth', label: 'Smooth saturation', type: 'bool', help: 'A soft knee (6 dB wide) instead of a hard one at the threshold' },
+    ],
+    defaults: { input: 0, output: 0, threshold: 0, ratio: 1, attack: 15, release: 250, autoGain: true, smooth: false },
+  },
+  'track-eq': {
+    name: 'Track EQ',
+    params: TRACK_EQ_BANDS.flatMap((_b, i): ParamDef[] => {
+      const n = i + 1;
+      return [
+        { id: `b${n}on`, label: `Band ${n}`, type: 'bool', help: `Turns band ${n} on or off` },
+        { id: `b${n}mode`, label: `Band ${n} mode`, type: 'choice', options: [{ value: 'low', label: 'Low Shelf' }, { value: 'band', label: 'Band' }, { value: 'high', label: 'High Shelf' }] },
+        { id: `b${n}freq`, label: `Band ${n} frequency`, type: 'number', min: 20, max: 20000, step: 1, digits: 0, unit: 'Hz', help: 'A band\'s center; a shelf\'s middle (half its gain)' },
+        { id: `b${n}gain`, label: `Band ${n} gain`, type: 'number', min: -25, max: 15, step: 0.1, digits: 1, unit: 'dB', help: '0 dB leaves it unchanged' },
+        { id: `b${n}width`, label: `Band ${n} bandwidth`, type: 'number', min: 0.1, max: 4, step: 0.1, digits: 1, unit: 'oct', help: 'Bands only' },
+        { id: `b${n}rolloff`, label: `Band ${n} rolloff`, type: 'choice', options: [{ value: '6', label: '6 dB/oct.' }, { value: '12', label: '12 dB/oct.' }, { value: '18', label: '18 dB/oct.' }, { value: '24', label: '24 dB/oct.' }], help: 'Shelves only' },
+      ];
+    }),
+    defaults: Object.fromEntries(TRACK_EQ_BANDS.flatMap((b, i) => [[`b${i + 1}on`, true], [`b${i + 1}mode`, b.mode], [`b${i + 1}freq`, b.freq], [`b${i + 1}gain`, 0], [`b${i + 1}width`, 1], [`b${i + 1}rolloff`, b.rolloff]])),
+  },
 };
 
 
@@ -210,6 +265,42 @@ export function panMatrix(pan: number, mode: PanMode): Matrix {
   return p >= 0 ? [far, 0, 0, near] : [near, 0, 0, far];
 }
 
+/**
+ * `panMatrix` without allocating, into `m` (the track pan runs it per sample
+ * under a pan envelope).
+ */
+export function panInto(pan: number, mode: PanMode, m: Float64Array): void {
+  const p = pan < -1 ? -1 : pan > 1 ? 1 : pan;
+  if (mode === 'constant-power') {
+    const th = ((p + 1) * Math.PI) / 4;
+    const l = Math.cos(th) / 2;
+    const r = Math.sin(th) / 2;
+    m[0] = l; m[1] = l; m[2] = r; m[3] = r;
+    return;
+  }
+  if (mode === 'add-channels') {
+    if (p >= 0) { m[0] = 1 - p; m[1] = 0; m[2] = p; m[3] = 1; } else { m[0] = 1; m[1] = -p; m[2] = 0; m[3] = 1 + p; }
+    return;
+  }
+  const c = mode === 'balance-3' ? BALANCE_3 : mode === 'balance-6' ? BALANCE_6 : 1;
+  const near = c + (1 - c) * Math.abs(p);
+  const far = c * (1 - Math.abs(p));
+  if (p >= 0) { m[0] = far; m[1] = 0; m[2] = 0; m[3] = near; } else { m[0] = near; m[1] = 0; m[2] = 0; m[3] = far; }
+}
+const BALANCE_3 = 10 ** (-3 / 20);
+const BALANCE_6 = 10 ** (-6 / 20);
+
+/** Whether a pan of 0 in `mode` leaves the sound as it is (Balance 0 dB and Add Channels do; the others lower the center). */
+export const panCenterIsIdentity = (mode: PanMode): boolean => mode === 'balance-0' || mode === 'add-channels';
+
+export const PAN_MODE_LABELS: Record<PanMode, string> = {
+  'balance-0': 'Balance [0 dB]',
+  'balance-3': 'Balance [-3 dB]',
+  'balance-6': 'Balance [-6 dB]',
+  'constant-power': 'Constant Power',
+  'add-channels': 'Add Channels',
+};
+
 /** The chain's matrix at project time `t` (bypassed effects skipped; later effects apply after earlier ones). */
 export function chainMatrix(chain: readonly AudioEffect[], t: Ticks): Matrix {
   let m = IDENTITY;
@@ -226,14 +317,29 @@ export function chainMatrix(chain: readonly AudioEffect[], t: Ticks): Matrix {
   return m;
 }
 
-/** Whether a chain changes the sound at all (a bypassed or empty chain does not). */
-export const activeChain = (chain: readonly AudioEffect[] | undefined): chain is readonly AudioEffect[] => !!chain && chain.some((fx) => !fx.bypass);
+/** Whether a chain changes the sound at all (a bypassed, neutral or empty chain does not). */
+export const activeChain = (chain: readonly AudioEffect[] | undefined): chain is readonly AudioEffect[] => !!chain && chain.some((fx) => !fx.bypass && !neutralEffect(fx));
+
+/**
+ * An effect that changes nothing at any time (0.2.2): Track Noise Gate at the
+ * lowest threshold (−80 dB, VEGAS's default: open), Track Compressor at 1:1
+ * with no gain, Track EQ with every band off or at 0 dB. Such instances keep
+ * their identity and settings but are skipped, so VEGAS's default track
+ * plug-ins cost nothing.
+ */
+export function neutralEffect(fx: AudioEffect): boolean {
+  const animated = (ids: string[]) => !!fx.anim && ids.some((id) => (fx.anim![id]?.length ?? 0) > 0);
+  if (fx.kind === 'track-gate') return fx.params.threshold <= -80 && !animated(['threshold']);
+  if (fx.kind === 'track-compressor') return fx.params.ratio <= 1 && fx.params.input === 0 && fx.params.output === 0 && !animated(['ratio', 'input', 'output']);
+  if (fx.kind === 'track-eq') return [1, 2, 3, 4].every((n) => !fx.params[`b${n}on` as 'b1on'] || fx.params[`b${n}gain` as 'b1gain'] === 0) && !animated([1, 2, 3, 4].flatMap((n) => [`b${n}on`, `b${n}gain`]));
+  return false;
+}
 
 /** Effects with memory: their output depends on earlier samples. */
-const hasMemory = (fx: AudioEffect): boolean => fx.kind === 'eq' || fx.kind === 'distortion';
+const hasMemory = (fx: AudioEffect): boolean => fx.kind === 'eq' || fx.kind === 'distortion' || fx.kind === 'track-gate' || fx.kind === 'track-compressor' || fx.kind === 'track-eq';
 
-/** Whether a chain has an active effect with memory (Parametric EQ, Distortion): such tracks are mixed in fixed segments. */
-export const statefulChain = (chain: readonly AudioEffect[] | undefined): boolean => !!chain && chain.some((fx) => !fx.bypass && hasMemory(fx));
+/** Whether a chain has an active effect with memory (Parametric EQ, Distortion, the dynamics and Track EQ): such tracks are mixed in fixed segments. */
+export const statefulChain = (chain: readonly AudioEffect[] | undefined): boolean => !!chain && chain.some((fx) => !fx.bypass && hasMemory(fx) && !neutralEffect(fx));
 
 /**
  * Applies the chain in place to `frames` samples starting at project sample
@@ -250,7 +356,10 @@ export function applyAudioChain(chain: readonly AudioEffect[], start: number, fr
     if (fx.kind === 'gain' || fx.kind === 'pan') { run.push(fx); continue; }
     if (run.length) applyMatrices(run, start, frames, tps, l, r);
     run = [];
+    if (neutralEffect(fx)) continue;
     if (fx.kind === 'eq') applyEq(fx, start, frames, tps, l, r);
+    else if (fx.kind === 'track-eq') applyTrackEq(fx, start, frames, tps, l, r);
+    else if (fx.kind === 'track-gate' || fx.kind === 'track-compressor') applyDynamics(fx, start, frames, tps, l, r);
     else if (fx.kind === 'distortion') applyDistortion(fx, start, frames, tps, l, r);
     else if (fx.kind === 'express-distortion') applyExpressDistortion(fx, start, frames, tps, l, r);
     // Pitch Shift changes the sound's timing: the event renderer runs it (`audio/eventFx.ts`).
@@ -484,6 +593,152 @@ function applyEq(fx: AudioEffect, start: number, frames: number, tps: number, l:
     }
     l[i] = a;
     r[i] = b;
+  }
+}
+
+/**
+ * Track EQ (0.2.2): each active band a filter section chain, from silence at
+ * `start`. Bands are R. Bristow-Johnson's peaking filter (bandwidth in
+ * octaves); shelves are his second-order shelf at 12 dB/octave, a
+ * first-order shelf at 6, a first- and a second-order shelf sharing the
+ * gain at 18, two second-order shelves sharing it at 24. The shelf
+ * frequency is where it reaches half its gain (dB). This is SandBox's
+ * design for VEGAS's controls; VEGAS's own filters are not measured.
+ */
+function trackEqSections(fx: Extract<AudioEffect, { kind: 'track-eq' }>, t: Ticks, sr: number): Biquad[] {
+  const q = fx.anim ? paramsAt(fx.params as Params, fx.anim, t) : (fx.params as Params);
+  const out: Biquad[] = [];
+  const push = (...b: (Biquad | null)[]) => { for (const x of b) if (x) out.push(x); };
+  for (let n = 1; n <= 4; n++) {
+    if (!q[`b${n}on`]) continue;
+    const gain = Number(q[`b${n}gain`]);
+    if (gain === 0) continue;
+    const freq = Math.min(sr * 0.49, Math.max(1, Number(q[`b${n}freq`])));
+    const mode = String(q[`b${n}mode`]);
+    if (mode === 'band') { push(eqBand('peak', freq, gain, Number(q[`b${n}width`]), sr)); continue; }
+    const kind = mode === 'high' ? 'high' : 'low';
+    const roll = String(q[`b${n}rolloff`]);
+    if (roll === '6') push(firstOrderShelf(kind, freq, gain, sr));
+    else if (roll === '18') push(firstOrderShelf(kind, freq, gain / 3, sr), eqBand(kind, freq, (2 * gain) / 3, 1, sr));
+    else if (roll === '24') push(eqBand(kind, freq, gain / 2, 1, sr), eqBand(kind, freq, gain / 2, 1, sr));
+    else push(eqBand(kind, freq, gain, 1, sr));
+  }
+  return out;
+}
+
+/** A first-order shelf (bilinear transform of (s + w·g)/(s + w) and its high counterpart), as a biquad with zero second-order terms. */
+function firstOrderShelf(kind: 'low' | 'high', freq: number, gainDb: number, sr: number): Biquad {
+  const A = 10 ** (gainDb / 40);
+  const k = Math.tan((Math.PI * freq) / sr);
+  // The corner placed so the shelf is at half its gain (in dB) at `freq`.
+  // Pole and zero a factor A² apart, their geometric middle at the warped frequency.
+  const w = kind === 'low' ? k / A : k * A;
+  const g = A * A;
+  let b0: number, b1: number, a0: number, a1: number;
+  if (kind === 'low') { b0 = w * g + 1; b1 = w * g - 1; a0 = w + 1; a1 = w - 1; } else { b0 = g + w; b1 = w - g; a0 = 1 + w; a1 = w - 1; }
+  return [b0 / a0, b1 / a0, 0, a1 / a0, 0];
+}
+
+function applyTrackEq(fx: Extract<AudioEffect, { kind: 'track-eq' }>, start: number, frames: number, tps: number, l: Float32Array, r: Float32Array): void {
+  const sr = Math.round(TICKS_PER_SECOND / tps);
+  let sections = trackEqSections(fx, start * tps, sr);
+  const state = new Float64Array(16 * 8);
+  let next = fx.anim ? Math.floor(start / AUTOMATION_STEP) * AUTOMATION_STEP + AUTOMATION_STEP : Infinity;
+  for (let i = 0; i < frames; i++) {
+    const s = start + i;
+    if (s >= next) {
+      const at = Math.floor(s / AUTOMATION_STEP) * AUTOMATION_STEP;
+      const nextSections = trackEqSections(fx, at * tps, sr);
+      // A section that comes or goes starts from silence; the others keep their memory.
+      if (nextSections.length !== sections.length) state.fill(0);
+      sections = nextSections;
+      next = at + AUTOMATION_STEP;
+    }
+    let a = l[i];
+    let b = r[i];
+    for (let k = 0; k < sections.length && k < 16; k++) {
+      const f = sections[k];
+      const o = k * 8;
+      const ya = f[0] * a + f[1] * state[o] + f[2] * state[o + 1] - f[3] * state[o + 2] - f[4] * state[o + 3];
+      state[o + 1] = state[o]; state[o] = a; state[o + 3] = state[o + 2]; state[o + 2] = ya;
+      const yb = f[0] * b + f[1] * state[o + 4] + f[2] * state[o + 5] - f[3] * state[o + 6] - f[4] * state[o + 7];
+      state[o + 5] = state[o + 4]; state[o + 4] = b; state[o + 7] = state[o + 6]; state[o + 6] = yb;
+      a = ya;
+      b = yb;
+    }
+    l[i] = a;
+    r[i] = b;
+  }
+}
+
+/** A one-pole smoothing coefficient for a time constant of `ms` at `sr` (0 ms: instant). */
+const pole = (ms: number, sr: number): number => (ms > 0 ? Math.exp(-1000 / (ms * sr)) : 0);
+
+/**
+ * Track Noise Gate and Track Compressor (0.2.2), from silence at `start`:
+ * a peak detector on both channels together (one gain for both, so the
+ * stereo image stays). The gate's detector holds peaks for 20 ms; its gain
+ * moves toward open (1) or closed (0)
+ * with one-pole smoothing at the attack or release time; the compressor's
+ * detector follows the input's peaks at those times, and above the threshold
+ * every `ratio` dB come out as one (a 6 dB soft knee with Smooth
+ * saturation); auto gain adds back what a full-scale input loses. SandBox's
+ * own design for VEGAS's controls, not measured against VEGAS.
+ */
+/** How long the Track Noise Gate's detector holds a peak (seconds): one period of 50 Hz. */
+const GATE_HOLD = 0.02;
+
+function applyDynamics(fx: Extract<AudioEffect, { kind: 'track-gate' | 'track-compressor' }>, start: number, frames: number, tps: number, l: Float32Array, r: Float32Array): void {
+  const sr = Math.round(TICKS_PER_SECOND / tps);
+  let q = fx.anim ? paramsAt(fx.params as Params, fx.anim, start * tps) : (fx.params as Params);
+  let next = fx.anim ? Math.floor(start / AUTOMATION_STEP) * AUTOMATION_STEP + AUTOMATION_STEP : Infinity;
+  let gain = fx.kind === 'track-gate' ? 0 : 1;
+  let env = 0;
+  // The gate's detector holds a peak for GATE_HOLD before it falls (fast), so it
+  // does not flutter at every zero crossing of a tone above about 50 Hz.
+  const hold = Math.round(GATE_HOLD * sr);
+  const fall = pole(1, sr);
+  let held = 0;
+  for (let i = 0; i < frames; i++) {
+    const s = start + i;
+    if (s >= next) {
+      const at = Math.floor(s / AUTOMATION_STEP) * AUTOMATION_STEP;
+      q = paramsAt(fx.params as Params, fx.anim, at * tps);
+      next = at + AUTOMATION_STEP;
+    }
+    if (fx.kind === 'track-gate') {
+      const thr = Number(q.threshold);
+      if (thr <= -80) { gain = 1; continue; }
+      const level = Math.max(Math.abs(l[i]), Math.abs(r[i]));
+      if (level >= env) { env = level; held = hold; }
+      else if (held > 0) held--;
+      else env *= fall;
+      const open = env >= dbToGain(thr);
+      const c = pole(Number(open ? q.attack : q.release), sr);
+      gain = (open ? 1 : 0) + (gain - (open ? 1 : 0)) * c;
+      l[i] *= gain;
+      r[i] *= gain;
+      continue;
+    }
+    const inG = dbToGain(Number(q.input));
+    const a = l[i] * inG;
+    const b = r[i] * inG;
+    const level = Math.max(Math.abs(a), Math.abs(b));
+    const c = pole(Number(level > env ? q.attack : q.release), sr);
+    env = level + (env - level) * c;
+    const ratio = Math.max(1, Number(q.ratio));
+    const thr = Number(q.threshold);
+    const over = (env > 1e-9 ? 20 * Math.log10(env) : -200) - thr;
+    let reduce = 0;
+    if (q.smooth) {
+      const knee = 6;
+      if (over > knee / 2) reduce = over * (1 / ratio - 1);
+      else if (over > -knee / 2) reduce = ((over + knee / 2) ** 2 / (2 * knee)) * (1 / ratio - 1);
+    } else if (over > 0) reduce = over * (1 / ratio - 1);
+    const makeup = q.autoGain ? -thr * (1 - 1 / ratio) : 0;
+    const g = 10 ** ((reduce + makeup + Number(q.output)) / 20);
+    l[i] = a * g;
+    r[i] = b * g;
   }
 }
 

@@ -15,9 +15,11 @@ import type { GeneratorKind } from './generators.ts';
 import type { Channels, Params } from './params.ts';
 import type { TransitionSpec } from './transitions.ts';
 import type { CompositeMode } from './compositing.ts';
-import type { AudioEffect } from './audioEffects.ts';
+import type { AudioEffect, PanMode } from './audioEffects.ts';
+import type { TrackEnvelope } from './envelopes.ts';
 
 export type { Interp, Span } from './anim.ts';
+import type { TrackMotion } from './motion.ts';
 
 export type Id = string;
 
@@ -307,6 +309,8 @@ export interface NativeRecord {
   instance?: number;
   /** SandBox carries this effect as a component: the id of that effect (0.2.1). Recovery skips mapped records. */
   mapped?: string;
+  /** Carried by Re-evaluate Native Compatibility after the import (0.2.2), not by the import itself. */
+  recovered?: boolean;
 }
 
 /** At most this many OFX keyframes are kept per native record. */
@@ -323,6 +327,8 @@ export interface NativeEventInfo {
   records?: NativeRecord[];
   /** Short codes of native properties SandBox could not represent (see the import report). */
   notes?: string[];
+  /** The Pan/Crop mask (0.2.2), kept for a future mask editor; not applied. */
+  mask?: NativeMask;
 }
 
 export interface VideoEvent extends EventBase {
@@ -418,6 +424,29 @@ export interface Track {
   audioEffects?: AudioEffect[];
   /** Native records kept from an imported project (unsupported track FX and plug-ins). */
   native?: { records?: NativeRecord[]; notes?: string[] };
+  /** Video: 2D Track Motion of the track's picture, after its Track FX (0.2.2; `motion.ts`). Absent: none. */
+  motion?: TrackMotion;
+  /** Video, with compositing children: 2D Parent Motion of the finished group (0.2.2). Absent: none. */
+  parentMotion?: TrackMotion;
+  /** Audio: static pan (the trim on a pan envelope), −1 left … 1 right, after the volume (0.2.2). Absent: 0. */
+  pan?: number;
+  /** Audio: how pan moves the sound (static pan and the pan envelope; `panMatrix`). Absent: Balance 0 dB. */
+  panType?: PanMode;
+  /** Audio: polarity reversed (both channels), before the Track FX (0.2.2). */
+  invertPhase?: boolean;
+  /** Automation envelopes (0.2.2; `envelopes.ts`): at most one of each kind. */
+  envelopes?: TrackEnvelope[];
+  /** Display color of the header and its events ('#rrggbb'); presentation only, never rendered. */
+  color?: string;
+  /** The organizational track group it belongs to (`Project.trackGroups`); never affects the output. */
+  groupId?: Id;
+}
+
+/** An organizational track group (0.2.2): a named, collapsible set of adjacent tracks; never affects the output. */
+export interface TrackGroup {
+  id: Id;
+  name: string;
+  collapsed?: boolean;
 }
 
 /** A named point on the timeline: an annotation and a snap target. */
@@ -436,8 +465,62 @@ export interface Project {
   outputEffects?: Effect[];
   /** Timeline markers, sorted by time (equal times keep their order). */
   markers?: Marker[];
+  /** Organizational track groups (0.2.2), referenced by `Track.groupId`. */
+  trackGroups?: TrackGroup[];
   /** Provenance of a project imported from a native project file, and what it kept that SandBox does not interpret. */
   native?: NativeProjectInfo;
+}
+
+/**
+ * A VEGAS Pan/Crop mask, kept with its event (0.2.2) for a future mask
+ * editor: SandBox does not apply it yet. Fields follow the native records
+ * (MSKL › MSKK keyframes › PTHL › PATH paths › ANCL › ANCP anchors; layout
+ * as BananaV b90f413 reads it); values are as stored (VEGAS's Pan/Crop
+ * coordinates; anchor tangents absolute, as in the file). `raw` keeps the
+ * whole mask list (base64, bounded) so nothing the reader skips is lost.
+ */
+export interface NativeMask {
+  /** The Pan/Crop's Mask switch (KFRS). */
+  enabled: boolean;
+  /** Apply to FX (EPCS flag 4). */
+  applyToFx: boolean;
+  keys: NativeMaskKey[];
+  /** The MSKL list as stored (base64), when within the bound. */
+  raw?: string;
+}
+
+export interface NativeMaskKey {
+  /** Native time (100 ns units, event time). */
+  time: number;
+  curve: number;
+  paths: NativeMaskPath[];
+}
+
+export interface NativeMaskPath {
+  id: number;
+  closed: boolean;
+  antialias: boolean;
+  /** 0 disabled, 1 positive, 2 negative (older files: below 0, from flag 4). */
+  mode: number;
+  opacity: number;
+  /** Feather kind (0 none, 1 in, 2 out, 3 both; older files below 0) and amount. */
+  feather: number;
+  featherAmount: number;
+  flags: number;
+  anchors: NativeMaskAnchor[];
+}
+
+export interface NativeMaskAnchor {
+  id: number;
+  x: number;
+  y: number;
+  /** The incoming and outgoing tangent ends (absolute, as stored). */
+  inX: number;
+  inY: number;
+  outX: number;
+  outY: number;
+  /** Anchor kind (0 split, 2 even; others kept). */
+  kind: number;
 }
 
 export interface NativeProjectInfo {
@@ -449,6 +532,38 @@ export interface NativeProjectInfo {
   label: string;
   records?: NativeRecord[];
   notes?: string[];
+  /** The Original Import Report (0.2.2): what the import found, kept as it was (never rewritten by later recovery). */
+  original?: OriginalImport;
+}
+
+/** Report statuses (`veg/import.ts` defines what each means). */
+export type FindingStatus = 'verified' | 'implemented' | 'partial' | 'inferred' | 'preserved' | 'unsupported' | 'unreadable';
+
+/**
+ * The bounded record of a native import (0.2.2): the source's identity, the
+ * import's counts and its findings with a few of their places (track and
+ * event ids, so the current report can tell whether they still apply).
+ */
+export interface OriginalImport {
+  /** The record's own schema. */
+  schema: number;
+  /** The SandBox version that imported it. */
+  app: string;
+  /** The native file's size and FNV-1a 32-bit hash (hex): its identity without keeping it. */
+  fingerprint?: { size: number; fnv1a: string };
+  counts: { tracks: number; events: number; skipped: number; media: number };
+  findings: OriginalFinding[];
+}
+
+export interface OriginalFinding {
+  code: string;
+  status: FindingStatus;
+  area: string;
+  title: string;
+  native?: string;
+  count: number;
+  /** Up to a few places (track id, event id, project time when imported). */
+  places?: { track?: Id; event?: Id; time?: Ticks }[];
 }
 
 export function createProject(settings: ProjectSettings = DEFAULT_SETTINGS): Project {

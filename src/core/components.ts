@@ -93,13 +93,20 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Negative Shadows', params: Object.fromEntries(['red', 'green', 'blue'].map((c) => [c, [0, 1, -0.2, 0, 0.0196, 0.0196, 0.1843, 0.2627, -0.1412, 0.0118, 0.1059, -0.0078, 1, 1, -0.098, -0.098, 0.2, 0]])) },
     { name: 'Increase Contrast', params: Object.fromEntries(['red', 'green', 'blue'].map((c) => [c, [0, 0, -0.2, 0, 0.009, 0.009, 0.1961, 0, -0.051, -0.0863, 0.102, 0.1725, 0.8039, 1, -0.0902, -0.1373, 0.0941, 0.1412, 1, 1, -0.0141, -0.0141, 0, 0]])) },
     { name: 'Night', params: { red: [0, 0, -0.2, 0, 0.2863, 0.0016, 1, 0.3784, -0.1608, -0.202, 0.2, 0], green: [0, 0, -0.2, 0, 0.2863, 0.0016, 1, 0.4902, -0.102, -0.2118, 0.2, 0], blue: [0, 0, -0.2, 0, 0.2863, 0.0016, 1, 0.6706, -0.0941, -0.2431, 0.2, 0] } },
+    // 0.2.2: VEGAS's Infrared, its points and handles as BananaV's recreation (b90f413, color_curves.rs) records them;
+    // they match the owner's VEGAS screenshot of the preset but were not read from VEGAS itself.
+    { name: 'Infrared', params: {
+      red: [0, 0, 0, 0, 0.0172, 0.0283, 0.172, 0.17, -0.0748, 0, 0.0682, 0, 0.361, 0.018, -0.0785, 0, 0.2338, 0.0667, 0.96, 1, -0.0449, 0.0733, 0.0133, 0, 1, 1, -0.0133, 0, 0, 0],
+      green: [0, 0, 0, 0, 0.0165, 0, 0.165, 0, -0.096, 0.0114, 0.017, -0.1218, 0.315, 0.678, -0.1215, -0.0099, 0.0277, 0, 0.42, 0.631, -0.0551, 0, 0.119, 0, 0.675, 0.875, -0.066, 0, 0.1802, -0.101, 0.881, 0.302, -0.1407, 0.0699, 0.0322, 0, 0.978, 1, -0.0132, 0, 0.0073, 0, 1, 1, -0.0073, 0, 0, 0],
+      blue: [0, 0, 0, 0, 0, 0.2941, 0.205, 0.839, -0.083, 0.0295, 0.1761, 0, 0.609, 0.081, -0.0824, 0, 0.0229, 0, 0.722, 0.19, -0.0314, 0, 0.0241, 0, 0.861, 0.028, -0.0756, 0, 0.139, 0.0054, 1, 1, 0, -0.321, 0, 0],
+    } },
   ]),
   fx('convolution', 'Stylize', 'Each pixel becomes a weighted sum of itself and its eight neighbours (a 3×3 matrix), optionally turned, normalized and offset. Edges, embossing, sharpening.', [
-    { name: 'Find Edges', params: { row1: [1, 1, 1], row2: [1, -8, 1], row3: [1, 1, 1] } },
-    { name: 'Emboss', params: { row1: [2, 0, 0], row2: [0, 0, 0], row3: [0, 0, -2], offset: 0.5 } },
-    { name: 'Bump', params: { row1: [20, 0, 0], row2: [0, 1, 0], row3: [0, 0, -20] } },
-    { name: 'Sharpen', params: { row1: [0, -1, 0], row2: [-1, 5, -1], row3: [0, -1, 0] } },
-    { name: 'Soften', params: { row1: [1, 1, 1], row2: [1, 1, 1], row3: [1, 1, 1] } },
+    { name: 'Find Edges', params: { r1c1: 1, r1c2: 1, r1c3: 1, r2c1: 1, r2c2: -8, r2c3: 1, r3c1: 1, r3c2: 1, r3c3: 1 } },
+    { name: 'Emboss', params: { r1c1: 2, r1c2: 0, r1c3: 0, r2c1: 0, r2c2: 0, r2c3: 0, r3c1: 0, r3c2: 0, r3c3: -2, offset: 0.5 } },
+    { name: 'Bump', params: { r1c1: 20, r1c2: 0, r1c3: 0, r2c1: 0, r2c2: 1, r2c3: 0, r3c1: 0, r3c2: 0, r3c3: -20 } },
+    { name: 'Sharpen', params: { r1c1: 0, r1c2: -1, r1c3: 0, r2c1: -1, r2c2: 5, r2c3: -1, r3c1: 0, r3c2: -1, r3c3: 0 } },
+    { name: 'Soften', params: { r1c1: 1, r1c2: 1, r1c3: 1, r2c1: 1, r2c2: 1, r2c3: 1, r3c1: 1, r3c2: 1, r3c3: 1 } },
   ]),
   fx('mirror', 'Distort', 'Reflects one side of a line through the picture onto the other side.', [
     { name: 'Reflect Left', params: { angle: 90 } },
@@ -109,7 +116,42 @@ export const COMPONENTS: readonly Component[] = [
   ]),
   fx('spherize', 'Distort', 'Bulges the picture out (or pinches it in) inside an ellipse, as if on a sphere.', [
     { name: 'Pinch', params: { amount: -1 } },
-    { name: 'Small bulge', params: { amount: 0.6, size: [0.5, 0.5] } },
+    { name: 'Small bulge', params: { amount: 0.6, width: 0.5, height: 0.5 } },
+  ]),
+  fx('gaussian-blur', 'Blur', 'Blurs the picture across and up and down by ranges of its longer side, in the channels picked (the others stay sharp).', [
+    // VEGAS's preset names and values (as BananaV records them; the corpus confirms "Extreme Blur" 0.19 and "Yellow Glow").
+    { name: 'Light Blur', params: { horizontal: 0.01, vertical: 0.01 } },
+    { name: 'Soften', params: { horizontal: 0.02, vertical: 0.02 } },
+    { name: 'Medium Blur', params: { horizontal: 0.06, vertical: 0.06 } },
+    { name: 'Extreme Blur', params: { horizontal: 0.19, vertical: 0.19 } },
+    { name: 'Yellow Glow', params: { horizontal: 0.01, vertical: 0.01, blue: false } },
+  ]),
+  fx('linear-blur', 'Blur', 'Blurs the picture along one direction, as if it moved.', [
+    // VEGAS's presets (BananaV's list; the corpus confirms three of them).
+    { name: 'Horizontal Light', params: { angle: 0, amount: 0.05 } },
+    { name: 'Vertical Light', params: { angle: 90, amount: 0.05 } },
+    { name: 'Horizontal Medium', params: { angle: 0, amount: 0.1 } },
+    { name: 'Vertical Extreme', params: { angle: 90, amount: 0.2 } },
+    { name: '45 Degrees', params: { angle: 45, amount: 0.1 } },
+    { name: '30 Degrees Light', params: { angle: 30, amount: 0.05 } },
+    { name: '60 Degrees Extreme', params: { angle: 60, amount: 0.2 } },
+  ]),
+  fx('deform', 'Distort', 'Squeezes, slants or bends the picture\'s edges.', [
+    // VEGAS's preset names (BananaV's list): one setting at 1 each, Center image where VEGAS's has it.
+    { name: 'Shear Horizontally', params: { centerImage: true, shearHorizontal: 1 } },
+    { name: 'Shear Vertically', params: { centerImage: true, shearVertical: 1 } },
+    { name: 'Squeeze Top', params: { centerImage: true, squeezeTop: 1 } },
+    { name: 'Squeeze Bottom', params: { centerImage: true, squeezeBottom: 1 } },
+    { name: 'Squeeze Left', params: { centerImage: true, squeezeLeft: 1 } },
+    { name: 'Squeeze Right', params: { centerImage: true, squeezeRight: 1 } },
+    { name: 'Curve Top', params: { curveTop: 1 } },
+    { name: 'Curve Bottom', params: { curveBottom: 1 } },
+    { name: 'Curve Left', params: { curveLeft: 1 } },
+    { name: 'Curve Right', params: { curveRight: 1 } },
+    { name: 'Bend Horizontally', params: { centerImage: true, curveLeft: 1, curveRight: 1 } },
+    { name: 'Bend Vertically', params: { centerImage: true, curveTop: 1, curveBottom: 1 } },
+    { name: 'Compress Horizontally', params: { amount: 0.5, centerImage: true, squeezeTop: 1, squeezeBottom: 1 } },
+    { name: 'Compress Vertically', params: { amount: 0.5, centerImage: true, squeezeLeft: 1, squeezeRight: 1 } },
   ]),
   fx('bump-map', 'Stylize', 'Lights the picture as a relief whose heights come from one of its channels: a directional light, a spotlight or an omnidirectional light.', [
     { name: 'Spotlight', params: { light: 'spotlight', source: [-1, 1, 3], destination: [0, 0], focus: 0.8 } },

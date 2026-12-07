@@ -54,18 +54,40 @@ type Instance<K extends string, P extends Params> = { id: string; kind: K; bypas
 
 /** Each channel through a curve (stride-6 points over 0..1: Bézier handles), alpha too. */
 export type ColorCurvesParams = { red: number[]; green: number[]; blue: number[]; alpha: number[] };
-/** A 3×3 weight matrix (rows top to bottom), its outer ring turned by `rotation` degrees, scaled (or normalized) and offset. */
-export type ConvolutionParams = { row1: [number, number, number]; row2: [number, number, number]; row3: [number, number, number]; rotation: number; scale: number; offset: number; normalize: boolean };
+/**
+ * A 3×3 weight matrix (`r1c1` … `r3c3`, row by row from the top), its outer ring turned by
+ * `rotation` degrees, scaled (or normalized) and offset. Each weight is its own parameter
+ * (0.2.2), so each animates on its own timing, as VEGAS's do.
+ */
+export type ConvolutionParams = {
+  r1c1: number; r1c2: number; r1c3: number; r2c1: number; r2c2: number; r2c3: number; r3c1: number; r3c2: number; r3c3: number;
+  rotation: number; scale: number; offset: number; normalize: boolean;
+};
+/** The nine weight parameters, row-major. */
+export const KERNEL_IDS = ['r1c1', 'r1c2', 'r1c3', 'r2c1', 'r2c2', 'r2c3', 'r3c1', 'r3c2', 'r3c3'] as const;
 /** A mirror line through `center` (fractions from the top left) at `angle` degrees: the side the angle points away from is reflected. */
 export type MirrorParams = { angle: number; center: [number, number]; background: [number, number, number, number] };
-/** A bulge (amount > 0) or pinch inside an ellipse of `size` (fractions of the frame) at `center`. */
-export type SpherizeParams = { center: [number, number]; amount: number; size: [number, number]; proportional: boolean };
+/** A bulge (amount > 0) or pinch inside an ellipse `width` × `height` (fractions of the frame; each animates on its own) at `center`. */
+export type SpherizeParams = { center: [number, number]; amount: number; width: number; height: number; proportional: boolean };
 /** Lighting over bumps read from one channel. Positions in VEGAS's units: from the frame's middle, y up, 1 = half its longer side. */
 export type BumpMapParams = { light: string; source: [number, number, number]; destination: [number, number]; intensity: number; focus: number; ambience: number; shininess: number; height: number; channel: string; whiteIsHigh: boolean };
 
+/** Ranges as fractions of the picture's longer side; the channels blurred (the others are left as they were). */
+export type GaussianBlurParams = { horizontal: number; vertical: number; red: boolean; green: boolean; blue: boolean; alpha: boolean };
+/** A blur along one direction (degrees clockwise on screen from across) reaching `amount` of the picture's longer side. */
+export type LinearBlurParams = { angle: number; amount: number };
+/** Squeezes, shears and bends of the picture's edges, scaled by `amount`. */
+export type DeformParams = {
+  amount: number; centerImage: boolean; background: [number, number, number, number];
+  squeezeLeft: number; squeezeRight: number; squeezeTop: number; squeezeBottom: number;
+  shearHorizontal: number; shearVertical: number;
+  curveLeft: number; curveRight: number; curveTop: number; curveBottom: number;
+};
+
 export type Effect = Instance<'hsl', HslParams> | Instance<'invert', InvertParams> | Instance<'vignette', VignetteParams>
   | Instance<'color-curves', ColorCurvesParams> | Instance<'convolution', ConvolutionParams> | Instance<'mirror', MirrorParams>
-  | Instance<'spherize', SpherizeParams> | Instance<'bump-map', BumpMapParams>;
+  | Instance<'spherize', SpherizeParams> | Instance<'bump-map', BumpMapParams>
+  | Instance<'gaussian-blur', GaussianBlurParams> | Instance<'linear-blur', LinearBlurParams> | Instance<'deform', DeformParams>;
 
 export type EffectKind = Effect['kind'];
 export type EffectParams = Effect['params'];
@@ -80,7 +102,7 @@ export interface EffectInfo {
 export const STRAIGHT_CURVE = [0, 0, -0.2, 0, 0.2, 0.2, 1, 1, -0.2, -0.2, 0.2, 0];
 
 /** The format version that introduced each video effect (0.2.1's five are format 7). */
-export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7 };
+export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8 };
 
 export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   hsl: {
@@ -122,13 +144,13 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   convolution: {
     name: 'Convolution Kernel',
     params: [
-      ...([1, 2, 3] as const).map((r): ParamDef => ({ id: `row${r}`, label: `Row ${r}`, type: 'vector', components: [1, 2, 3].map((c) => ({ label: `Column ${c}`, min: -100, max: 100, step: 0.1, digits: 2 })), help: r === 2 ? 'The middle column is the pixel itself' : 'Weights of the neighbours on this row' })),
+      ...KERNEL_IDS.map((id): ParamDef => ({ id, label: `Row ${id[1]}, column ${id[3]}`, type: 'number', min: -100, max: 100, step: 0.1, digits: 2, help: id === 'r2c2' ? 'The pixel itself' : 'The weight of this neighbour' })),
       { id: 'rotation', label: 'Rotation', type: 'number', min: -360, max: 360, step: 0.1, digits: 1, unit: '°', help: 'Turns the outer weights round the middle one: each 45° moves them one place clockwise' },
       { id: 'scale', label: 'Scale', type: 'number', min: -100, max: 100, step: 0.01, digits: 2, help: 'The weights times this (when Auto normalize is off)' },
       { id: 'offset', label: 'Offset', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, help: 'Added to each channel: 1 adds white' },
       { id: 'normalize', label: 'Auto normalize', type: 'bool', help: 'Divides the weights by their sum (when it is not 0)' },
     ],
-    defaults: { row1: [0, 0, 0], row2: [0, 1, 0], row3: [0, 0, 0], rotation: 0, scale: 1, offset: 0, normalize: true },
+    defaults: { r1c1: 0, r1c2: 0, r1c3: 0, r2c1: 0, r2c2: 1, r2c3: 0, r3c1: 0, r3c2: 0, r3c3: 0, rotation: 0, scale: 1, offset: 0, normalize: true },
   },
   mirror: {
     name: 'Mirror',
@@ -144,10 +166,11 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
     params: [
       { id: 'center', label: 'Center', type: 'vector', components: [{ label: 'X', min: 0, max: 1, step: 0.001, digits: 3 }, { label: 'Y', min: 0, max: 1, step: 0.001, digits: 3 }], help: 'As fractions of the picture, from the top left' },
       { id: 'amount', label: 'Amount', type: 'number', min: -1, max: 1, step: 0.001, digits: 3, help: 'Above 0 bulges out, below 0 pinches in' },
-      { id: 'size', label: 'Size', type: 'vector', components: [{ label: 'Horizontal', min: 0, max: 1, step: 0.001, digits: 3 }, { label: 'Vertical', min: 0, max: 1, step: 0.001, digits: 3 }], help: 'The area\'s width and height as fractions of the picture\'s' },
+      { id: 'width', label: 'Horizontal size', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, help: 'The area\'s width as a fraction of the picture\'s' },
+      { id: 'height', label: 'Vertical size', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, help: 'The area\'s height as a fraction of the picture\'s (not used when Proportional)' },
       { id: 'proportional', label: 'Proportional', type: 'bool', help: 'The height follows the width (Vertical is not used)' },
     ],
-    defaults: { center: [0.5, 0.5], amount: 1, size: [1, 1], proportional: true },
+    defaults: { center: [0.5, 0.5], amount: 1, width: 1, height: 1, proportional: true },
   },
   'bump-map': {
     name: 'Bump Map',
@@ -164,6 +187,42 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
       { id: 'whiteIsHigh', label: 'White is high', type: 'bool' },
     ],
     defaults: { light: 'directional', source: [-1, 1, 3], destination: [0, 0], intensity: 0.25, focus: 0.5, ambience: 0.1, shininess: 0.5, height: 0.5, channel: 'green', whiteIsHigh: true },
+  },
+  'gaussian-blur': {
+    name: 'Gaussian Blur',
+    params: [
+      { id: 'horizontal', label: 'Horizontal range', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, help: 'How far the blur reaches across, as a share of the picture\'s longer side' },
+      { id: 'vertical', label: 'Vertical range', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, help: 'How far the blur reaches up and down, as a share of the picture\'s longer side' },
+      { id: 'red', label: 'Red', type: 'bool', help: 'Blur the red channel' },
+      { id: 'green', label: 'Green', type: 'bool', help: 'Blur the green channel' },
+      { id: 'blue', label: 'Blue', type: 'bool', help: 'Blur the blue channel' },
+      { id: 'alpha', label: 'Alpha', type: 'bool', help: 'Blur the alpha channel' },
+    ],
+    defaults: { horizontal: 0.063, vertical: 0.063, red: true, green: true, blue: true, alpha: true },
+  },
+  'linear-blur': {
+    name: 'Linear Blur',
+    params: [
+      { id: 'angle', label: 'Angle', type: 'number', min: 0, max: 360, step: 0.1, digits: 1, unit: '°', cyclic: true, help: 'The blur\'s direction: 0 across, 90 up and down' },
+      { id: 'amount', label: 'Amount', type: 'number', min: 0, max: 1, step: 0.001, digits: 3, help: 'How far it reaches along that direction, as a share of the picture\'s longer side' },
+    ],
+    defaults: { angle: 0, amount: 0.1 },
+  },
+  deform: {
+    name: 'Deform',
+    params: [
+      { id: 'amount', label: 'Amount', type: 'number', min: -1, max: 1, step: 0.001, digits: 3, help: 'How much of the deformation, and which way' },
+      { id: 'centerImage', label: 'Center image', type: 'bool', help: 'Keep the picture\'s middle in the middle after deforming it' },
+      { id: 'background', label: 'Background', type: 'color', help: 'Where the picture no longer reaches' },
+      ...(['Left', 'Right', 'Top', 'Bottom'] as const).map((e): ParamDef => ({ id: `squeeze${e}`, label: `Squeeze ${e.toLowerCase()}`, type: 'number', min: -1, max: 1, step: 0.001, digits: 3, help: `The ${e.toLowerCase()} edge squeezed (above 0) or spread` })),
+      { id: 'shearHorizontal', label: 'Shear horizontal', type: 'number', min: -1, max: 1, step: 0.001, digits: 3, help: 'The picture slanted across' },
+      { id: 'shearVertical', label: 'Shear vertical', type: 'number', min: -1, max: 1, step: 0.001, digits: 3, help: 'The picture slanted up and down' },
+      ...(['Left', 'Right', 'Top', 'Bottom'] as const).map((e): ParamDef => ({ id: `curve${e}`, label: `Curve ${e.toLowerCase()}`, type: 'number', min: -1, max: 1, step: 0.001, digits: 3, help: `The ${e.toLowerCase()} edge bent` })),
+    ],
+    defaults: {
+      amount: 1, centerImage: false, background: [0, 0, 0, 0], squeezeLeft: 0, squeezeRight: 0, squeezeTop: 0, squeezeBottom: 0,
+      shearHorizontal: 0, shearVertical: 0, curveLeft: 0, curveRight: 0, curveTop: 0, curveBottom: 0,
+    },
   },
 };
 
@@ -196,6 +255,36 @@ export function sanitizeEffectParams(kind: EffectKind, input: unknown): EffectPa
  * Format 2's parameters as format 3 holds them: the vignette's center was
  * two numbers `cx` and `cy`, now one vector.
  */
+/**
+ * Format 7's vector parameters that format 8 keeps as separate numbers (each animated on its own
+ * timing): Convolution Kernel's rows become nine weights, Spherize's size its width and height.
+ * Their keys split exactly: the same times, curves and spans for each part.
+ */
+export const SPLIT_PARAMS: Partial<Record<EffectKind, Record<string, string[]>>> = {
+  convolution: { row1: ['r1c1', 'r1c2', 'r1c3'], row2: ['r2c1', 'r2c2', 'r2c3'], row3: ['r3c1', 'r3c2', 'r3c3'] },
+  spherize: { size: ['width', 'height'] },
+};
+
+export function splitVectorParams(kind: EffectKind, params: Record<string, unknown>, anim: Record<string, unknown> | undefined): { params: Record<string, unknown>; anim: Record<string, unknown> | undefined } {
+  const split = SPLIT_PARAMS[kind];
+  if (!split) return { params, anim };
+  const p = { ...params };
+  const a = anim ? { ...anim } : undefined;
+  for (const [from, to] of Object.entries(split)) {
+    const v = p[from];
+    delete p[from];
+    if (Array.isArray(v)) to.forEach((id, i) => { p[id] = v[i]; });
+    const keys = a?.[from];
+    if (!a || keys === undefined) continue;
+    delete a[from];
+    if (!Array.isArray(keys)) continue;
+    to.forEach((id, i) => {
+      a[id] = keys.map((k) => (k && typeof k === 'object' && Array.isArray((k as { value?: unknown }).value) ? { ...(k as object), value: ((k as { value: unknown[] }).value)[i] } : k));
+    });
+  }
+  return { params: p, anim: a };
+}
+
 export function upgradeParams(kind: EffectKind, input: unknown): unknown {
   if (kind !== 'vignette' || !input || typeof input !== 'object') return input;
   const { cx, cy, ...rest } = input as Record<string, unknown>;
@@ -426,7 +515,7 @@ const RING = [0, 1, 2, 5, 8, 7, 6, 3];
 
 /** The nine weights (row-major) after rotation and scaling or normalization, plus the offset. */
 export function convolutionWeights(p: ConvolutionParams): { w: number[]; offset: number } {
-  const base = [...p.row1, ...p.row2, ...p.row3];
+  const base = KERNEL_IDS.map((id) => p[id]);
   const w = base.slice();
   // Each 45° moves the ring one place clockwise; between, the weights are interpolated.
   const shift = (((p.rotation / 45) % 8) + 8) % 8;
@@ -463,7 +552,7 @@ export function mirrorSource(x: number, y: number, w: number, h: number, p: Mirr
 
 /** The ellipse's radii in pixels. */
 export function spherizeRadii(w: number, h: number, p: SpherizeParams): [number, number] {
-  return [Math.max(1e-6, (p.size[0] * w) / 2), Math.max(1e-6, ((p.proportional ? p.size[0] : p.size[1]) * h) / 2)];
+  return [Math.max(1e-6, (p.width * w) / 2), Math.max(1e-6, ((p.proportional ? p.width : p.height) * h) / 2)];
 }
 
 /**
@@ -546,17 +635,162 @@ export function bumpLight(heightAt: (x: number, y: number) => number, x: number,
   return { diffuse, specular };
 }
 
+// Gaussian Blur and Linear Blur (0.2.2).
+
+/**
+ * A blur's standard deviation in pixels for a reach of `r` pixels: where the
+ * Gaussian falls to 1/255 of its middle, at least 0.6 (VEGAS's relation as
+ * BananaV's measurements describe it; not yet compared with VEGAS here).
+ */
+export function blurSigma(r: number): number {
+  return Math.max(0.6, (Math.abs(r) + 1.5) / Math.sqrt(2 * Math.log(255)));
+}
+
+/** Gaussian Blur's standard deviations across and down, in the pixels of a w×h picture (null: changes nothing). */
+export function gaussianSigmas(p: GaussianBlurParams, w: number, h: number): [number, number] | null {
+  if ((p.horizontal <= 0 && p.vertical <= 0) || !(p.red || p.green || p.blue || p.alpha)) return null;
+  const longer = Math.max(w, h);
+  return [blurSigma(p.horizontal * longer), blurSigma(p.vertical * longer)];
+}
+
+/** Linear Blur's direction (y down) and standard deviation in the pixels of a w×h picture (null: changes nothing). */
+export function linearBlurLine(p: LinearBlurParams, w: number, h: number): { dir: [number, number]; sigma: number } | null {
+  if (p.amount <= 0) return null;
+  const a = (p.angle * Math.PI) / 180;
+  return { dir: [Math.cos(a), Math.sin(a)], sigma: blurSigma(p.amount * Math.max(w, h)) };
+}
+
+/**
+ * One pass of the shared blur (the BLUR shader's taps): pairs of pixels at
+ * their weighted middle, ±3σ along `dir`, edge pixels held beyond the picture.
+ */
+export function blurPass(img: Picture, dir: [number, number], sigma: number): Picture {
+  const { w, h } = img;
+  const out = new Float64Array(w * h * 4);
+  const r = Math.ceil(3 * sigma);
+  const pairs = Math.ceil(r / 2);
+  const step = Math.max(1, pairs / 256);
+  const k = -0.5 / (sigma * sigma);
+  const at = (x: number, y: number) => sampleImage(img, Math.min(w - 0.5, Math.max(0.5, x)), Math.min(h - 0.5, Math.max(0.5, y)));
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const px = x + 0.5;
+    const py = y + 0.5;
+    const acc = [...at(px, py)];
+    let total = 1;
+    if (sigma >= 0.05) {
+      for (let i = 0; i < 256 && i < pairs / step; i++) {
+        const d0 = 2 * i * step + 1;
+        const d1 = d0 + 1;
+        const w0 = Math.exp(k * d0 * d0);
+        const w1 = Math.exp(k * d1 * d1);
+        const wt = (w0 + w1) * step;
+        const d = (d0 * w0 + d1 * w1) / (w0 + w1);
+        const a = at(px + dir[0] * d, py + dir[1] * d);
+        const b = at(px - dir[0] * d, py - dir[1] * d);
+        for (let c = 0; c < 4; c++) acc[c] += (a[c] + b[c]) * wt;
+        total += 2 * wt;
+      }
+    }
+    out.set(acc.map((v) => v / total), (y * w + x) * 4);
+  }
+  return { w, h, px: out };
+}
+
+// Deform (0.2.2).
+
+/**
+ * Deform's map from an output pixel back to the picture pixel it shows, in
+ * a w×h picture (null: no picture there; the background shows). The
+ * deformation, as VEGAS's is described (BananaV's notes): the top and bottom
+ * curves bend the rows (each edge by amount × curve × half the height at the
+ * middle, nothing at the corners), the left and right ones the columns; the
+ * left and right squeezes scale the height from one side to the other, the
+ * top and bottom ones the width; then the shears slant it. Rendering undoes
+ * these in reverse order; the shears are undone from the slanted place, as
+ * VEGAS undoes them. Center image moves the deformed middle to the middle.
+ */
+export function deformSource(x: number, y: number, w: number, h: number, p: DeformParams): [number, number] | null {
+  const a = p.amount;
+  if (a === 0) return [x, y];
+  const hw = w / 2;
+  const hh = h / 2;
+  const kx = h > 1 ? (w * p.shearHorizontal * a) / (h - 1) : 0;
+  const ky = w > 1 ? (h * p.shearVertical * a) / (w - 1) : 0;
+  const st = (1 - a * p.squeezeTop) * hw;
+  const sb = (1 - a * p.squeezeBottom) * hw;
+  const sl = (1 - a * p.squeezeLeft) * hh;
+  const sr = (1 - a * p.squeezeRight) * hh;
+  const top = a * p.curveTop * hh;
+  const bottom = a * p.curveBottom * hh;
+  const left = -a * p.curveLeft * hw;
+  const right = -a * p.curveRight * hw;
+  if (p.centerImage) {
+    // Where the middle goes, forward through the same steps.
+    let [mx, my] = [hw, hh];
+    my = (h - bottom + top) * (my / h) - top;
+    const b = ((my - hh) * (my - hh)) / (hh * hh);
+    const lm = b * left - left;
+    mx = (b * right - right + w - lm) * (mx / w) + lm;
+    my = ((mx * ((sr - sl) / w) + sl) * (my - hh)) / hh + hh;
+    mx = ((my * ((sb - st) / h) + st) * (mx - hw)) / hw + hw;
+    mx += my * kx;
+    my += mx * ky;
+    x -= hw - mx;
+    y -= hh - my;
+  }
+  // Shears, undone from the slanted place.
+  const t = x * ky;
+  x -= y * kx;
+  y -= t;
+  // Squeeze top/bottom: the half width at this row.
+  const across = y * ((sb - st) / h) + st;
+  if (across === 0) return null;
+  x = ((x - hw) * hw) / across + hw;
+  // Squeeze left/right: the half height at this column.
+  const up = x * ((sr - sl) / w) + sl;
+  if (up === 0) return null;
+  y = ((y - hh) * hh) / up + hh;
+  // Curves of the left and right edges (columns), then of the top and bottom (rows).
+  const v = ((y - hh) * (y - hh)) / (hh * hh);
+  const l = v * left - left;
+  const r = v * right - right + w;
+  if (r === l) return null;
+  x = ((x - l) / (r - l)) * w;
+  const u = ((x - hw) * (x - hw)) / (hw * hw);
+  const tt = u * top - top;
+  const bb = u * bottom - bottom + h;
+  if (bb === tt) return null;
+  y = ((y - tt) / (bb - tt)) * h;
+  return x < 0 || y < 0 || x > w || y > h ? null : [x, y];
+}
+
 /** One effect on a whole picture (premultiplied in and out): the CPU reference of the GPU's passes. */
 export function applyImage(img: Picture, fx: Effect): Picture {
   const { w, h } = img;
   const out = new Float64Array(w * h * 4);
   const put = (x: number, y: number, c: RGBA) => out.set(c, (y * w + x) * 4);
   const own = (x: number, y: number): RGBA => [...img.px.subarray((y * w + x) * 4, (y * w + x) * 4 + 4)] as RGBA;
+  if (!fx.bypass && fx.kind === 'gaussian-blur') {
+    const s = gaussianSigmas(fx.params, w, h);
+    if (!s) return { w, h, px: img.px.slice() };
+    const blurred = blurPass(blurPass(img, [1, 0], s[0]), [0, 1], s[1]);
+    const keep = [fx.params.red, fx.params.green, fx.params.blue, fx.params.alpha];
+    for (let i = 0; i < w * h * 4; i++) out[i] = keep[i % 4] ? blurred.px[i] : img.px[i];
+    return { w, h, px: out };
+  }
+  if (!fx.bypass && fx.kind === 'linear-blur') {
+    const line = linearBlurLine(fx.params, w, h);
+    return line ? blurPass(img, line.dir, line.sigma) : { w, h, px: img.px.slice() };
+  }
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const px = x + 0.5;
     const py = y + 0.5;
     if (fx.bypass) { put(x, y, own(x, y)); continue; }
-    if (fx.kind === 'mirror') {
+    if (fx.kind === 'deform') {
+      const s = deformSource(px, py, w, h, fx.params);
+      const b = fx.params.background;
+      put(x, y, s ? sampleImage(img, s[0], s[1]) : [b[0] * b[3], b[1] * b[3], b[2] * b[3], b[3]]);
+    } else if (fx.kind === 'mirror') {
       const s = mirrorSource(px, py, w, h, fx.params);
       const b = fx.params.background;
       put(x, y, s ? sampleImage(img, s[0], s[1]) : [b[0] * b[3], b[1] * b[3], b[2] * b[3], b[3]]);

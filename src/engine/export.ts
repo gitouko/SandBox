@@ -22,7 +22,7 @@ import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { audibleTracks, videoLayers } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, ceilToFrame, frameAt, frameStart, nominalFrameTicks, rateToFps, type Ticks } from '../core/time.ts';
-import { mixInto, neededAudio } from '../audio/mixer.ts';
+import { mixInto, neededAudio, prepareRange } from '../audio/mixer.ts';
 import { PcmCache } from '../audio/pcm.ts';
 import { PitchCache, workerBackend } from '../audio/pitch.ts';
 import { EventFxCache } from '../audio/eventFx.ts';
@@ -264,8 +264,10 @@ export async function runExport(
         const t1 = ((audioDone + n) * TICKS_PER_SECOND) / sampleRate;
         await Promise.all(neededAudio(p, mixPcm, t0, t1).map((r) => mixPcm.load(r.assetId, r.i0, r.i1)));
         // Pitched audio is required like any other: a failure fails the render, never plays unshifted.
-        await mixPitch.prepare(p, t0, t1, true).catch((e: Error) => { throw new ExportError(`${e.message} The render was stopped.`); });
-        await mixFx.prepare(p, mixPcm, mixPitch, t0, t1, true).catch((e: Error) => { throw new ExportError(`Audio Event FX: ${e.message} The render was stopped.`); });
+        // Segment-mixed tracks read past the block (their segments and pre-roll): prepare that much.
+        const [r0, r1] = prepareRange(p, t0, t1);
+        await mixPitch.prepare(p, r0, r1, true).catch((e: Error) => { throw new ExportError(`${e.message} The render was stopped.`); });
+        await mixFx.prepare(p, mixPcm, mixPitch, r0, r1, true).catch((e: Error) => { throw new ExportError(`Audio Event FX: ${e.message} The render was stopped.`); });
         const data = new Float32Array(n * 2);
         if (mixInto(p, mixPcm, audioDone, n, data.subarray(0, n), data.subarray(n), mixPitch, mixFx)) throw new ExportError('Some audio could not be decoded or processed for export.');
         // The file's timestamps start at zero; the project is evaluated at its own times.

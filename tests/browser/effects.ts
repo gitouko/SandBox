@@ -12,6 +12,7 @@ import { generatePixel, generatorDefaults, type GeneratorKind } from '../../src/
 import { applyTransition, createTransition, over, type RGBA, type TransitionSpec } from '../../src/core/transitions.ts';
 import { generatedUniforms } from '../../src/engine/frame.ts';
 import { COMPOSITE_MODES, compositePixel, type CompositeMode } from '../../src/core/compositing.ts';
+import { apply, boxMatrix, compose, DEFAULT_GLOW, DEFAULT_SHADOW, haloMatrix, haloSigma, IDENTITY_BOX, invert, type Affine, type HaloLook, type MotionAt, type MotionBox } from '../../src/core/motion.ts';
 
 const W = 96;
 const H = 54;
@@ -169,17 +170,17 @@ const curvesInvertBlue = fx('color-curves', { blue: [0, 1, -0.2, 0.2, 0.2, -0.2,
 const v021: [string, Effect[]][] = [
   ['Color Curves: Blues and Yellows', [curvesInvertBlue]],
   ['Color Curves: S curve on red, alpha lowered', [fx('color-curves', { red: [0, 0, -0.2, 0, 0.3, 0, 1, 1, -0.3, 0, 0.2, 0], alpha: [0, 0, -0.2, 0, 0.2, 0.1, 1, 0.6, -0.2, -0.1, 0.2, 0] })]],
-  ['Convolution: Find Edges', [fx('convolution', { row1: [1, 1, 1], row2: [1, -8, 1], row3: [1, 1, 1] })]],
-  ['Convolution: Emboss, offset 0.5', [fx('convolution', { row1: [2, 0, 0], row2: [0, 0, 0], row3: [0, 0, -2], offset: 0.5 })]],
-  ['Convolution: Sharpen turned 30°, scale 0.8', [fx('convolution', { row1: [0, -1, 0], row2: [-1, 5, -1], row3: [0, -1, 0], rotation: 30, normalize: false, scale: 0.8 })]],
+  ['Convolution: Find Edges', [fx('convolution', { r1c1: 1, r1c2: 1, r1c3: 1, r2c1: 1, r2c2: -8, r2c3: 1, r3c1: 1, r3c2: 1, r3c3: 1 })]],
+  ['Convolution: Emboss, offset 0.5', [fx('convolution', { r1c1: 2, r1c2: 0, r1c3: 0, r2c1: 0, r2c2: 0, r2c3: 0, r3c1: 0, r3c2: 0, r3c3: -2, offset: 0.5 })]],
+  ['Convolution: Sharpen turned 30°, scale 0.8', [fx('convolution', { r1c1: 0, r1c2: -1, r1c3: 0, r2c1: -1, r2c2: 5, r2c3: -1, r3c1: 0, r3c2: -1, r3c3: 0, rotation: 30, normalize: false, scale: 0.8 })]],
   ['Mirror: Reflect Left', [fx('mirror', { angle: 90 })]],
   ['Mirror: 30° off center, red background', [fx('mirror', { angle: 30, center: [0.3, 0.7], background: [1, 0, 0, 1] })]],
   ['Spherize: bulge', [fx('spherize', { amount: 1, center: [0.6, 0.45] })]],
-  ['Spherize: pinch, ellipse', [fx('spherize', { amount: -0.7, size: [0.8, 0.5], proportional: false })]],
+  ['Spherize: pinch, ellipse', [fx('spherize', { amount: -0.7, width: 0.8, height: 0.5, proportional: false })]],
   ['Bump Map: default', [fx('bump-map', {})]],
   ['Bump Map: spotlight, red channel, black high', [fx('bump-map', { light: 'spotlight', destination: [0.2, -0.1], focus: 0.9, channel: 'red', whiteIsHigh: false, height: 1 })]],
   ['Bump Map: omnidirectional', [fx('bump-map', { light: 'omni', source: [0.3, 0.2, 1] })]],
-  ['Chain: Mirror then Color Curves then Convolution', [fx('mirror', { angle: -90 }), curvesInvertBlue, fx('convolution', { row1: [0, -1, 0], row2: [-1, 5, -1], row3: [0, -1, 0] })]],
+  ['Chain: Mirror then Color Curves then Convolution', [fx('mirror', { angle: -90 }), curvesInvertBlue, fx('convolution', { r1c1: 0, r1c2: -1, r1c3: 0, r2c1: -1, r2c2: 5, r2c3: -1, r3c1: 0, r3c2: -1, r3c3: 0 })]],
 ];
 rows.push(...v021.map(([name, effects]) => row(name, checkImage(effects))));
 {
@@ -190,6 +191,101 @@ rows.push(...v021.map(([name, effects]) => row(name, checkImage(effects))));
   let img = srcImg;
   for (const e of effects) img = applyImage(img, e);
   rows.push(row('Mirror and Spherize before Pan/Crop', compare((x, y) => texel(img, Math.floor(x), Math.floor(y)), W, H)));
+}
+
+// 0.2.2 effects: the blurs (separable passes) and Deform, against their CPU references.
+const v022: [string, Effect[]][] = [
+  ['Gaussian Blur: default', [fx('gaussian-blur', {})]],
+  ['Gaussian Blur: horizontal only, wide', [fx('gaussian-blur', { horizontal: 0.2, vertical: 0 })]],
+  ['Gaussian Blur: red and alpha only', [fx('gaussian-blur', { horizontal: 0.08, vertical: 0.05, green: false, blue: false })]],
+  ['Linear Blur: 0°', [fx('linear-blur', { angle: 0, amount: 0.1 })]],
+  ['Linear Blur: 35°, strong', [fx('linear-blur', { angle: 35, amount: 0.3 })]],
+  ['Deform: shear and squeeze', [fx('deform', { shearHorizontal: 0.3, squeezeTop: 0.4, background: [0, 0.5, 1, 1] })]],
+  ['Deform: curved edges, center image, half amount', [fx('deform', { amount: 0.5, curveLeft: 0.5, curveTop: -0.4, shearVertical: 0.2, centerImage: true })]],
+  ['Chain: Deform then Gaussian Blur', [fx('deform', { squeezeLeft: 0.5 }), fx('gaussian-blur', { horizontal: 0.03, vertical: 0.03 })]],
+];
+rows.push(...v022.map(([name, effects]) => row(name, checkImage(effects))));
+
+// Track Motion: the box moves the track's picture (bilinear, transparent outside); pixels within
+// 1.5 px of the box's edge are left out (the GPU antialiases them).
+function checkMotion(mo: MotionAt, halo?: { look: HaloLook }): { max: number; mean: number } {
+  const layer: LayerInput = { key: 'src', version: '1', source: () => bitmap, srcSize: [W, H], orientation: 0, placement: pl, pre: [], effects: [], opacity: 1, mode: 'over', weight: 1 };
+  compositor.render([{ opacity: 1, layers: [layer], motion: mo }], [W, H], 1);
+  const frame: [number, number] = [W, H];
+  const box = boxMatrix(mo.box, frame);
+  const inv = invert(box)!;
+  const moved = (x: number, y: number, m: Affine | null = inv): RGBA | null => {
+    const [u, v] = apply(m!, x, y);
+    if (u < 1.5 || v < 1.5 || u > W - 1.5 || v > H - 1.5) return u < -1.5 || v < -1.5 || u > W + 1.5 || v > H + 1.5 ? [0, 0, 0, 0] : null;
+    return bilinear(srcImg, u, v);
+  };
+  // The halo: the picture's coverage moved by the halo's map, blurred (transparent outside the frame), tinted.
+  let mask: Float64Array | null = null;
+  if (halo) {
+    const hinv = invert(compose(haloMatrix(mo.box, halo.look, frame), box))!;
+    mask = new Float64Array(W * H);
+    // Coverage by 8×8 subsamples per pixel, like the GPU's antialiased edges.
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      let a = 0;
+      for (let j = 0; j < 8; j++) for (let i = 0; i < 8; i++) {
+        const [u, v] = apply(hinv, x + (i + 0.5) / 8, y + (j + 0.5) / 8);
+        if (u >= 0 && v >= 0 && u <= W && v <= H) a += bilinear(srcImg, u, v)[3];
+      }
+      mask[y * W + x] = a / 64;
+    }
+    const sigma = haloSigma(halo.look.blur, W);
+    const pass = (m: Float64Array, dx: number, dy: number) => {
+      if (sigma < 0.05) return m;
+      const out = new Float64Array(W * H);
+      const r = Math.ceil(3 * sigma);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        let acc = 0;
+        let tot = 0;
+        for (let d = -r; d <= r; d++) {
+          const wgt = Math.exp((-0.5 * d * d) / (sigma * sigma));
+          const xx = x + dx * d, yy = y + dy * d;
+          tot += wgt;
+          if (xx >= 0 && yy >= 0 && xx < W && yy < H) acc += m[yy * W + xx] * wgt;
+        }
+        out[y * W + x] = acc / tot;
+      }
+      return out;
+    };
+    mask = pass(pass(mask, 1, 0), 0, 1);
+  }
+  const out = compositor.readPixels();
+  let max = 0;
+  let sum = 0;
+  let n = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const pic = moved(x + 0.5, y + 0.5);
+    if (!pic) continue;
+    let c = pic;
+    if (halo && mask) {
+      const [r, g, b, a] = halo.look.color;
+      const k = mask[y * W + x] * halo.look.intensity;
+      c = compositePixel('source-alpha', pic, [r * a * k, g * a * k, b * a * k, a * k]);
+    }
+    const ref = compositePixel('source-alpha', c, [0, 0, 0, 1]);
+    const o = ((H - 1 - y) * W + x) * 4;
+    for (let k = 0; k < 3; k++) {
+      const d = Math.abs(out[o + k] - Math.min(1, ref[k]) * 255);
+      sum += d;
+      max = Math.max(max, d);
+    }
+    n++;
+  }
+  return { max, mean: sum / (n * 3) };
+}
+const mbox = (b: Partial<MotionBox>): MotionBox => ({ ...IDENTITY_BOX, ...b });
+rows.push(row('Track Motion: moved right and up, half size', checkMotion({ box: mbox({ x: 0.2, y: 0.1, w: 0.5, h: 0.5 }) })));
+rows.push(row('Track Motion: rotated 30°, flipped horizontally', checkMotion({ box: mbox({ w: -0.7, h: 0.6, rotation: 30 }) })));
+rows.push(row('Track Motion: orientation 45°, rotation about an offset center', checkMotion({ box: mbox({ w: 0.5, h: 0.5, orientation: 45, rotation: -20, px: 0.2, py: -0.1 }) })));
+{
+  const shadow: HaloLook = { ...DEFAULT_SHADOW, x: 0.05, y: -0.08, blur: 0.4, intensity: 0.9 };
+  rows.push(row('Track Motion: 2D Shadow behind a smaller box', checkMotion({ box: mbox({ w: 0.6, h: 0.6 }), shadow }, { look: shadow })));
+  const glow: HaloLook = { ...DEFAULT_GLOW, color: [1, 0.8, 0.2, 1], blur: 0.6 };
+  rows.push(row('Track Motion: 2D Glow, rotated box', checkMotion({ box: mbox({ w: 0.5, h: 0.5, rotation: 15 }), glow }, { look: glow })));
 }
 
 // Generators

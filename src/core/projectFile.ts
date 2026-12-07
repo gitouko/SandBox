@@ -6,6 +6,17 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 8 (SandBox 0.2.2) adds 2D Track Motion and Parent Motion on video
+ * tracks (`motion`, `parentMotion`: keyframed boxes in project time with
+ * optional 2D Shadow and Glow lanes); track automation envelopes
+ * (`envelopes`: volume, pan, composite level, mute); an audio track's static
+ * pan, pan type and polarity (`pan`, `panType`, `invertPhase`); display
+ * colors (`color`) and organizational track groups (`trackGroups`,
+ * `Track.groupId`), which never change the output. Version 7 files have none. Convolution
+ * Kernel's three row vectors become nine weights and Spherize's size vector
+ * its width and height, each animated on its own; format 7 values and keys
+ * split exactly (same times, curves and spans).
+ *
  * Version 7 (SandBox 0.2.1) adds: Audio Event FX (`effects` on audio events,
  * evaluated in the event's own time) and the Distortion, ExpressFX
  * Distortion and Pitch Shift audio effects (Pitch Shift on events only);
@@ -62,24 +73,28 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 7,
+ * version 2. They are never rewritten by opening. Saving writes version 8,
  * which older SandBox versions refuse rather than misread.
  */
 
-import type { Asset, AudioEvent, Crop, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, VideoEvent, VideoSource } from './model.ts';
+import type { Asset, AudioEvent, Crop, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
 import { MAX_OFX_KEYS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
-import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
+import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
+import type { TrackDefaults } from './edit.ts';
+import { MASK_LIMITS } from './veg/read.ts';
 import { isGridUnit, isRulerFormat, wholeCount } from './timing.ts';
 import { INTERPS, type Interp, type KeyBase } from './anim.ts';
-import { EFFECT_INFO, EFFECT_SINCE, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, upgradeParams, type Effect, type EffectKind } from './effects.ts';
+import { EFFECT_INFO, EFFECT_SINCE, SPLIT_PARAMS, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, splitVectorParams, upgradeParams, type Effect, type EffectKind } from './effects.ts';
 import { isGeneratorKind, sanitizeGeneratorChannels, sanitizeGeneratorParams } from './generators.ts';
 import type { Channels, ParamKey } from './params.ts';
 import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './transitions.ts';
 import { rateProblem, type Ticks } from './time.ts';
+import type { Halo, HaloKey, MotionKey, Rgba, TrackMotion } from './motion.ts';
+import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 7;
+export const FORMAT_VERSION = 8;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -319,6 +334,60 @@ function validatePanKey(v: unknown, path: string, version: number): PanKey {
   };
 }
 
+/** Keyframes a motion lane may hold. */
+export const MAX_MOTION_KEYS = 100_000;
+
+function validateMotionKey(v: unknown, path: string, version: number): MotionKey {
+  const k = obj(v, path);
+  const key: MotionKey = {
+    ...validateKeyBase(k, path, version),
+    x: num(k.x, `${path}.x`, -1e4, 1e4),
+    y: num(k.y, `${path}.y`, -1e4, 1e4),
+    w: num(k.w, `${path}.w`, -1e4, 1e4),
+    h: num(k.h, `${path}.h`, -1e4, 1e4),
+    orientation: num(k.orientation, `${path}.orientation`, -1e6, 1e6),
+    rotation: num(k.rotation, `${path}.rotation`, -1e6, 1e6),
+    px: num(k.px, `${path}.px`, -1e4, 1e4),
+    py: num(k.py, `${path}.py`, -1e4, 1e4),
+  };
+  if (k.smoothness !== undefined) key.smoothness = num(k.smoothness, `${path}.smoothness`, 0, 100);
+  return key;
+}
+
+function validateHalo(v: unknown, path: string, version: number): Halo {
+  const o = obj(v, path);
+  const list = arr(o.keys, `${path}.keys`);
+  if (list.length > MAX_MOTION_KEYS) fail(`${path}.keys`, 'too many keyframes');
+  const keys = sortedKeys(list.map((x, i): HaloKey => {
+    const q = `${path}.keys[${i}]`;
+    const k = obj(x, q);
+    const color = arr(k.color, `${q}.color`);
+    if (color.length !== 4) fail(`${q}.color`, 'expected four values');
+    return {
+      ...validateKeyBase(k, q, version),
+      x: num(k.x, `${q}.x`, -1e4, 1e4),
+      y: num(k.y, `${q}.y`, -1e4, 1e4),
+      sx: num(k.sx, `${q}.sx`, -1e4, 1e4),
+      sy: num(k.sy, `${q}.sy`, -1e4, 1e4),
+      rotation: num(k.rotation, `${q}.rotation`, -1e6, 1e6),
+      color: color.map((c, j) => num(c, `${q}.color[${j}]`, 0, 1)) as Rgba,
+      blur: num(k.blur, `${q}.blur`, 0, 1),
+      intensity: num(k.intensity, `${q}.intensity`, 0, 1),
+    };
+  }), `${path}.keys`);
+  return { on: bool(o.on, `${path}.on`), keys };
+}
+
+function validateMotion(v: unknown, path: string, version: number): TrackMotion {
+  const o = obj(v, path);
+  const list = arr(o.keys, `${path}.keys`);
+  if (list.length > MAX_MOTION_KEYS) fail(`${path}.keys`, 'too many keyframes');
+  const m: TrackMotion = { keys: sortedKeys(list.map((x, i) => validateMotionKey(x, `${path}.keys[${i}]`, version)), `${path}.keys`) };
+  if (o.shadow !== undefined) m.shadow = validateHalo(o.shadow, `${path}.shadow`, version);
+  if (o.glow !== undefined) m.glow = validateHalo(o.glow, `${path}.glow`, version);
+  return m;
+}
+
 function validateSource(v: unknown, path: string, assets: Record<string, Asset>, version: number): VideoSource {
   const s = obj(v, path);
   if (s.kind === 'media') {
@@ -379,7 +448,14 @@ function validateEffect(v: unknown, path: string, version: number): Effect {
   const f = obj(v, path);
   const allowed = (Object.keys(EFFECT_INFO) as EffectKind[]).filter((k) => version >= (EFFECT_SINCE[k] ?? 0));
   const kind = isEffectKind(f.kind) && allowed.includes(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${allowed.join(', ')}`);
-  const raw = obj(f.params, `${path}.params`);
+  let raw = obj(f.params, `${path}.params`);
+  let rawAnim = f.anim;
+  // Format 8 keeps vector parameters that animate per part as separate numbers (see SPLIT_PARAMS).
+  if (version < 8 && SPLIT_PARAMS[kind]) {
+    const up = splitVectorParams(kind, raw, rawAnim === undefined ? undefined : obj(rawAnim, `${path}.anim`));
+    raw = up.params;
+    rawAnim = up.anim;
+  }
   const params = sanitizeEffectParams(kind, version < 3 ? upgradeParams(kind, raw) : raw);
   const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params } as Effect;
   let anim: Channels | undefined;
@@ -389,8 +465,8 @@ function validateEffect(v: unknown, path: string, version: number): Effect {
       return { ...validateKeyBase(o, `${path}.keys[${i}]`, version), params: obj(o.params, `${path}.keys[${i}].params`) };
     });
     anim = channelsFromKeys(kind, sortedKeys(keys, `${path}.keys`));
-  } else if (version >= 3 && f.anim !== undefined) {
-    anim = sanitizeChannels(kind, validateChannels(f.anim, `${path}.anim`, version));
+  } else if (version >= 3 && rawAnim !== undefined) {
+    anim = sanitizeChannels(kind, validateChannels(rawAnim, `${path}.anim`, version));
   }
   if (anim && Object.keys(anim).length) fx.anim = anim;
   return fx;
@@ -531,7 +607,94 @@ function validateNativeRecord(v: unknown, path: string): NativeRecord {
   if (o.beforePanCrop !== undefined && bool(o.beforePanCrop, `${path}.beforePanCrop`)) r.beforePanCrop = true;
   if (o.instance !== undefined) r.instance = int(o.instance, `${path}.instance`, -0x80000000, 0xffffffff);
   if (o.mapped !== undefined) r.mapped = id(o.mapped, `${path}.mapped`);
+  if (o.recovered !== undefined && bool(o.recovered, `${path}.recovered`)) r.recovered = true;
   return r;
+}
+
+/** Bounds on kept native report data and masks (0.2.2). */
+export const MAX_FINDINGS = 1000;
+export const MAX_FINDING_PLACES = 16;
+const FINDING_STATUSES = ['verified', 'implemented', 'partial', 'inferred', 'preserved', 'unsupported', 'unreadable'] as const;
+
+function validateOriginal(v: unknown, path: string): OriginalImport {
+  const o = obj(v, path);
+  const c = obj(o.counts, `${path}.counts`);
+  const out: OriginalImport = {
+    schema: int(o.schema, `${path}.schema`, 1, 1000),
+    app: str(o.app, `${path}.app`, 100),
+    counts: { tracks: int(c.tracks, `${path}.counts.tracks`, 0), events: int(c.events, `${path}.counts.events`, 0), skipped: int(c.skipped, `${path}.counts.skipped`, 0), media: int(c.media, `${path}.counts.media`, 0) },
+    findings: [],
+  };
+  if (o.fingerprint !== undefined) {
+    const f = obj(o.fingerprint, `${path}.fingerprint`);
+    const hash = str(f.fnv1a, `${path}.fingerprint.fnv1a`, 8);
+    if (!/^[0-9a-f]{8}$/.test(hash)) fail(`${path}.fingerprint.fnv1a`, 'expected 8 hex digits');
+    out.fingerprint = { size: int(f.size, `${path}.fingerprint.size`, 0), fnv1a: hash };
+  }
+  const list = arr(o.findings, `${path}.findings`);
+  if (list.length > MAX_FINDINGS) fail(`${path}.findings`, 'too many findings');
+  out.findings = list.map((x, i) => {
+    const q = `${path}.findings[${i}]`;
+    const f = obj(x, q);
+    const finding: OriginalFinding = { code: str(f.code, `${q}.code`, 64), status: oneOf(f.status, `${q}.status`, FINDING_STATUSES), area: str(f.area, `${q}.area`, 32), title: str(f.title, `${q}.title`, 600), count: int(f.count, `${q}.count`, 0) };
+    if (f.native !== undefined) finding.native = str(f.native, `${q}.native`, 600);
+    if (f.places !== undefined) {
+      const pl = arr(f.places, `${q}.places`);
+      if (pl.length > MAX_FINDING_PLACES) fail(`${q}.places`, 'too many places');
+      finding.places = pl.map((y, j) => {
+        const pp = obj(y, `${q}.places[${j}]`);
+        const place: NonNullable<OriginalFinding['places']>[number] = {};
+        if (pp.track !== undefined) place.track = id(pp.track, `${q}.places[${j}].track`);
+        if (pp.event !== undefined) place.event = id(pp.event, `${q}.places[${j}].event`);
+        if (pp.time !== undefined) place.time = int(pp.time, `${q}.places[${j}].time`, 0);
+        return place;
+      });
+    }
+    return finding;
+  });
+  return out;
+}
+
+function validateMask(v: unknown, path: string): NativeMask {
+  const o = obj(v, path);
+  const keys = arr(o.keys, `${path}.keys`);
+  if (keys.length > MASK_LIMITS.keys) fail(`${path}.keys`, 'too many mask keyframes');
+  const n = (x: unknown, q: string) => num(x, q, -1e12, 1e12);
+  const out: NativeMask = {
+    enabled: bool(o.enabled, `${path}.enabled`),
+    applyToFx: bool(o.applyToFx, `${path}.applyToFx`),
+    keys: keys.map((k, i) => {
+      const q = `${path}.keys[${i}]`;
+      const ko = obj(k, q);
+      const paths = arr(ko.paths, `${q}.paths`);
+      if (paths.length > MASK_LIMITS.paths) fail(`${q}.paths`, 'too many paths');
+      return {
+        time: n(ko.time, `${q}.time`), curve: int(ko.curve, `${q}.curve`, 0, 0xffffffff),
+        paths: paths.map((pv, j) => {
+          const r = `${q}.paths[${j}]`;
+          const po = obj(pv, r);
+          const anchors = arr(po.anchors, `${r}.anchors`);
+          if (anchors.length > MASK_LIMITS.anchors) fail(`${r}.anchors`, 'too many anchors');
+          return {
+            id: n(po.id, `${r}.id`), closed: bool(po.closed, `${r}.closed`), antialias: bool(po.antialias, `${r}.antialias`),
+            mode: int(po.mode, `${r}.mode`, -0x80000000, 0x7fffffff), opacity: n(po.opacity, `${r}.opacity`), feather: int(po.feather, `${r}.feather`, -0x80000000, 0x7fffffff),
+            featherAmount: n(po.featherAmount, `${r}.featherAmount`), flags: int(po.flags, `${r}.flags`, 0, 0xffffffff),
+            anchors: anchors.map((av, m) => {
+              const a = obj(av, `${r}.anchors[${m}]`);
+              const at = (k: string) => n(a[k], `${r}.anchors[${m}].${k}`);
+              return { id: at('id'), x: at('x'), y: at('y'), inX: at('inX'), inY: at('inY'), outX: at('outX'), outY: at('outY'), kind: int(a.kind, `${r}.anchors[${m}].kind`, -0x80000000, 0x7fffffff) };
+            }),
+          };
+        }),
+      };
+    }),
+  };
+  if (o.raw !== undefined) {
+    const raw = str(o.raw, `${path}.raw`, Math.ceil((MASK_LIMITS.raw * 4) / 3) + 4);
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) fail(`${path}.raw`, 'expected base64');
+    out.raw = raw;
+  }
+  return out;
 }
 
 function nativeRecords(v: unknown, path: string): NativeRecord[] {
@@ -563,6 +726,7 @@ function validateNativeEvent(v: unknown, path: string): NativeEventInfo {
   if (o.activeTake !== undefined) out.activeTake = int(o.activeTake, `${path}.activeTake`, -1, 64);
   if (o.records !== undefined) out.records = nativeRecords(o.records, `${path}.records`);
   if (o.notes !== undefined) out.notes = nativeNotes(o.notes, `${path}.notes`);
+  if (o.mask !== undefined) out.mask = validateMask(o.mask, `${path}.mask`);
   return out;
 }
 
@@ -571,6 +735,7 @@ function validateNativeProject(v: unknown): NativeProjectInfo {
   const out: NativeProjectInfo = { format: oneOf(o.format, 'native.format', ['veg'] as const), file: str(o.file, 'native.file', 1024), version: int(o.version, 'native.version', 0, 0xffffffff), label: str(o.label, 'native.label', 200) };
   if (o.records !== undefined) out.records = nativeRecords(o.records, 'native.records');
   if (o.notes !== undefined) out.notes = nativeNotes(o.notes, 'native.notes');
+  if (o.original !== undefined) out.original = validateOriginal(o.original, 'native.original');
   return out;
 }
 
@@ -734,6 +899,26 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
         if (fx.length) track.audioEffects = fx;
       }
     }
+    if (version >= 8 && type === 'video') {
+      if (o.motion !== undefined) track.motion = validateMotion(o.motion, `${path}.motion`, version);
+      if (o.parentMotion !== undefined) track.parentMotion = validateMotion(o.parentMotion, `${path}.parentMotion`, version);
+    }
+    if (version >= 8) {
+      if (type === 'audio') {
+        if (o.pan !== undefined) { const v = num(o.pan, `${path}.pan`, -1, 1); if (v) track.pan = v; }
+        if (o.panType !== undefined) { const v = oneOf(o.panType, `${path}.panType`, PAN_MODES); if (v !== 'balance-0') track.panType = v; }
+        if (o.invertPhase !== undefined && bool(o.invertPhase, `${path}.invertPhase`)) track.invertPhase = true;
+      }
+      if (o.envelopes !== undefined) {
+        const list = arr(o.envelopes, `${path}.envelopes`);
+        const kinds = envelopeKindsFor(type);
+        const envs = list.map((x, j) => validateEnvelope(x, `${path}.envelopes[${j}]`, kinds, version));
+        if (new Set(envs.map((e) => e.kind)).size !== envs.length) fail(`${path}.envelopes`, 'two envelopes of one kind');
+        if (envs.length) track.envelopes = envs;
+      }
+      if (o.color !== undefined) { const c = str(o.color, `${path}.color`, 7); if (!/^#[0-9a-f]{6}$/i.test(c)) fail(`${path}.color`, 'expected #rrggbb'); track.color = c.toLowerCase(); }
+      if (o.groupId !== undefined) track.groupId = id(o.groupId, `${path}.groupId`);
+    }
     if (version >= 6 && o.native !== undefined) {
       const n = obj(o.native, `${path}.native`);
       const native: NonNullable<Track['native']> = {};
@@ -755,5 +940,82 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
     }
   }
   if (version >= 6 && p.native !== undefined) project.native = validateNativeProject(p.native);
+  if (version >= 8 && p.trackGroups !== undefined) {
+    const groups = arr(p.trackGroups, 'trackGroups');
+    if (groups.length > MAX_TRACK_GROUPS) fail('trackGroups', 'too many groups');
+    const ids = new Set<string>();
+    const list = groups.map((g, i) => {
+      const o = obj(g, `trackGroups[${i}]`);
+      const gid = id(o.id, `trackGroups[${i}].id`);
+      if (ids.has(gid)) fail(`trackGroups[${i}].id`, 'duplicate identifier');
+      ids.add(gid);
+      const group: TrackGroup = { id: gid, name: str(o.name, `trackGroups[${i}].name`, 200) };
+      if (o.collapsed !== undefined && bool(o.collapsed, `trackGroups[${i}].collapsed`)) group.collapsed = true;
+      return group;
+    });
+    if (list.length) project.trackGroups = list;
+  }
+  // A track's group must exist (unknown references are refused, unused groups dropped).
+  if (version >= 8) {
+    project.tracks.forEach((t, i) => { if (t.groupId && !project.trackGroups?.some((g) => g.id === t.groupId)) fail(`tracks[${i}].groupId`, 'refers to an unknown track group'); });
+    if (project.trackGroups) {
+      const used = project.trackGroups.filter((g) => project.tracks.some((t) => t.groupId === g.id));
+      if (used.length) project.trackGroups = used; else delete project.trackGroups;
+    }
+  }
   return project;
+}
+
+/** Track groups a project may hold. */
+export const MAX_TRACK_GROUPS = 1000;
+/** Points an envelope may hold. */
+export const MAX_ENVELOPE_POINTS = 100_000;
+
+function validateEnvelope(v: unknown, path: string, kinds: readonly EnvelopeKind[], version: number): TrackEnvelope {
+  const o = obj(v, path);
+  const kind = oneOf(o.kind, `${path}.kind`, kinds);
+  const list = arr(o.points, `${path}.points`);
+  if (list.length > MAX_ENVELOPE_POINTS) fail(`${path}.points`, 'too many points');
+  const info = ENVELOPE_INFO[kind];
+  const points = sortedKeys(list.map((x, i) => {
+    const k = obj(x, `${path}.points[${i}]`);
+    const base = validateKeyBase(k, `${path}.points[${i}]`, version);
+    const value = num(k.value, `${path}.points[${i}].value`, info.min, info.max);
+    return { ...base, interp: info.discrete ? 'hold' as const : base.interp, value: info.discrete ? (value >= 0.5 ? 1 : 0) : value };
+  }), `${path}.points`);
+  const env: TrackEnvelope = { kind, points };
+  if (o.hidden !== undefined && bool(o.hidden, `${path}.hidden`)) env.hidden = true;
+  return env;
+}
+
+/**
+ * Stored Default Track Properties (application preferences, 0.2.2),
+ * validated like a project's tracks; anything invalid is dropped, never
+ * applied. Effects carry SandBox's current format.
+ */
+export function validateTrackDefaults(v: unknown): TrackDefaults {
+  const out: TrackDefaults = {};
+  if (!v || typeof v !== 'object') return out;
+  const o = v as Record<string, unknown>;
+  const attempt = <T>(f: () => T): T | undefined => { try { return f(); } catch { return undefined; } };
+  if (o.audio && typeof o.audio === 'object') {
+    const a = o.audio as Record<string, unknown>;
+    const audio: NonNullable<TrackDefaults['audio']> = {};
+    const vol = attempt(() => num(a.volume, 'volume', 0, 16));
+    if (a.volume !== undefined && vol !== undefined) audio.volume = vol;
+    const pt = attempt(() => oneOf(a.panType, 'panType', PAN_MODES));
+    if (a.panType !== undefined && pt) audio.panType = pt;
+    const fx = attempt(() => chain(a.audioEffects, 'audioEffects', (x, q) => validateAudioEffect(x, q, FORMAT_VERSION)));
+    if (a.audioEffects !== undefined && fx?.length) audio.audioEffects = fx;
+    if (Object.keys(audio).length) out.audio = audio;
+  }
+  if (o.video && typeof o.video === 'object') {
+    const d = o.video as Record<string, unknown>;
+    const video: NonNullable<TrackDefaults['video']> = {};
+    if (d.compositeMode !== undefined && isCompositeMode(d.compositeMode)) video.compositeMode = d.compositeMode;
+    const fx = attempt(() => chain(d.videoEffects, 'videoEffects', (x, q) => validateEffect(x, q, FORMAT_VERSION)));
+    if (d.videoEffects !== undefined && fx?.length) video.videoEffects = fx;
+    if (Object.keys(video).length) out.video = video;
+  }
+  return out;
 }

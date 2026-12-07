@@ -12,7 +12,8 @@
  */
 
 import { Block, VegFormatError, VegRangeError, kid, kids, listOf, lists, readChunks, type VegChunk } from './riff.ts';
-import type { VegAudioFx, VegDocument, VegEffect, VegEnvelope, VegEvent, VegGenerator, VegIssue, VegMedia, VegPanCrop, VegParamKey, VegSettings, VegSubclip, VegTake, VegTrack, VegValue } from './document.ts';
+import type { VegAudioFx, VegDocument, VegEffect, VegEnvelope, VegEvent, VegGenerator, VegIssue, VegMedia, VegMotion, VegMotionKey, VegPanCrop, VegParamKey, VegSettings, VegSubclip, VegTake, VegTrack, VegValue } from './document.ts';
+import type { NativeMask, NativeMaskAnchor, NativeMaskKey, NativeMaskPath } from '../model.ts';
 
 export const PROJECT_TYPE = '46C429EF-904A-11D2-8722-00C04F8EDB8A';
 
@@ -48,6 +49,8 @@ const G = {
   audioTrackFx: 'F79298F4-5695-4B17-9DDB-19A0912D39F3',
   audioEventFx: 'B66A95CE-5946-48AB-A4F4-F88C95ACDC1D',
   trackMotion: 'D24DF987-1842-4A39-B079-9E4379485A38',
+  parentMotion: 'B12F5229-C44C-413E-84BD-A6EFF5746218',
+  motion: 'CD6915D8-117A-45D6-8CCD-BE37A6C3BC9D',
   markers: '90020EF4-392D-11D2-86C7-00C04F8EDB8A',
   marker: 'ABF76256-392D-11D2-86C7-00C04F8EDB8A',
   ofxHost: 'A2FC1A41-01F6-460E-AE5A-2BE4AF57B92E',
@@ -362,7 +365,102 @@ function panCropOf(b: Block): VegPanCrop | undefined {
     }));
   })();
   const masks = all.some((c) => c.type === 'MSKL' && inner(c.body).length > 0) && !!all.find((c) => c.name === 'KFRS' && c.body.length >= 4 && c.body.u32(0) !== 0);
-  return { keepAspect: (flags & 1) !== 0, fill: (flags & 2) !== 0, size: [s.u32(0x2c), s.u32(0x30)], keys, masks };
+  const mask = maskOf(all, flags);
+  return { keepAspect: (flags & 1) !== 0, fill: (flags & 2) !== 0, size: [s.u32(0x2c), s.u32(0x30)], keys, masks, ...(mask ? { mask } : {}) };
+}
+
+/** Bounds on a kept mask (a mask beyond them keeps what fits and its raw list when small enough). */
+export const MASK_LIMITS = { keys: 2000, paths: 64, anchors: 2000, raw: 256 * 1024 };
+
+/**
+ * The Pan/Crop masks (0.2.2, for preservation): every mask keyframe (MSKK:
+ * MSKB time i64 at 0, curve u32 at 0x10), its paths (PATH: PTHB id i64 at 0,
+ * feather amount f64 at 0x10, flags u32 at 0x18 — 1 closed, 2 antialias, 4
+ * negative in older files — feather kind i32 at 0x1C, opacity f64 at 0x20,
+ * mode i32 at 0x28) and their anchors (ANCP: id i64 at 0, point f64×2 at
+ * 0x08, incoming and outgoing tangent ends f64×2 at 0x18 and 0x28, kind i32 at
+ * 0x38). Layout as BananaV b90f413 reads it. Undefined when there is no mask.
+ */
+function maskOf(all: { name: string; type?: string; body: Block }[], flags: number): NativeMask | undefined {
+  const list = all.find((c) => c.type === 'MSKL');
+  const on = !!all.find((c) => c.name === 'KFRS' && c.body.length >= 4 && c.body.u32(0) !== 0);
+  if (!list) return undefined;
+  const keys: NativeMaskKey[] = [];
+  for (const k of inner(list.body).filter((c) => c.type === 'MSKK').slice(0, MASK_LIMITS.keys)) {
+    const parts = inner(k.body);
+    const hd = parts.find((c) => c.name === 'MSKB' && !c.type)?.body;
+    if (!hd || !hd.has(0, 0x14)) continue;
+    const paths: NativeMaskPath[] = [];
+    const pl = parts.find((c) => c.type === 'PTHL');
+    for (const pc of pl ? inner(pl.body).filter((c) => c.type === 'PATH').slice(0, MASK_LIMITS.paths) : []) {
+      const pp = inner(pc.body);
+      const ph = pp.find((c) => c.name === 'PTHB' && !c.type)?.body;
+      if (!ph || !ph.has(0, 0x2c)) continue;
+      const al = pp.find((c) => c.type === 'ANCL');
+      const anchors: NativeMaskAnchor[] = (al ? inner(al.body).filter((c) => c.name === 'ANCP' && c.body.has(0, 0x3c)) : []).slice(0, MASK_LIMITS.anchors).map(({ body: a }) => ({
+        id: Number(a.i64(0)), x: a.f64(0x08), y: a.f64(0x10), inX: a.f64(0x18), inY: a.f64(0x20), outX: a.f64(0x28), outY: a.f64(0x30), kind: a.i32(0x38),
+      }));
+      const pf = ph.u32(0x18);
+      paths.push({ id: Number(ph.i64(0)), closed: (pf & 1) !== 0, antialias: (pf & 2) !== 0, mode: ph.i32(0x28), opacity: ph.f64(0x20), feather: ph.i32(0x1c), featherAmount: ph.f64(0x10), flags: pf, anchors });
+    }
+    keys.push({ time: Number(hd.i64(0)), curve: hd.u32(0x10), paths });
+  }
+  // Every Pan/Crop can hold an empty mask list: only paths (or the switch on) make a mask.
+  if (!keys.some((k) => k.paths.length) && !on) return undefined;
+  const bytes = list.body.bytes(0, list.body.length);
+  const raw = bytes.length <= MASK_LIMITS.raw ? base64(bytes) : undefined;
+  return { enabled: on, applyToFx: (flags & 4) !== 0, keys, ...(raw ? { raw } : {}) };
+}
+
+function base64(b: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+/**
+ * A Track Motion record: a header (its size, switches, the project aspect at
+ * 0x14, the list count at 0x1C), then up to three lists (Position, 2D Shadow,
+ * 2D Glow), each a count and keys that start with their own size. Keys are
+ * read by their size field: at least 0xB8 bytes (the vectors and a
+ * smoothness at 0xB0); halo keys of 0xD8 and more hold a color at 0xB0, blur
+ * 0xC0, intensity 0xC8 and smoothness 0xD0.
+ */
+function motionOf(b: Block): VegMotion {
+  const headerSize = b.u32(0);
+  if (headerSize < 0x20 || headerSize > b.length) throw new VegRangeError(`A Track Motion record has an unexpected header size (${headerSize}).`);
+  const m: VegMotion = { headerSize, flags: b.u32(4), aspect: b.f64(0x14), lists: [], bytes: b.bytes(0, b.length), exact: false };
+  const count = Math.min(b.u32(0x1c), 3);
+  let at = headerSize;
+  const vec = (o: number) => [b.f64(o), b.f64(o + 8), b.f64(o + 16), b.f64(o + 24)];
+  let complete = true;
+  for (let l = 0; l < count; l++) {
+    if (!b.has(at, 4)) { complete = false; break; }
+    const n = b.u32(at);
+    at += 4;
+    const keys: VegMotionKey[] = [];
+    for (let k = 0; k < Math.min(n, MAX.keys); k++) {
+      const size = b.has(at, 4) ? b.u32(at) : 0;
+      if (size < 0xb8 || !b.has(at, size)) { complete = false; break; }
+      const key: VegMotionKey = {
+        size, curve: b.i32(at + 4), time: b.i64(at + 8),
+        pivot: vec(at + 0x10), position: vec(at + 0x30), scale: vec(at + 0x50), rotation: vec(at + 0x70), extra: vec(at + 0x90),
+        smoothness: b.f64(at + 0xb0),
+      };
+      if (l > 0 && size >= 0xd8) {
+        key.color = [b.f32(at + 0xb0), b.f32(at + 0xb4), b.f32(at + 0xb8), b.f32(at + 0xbc)];
+        key.blur = b.f64(at + 0xc0);
+        key.intensity = b.f64(at + 0xc8);
+        key.smoothness = b.f64(at + 0xd0);
+      }
+      keys.push(key);
+      at += size;
+    }
+    if (keys.length < n) complete = false;
+    m.lists.push(keys);
+  }
+  m.exact = complete && (at === b.length || (at < b.length && b.bytes(at, b.length - at).every((x) => x === 0)));
+  return m;
 }
 
 function takeOf(b: Block): VegTake {
@@ -455,8 +553,16 @@ function trackOf(r: Reader, list: VegChunk, index: number): VegTrack | null {
       kind: h.u32(0x0c), name: h.utf16(cb, h.u32(0x10)), flags: h.u32(0x04), headerSize: cb,
       effects: [...effectsOf(r, listOf(list, G.trackFx), `${where} FX`), ...effectsOf(r, listOf(list, G.trackFx2), `${where} FX`)],
       audioFx: [], audioFxUnread: false, envelopes: envelopesOf(r, listOf(list, G.trackEnvelopes), where),
-      motion: !!listOf(list, G.trackMotion), events: [],
+      events: [],
     };
+    for (const [list2, key, label] of [[G.trackMotion, 'motion', 'Track Motion'], [G.parentMotion, 'parentMotion', 'Parent Motion']] as const) {
+      const ml = listOf(list, list2);
+      if (!ml) continue;
+      const c = kid(ml, G.motion);
+      if (!c) { r.issues.push({ where: `${where} ${label}`, message: `A ${label} list without its record was skipped.` }); continue; }
+      const got = r.guard(`${where} ${label}`, undefined, () => motionOf(r.block(c)));
+      if (got) t[key] = got;
+    }
     const evList = listOf(list, G.trackHeader);
     t.events = lists(evList, G.event).map((c, i) => eventOf(r, c, `event ${i + 1} of ${where}`)).filter((e): e is VegEvent => !!e);
     const afx = kid(listOf(list, G.audioTrackFx), G.audioTrackFx);
@@ -472,6 +578,9 @@ function trackOf(r: Reader, list: VegChunk, index: number): VegTrack | null {
       const p = a.f32(0x10);
       if (Number.isFinite(v) && v >= 0) t.volume = v;
       if (Number.isFinite(p)) t.pan = Math.max(-1, Math.min(1, p));
+      t.audioSettingsSize = a.length;
+      // Polarity (BananaV b90f413 reads a word at 0x1FC as Invert Phase; not observed set in the corpus).
+      if (a.has(0x1fc, 4)) t.invertPhase = a.u32(0x1fc) !== 0;
     });
     const vt = kid(listOf(list, G.videoTrackList), G.videoTrack);
     if (vt) r.guard(`${where} video settings`, undefined, () => {

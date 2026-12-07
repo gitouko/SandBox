@@ -5,6 +5,8 @@
  * value can be traced to its record. See `docs/veg-format.md`.
  */
 
+import type { NativeMask } from '../model.ts';
+
 /** A plug-in parameter's value as the file holds it. */
 export type VegValue = { kind: 'number'; value: number } | { kind: 'integer'; value: number } | { kind: 'numbers'; value: number[] } | { kind: 'text'; value: string };
 
@@ -82,6 +84,8 @@ export interface VegPanCrop {
   keys: VegPanCropKey[];
   /** The record has mask keyframes. */
   masks: boolean;
+  /** The masks as read (0.2.2), when the record has any. */
+  mask?: NativeMask;
 }
 
 export interface VegTake {
@@ -132,6 +136,9 @@ export interface VegTrack {
   headerSize: number;
   volume?: number;
   pan?: number;
+  /** The audio track settings item's size, and its word at 0x1FC read as polarity (0.2.2; see veg-format.md). */
+  audioSettingsSize?: number;
+  invertPhase?: boolean;
   compositeMode?: number;
   /** Custom compositing (mode 0xFFFFFFFF): the compositor plug-in's class, from the video track block (0x6C). */
   compositor?: string;
@@ -141,8 +148,48 @@ export interface VegTrack {
   audioFx: VegAudioFx[];
   audioFxUnread: boolean;
   envelopes: VegEnvelope[];
-  motion: boolean;
+  /** Track Motion and Parent Motion records (video tracks), when present. */
+  motion?: VegMotion;
+  parentMotion?: VegMotion;
   events: VegEvent[];
+}
+
+/**
+ * A Track Motion keyframe as the file holds it: 4-component vectors of
+ * doubles (the 2D values in the first two; see docs/veg-format.md for what
+ * each is known or inferred to be). Halo keys (2D Shadow, 2D Glow) also hold
+ * a color (blue, green, red, alpha floats), a blur and an intensity.
+ */
+export interface VegMotionKey {
+  /** The key record's own size field. */
+  size: number;
+  curve: number;
+  /** 100 ns from the project's start. */
+  time: bigint;
+  pivot: number[];
+  position: number[];
+  scale: number[];
+  rotation: number[];
+  /** The vector at 0x90 (observed (1, 0, 0, 0)); not interpreted. */
+  extra: number[];
+  smoothness: number;
+  color?: [number, number, number, number];
+  blur?: number;
+  intensity?: number;
+}
+
+export interface VegMotion {
+  headerSize: number;
+  /** Switch word: 0x08 2D Shadow on, 0x10 2D Glow on (BananaV's reading); others kept. */
+  flags: number;
+  /** The project shape the record was made for (width over height). */
+  aspect: number;
+  /** Position, 2D Shadow, 2D Glow. */
+  lists: VegMotionKey[][];
+  /** The whole record, kept for later interpretation. */
+  bytes: Uint8Array;
+  /** Every list and key was read to the end of the record (trailing zero padding allowed). */
+  exact: boolean;
 }
 
 export interface VegSubclip {

@@ -8,6 +8,9 @@
  *   audio plug-in names in chains, generator names in media entries;
  * - BananaV's tables (class GUIDs of VEGAS's DirectX audio plug-ins; noted
  *   `bananav`), which the file's own names confirm wherever both exist;
+ * - a VEGAS missing-plug-in list posted publicly (`list`: names next to class
+ *   GUIDs and an "isOFX: False" flag, as VEGAS reports them; 0.2.2), for names
+ *   only: settings of those classes are not interpreted unless noted;
  * - inference (`inferred`): a legacy class whose preset names and settings
  *   layout point to one effect. Inferred identities are reported as such
  *   until a VEGAS diagnostic or a controlled test confirms them.
@@ -16,13 +19,13 @@
  * listed with its presets as hints only.
  */
 
-export type IdentitySource = 'file' | 'bananav' | 'inferred' | 'unknown';
+export type IdentitySource = 'file' | 'bananav' | 'list' | 'inferred' | 'unknown';
 
 export interface VideoFxIdentity {
   name: string;
   source: IdentitySource;
   /** SandBox's component and how the native parameters map to it (`nativeFx.ts`). */
-  sandbox?: 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map';
+  sandbox?: 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map' | 'gaussian-blur' | 'linear-blur';
   /** Why an inferred identity is believed, for the report. */
   evidence?: string;
 }
@@ -36,10 +39,10 @@ const OFX: Record<string, VideoFxIdentity> = {
   mirror: { name: 'Mirror', source: 'file', sandbox: 'mirror' },
   spherize: { name: 'Spherize', source: 'file', sandbox: 'spherize' },
   bumpmapfilter: { name: 'Bump Map', source: 'file', sandbox: 'bump-map' },
-  gaussianblur: { name: 'Gaussian Blur', source: 'file' },
+  gaussianblur: { name: 'Gaussian Blur', source: 'file', sandbox: 'gaussian-blur' },
   cookiecutter: { name: 'Cookie Cutter', source: 'file' },
   radialpixelate: { name: 'Radial Pixelate', source: 'file' },
-  linearblur: { name: 'Linear Blur', source: 'file' },
+  linearblur: { name: 'Linear Blur', source: 'file', sandbox: 'linear-blur' },
   unsharpmask: { name: 'Unsharp Mask', source: 'file' },
   starburstvelvetmatter: { name: 'Starburst', source: 'file' },
   lensflare: { name: 'Lens Flare', source: 'file' },
@@ -56,6 +59,22 @@ const NATIVE_VIDEO: Record<string, VideoFxIdentity> = {
     name: 'Invert (legacy)', source: 'inferred', sandbox: 'invert',
     evidence: 'preset "100% Inversion"; its settings are one 64-bit number in 0–1 (1 for that preset)',
   },
+  '8DBE8301-D9A5-4FD5-8901-1D8BF4D3A6C0': {
+    name: 'Linear Blur (legacy)', source: 'inferred', sandbox: 'linear-blur',
+    evidence: 'its settings are two 64-bit numbers, read as Angle (degrees) and Amount (0–1) in the order of the OFX Linear Blur; the values seen (0, and 0.05–0.1 animated to 0) fit them',
+  },
+  // Names from the public VEGAS plug-in list (vegascreativesoftware.info forum, "Plugin Missing - Common Numbering System?").
+  'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538': { name: 'Deform (legacy)', source: 'list' },
+  'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E': { name: 'Swirl (legacy)', source: 'list' },
+  'C8E20570-4059-4EDF-9CAE-EEF966DF3B19': { name: 'Pinch/Punch (legacy)', source: 'list' },
+  'D9A65BA3-0D06-11D2-9AAC-00A0C99B12C5': { name: 'Film Effects (legacy)', source: 'list' },
+  '1EF9E213-8361-48F6-9911-7221ED1DBC4A': { name: 'Light Rays (legacy)', source: 'list' },
+  'B892D510-9487-4022-B261-738123B55E47': { name: 'TV Simulator (legacy)', source: 'list' },
+  '300F2F5F-D7C7-48BE-B796-90FC740B654E': { name: 'Gradient Map (legacy)', source: 'list' },
+  '0065ED0E-1232-42BF-A455-133867EE9A4A': { name: 'Soft Contrast (legacy)', source: 'list' },
+  '929DBBC0-641E-4887-BB4E-1A0CC2697101': { name: 'Rays (legacy)', source: 'list' },
+  '56122D6B-4FD1-481A-8700-3F79603E2D1C': { name: 'Glint (legacy)', source: 'list' },
+  'B78CBE2C-9292-4C7C-9682-5D8A71CC984B': { name: 'Film Grain (legacy)', source: 'list' },
 };
 
 export function videoFxIdentity(layout: string, plugin: string): VideoFxIdentity {

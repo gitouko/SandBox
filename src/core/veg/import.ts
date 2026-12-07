@@ -20,14 +20,16 @@ import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, P
 import { DEFAULT_SETTINGS, newId, sortEvents } from '../model.ts';
 import { TICKS_PER_SECOND, frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
 import { EFFECT_INFO, type Effect } from '../effects.ts';
-import { createAudioEffect, type AudioEffect } from '../audioEffects.ts';
+import { neutralEffect, type AudioEffect } from '../audioEffects.ts';
 import { normalizeCompositing, type CompositeMode } from '../compositing.ts';
 import { defaultPanState } from '../pancrop.ts';
-import type { VegAudioFx, VegDocument, VegEffect, VegEvent, VegMedia, VegPanCrop, VegTrack } from './document.ts';
+import type { VegAudioFx, VegDocument, VegEffect, VegEvent, VegMedia, VegMotion, VegMotionKey, VegPanCrop, VegTrack } from './document.ts';
+import { DEFAULT_GLOW, DEFAULT_SHADOW, IDENTITY_BOX, createHalo, isIdentityBox, type Halo, type HaloKey, type HaloLook, type MotionKey, type TrackMotion } from '../motion.ts';
+import { ENVELOPE_INFO, type EnvelopeKind, type EnvelopePoint, type TrackEnvelope } from '../envelopes.ts';
 import { versionLabel } from './document.ts';
 import { NATIVE_CURVES } from './read.ts';
 import { DEFAULT_TRACK_AUDIO_FX, audioFxName, generatorIdentity, videoFxIdentity } from './catalog.ts';
-import { MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
+import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
 import { MAX_OFX_KEYS } from '../model.ts';
 import { audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx, type NativeParamKey, type NativeValue, type SandboxVideoKind } from './nativeFx.ts';
 
@@ -275,7 +277,9 @@ function mapPanCrop(ctx: Context, pc: VegPanCrop | undefined, keepAspect: boolea
     if (pc.keys.some((k) => Math.abs(k.px - k.cx) > 1e-6 || Math.abs(k.py - k.cy) > 1e-6) && new Set(pc.keys.map((k) => k.angle)).size > 1) ctx.report.add('pan-pivot', 'partial', 'processing', 'Pan/Crop rotation about a pivot other than the box center is interpolated about the center', where);
   }
   if (!pc.fill) ctx.report.add('pan-no-fill', 'unsupported', 'processing', 'Pan/Crop with "Stretch to fill frame" off is shown filling the frame', where);
-  if (pc.masks) ctx.report.add('pan-mask', 'unsupported', 'processing', 'Pan/Crop masks are not supported (the event shows unmasked)', where);
+  // 0.2.2: the mask's paths, anchors, tangents, modes, feathering and keyframes are kept with the event (not applied yet).
+  if (pc.masks) ctx.report.add('pan-mask', 'preserved', 'processing', 'Pan/Crop masks: kept with the event (paths, keyframes, modes, feathering) but not applied yet — the event shows unmasked', where, { native: `${pc.mask?.keys.length ?? 0} mask keyframe${pc.mask?.keys.length === 1 ? '' : 's'}, ${new Set(pc.mask?.keys.flatMap((k) => k.paths.map((x) => x.id)) ?? []).size} path${new Set(pc.mask?.keys.flatMap((k) => k.paths.map((x) => x.id)) ?? []).size === 1 ? '' : 's'}` });
+  else if (pc.mask?.keys.some((k) => k.paths.length)) ctx.report.add('pan-mask-off', 'preserved', 'structure', 'Pan/Crop masks switched off: kept with the event', where);
   const out: PanCrop = { keepAspect, keys };
   if (pc.size[0] > 0 && pc.size[1] > 0 && (pc.size[0] !== src[0] || pc.size[1] !== src[1])) out.ref = [pc.size[0], pc.size[1]];
   return out;
@@ -467,7 +471,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       }
       records.push(record(ctx, fx, 'video-fx', ident.name, pos, offset, where));
       const hint = ident.source === 'unknown' && fx.preset ? ` — preset "${fx.preset}"` : '';
-      ctx.report.add('fx-unsupported', 'preserved', 'processing', `${ident.name}${ident.source === 'unknown' ? '' : ''}: kept, not rendered`, where, { native: `${fx.plugin}${hint}` });
+      ctx.report.add('fx-unsupported', 'preserved', 'processing', `${ident.name}${ident.source === 'list' ? ' (named by a VEGAS plug-in list; its settings are not read yet)' : ''}: kept, not rendered`, where, { native: `${fx.plugin}${hint}` });
     }
     if (isBefore) position++; // Pan/Crop's place
   }
@@ -481,6 +485,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   }
   if (v.video && v.video.undersample < 1) ctx.report.add('undersample', 'unsupported', 'processing', 'Undersample rates are not supported', where, { native: String(v.video.undersample) });
   if (records.length) e.native = { ...e.native!, records: records.slice(0, MAX_NATIVE_RECORDS) };
+  if (v.panCrop?.mask) e.native = { ...e.native!, mask: v.panCrop.mask };
   return e;
 }
 
@@ -527,6 +532,130 @@ function settingsOf(doc: VegDocument, report: Report): ProjectSettings {
   return out;
 }
 
+/** The chunk class of Track Motion records (kept on the track as a native record). */
+const NATIVE_MOTION = 'CD6915D8-117A-45D6-8CCD-BE37A6C3BC9D';
+
+/**
+ * A native Track Motion as SandBox's (`motion.ts`). The file measures in
+ * units of half the frame's height, x across the project aspect, y up; sizes
+ * are half extents; angles are radians (the 2D angle is the third
+ * component). These units and directions come from the file layout and
+ * BananaV's notes and are not yet compared with VEGAS renders: the report
+ * says so. Values SandBox does not interpret (depth, the 3D angles, the
+ * vector at 0x90) are reported when they differ from what a 2D motion holds,
+ * and the whole record stays kept on the track.
+ */
+function motionFromNative(ctx: Context, vm: VegMotion, index: number, label: string): TrackMotion | null {
+  const a = Number.isFinite(vm.aspect) && vm.aspect > 1e-6 ? vm.aspect : ctx.frame[0] / ctx.frame[1];
+  const fin = (v: number, d = 0) => (Number.isFinite(v) ? v : d);
+  const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, fin(v)));
+  const deg = (r: number) => clamp((fin(r) * 180) / Math.PI, -1e6, 1e6);
+  const where = { track: index };
+  let others = false;
+  const timeOf = (k: VegMotionKey) => Math.max(0, unitsToTicks(k.time));
+  const dedupe = <K extends { time: Ticks }>(keys: K[]) => keys.sort((x, y) => x.time - y.time).filter((k, i, all) => i === 0 || k.time !== all[i - 1].time);
+  const [moves = [], shadows = [], glows = []] = vm.lists;
+  const keys: MotionKey[] = dedupe(moves.map((k): MotionKey => {
+    if (Math.abs(fin(k.rotation[0])) > 1e-9 || Math.abs(fin(k.rotation[1])) > 1e-9 || Math.abs(fin(k.position[2])) > 1e-9 || Math.abs(fin(k.extra[0], 1) - 1) > 1e-9 || k.extra.slice(1, 3).some((v) => Math.abs(fin(v)) > 1e-9)) others = true;
+    const key: MotionKey = {
+      time: timeOf(k), interp: nativeInterp(k.curve),
+      x: clamp(k.position[0] / (2 * a), -1e4, 1e4), y: clamp(k.position[1] / 2, -1e4, 1e4),
+      w: clamp(k.scale[0] / a, -1e4, 1e4), h: clamp(k.scale[1], -1e4, 1e4),
+      orientation: 0, rotation: deg(k.rotation[2]),
+      px: clamp(k.pivot[0] / (2 * a), -1e4, 1e4), py: clamp(k.pivot[1] / 2, -1e4, 1e4),
+    };
+    const smooth = clamp(k.smoothness * 100, 0, 100);
+    if (smooth) key.smoothness = smooth;
+    return key;
+  })).slice(0, MAX_MOTION_KEYS);
+  if (!keys.length) keys.push({ time: 0, interp: 'linear', ...IDENTITY_BOX });
+  const halo = (list: VegMotionKey[], on: boolean, look: HaloLook): Halo | undefined => {
+    if (!list.length) return on ? { ...createHalo(look), on } : undefined;
+    const hk = dedupe(list.map((k): HaloKey => {
+      const [b, g, r, al] = k.color ?? [look.color[2], look.color[1], look.color[0], look.color[3]];
+      return {
+        time: timeOf(k), interp: nativeInterp(k.curve),
+        x: clamp(k.position[0] / (2 * a), -1e4, 1e4), y: clamp(k.position[1] / 2, -1e4, 1e4),
+        sx: clamp(k.scale[0], -1e4, 1e4), sy: clamp(k.scale[1], -1e4, 1e4), rotation: deg(k.rotation[2]),
+        color: [clamp(r, 0, 1), clamp(g, 0, 1), clamp(b, 0, 1), clamp(al, 0, 1)],
+        blur: clamp(k.blur ?? look.blur, 0, 1), intensity: clamp(k.intensity ?? look.intensity, 0, 1),
+      };
+    })).slice(0, MAX_MOTION_KEYS);
+    return { on, keys: hk };
+  };
+  const shadowOn = (vm.flags & 0x08) !== 0;
+  const glowOn = (vm.flags & 0x10) !== 0;
+  const m: TrackMotion = { keys };
+  const shadow = halo(shadows, shadowOn, DEFAULT_SHADOW);
+  const glow = halo(glows, glowOn, DEFAULT_GLOW);
+  if (shadow) m.shadow = shadow;
+  if (glow) m.glow = glow;
+  const moving = !keys.every(isIdentityBox);
+  ctx.report.add('track-motion', 'inferred', 'processing', `${label} carried over: position, size, flips, rotation and its center, keyframes and their curves (units and directions read from the file layout; not yet compared with VEGAS renders)`, where, { native: `${moves.length} position key${moves.length === 1 ? '' : 's'}${moving ? '' : ', the picture where it is'}` });
+  if (shadowOn || glowOn) ctx.report.add('track-motion-halo', 'inferred', 'processing', '2D Shadow and 2D Glow carried over: offset, scale, color, blur and intensity (SandBox\'s own blur; not yet compared with VEGAS renders)', where, { native: [shadowOn ? '2D Shadow' : '', glowOn ? '2D Glow' : ''].filter(Boolean).join(', ') });
+  if (keys.some((k) => k.smoothness)) ctx.report.add('track-motion-smoothness', 'partial', 'processing', `${label} smoothness is kept but not applied (motion follows the keyframe curves)`, where);
+  if (others) ctx.report.add('track-motion-3d', 'partial', 'processing', `${label} values SandBox does not interpret (depth, 3D angles or orientation) are kept, not applied`, where);
+  if (vm.flags & ~0x19) ctx.report.add('track-motion-flags', 'preserved', 'structure', `${label} switches SandBox does not interpret were kept`, where, { native: `0x${vm.flags.toString(16)}` });
+  return m;
+}
+
+/**
+ * Native track envelope numbers (BananaV b90f413's reader and its VEGAS
+ * samples): 0 volume and 1 pan on audio tracks, 29 composite level on video
+ * tracks, 31 mute on either. Point values are VEGAS's own units, which
+ * SandBox's envelopes keep (`envelopes.ts`); curves are the fade numbers
+ * (0 hold, ±2 fast/slow, ±4 smooth/sharp, others linear).
+ */
+const NATIVE_ENVELOPES: Record<number, { kind: EnvelopeKind; type: 'audio' | 'video' | 'both' }> = {
+  0: { kind: 'volume', type: 'audio' },
+  1: { kind: 'pan', type: 'audio' },
+  29: { kind: 'level', type: 'video' },
+  31: { kind: 'mute', type: 'both' },
+};
+const envelopeCurve = (n: number): Interp => (n === 0 ? 'hold' : n === 2 ? 'fast' : n === -2 ? 'slow' : n === 4 ? 'smooth' : n === -4 ? 'sharp' : 'linear');
+
+function mapEnvelopes(ctx: Context, t: VegTrack, type: 'audio' | 'video', index: number, unread: string[]): TrackEnvelope[] {
+  const out: TrackEnvelope[] = [];
+  for (const env of t.envelopes) {
+    const known = NATIVE_ENVELOPES[env.kind];
+    const name = known ? ENVELOPE_INFO[known.kind].label : `kind ${env.kind}`;
+    if (!known || (known.type !== 'both' && known.type !== type)) {
+      ctx.report.add('track-envelope', 'unsupported', 'processing', 'Track envelopes of kinds SandBox does not have are not applied', { track: index }, { native: `envelope ${name}` });
+      // Noted on the track, so the current report still lists it after saving and reopening.
+      unread.push(`envelope ${env.kind} (${env.points.length} points)`);
+      continue;
+    }
+    if (out.some((e) => e.kind === known.kind)) {
+      ctx.report.add('track-envelope-twice', 'unsupported', 'processing', 'A second envelope of one kind on a track is not applied', { track: index }, { native: `envelope ${name}` });
+      continue;
+    }
+    const info = ENVELOPE_INFO[known.kind];
+    let clamped = false;
+    const points: EnvelopePoint[] = [];
+    for (const p of env.points) {
+      if (!Number.isFinite(p.value)) continue;
+      const time = Math.max(0, unitsToTicks(p.time));
+      let value = info.discrete ? (p.value >= 0.5 ? 1 : 0) : Math.min(info.max, Math.max(info.min, p.value));
+      if (!info.discrete && value !== p.value) clamped = true;
+      value = Math.round(value * 1e6) / 1e6;
+      const point: EnvelopePoint = { time, value, interp: info.discrete ? 'hold' : envelopeCurve(p.curve) };
+      if (points.length && points[points.length - 1].time === time) points[points.length - 1] = point;
+      else points.push(point);
+    }
+    points.sort((a, b) => a.time - b.time);
+    if (!points.length) { ctx.report.add('track-envelope-empty', 'unreadable', 'binary', 'An envelope with no readable points was skipped', { track: index }, { native: `envelope ${name}` }); continue; }
+    out.push({ kind: known.kind, points });
+    const neutral = points.every((p) => p.value === info.initial);
+    ctx.report.add(neutral ? 'track-envelope-neutral' : 'track-envelope-mapped', 'inferred', 'processing',
+      neutral
+        ? `Track ${name} envelope carried over (it changes nothing: every point at ${known.kind === 'pan' ? 'the center' : known.kind === 'volume' ? '0 dB' : known.kind === 'level' ? '100 %' : 'unmuted'})`
+        : `Track ${name} envelope carried over: points, values and curves (units and curve numbers as BananaV's VEGAS samples show them; not yet compared with VEGAS renders)`,
+      { track: index }, { native: `envelope ${env.kind}, ${points.length} point${points.length === 1 ? '' : 's'}` });
+    if (clamped) ctx.report.add('track-envelope-clamped', 'partial', 'processing', `Track ${name} envelope values outside SandBox's range were limited to it`, { track: index }, { native: `envelope ${env.kind}` });
+  }
+  return out;
+}
+
 function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
   const type = t.kind === 3 ? 'video' : t.kind === 2 ? 'audio' : null;
   if (!type) { ctx.report.add('track-kind', 'unreadable', 'structure', 'Tracks of an unknown kind were skipped', { track: index }, { native: `kind ${t.kind}` }); return null; }
@@ -541,7 +670,9 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       if (t.compositeMode === 0xffffffff && t.compositor) {
         // Custom compositing: a compositor plug-in (its class is kept on the track).
         records.push({ kind: 'compositor', plugin: t.compositor, name: `Custom compositor {${t.compositor}}`, layout: 'track' });
-        ctx.report.add('composite-custom', 'unsupported', 'processing', 'Custom track compositing (a compositor plug-in) is not supported: Source Alpha is used (the plug-in\'s class is kept)', { track: index }, { native: `mode -1, compositor {${t.compositor}}` });
+        // 0.2.2 research (THE EPICNESS OF FLIPPY): the track block names the class and nothing else (no
+        // settings, no separate compositor chunk), and no public source names this class, so it stays unidentified.
+        ctx.report.add('composite-custom', 'unsupported', 'processing', 'Custom track compositing by a compositor plug-in SandBox cannot identify (the file names its class and stores no settings for it): Source Alpha is used, the class is kept', { track: index }, { native: `mode -1, compositor {${t.compositor}}` });
       } else ctx.report.add('composite-unknown', 'unsupported', 'processing', 'Track compositing modes SandBox could not identify use Source Alpha', { track: index }, { native: `mode ${t.compositeMode === 0xffffffff ? -1 : t.compositeMode}` });
     }
     if (t.compositeLevel !== undefined) track.volume = t.compositeLevel;
@@ -560,12 +691,31 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       records.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: index }));
       ctx.report.add('track-fx-unsupported', 'preserved', 'processing', `Video Track FX ${ident.name}: kept, not rendered`, { track: index }, { native: fx.preset ? `${fx.plugin} — preset "${fx.preset}"` : fx.plugin });
     });
-    if (t.motion) ctx.report.add('track-motion', 'unsupported', 'processing', 'Track Motion is not supported', { track: index });
+    for (const [vm, parent] of [[t.motion, false], [t.parentMotion, true]] as const) {
+      if (!vm) continue;
+      const label = parent ? 'Parent Motion' : 'Track Motion';
+      const data = toBase64(vm.bytes);
+      const kept = data.length <= MAX_NATIVE_DATA;
+      const m = vm.exact ? motionFromNative(ctx, vm, index, label) : null;
+      if (m) {
+        if (parent) track.parentMotion = m; else track.motion = m;
+        records.push({ kind: 'track-motion', plugin: NATIVE_MOTION, name: label, layout: parent ? 'parent-motion' : 'motion', ...(kept ? { data } : {}), mapped: parent ? 'parentMotion' : 'motion' });
+      } else {
+        records.push({ kind: 'track-motion', plugin: NATIVE_MOTION, name: label, layout: parent ? 'parent-motion' : 'motion', ...(kept ? { data } : {}) });
+        ctx.report.add('track-motion-unread', 'unsupported', 'processing', `${label} records SandBox could not read completely are kept, not applied`, { track: index });
+      }
+      if (!kept) ctx.report.add('native-record-bounded', 'partial', 'binary', 'Part of a kept native effect was too large to keep (its settings, keyframes or parameters were shortened)', { track: index }, { native: label });
+    }
   } else {
     if (t.volume !== undefined) track.volume = Math.min(16, t.volume);
     if (t.pan) {
-      track.audioEffects = [createAudioEffect('pan', { pan: t.pan, mode: 'balance-0' })];
-      ctx.report.add('track-pan', 'inferred', 'processing', 'Track pan carried over as Stereo Pan/Balance (Balance 0 dB; the track\'s pan type is not read yet)', { track: index });
+      // 0.2.2: the track's own pan (0.2.1 carried it as a Stereo Pan effect in the Track FX chain).
+      track.pan = t.pan;
+      ctx.report.add('track-pan', 'inferred', 'processing', 'Track pan carried over as the track\'s pan, as Balance [0 dB] (the file\'s pan type is not read yet)', { track: index });
+    }
+    if (t.invertPhase) {
+      track.invertPhase = true;
+      ctx.report.add('track-phase', 'inferred', 'processing', 'Track polarity (Invert Phase) carried over (read where BananaV\'s VEGAS samples show it; not seen in this corpus)', { track: index });
     }
     // Track FX run before the track's pan (VEGAS's mixer): mapped ones go first, in chain order.
     const mappedFx: AudioEffect[] = [];
@@ -579,7 +729,8 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
           mappedFx.push(fx);
           records.push(audioRecord(a, i, fx.id));
           noteAll(ctx, notes, { track: index });
-          ctx.report.add('track-audio-fx-mapped', 'implemented', 'processing', `Audio Track FX ${name} (SandBox's own processing; VEGAS parity not yet compared)`, { track: index }, { native: name });
+          if (neutralEffect(fx)) ctx.report.add('track-audio-fx-neutral', 'implemented', 'processing', `Audio Track FX ${name} at settings that change nothing (VEGAS's defaults): carried over and skipped while neutral`, { track: index }, { native: name });
+          else ctx.report.add('track-audio-fx-mapped', 'implemented', 'processing', `Audio Track FX ${name} (SandBox's own processing; VEGAS parity not yet compared)`, { track: index }, { native: name });
           return;
         }
       }
@@ -591,9 +742,18 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
     if (mappedFx.length) track.audioEffects = [...mappedFx, ...(track.audioEffects ?? [])];
     if (t.audioFxUnread) ctx.report.add('track-audio-fx-unread', 'unreadable', 'binary', 'An Audio Track FX chain could not be read', { track: index });
   }
-  for (const env of t.envelopes) ctx.report.add('track-envelope', 'unsupported', 'processing', 'Track envelopes are not supported', { track: index }, { native: `envelope kind ${env.kind}${env.kind === 0 ? ' (volume)' : env.kind === 1 ? ' (pan)' : ''}` });
-  if (t.flags) ctx.report.add('track-flags', 'preserved', 'structure', 'Track switches SandBox does not interpret yet were noted', { track: index }, { native: `0x${t.flags.toString(16)}` });
-  if (records.length || t.flags) track.native = { ...(records.length ? { records: records.slice(0, MAX_NATIVE_RECORDS) } : {}), ...(t.flags ? { notes: [`flags 0x${t.flags.toString(16)}`] } : {}) };
+  const unreadEnvelopes: string[] = [];
+  const envelopes = mapEnvelopes(ctx, t, type, index, unreadEnvelopes);
+  if (envelopes.length) track.envelopes = envelopes;
+  // Track switches (0.2.2): bit 0 is Mute (BananaV's VEGAS samples); the other bits are kept as a note.
+  if (t.flags & 1) {
+    track.mute = true;
+    ctx.report.add('track-mute', 'inferred', 'processing', 'Track mute carried over (header bit 0, as BananaV\'s VEGAS samples read it; not seen in this corpus)', { track: index });
+  }
+  const rest = t.flags & ~1;
+  if (rest) ctx.report.add('track-flags', 'preserved', 'structure', 'Track switches SandBox does not interpret yet were noted (their meaning is unknown, so nothing is applied)', { track: index }, { native: `0x${rest.toString(16)}` });
+  const notes = [...(t.flags ? [`flags 0x${t.flags.toString(16)}`] : []), ...unreadEnvelopes].slice(0, 64);
+  if (records.length || notes.length) track.native = { ...(records.length ? { records: records.slice(0, MAX_NATIVE_RECORDS) } : {}), ...(notes.length ? { notes } : {}) };
   const events: TimelineEvent[] = [];
   for (const v of t.events) {
     const e = mapEvent(ctx, v, type, index);

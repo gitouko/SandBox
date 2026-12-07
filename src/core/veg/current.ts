@@ -1,0 +1,223 @@
+/**
+ * Native compatibility, then and now (0.2.2).
+ *
+ * The Original Import Report is the import's own findings, kept bounded with
+ * the project (`Project.native.original`): the source's identity (name,
+ * VEGAS version, size and hash), the import's counts, and each finding with a
+ * few of its places. Later work never rewrites it.
+ *
+ * The Current Compatibility Report is computed from the project as it is now,
+ * so it survives saving and reopening and follows every edit:
+ *
+ * - Native effect records are counted from the records themselves: kept and
+ *   not rendered; carried at import; recovered later (Re-evaluate); carried
+ *   and since removed by the user (its SandBox effect is gone, the native
+ *   settings remain kept).
+ * - What the project keeps without applying — Pan/Crop masks, custom
+ *   compositor classes, unread track motion parts, unknown track switches,
+ *   envelopes SandBox does not have, alternative takes — is read from the
+ *   kept data.
+ * - The import's other findings (unsupported properties that left nothing to
+ *   keep, inferred and partial interpretations) are carried from the original
+ *   record while their tracks or events still exist; where all of them were
+ *   deleted the finding no longer applies.
+ *
+ * A project imported before 0.2.2 has no original record: that is reported
+ * as missing history, never as "nothing unsupported".
+ */
+
+import type { Id, NativeRecord, OriginalFinding, OriginalImport, Project, Track } from '../model.ts';
+import type { CompatItem, CompatLocation, CompatStatus, ImportReport } from './import.ts';
+import { videoFxIdentity } from './catalog.ts';
+
+export const ORIGINAL_SCHEMA = 1;
+/** Places kept per original finding. */
+const PLACES = 8;
+/** Findings the original record keeps (the most significant first). */
+const KEEP = 600;
+const WHERE_LIMIT = 200;
+
+/** FNV-1a, 32 bits, as 8 hex digits: the native file's identity without keeping the file. */
+export function fnv1a(bytes: Uint8Array): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+const SIGNIFICANCE: CompatStatus[] = ['unreadable', 'unsupported', 'partial', 'inferred', 'preserved', 'implemented', 'verified'];
+
+/** The import's findings as the project keeps them (track indexes become track ids). */
+export function originalImport(report: ImportReport, project: Project, app: string, bytes?: Uint8Array): OriginalImport {
+  const sorted = report.items.slice().sort((a, b) => SIGNIFICANCE.indexOf(a.status) - SIGNIFICANCE.indexOf(b.status));
+  const findings: OriginalFinding[] = sorted.slice(0, KEEP).map((i) => {
+    const f: OriginalFinding = { code: i.code, status: i.status, area: i.area, title: i.title.slice(0, 600), count: i.count };
+    if (i.native) f.native = i.native.slice(0, 600);
+    const places = i.where.slice(0, PLACES).map((w) => {
+      const p: NonNullable<OriginalFinding['places']>[number] = {};
+      const track = project.tracks[w.track];
+      if (track) p.track = track.id;
+      if (w.event) p.event = w.event;
+      if (w.time !== undefined) p.time = Math.max(0, Math.round(w.time));
+      return p;
+    }).filter((p) => p.track || p.event);
+    if (places.length) f.places = places;
+    return f;
+  });
+  const out: OriginalImport = {
+    schema: ORIGINAL_SCHEMA, app,
+    counts: { tracks: report.tracks, events: report.events, skipped: report.skipped, media: report.media.length },
+    findings,
+  };
+  if (bytes) out.fingerprint = { size: bytes.length, fnv1a: fnv1a(bytes) };
+  return out;
+}
+
+export interface CurrentReport {
+  file: string;
+  label: string;
+  version: number;
+  original: OriginalImport | null;
+  counts: { tracks: number; events: number; media: number };
+  items: CompatItem[];
+  /** Effect records: carried at import, recovered later, removed by the user since, kept unrendered. */
+  effects: { carried: number; recovered: number; removed: number; kept: number };
+  /** Original findings that no longer apply: every track or event they concerned was removed. */
+  gone: { title: string; native?: string; count: number }[];
+}
+
+/** Findings the current report computes from the project itself (not carried from the original record). */
+const RECOMPUTED = new Set([
+  'fx-mapped', 'fx-inferred', 'fx-unsupported', 'track-fx-unsupported', 'track-audio-fx', 'track-audio-fx-mapped', 'track-audio-fx-neutral', 'track-audio-fx-default',
+  'track-audio-fx-pitch', 'audio-event-fx', 'audio-event-fx-mapped', 'transition', 'pan-mask', 'pan-mask-off', 'composite-custom', 'track-flags', 'takes', 'gen-unsupported',
+  'output-fx', 'track-fx-mapped', 'track-envelope', 'event-envelope',
+]);
+
+class Items {
+  readonly map = new Map<string, CompatItem>();
+  add(code: string, status: CompatStatus, area: CompatItem['area'], title: string, where?: CompatLocation, native?: string, count = 1): void {
+    const key = `${code}|${native ?? ''}|${title}`;
+    let item = this.map.get(key);
+    if (!item) { item = { code, status, area, title, ...(native ? { native } : {}), count: 0, where: [] }; this.map.set(key, item); }
+    item.count += count;
+    if (where && item.where.length < WHERE_LIMIT) item.where.push(where);
+  }
+}
+
+/** Every SandBox effect id the project holds (to tell whether a carried record's effect still exists). */
+function effectIds(p: Project): Set<Id> {
+  const ids = new Set<Id>();
+  for (const fx of p.outputEffects ?? []) ids.add(fx.id);
+  for (const a of Object.values(p.assets)) for (const fx of a.effects ?? []) ids.add(fx.id);
+  for (const t of p.tracks) {
+    for (const fx of t.videoEffects ?? []) ids.add(fx.id);
+    for (const fx of t.audioEffects ?? []) ids.add(fx.id);
+    for (const e of t.events) for (const fx of (e as { effects?: { id: Id }[] }).effects ?? []) ids.add(fx.id);
+  }
+  return ids;
+}
+
+/** The project's native compatibility as it is now; null for a project that did not come from a native file. */
+export function currentCompatibility(p: Project): CurrentReport | null {
+  if (!p.native) return null;
+  const items = new Items();
+  const ids = effectIds(p);
+  const effects = { carried: 0, recovered: 0, removed: 0, kept: 0 };
+  const trackIndex = new Map(p.tracks.map((t, i) => [t.id, i]));
+  const eventPlace = new Map<Id, CompatLocation>();
+  p.tracks.forEach((t, i) => { for (const e of t.events) eventPlace.set(e.id, { track: i, event: e.id, time: e.start }); });
+
+  const scopeName = (r: NativeRecord, where: 'event' | 'track' | 'output', track?: Track): string => {
+    if (where === 'output') return 'Video Output FX';
+    if (where === 'track') return track?.type === 'audio' ? 'Audio Track FX' : 'Video Track FX';
+    return r.kind === 'audio-fx' ? 'Audio Event FX' : 'Event FX';
+  };
+  const record = (r: NativeRecord, where: 'event' | 'track' | 'output', loc: CompatLocation | undefined, track?: Track) => {
+    if (r.kind === 'video-fx' || r.kind === 'audio-fx') {
+      const scope = scopeName(r, where, track);
+      if (r.mapped && ids.has(r.mapped)) {
+        const inferred = r.kind === 'video-fx' && videoFxIdentity(r.layout ?? '', r.plugin).source === 'inferred';
+        if (r.recovered) effects.recovered++; else effects.carried++;
+        items.add(r.recovered ? 'fx-recovered' : 'fx-carried', inferred ? 'inferred' : 'implemented', 'processing', `${r.name} (${scope}): rendered by SandBox${r.recovered ? ' — recovered after the import' : ''}${inferred ? ' (identity inferred)' : ''}${r.bypass ? ', bypassed' : ''}`, loc, r.plugin);
+      } else if (r.mapped) {
+        effects.removed++;
+        items.add('fx-removed', 'preserved', 'processing', `${r.name} (${scope}): carried over, since removed from its chain (the native settings stay kept)`, loc, r.plugin);
+      } else {
+        effects.kept++;
+        items.add('fx-kept', 'preserved', 'processing', `${r.name} (${scope}): kept, not rendered${r.bypass ? ' (bypassed in VEGAS)' : ''}`, loc, r.plugin);
+      }
+      return;
+    }
+    if (r.kind === 'transition') { items.add('transition', 'preserved', 'processing', 'Transition plug-in kept; the fade plays as a dissolve', loc, r.plugin); return; }
+    if (r.kind === 'compositor') { items.add('composite-custom', 'unsupported', 'processing', 'Custom track compositing by an unidentified compositor plug-in: Source Alpha is used, the class is kept', loc, r.plugin); return; }
+    if (r.kind === 'generator') { items.add('gen-kept', r.mapped ? 'implemented' : 'unsupported', 'processing', r.mapped ? `${r.name}: generated by SandBox` : `${r.name} (generated media): kept, not generated (the event shows nothing)`, loc, r.plugin); return; }
+    if (r.kind === 'take') { items.add('takes', 'preserved', 'structure', 'Alternative takes kept (the active one plays)', loc); return; }
+    if (r.kind === 'track-motion') return; // its parts are reported from the original findings below
+    items.add('record-kept', 'preserved', 'structure', `${r.name}: kept`, loc, r.plugin);
+  };
+
+  for (const r of p.native.records ?? []) record(r, 'output', undefined);
+  p.tracks.forEach((t, ti) => {
+    for (const r of t.native?.records ?? []) record(r, 'track', { track: ti }, t);
+    for (const n of t.native?.notes ?? []) {
+      if (n.startsWith('flags ')) {
+        const bits = parseInt(n.slice(8), 16) & ~1;
+        if (bits) items.add('track-flags', 'preserved', 'structure', 'Track switches SandBox does not interpret yet (kept as a note; nothing is applied)', { track: ti }, `0x${bits.toString(16)}`);
+      } else if (n.startsWith('envelope ')) items.add('track-envelope', 'unsupported', 'processing', 'Track envelope of a kind SandBox does not have: not applied', { track: ti }, n);
+    }
+    for (const e of t.events) {
+      const loc = { track: ti, event: e.id, time: e.start };
+      for (const r of e.native?.records ?? []) record(r, 'event', loc, t);
+      const mask = e.native?.mask;
+      if (mask?.keys.some((k) => k.paths.length)) {
+        const paths = new Set(mask.keys.flatMap((k) => k.paths.map((x) => x.id))).size;
+        items.add(mask.enabled ? 'pan-mask' : 'pan-mask-off', 'preserved', mask.enabled ? 'processing' : 'structure', mask.enabled ? 'Pan/Crop mask kept with the event but not applied (the event shows unmasked)' : 'Pan/Crop mask switched off: kept with the event', loc, `${mask.keys.length} keyframe${mask.keys.length === 1 ? '' : 's'}, ${paths} path${paths === 1 ? '' : 's'}`);
+      }
+      for (const n of e.native?.notes ?? []) if (n.startsWith('envelope')) items.add('event-envelope', 'unsupported', 'processing', 'Event envelope not applied (kept as a note)', loc, n);
+    }
+  });
+
+  // The import's other findings, while their places exist.
+  const original = p.native.original ?? null;
+  const gone: CurrentReport['gone'] = [];
+  for (const f of original?.findings ?? []) {
+    if (RECOMPUTED.has(f.code)) continue;
+    const places = f.places ?? [];
+    const alive = places.filter((x) => (x.event ? eventPlace.has(x.event) : x.track ? trackIndex.has(x.track) : false));
+    if (places.length && !alive.length) {
+      gone.push({ title: f.title, ...(f.native ? { native: f.native } : {}), count: f.count });
+      continue;
+    }
+    const where = alive.map((x) => (x.event ? eventPlace.get(x.event)! : { track: trackIndex.get(x.track!)!, ...(x.time !== undefined ? { time: x.time } : {}) }));
+    // The original count stands unless every place was listed (then it is how many remain).
+    const count = places.length && places.length >= f.count ? alive.length : f.count;
+    const it = { code: f.code, status: f.status as CompatStatus, area: f.area as CompatItem['area'], title: f.title, ...(f.native ? { native: f.native } : {}), count, where };
+    items.map.set(`orig|${f.code}|${f.native ?? ''}|${f.title}`, it);
+  }
+
+  const events = p.tracks.reduce((n, t) => n + t.events.length, 0);
+  return {
+    file: p.native.file, label: p.native.label, version: p.native.version, original,
+    counts: { tracks: p.tracks.length, events, media: Object.keys(p.assets).length },
+    items: [...items.map.values()].sort((a, b) => SIGNIFICANCE.indexOf(a.status) - SIGNIFICANCE.indexOf(b.status) || b.count - a.count),
+    effects,
+    gone,
+  };
+}
+
+/** The current report as plain text. */
+export function currentReportText(r: CurrentReport, labels: Record<CompatStatus, string>): string {
+  const lines = [`${r.file}: ${r.label} — current compatibility`, `${r.counts.tracks} tracks, ${r.counts.events} events, ${r.counts.media} media entries now`,
+    `Native effects: ${r.effects.carried} carried at import, ${r.effects.recovered} recovered later, ${r.effects.removed} carried and since removed, ${r.effects.kept} kept without rendering`,
+    r.original ? `Original import by ${r.original.app}${r.original.fingerprint ? ` (file ${r.original.fingerprint.size} bytes, FNV-1a ${r.original.fingerprint.fnv1a})` : ''}` : 'The original import findings were not kept (imported by a SandBox version before 0.2.2): what follows comes from what the project still holds.', ''];
+  for (const s of SIGNIFICANCE) {
+    const items = r.items.filter((i) => i.status === s);
+    if (!items.length) continue;
+    lines.push(`${labels[s]}:`);
+    for (const i of items) lines.push(`  ${i.count}× ${i.title}${i.native ? ` [${i.native}]` : ''}`);
+  }
+  if (r.gone.length) lines.push('No longer applies (the tracks or events were removed):', ...r.gone.map((g) => `  ${g.count}× ${g.title}${g.native ? ` [${g.native}]` : ''}`));
+  return lines.join('\n');
+}

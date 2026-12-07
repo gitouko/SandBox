@@ -121,13 +121,56 @@ uniform sampler2D u_tex;
 uniform sampler2D u_lut;
 uniform float u_scale;
 uniform vec2 u_frame;
-uniform int u_kind;         // 0 mirror, 1 spherize, 2 convolution, 3 bump map, 4 color curves
+uniform int u_kind;         // 0 mirror, 1 spherize, 2 convolution, 3 bump map, 4 color curves, 5 deform
 uniform vec4 u_a;           // mirror: cx, cy (px), nx, ny | spherize: cx, cy (px), rx, ry | convolution: offset | bump: source xyz, light type
 uniform vec4 u_b;           // mirror: background (straight) | spherize: amount | bump: destination xy, focus, shininess
 uniform vec4 u_c;           // bump: intensity, ambience, height, channel
 uniform vec4 u_d;           // bump: white is high
-uniform float u_k[9];       // convolution weights (row-major, scaled)
+uniform float u_k[9];       // convolution weights (row-major, scaled) | deform: amount, center image, squeeze l r t b, shear h v
 out vec4 o;
+
+// Deform: the output pixel back to the picture's (see deformSource in effects.ts); false where no picture shows.
+bool deformBack(inout vec2 q, vec2 size) {
+  float a = u_k[0];
+  float w = size.x, h = size.y, hw = w * 0.5, hh = h * 0.5;
+  float kx = h > 1.0 ? (w * u_k[6] * a) / (h - 1.0) : 0.0;
+  float ky = w > 1.0 ? (h * u_k[7] * a) / (w - 1.0) : 0.0;
+  float st = (1.0 - a * u_k[4]) * hw, sb = (1.0 - a * u_k[5]) * hw;
+  float sl = (1.0 - a * u_k[2]) * hh, sr = (1.0 - a * u_k[3]) * hh;
+  float top = a * u_c.z * hh, bottom = a * u_c.w * hh, left = -a * u_c.x * hw, right = -a * u_c.y * hw;
+  float x = q.x, y = q.y;
+  if (u_k[1] > 0.5) {
+    float my = (h - bottom + top) * 0.5 - top;
+    float b = (my - hh) * (my - hh) / (hh * hh);
+    float lm = b * left - left;
+    float mx = (b * right - right + w - lm) * 0.5 + lm;
+    my = ((mx * ((sr - sl) / w) + sl) * (my - hh)) / hh + hh;
+    mx = ((my * ((sb - st) / h) + st) * (mx - hw)) / hw + hw;
+    mx += my * kx;
+    my += mx * ky;
+    x -= hw - mx;
+    y -= hh - my;
+  }
+  float t = x * ky;
+  x -= y * kx;
+  y -= t;
+  float across = y * ((sb - st) / h) + st;
+  if (across == 0.0) return false;
+  x = ((x - hw) * hw) / across + hw;
+  float up = x * ((sr - sl) / w) + sl;
+  if (up == 0.0) return false;
+  y = ((y - hh) * hh) / up + hh;
+  float v = (y - hh) * (y - hh) / (hh * hh);
+  float l = v * left - left, r = v * right - right + w;
+  if (r == l) return false;
+  x = ((x - l) / (r - l)) * w;
+  float u = (x - hw) * (x - hw) / (hw * hw);
+  float tt = u * top - top, bb = u * bottom - bottom + h;
+  if (bb == tt) return false;
+  y = ((y - tt) / (bb - tt)) * h;
+  q = vec2(x, y);
+  return x >= 0.0 && y >= 0.0 && x <= w && y <= h;
+}
 
 vec4 at(vec2 p) {
   vec2 size = u_frame * u_scale;
@@ -169,6 +212,12 @@ void main() {
     float target = a >= 0.0 ? (2.0 / 3.14159265358979) * asin(rho) : sin(1.5707963267949 * rho);
     float k = (rho + (target - rho) * abs(a)) / rho;
     o = at(u_a.xy + dd * k * u_a.zw);
+    return;
+  }
+  if (u_kind == 5) {
+    vec2 q = p;
+    if (u_k[0] == 0.0) { o = own; return; }
+    o = deformBack(q, u_frame) ? at(q) : vec4(u_b.rgb * u_b.a, u_b.a);
     return;
   }
   if (u_kind == 4) {
@@ -458,3 +507,59 @@ void main() {
   vec4 c = texture(u_tex, vec2(uv.x, 1.0 - uv.y));
   o = u_keepAlpha == 1 ? c : vec4(c.rgb, 1.0);
 }`;
+
+/**
+ * One pass of a separable Gaussian blur (0.2.2: 2D Shadow and Glow, Gaussian
+ * Blur): weights exp(−d²/2σ²) over ±3σ along `u_dir`, normalized. Outside the
+ * picture is transparent (u_edge 0) or the nearest edge pixel (u_edge 1).
+ * Wide kernels step over texels in pairs at their weighted center (linear
+ * filtering samples both), and past 256 pairs they thin out evenly.
+ */
+export const BLUR = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec2 u_size;    // render pixels
+uniform vec2 u_dir;     // (1, 0) or (0, 1)
+uniform float u_sigma;  // render pixels
+uniform int u_edge;
+uniform sampler2D u_orig; // Gaussian Blur's channels: the picture before blurring
+uniform vec4 u_pick;      // 1 where the channel takes the blur
+uniform int u_usePick;
+out vec4 o;
+vec4 at(vec2 p) {
+  vec2 uv = p / u_size;
+  if (u_edge == 0 && (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0)) return vec4(0.0);
+  return texture(u_tex, clamp(uv, 0.5 / u_size, 1.0 - 0.5 / u_size));
+}
+void main() {
+  vec2 p = gl_FragCoord.xy;
+  if (u_sigma < 0.05) { o = at(p); return; }
+  float r = ceil(3.0 * u_sigma);
+  float pairs = ceil(r / 2.0);
+  float step = max(1.0, pairs / 256.0);
+  float k = -0.5 / (u_sigma * u_sigma);
+  vec4 acc = at(p);
+  float total = 1.0;
+  for (float i = 0.0; i < 256.0; i += 1.0) {
+    if (i >= pairs / step) break;
+    float d0 = (2.0 * i * step) + 1.0;
+    float d1 = d0 + 1.0;
+    float w0 = exp(k * d0 * d0);
+    float w1 = exp(k * d1 * d1);
+    float w = (w0 + w1) * step;
+    float d = (d0 * w0 + d1 * w1) / (w0 + w1);
+    acc += (at(p + u_dir * d) + at(p - u_dir * d)) * w;
+    total += 2.0 * w;
+  }
+  o = acc / total;
+  if (u_usePick == 1) o = mix(texelFetch(u_orig, ivec2(gl_FragCoord.xy), 0), o, u_pick);
+}`;
+
+/** A halo: the coverage (alpha) of u_tex filled with a premultiplied color at an intensity. */
+export const HALO = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec4 u_color;     // premultiplied
+uniform float u_amount;
+out vec4 o;
+void main() { o = u_color * (texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0).a * u_amount); }`;

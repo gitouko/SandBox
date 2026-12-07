@@ -21,13 +21,13 @@
 import { History } from './core/history.ts';
 import type { Asset, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
 import { assetMismatch, createProject, DEFAULT_SETTINGS, entryName, findEvent, projectEnd, sourceRange } from './core/model.ts';
-import { grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, removeAsset, replaceAssets, replacementPlan, resolveAsset, setAssetLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, copyAssetEffects, removeAsset, removeAssets, replaceAssets, replacementPlan, resolveAsset, setAssetLoop, setAssetsLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, getNewTrackDefaults, setNewTrackDefaults, type TrackDefaults, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
 import { makeCompositingChild, makeCompositingParent, type CompositeMode, COMPOSITE_LABELS } from './core/compositing.ts';
 import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
 import { AUDIO_EFFECT_INFO, createAudioEffect, type AudioEffectKind } from './core/audioEffects.ts';
 import { GENERATOR_INFO, type GeneratorKind } from './core/generators.ts';
 import type { Params } from './core/params.ts';
-import { FORMAT_VERSION, parseProjectFile, serializeProject, validateProject, type SessionInfo } from './core/projectFile.ts';
+import { FORMAT_VERSION, parseProjectFile, serializeProject, validateProject, validateTrackDefaults, type SessionInfo } from './core/projectFile.ts';
 import { TRANSITION_INFO, type TransitionSpec } from './core/transitions.ts';
 import { TICKS_PER_SECOND, floorToFrame, snapToFrame, stepFrames, type Ticks } from './core/time.ts';
 import { PcmCache } from './audio/pcm.ts';
@@ -42,9 +42,9 @@ import { store, requestPersistence } from './persist/store.ts';
 import { RIPPLE_SCOPES, rippleDelete, rippleInsert, rippleTrim, type RippleScope } from './core/ripple.ts';
 import { readVeg } from './core/veg/read.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
-import { reevaluateNative, type RecoveryResult } from './core/veg/recover.ts';
+import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.1';
+export const APP_VERSION = '0.2.2';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -227,6 +227,7 @@ export class App {
       this.player.requestRender();
       this.changed();
     }).catch(() => {});
+    void store.loadPref<unknown>('trackDefaults').then((d) => { if (d) setNewTrackDefaults(validateTrackDefaults(d)); }).catch(() => {});
     void store.loadPref<ProjectSettings>('newProjectSettings').then((s) => {
       // Only settings that pass the project file's own validation.
       try { if (s) this.newSettings = validateProject({ settings: s, assets: {}, tracks: [] }).settings; } catch { /* ignore stale preferences */ }
@@ -235,6 +236,36 @@ export class App {
 
   get project(): Project {
     return this.history.present;
+  }
+
+  /**
+   * Set Default Track Properties: the chosen settings of `trackId` become what
+   * new tracks of its type start with (application level, stored; existing
+   * tracks do not change). Unchecked items go back to SandBox's defaults.
+   */
+  setTrackDefaults(trackId: Id, use: { volume?: boolean; panType?: boolean; compositeMode?: boolean; trackFx?: boolean }): void {
+    const t = this.project.tracks.find((x) => x.id === trackId);
+    if (!t) return;
+    const d = getNewTrackDefaults();
+    if (t.type === 'audio') {
+      d.audio = {};
+      if (use.volume) d.audio.volume = t.volume;
+      if (use.panType) d.audio.panType = t.panType ?? 'balance-0';
+      if (use.trackFx && t.audioEffects?.length) d.audio.audioEffects = structuredClone(t.audioEffects);
+      if (!Object.keys(d.audio).length) delete d.audio;
+    } else {
+      d.video = {};
+      if (use.compositeMode) d.video.compositeMode = t.compositeMode ?? 'source-alpha';
+      if (use.trackFx && t.videoEffects?.length) d.video.videoEffects = structuredClone(t.videoEffects);
+      if (!Object.keys(d.video).length) delete d.video;
+    }
+    setNewTrackDefaults(d);
+    void store.savePref('trackDefaults', d).catch(() => {});
+    this.changed();
+  }
+
+  get trackDefaults(): TrackDefaults {
+    return getNewTrackDefaults();
   }
 
   /** What playback and renders hear: `p`, without its audio effects while Bypass All Audio FX is on. */
@@ -600,16 +631,6 @@ export class App {
    * SandBox components where SandBox has them now (`core/veg/recover.ts`). One undo step; null
    * when nothing changed.
    */
-  reevaluateNative(): RecoveryResult | null {
-    let result: RecoveryResult | null = null;
-    const changed = this.edit('Re-evaluate Native Compatibility', (p) => {
-      const r = reevaluateNative(p);
-      result = r;
-      return r.added.size ? r.project : p;
-    });
-    return changed ? result : null;
-  }
-
   /**
    * Sets the pitch of audio events (the Event Pitch entry of the Audio FX
    * organizer): the events' own pitch property, so it never stacks with
@@ -985,6 +1006,26 @@ export class App {
     this.edit(loop ? 'Loop media' : 'Stop looping media', () => next);
   }
 
+  /** Looping for several entries in one undo step; refused as a whole when one cannot stop looping. */
+  setLoops(ids: readonly Id[], loop: boolean): void {
+    const { project, refused } = setAssetsLoop(this.project, ids, loop);
+    if (refused.length) { this.notify(`${refused.map((id) => entryName(this.project.assets[id])).join(', ')} cannot stop looping: events read past the end of the file. Shorten them first.`, 'warn'); return; }
+    this.edit(loop ? `Loop ${ids.length} media entries` : `Stop looping ${ids.length} media entries`, () => project);
+  }
+
+  /** Gives other entries copies of one entry's Media FX (one undo step). */
+  copyMediaFx(from: Id, to: readonly Id[]): void {
+    const a = this.project.assets[from];
+    if (a) this.edit(`Copy Media FX of ${entryName(a)}`, (p) => copyAssetEffects(p, from, to));
+  }
+
+  /** Removes the listed entries no event reads, in one undo step, and releases their media. */
+  removeAssets(ids: readonly Id[], label: string): void {
+    const before = this.project.assets;
+    if (!this.edit(label, (p) => removeAssets(p, ids))) return;
+    for (const id of ids) if (before[id] && !this.project.assets[id]) { this.frames.forget(id); this.pcm.forget(id); this.pitchRuns.forget(id); this.library.release(id); }
+  }
+
   /** Removes an unused asset from the project and releases its media. */
   removeAsset(id: Id, label: string): void {
     if (!this.edit(label, (p) => removeAsset(p, id))) return;
@@ -1052,6 +1093,8 @@ export class App {
 
   newProject(): void {
     this.replaceProject(createProject(this.newSettings ?? DEFAULT_SETTINGS), true);
+    // The last import's report belongs to that project (File › Native Compatibility Report… is off now).
+    this.importReport = null;
     this.openedVersion = FORMAT_VERSION;
     this.fileName = 'Untitled.sbx';
     this.offeredMatch = false;
@@ -1073,6 +1116,8 @@ export class App {
   importNative(bytes: Uint8Array, name: string): ImportReport {
     const doc = readVeg(bytes);
     const { project, report } = importVeg(doc, name);
+    // The Original Import Report stays with the project (bounded), so it outlives this session.
+    if (project.native) project.native.original = originalImport(report, project, `SandBox ${APP_VERSION}`, bytes);
     // The imported project must be one SandBox can save and reopen exactly.
     const checked = validateProject(JSON.parse(JSON.stringify(project)));
     this.replaceProject(checked, false);

@@ -175,7 +175,7 @@ def part_b(page):
     saved = page.evaluate('() => window.sandbox.app.serialize()')
     page.evaluate("async (t) => { await window.sandbox.workspace.openText(t, 'v021.sbx'); }", saved)
     s7 = page.evaluate(src_at)
-    check('B save and reopen keep the stretch (format 7)', s7 == s5 and json.loads(saved)['version'] == 7, str(s7))
+    check('B save and reopen keep the stretch (format 7 or later)', s7 == s5 and json.loads(saved)['version'] >= 7, str(s7))
 
 
 def part_c(page):
@@ -329,7 +329,8 @@ def part_f(page):
         page.wait_for_timeout(200)
     red = page.evaluate(f"() => window.sandbox.app.project.tracks.flatMap((t) => t.events).find((e) => e.id === '{vid}').effects.at(-1).params.red")
     check(f'F the curve editor adds and drags a point ({len(red) // 6} points)', ok and len(red) == 18 and red[7] > 0.6, str(red[:12]))
-    fields = page.query_selector_all('.floating-window:not([hidden]) .curve-editor input[aria-label^="Red point"]')
+    # 0.2.2's compact editor opens on RGB (the three color curves together); its fields are the visible ones.
+    fields = [f for f in page.query_selector_all('.floating-window:not([hidden]) .curve-editor input[aria-label^="RGB point"], .floating-window:not([hidden]) .curve-editor input[aria-label^="Red point"]') if f.is_visible()]
     if fields:
         fields[1].fill('0.25')
         fields[1].press('Enter')
@@ -362,15 +363,17 @@ def part_g(page):
         page.locator('.dialog button', has_text='Save JSON').click()
     text = open(dl.value.path(), encoding='utf-8').read()
     doc = json.loads(text)
-    check(f'G the JSON report is saved locally, without folder names ({len(doc["findings"])} findings)', doc['paths'] == 'left out' and 'Users\\\\' not in text and 'Admin' not in text and doc['current']['recoverable'] == 0)
+    # 0.2.2's schema 2: the original import findings and the current ones.
+    check(f'G the JSON report is saved locally, without folder names ({len(doc["original"]["findings"])} findings)', doc['paths'] == 'left out' and 'Users\\\\' not in text and 'Admin' not in text and doc['current']['recoverable'] == 0)
     close_dialogs(page)
     before = page.evaluate(KINDS)
     CHAINS = "() => Object.fromEntries(window.sandbox.app.project.tracks.flatMap((t) => [[t.id, (t.videoEffects ?? t.audioEffects ?? []).map((f) => f.kind).join()], ...t.events.map((e) => [e.id, (e.effects ?? []).map((f) => f.kind).join() + '|' + (e.panCropIndex ?? 0)])]))"
     chains0 = page.evaluate(CHAINS)
     # A 0.2.0-style copy: the effects 0.2.1 carries removed, their records unmarked.
-    page.evaluate("""() => { const a = window.sandbox.app; const NEW = new Set(['color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'distortion', 'express-distortion', 'pitch-shift-fx']);
-      a.edit('legacy', (p) => ({ ...p, tracks: p.tracks.map((t) => ({ ...t, audioEffects: t.audioEffects?.filter((f) => !NEW.has(f.kind)),
-        native: t.native && { ...t.native, records: t.native.records?.map((r) => { const { mapped, beforePanCrop, ...x } = r; return mapped && !(t.videoEffects ?? []).some((f) => f.id === mapped && !NEW.has(f.kind)) ? x : r; }) },
+    # 0.2.2 also carries the effects it adds (blurs, the track plug-ins): a 0.2.0 import had none of them either.
+    page.evaluate("""() => { const a = window.sandbox.app; const NEW = new Set(['color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'distortion', 'express-distortion', 'pitch-shift-fx', 'gaussian-blur', 'linear-blur', 'track-gate', 'track-eq', 'track-compressor']);
+      a.edit('legacy', (p) => ({ ...p, tracks: p.tracks.map((t) => ({ ...t, audioEffects: t.audioEffects?.filter((f) => !NEW.has(f.kind)), videoEffects: t.videoEffects?.filter((f) => !NEW.has(f.kind)),
+        native: t.native && { ...t.native, records: t.native.records?.map((r) => { const { mapped, beforePanCrop, ...x } = r; return mapped && ![...(t.videoEffects ?? []), ...(t.audioEffects ?? [])].some((f) => f.id === mapped && !NEW.has(f.kind)) ? x : r; }) },
         events: t.events.map((e) => { const keep = (e.effects ?? []).filter((f) => !NEW.has(f.kind)); const ids = new Set(keep.map((f) => f.id));
           const pre = e.type === 'video' ? e.effects.slice(0, e.panCropIndex ?? 0).filter((f) => !NEW.has(f.kind)).length : 0;
           const records = e.native?.records?.map((r) => { if (!r.mapped || ids.has(r.mapped)) return r; const { mapped, beforePanCrop, ...x } = r; return x; });
@@ -384,9 +387,13 @@ def part_g(page):
     click_menu(page, 'Re-evaluate Native Compatibility')
     page.wait_for_selector('.dialog', timeout=10000)
     text = page.inner_text('.dialog')
+    # 0.2.2: a proposal first; nothing is committed before Apply.
+    pending = page.evaluate(KINDS)
+    check('G Re-evaluate proposes without committing (the project is unchanged until Apply)', page.evaluate("() => window.sandbox.app.history.undoLabel") == 'legacy' and pending == legacy)
+    page.locator('.dialog button', has_text='Apply').click()
     after = page.evaluate(KINDS)
     same = all(after['kinds'].get(k, 0) == before['kinds'].get(k, 0) for k in before['kinds'])
-    check(f'G Re-evaluate on the 0.2.0-style copy carries {recoverable} effects back: the same effects as a fresh import', recoverable > 0 and same and 'now render' in text, f'{legacy["kinds"]} → {after["kinds"]}')
+    check(f'G Re-evaluate on the 0.2.0-style copy carries {recoverable} effects back: the same effects as a fresh import', recoverable > 0 and same and 'would render' in text, f'{legacy["kinds"]} → {after["kinds"]}')
     chains1 = page.evaluate(CHAINS)
     diff = [k for k in chains0 if chains0[k] != chains1.get(k)]
     check(f'G …in the same chain order and Pan/Crop place on all {len(chains0)} tracks and events', not diff, str([(k, chains0[k], chains1.get(k)) for k in diff[:3]]))

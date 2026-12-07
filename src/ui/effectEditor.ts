@@ -16,7 +16,11 @@ import type { App } from '../app.ts';
 import type { GeneratedSource, Id, VideoEvent } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
 import { removeEffect } from '../core/edit.ts';
-import { animateEffect, effectInfo, effectParams, isAnimated, setEffectParamsAt, stopAnimation, type Effect, type EffectParams } from '../core/effects.ts';
+import { animateEffect, effectInfo, effectParams, isAnimated, isEffectKind, setEffectParamsAt, stopAnimation, type Effect, type EffectParams } from '../core/effects.ts';
+import { componentById } from '../core/components.ts';
+import { presetBar } from './presetBar.ts';
+import { colorCurvesControl } from './curveEditor.ts';
+import type { CurveDef } from '../core/params.ts';
 import { GENERATOR_INFO, generatorDefaults } from '../core/generators.ts';
 import { animatable, animateParam, isAnimatedIn, paramsAt, writeParamsAt, type ParamValue, type Params } from '../core/params.ts';
 import { checkControl, h, icon, iconButton } from './dom.ts';
@@ -49,6 +53,8 @@ export class EffectEditor {
   onRemoved: (() => void) | null = null;
 
   private readonly host: ChainHost | null;
+  private readonly presets: { el: HTMLElement; destroy(): void };
+  private curves: ReturnType<typeof colorCurvesControl> | null = null;
 
   constructor(app: App, keys: KeyframeView, eventId: Id, fxId: Id, edit: Edit, cancel: () => void, move: (dir: -1 | 1) => void, host: ChainHost | null = null) {
     this.host = host;
@@ -60,16 +66,33 @@ export class EffectEditor {
     this.cancel = cancel;
     const fx0 = this.fx()!;
     const info = effectInfo(fx0.kind);
-    const rows = info.params.map((d) => {
+    // Color Curves (0.2.2): its four curves in one compact editor with a channel choice.
+    const curveDefs = fx0.kind === 'color-curves' ? info.params.filter((d): d is CurveDef => d.type === 'curve') : [];
+    if (curveDefs.length) {
+      this.curves = colorCurvesControl(curveDefs, (patch, label, final) => this.edit(label, (fx, at) => setEffectParamsAt(fx, at, patch as Partial<EffectParams>), final), () => this.cancel(), info.defaults as Record<string, ParamValue>);
+    }
+    const rows = info.params.filter((d) => !curveDefs.includes(d as CurveDef)).map((d) => {
       const c = paramControl(d, (v, final) => this.setParam(d.label, d.id, v, final), () => this.cancel(), info.defaults[d.id]);
       this.controls.set(d.id, c);
       return c.el;
     });
+    if (this.curves) rows.unshift(this.curves.el);
     this.bypass = checkControl('Bypass', fx0.bypass, (v) => this.edit(v ? 'Bypass effect' : 'Enable effect', (fx) => ({ ...fx, bypass: v }), true), 'Skip this effect without removing it; its keyframes and place in the chain stay');
     this.animate = checkControl('Animate', isAnimated(fx0), (v) => this.setAnimated(v), 'Animate every parameter with keyframes (or check single parameters in the keyframe view)');
     this.hint = h('p', { class: 'hint' });
+    // Presets (0.2.2): factory and user presets of this effect; applying one sets its values at the keyframe cursor.
+    const type = isEffectKind(fx0.kind) ? 'video-fx' as const : 'audio-fx' as const;
+    const comp = componentById(fx0.kind, type);
+    this.presets = presetBar({
+      type, component: fx0.kind, label: info.name,
+      factory: () => (comp?.presets ?? [{ name: 'Default', params: {} }]).map((p) => ({ name: p.name, params: { ...structuredClone(info.defaults as Params), ...structuredClone(p.params) } })),
+      current: () => { const e = this.event(); const fx = this.fx(); return e && fx ? structuredClone(effectParams(fx, this.keys.at(e)) as unknown as Params) : null; },
+      apply: (name, params) => this.edit(`Preset: ${name}`, (f, at) => setEffectParamsAt(f, at, params as Partial<EffectParams>), true),
+      notify: (t, k) => app.notify(t, k),
+    });
     this.el = h('div', { class: 'effect-editor' },
       h('div', { class: 'effect-panel' },
+        this.presets.el,
         h('div', { class: 'button-row wrap' },
           this.bypass.el,
           this.animate.el,
@@ -87,7 +110,7 @@ export class EffectEditor {
   }
 
   get busy(): boolean {
-    return [...this.controls.values()].some((c) => c.busy);
+    return [...this.controls.values()].some((c) => c.busy) || !!this.curves?.busy;
   }
 
   private event(): VideoEvent | null {
@@ -140,6 +163,7 @@ export class EffectEditor {
     const at = this.keys.at(e);
     const params = effectParams(fx, at) as unknown as Params;
     for (const [id, c] of this.controls) c.update(params[id]);
+    this.curves?.update(params as Record<string, ParamValue>);
     this.bypass.set(fx.bypass);
     this.animate.set(isAnimated(fx));
     const animated = Object.keys(fx.anim ?? {});
@@ -153,7 +177,9 @@ export class EffectEditor {
     return false;
   }
 
-  destroy(): void {}
+  destroy(): void {
+    this.presets.destroy();
+  }
 }
 
 /** Parameters of a generator other than text (text has its own panel in the window). */

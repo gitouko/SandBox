@@ -20,7 +20,7 @@
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { TICKS_PER_SECOND, floorToFrame, nominalFrameTicks, sampleTicks, type Ticks } from '../core/time.ts';
-import { mixInto, neededAudio } from '../audio/mixer.ts';
+import { mixInto, neededAudio, prepareRange } from '../audio/mixer.ts';
 import { addClicks, type MetronomeOptions } from '../audio/metronome.ts';
 import { AudioOutput } from '../audio/output.ts';
 import type { PcmCache } from '../audio/pcm.ts';
@@ -203,8 +203,9 @@ export class Player {
     for (const [a, b] of this.ahead(0, TICKS_PER_SECOND, tps)) {
       loads.push(...neededAudio(p, this.deps.pcm, a, b).map((n) => this.deps.pcm.load(n.assetId, n.i0, n.i1)));
       // Pitched runs process from their start; a failure here only means that part plays silent.
-      loads.push(this.deps.pitch.prepare(p, a, b).catch(() => {}));
-      loads.push(this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, a, b).catch(() => {}));
+      const [r0, r1] = prepareRange(p, a, b);
+      loads.push(this.deps.pitch.prepare(p, r0, r1).catch(() => {}));
+      loads.push(this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, r0, r1).catch(() => {}));
     }
     await Promise.race([Promise.all([...loads, this.draw(p, floorToFrame(start, p.settings.rate), 'sequential')]), new Promise((r) => setTimeout(r, 3000))]);
     if (generation !== this.generation) return;
@@ -259,8 +260,9 @@ export class Player {
     const target = audible + Math.ceil(AHEAD_SECONDS * sr);
     for (const [a, b] of this.ahead(audible, PREFETCH_SECONDS * TICKS_PER_SECOND, tps)) {
       for (const n of neededAudio(p, this.deps.pcm, a, b)) void this.deps.pcm.load(n.assetId, n.i0, n.i1);
-      this.deps.pitch.prepare(p, a, b).catch(() => {});
-      this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, a, b).catch(() => {});
+      const [r0, r1] = prepareRange(p, a, b);
+      this.deps.pitch.prepare(p, r0, r1).catch(() => {});
+      this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, r0, r1).catch(() => {});
     }
     while (this.scheduledTo < target) {
       const l = new Float32Array(BLOCK);

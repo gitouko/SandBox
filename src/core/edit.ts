@@ -6,11 +6,14 @@
  */
 
 import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
+import { isIdentityBox, type TrackMotion } from './motion.ts';
 import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
-import type { AudioEffect } from './audioEffects.ts';
-import { insertTrackAt, moveTrackFamily, normalizeCompositing, promoteChildren } from './compositing.ts';
+import type { AudioEffect, PanMode } from './audioEffects.ts';
+import type { CompositeMode } from './compositing.ts';
+import { compositingFamily, insertTrackAt, moveTrackFamily, normalizeCompositing, promoteChildren } from './compositing.ts';
+import { createEnvelope, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 import { GENERATOR_INFO, generatorDefaults, sanitizeGeneratorParams, type GeneratorKind } from './generators.ts';
 import { keyAllAt, type Params } from './params.ts';
 import { chainOf, eventsInRange, videoFades } from './timeline.ts';
@@ -72,16 +75,52 @@ function allEvents(p: Project, ids: ReadonlySet<Id>): TimelineEvent[] {
 // Tracks
 
 /** A new track at `index`; a video track joins the compositing siblings of the track it is placed above. */
+/**
+ * Default Track Properties (0.2.2; VEGAS's Set Default Track Properties):
+ * what new tracks start with, chosen from an existing track. Application
+ * level, not part of any project; existing tracks never change.
+ */
+export interface TrackDefaults {
+  audio?: { volume?: number; panType?: PanMode; audioEffects?: AudioEffect[] };
+  video?: { compositeMode?: CompositeMode; videoEffects?: Effect[] };
+}
+
+let newTrackDefaults: TrackDefaults = {};
+
+/** The defaults new tracks take (the application sets them from its stored preferences). */
+export function setNewTrackDefaults(d: TrackDefaults): void {
+  newTrackDefaults = structuredClone(d);
+}
+export const getNewTrackDefaults = (): TrackDefaults => structuredClone(newTrackDefaults);
+
+/** A new track of `type` with the Default Track Properties (effect chains copied with their own ids). */
+function newTrack(type: TrackType, name: string): Track {
+  const t = createTrack(type, name);
+  if (type === 'audio' && newTrackDefaults.audio) {
+    const d = newTrackDefaults.audio;
+    if (d.volume !== undefined) t.volume = d.volume;
+    if (d.panType && d.panType !== 'balance-0') t.panType = d.panType;
+    if (d.audioEffects?.length) t.audioEffects = d.audioEffects.map((fx) => ({ ...structuredClone(fx), id: newId() }));
+  }
+  if (type === 'video' && newTrackDefaults.video) {
+    const d = newTrackDefaults.video;
+    if (d.compositeMode && d.compositeMode !== 'source-alpha') t.compositeMode = d.compositeMode;
+    if (d.videoEffects?.length) t.videoEffects = d.videoEffects.map((fx) => ({ ...structuredClone(fx), id: newId() }));
+  }
+  return t;
+}
+
 export function addTrack(p: Project, type: TrackType, index = p.tracks.length): { project: Project; trackId: Id } {
   const n = p.tracks.filter((t) => t.type === type).length + 1;
-  const track = createTrack(type, `${type === 'video' ? 'Video' : 'Audio'} ${n}`);
+  const track = newTrack(type, `${type === 'video' ? 'Video' : 'Audio'} ${n}`);
   return { project: withTracks(p, insertTrackAt(p.tracks, track, index)), trackId: track.id };
 }
 
 /** Removes a track; its compositing children move one level out, staying one group under its own parent. */
 export function removeTrack(p: Project, id: Id): Project {
   if (!p.tracks.some((t) => t.id === id)) return p;
-  return withTracks(p, normalizeCompositing(promoteChildren(p.tracks, id).filter((t) => t.id !== id)));
+  const out = withTracks(p, normalizeCompositing(promoteChildren(p.tracks, id).filter((t) => t.id !== id)));
+  return out.trackGroups ? pruneTrackGroups(out) : out;
 }
 
 /**
@@ -93,17 +132,145 @@ export function moveTrack(p: Project, id: Id, toIndex: number): Project {
   return tracks === p.tracks ? p : withTracks(p, tracks);
 }
 
-export function setTrack(p: Project, id: Id, patch: Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume' | 'compositeMode' | 'parentMode' | 'videoEffects' | 'audioEffects'>>): Project {
+export type TrackPatch = Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume' | 'compositeMode' | 'parentMode' | 'videoEffects' | 'audioEffects' | 'pan' | 'panType' | 'invertPhase' | 'envelopes' | 'color' | 'groupId'>>;
+
+export function setTrack(p: Project, id: Id, patch: TrackPatch): Project {
+  return setTracks(p, [id], patch);
+}
+
+/** The same change on several tracks (one edit). */
+export function setTracks(p: Project, ids: readonly Id[], patch: TrackPatch): Project {
+  const set = new Set(ids);
   return withTracks(p, p.tracks.map((t) => {
-    if (t.id !== id) return t;
+    if (!set.has(t.id)) return t;
     const next: Track = { ...t, ...patch };
-    // Defaults are not stored: Source Alpha, empty chains.
+    // Defaults are not stored: Source Alpha, empty chains, center pan, Balance 0 dB, no envelopes, no color or group.
     if (next.compositeMode === 'source-alpha') delete next.compositeMode;
     if (next.parentMode === 'source-alpha') delete next.parentMode;
     if (next.videoEffects && !next.videoEffects.length) delete next.videoEffects;
     if (next.audioEffects && !next.audioEffects.length) delete next.audioEffects;
+    if (next.pan === 0 || next.type !== 'audio') delete next.pan;
+    if (next.panType === 'balance-0' || next.type !== 'audio') delete next.panType;
+    if (!next.invertPhase || next.type !== 'audio') delete next.invertPhase;
+    if (next.envelopes && !next.envelopes.length) delete next.envelopes;
+    if (!next.color) delete next.color;
+    if (!next.groupId) delete next.groupId;
     return next;
   }));
+}
+
+// Track envelopes (0.2.2)
+
+/** Inserts an envelope of `kind` (one neutral point at `at`), or removes it when the track has one. */
+export function toggleTrackEnvelope(p: Project, id: Id, kind: EnvelopeKind, at: Ticks = 0): Project {
+  const track = p.tracks.find((t) => t.id === id);
+  if (!track || !envelopeKindsFor(track.type).includes(kind)) return p;
+  const envs = track.envelopes ?? [];
+  const has = envs.some((e) => e.kind === kind);
+  return setTrack(p, id, { envelopes: has ? envs.filter((e) => e.kind !== kind) : [...envs, createEnvelope(kind, Math.max(0, at))] });
+}
+
+/** Replaces (or, with `fn` returning null, removes) a track's envelope of `kind`. */
+export function updateTrackEnvelope(p: Project, id: Id, kind: EnvelopeKind, fn: (e: TrackEnvelope) => TrackEnvelope | null): Project {
+  const track = p.tracks.find((t) => t.id === id);
+  const env = track?.envelopes?.find((e) => e.kind === kind);
+  if (!track || !env) return p;
+  const next = fn(env);
+  if (next === env) return p;
+  return setTrack(p, id, { envelopes: next ? track.envelopes!.map((e) => (e.kind === kind ? next : e)) : track.envelopes!.filter((e) => e.kind !== kind) });
+}
+
+// Track duplication, groups and defaults (0.2.2)
+
+/**
+ * Duplicate Track: an independent copy placed below the original (a video
+ * track below its whole compositing family, at its depth, so it never takes
+ * the original's children; the copy has none of its own). Everything is
+ * copied — properties, events, Event and Track FX, Track and Parent Motion,
+ * envelopes, transitions, its organizational group, its native records —
+ * with new identities: the track, every event, every effect instance (native
+ * records follow their effect's new id). Event groups are copied within the
+ * track: copies of one group form a new group of their own (a group member
+ * elsewhere is not linked to the copies; a copy left alone has no group).
+ * Crossfade references stay within the copy. Media files are shared, never
+ * copied.
+ */
+export function duplicateTrack(p: Project, id: Id): { project: Project; trackId: Id } {
+  const index = p.tracks.findIndex((t) => t.id === id);
+  if (index < 0) return { project: p, trackId: id };
+  const src = p.tracks[index];
+  const fxIds = new Map<Id, Id>();
+  const reFx = <T extends { id: Id }>(fx: T): T => { const nid = newId(); fxIds.set(fx.id, nid); return { ...structuredClone(fx), id: nid }; };
+  const eventIds = new Map(src.events.map((e) => [e.id, newId()]));
+  const groupCount = new Map<Id, number>();
+  for (const e of src.events) if (e.groupId) groupCount.set(e.groupId, (groupCount.get(e.groupId) ?? 0) + 1);
+  const groups = new Map<Id, Id>();
+  const events = src.events.map((e): TimelineEvent => {
+    const copy = structuredClone(e) as TimelineEvent;
+    copy.id = eventIds.get(e.id)!;
+    copy.groupId = e.groupId && (groupCount.get(e.groupId) ?? 0) > 1 ? (groups.get(e.groupId) ?? (groups.set(e.groupId, newId()), groups.get(e.groupId)!)) : null;
+    if (copy.type === 'video') copy.effects = copy.effects.map(reFx);
+    else if (copy.effects) copy.effects = copy.effects.map(reFx);
+    const from = (e.crossfadeFrom ?? []).flatMap((x) => (eventIds.has(x) ? [eventIds.get(x)!] : []));
+    if (from.length) copy.crossfadeFrom = from; else delete copy.crossfadeFrom;
+    if (copy.native?.records) copy.native.records = copy.native.records.map((r) => (r.mapped && fxIds.has(r.mapped) ? { ...r, mapped: fxIds.get(r.mapped) } : r));
+    return copy;
+  });
+  const n = p.tracks.filter((t) => t.type === src.type).length + 1;
+  const copy: Track = { ...structuredClone({ ...src, events: [] }), id: newId(), name: src.name ? `${src.name} (copy)` : `${src.type === 'video' ? 'Video' : 'Audio'} ${n}`, events };
+  if (copy.videoEffects) copy.videoEffects = copy.videoEffects.map(reFx);
+  if (copy.audioEffects) copy.audioEffects = copy.audioEffects.map(reFx);
+  if (copy.native?.records) copy.native.records = copy.native.records.map((r) => (r.mapped && fxIds.has(r.mapped) ? { ...r, mapped: fxIds.get(r.mapped) } : r));
+  // Below the original's family (a video track's compositing children; audio tracks between them come along).
+  const fam = src.type === 'video' ? compositingFamily(p.tracks, id) : [index];
+  const at = (fam.length ? fam[fam.length - 1] : index) + 1;
+  const tracks = [...p.tracks.slice(0, at), copy, ...p.tracks.slice(at)];
+  return { project: withTracks(p, normalizeCompositing(tracks)), trackId: copy.id };
+}
+
+/** Puts tracks into a new organizational group (moved together under the first one), or into `groupId`. */
+export function groupTracks(p: Project, ids: readonly Id[], name: string): { project: Project; groupId: Id } {
+  const set = new Set(ids);
+  const members = p.tracks.filter((t) => set.has(t.id));
+  if (!members.length) return { project: p, groupId: '' };
+  const groupId = newId();
+  // Members become adjacent, in their order, where the first one was (compositing families stay intact: only whole tracks move, and normalizeCompositing keeps depths valid).
+  const first = p.tracks.indexOf(members[0]);
+  const rest = p.tracks.filter((t) => !set.has(t.id));
+  const before = p.tracks.slice(0, first).filter((t) => !set.has(t.id)).length;
+  const moved = members.map((t) => ({ ...t, groupId }));
+  const tracks = normalizeCompositing([...rest.slice(0, before), ...moved, ...rest.slice(before)]);
+  const groupsList = [...(p.trackGroups ?? []).filter((g) => tracks.some((t) => t.groupId === g.id)), { id: groupId, name: name.trim() || 'Track Group' }];
+  return { project: { ...withTracks(p, tracks), trackGroups: groupsList }, groupId };
+}
+
+/** Takes tracks out of their organizational groups; groups left empty are removed. */
+export function ungroupTracks(p: Project, ids: readonly Id[]): Project {
+  const set = new Set(ids);
+  const tracks = p.tracks.map((t) => (set.has(t.id) && t.groupId ? (({ groupId: _g, ...rest }) => rest as Track)(t) : t));
+  return pruneTrackGroups({ ...p, tracks });
+}
+
+export function setTrackGroup(p: Project, groupId: Id, patch: { name?: string; collapsed?: boolean }): Project {
+  const groups = p.trackGroups ?? [];
+  if (!groups.some((g) => g.id === groupId)) return p;
+  return { ...p, trackGroups: groups.map((g) => {
+    if (g.id !== groupId) return g;
+    const next = { ...g, ...patch };
+    if (patch.name !== undefined) next.name = patch.name.trim() || g.name;
+    if (!next.collapsed) delete next.collapsed;
+    return next;
+  }) };
+}
+
+/** Removes groups no track refers to (and the project field when none is left). */
+export function pruneTrackGroups(p: Project): Project {
+  const used = new Set(p.tracks.map((t) => t.groupId).filter(Boolean));
+  const groups = (p.trackGroups ?? []).filter((g) => used.has(g.id));
+  const tracks = p.tracks.map((t) => (t.groupId && !groups.some((g) => g.id === t.groupId) ? (({ groupId: _g, ...rest }) => rest as Track)(t) : t));
+  const out: Project = { ...p, tracks };
+  if (groups.length) out.trackGroups = groups; else delete out.trackGroups;
+  return out;
 }
 
 // Assets and insertion
@@ -221,6 +388,23 @@ export function moveEvents(p: Project, ids: Iterable<Id>, delta: Ticks, trackShi
     if (!kept.has(t.id) && !arriving.has(t.id)) return t;
     return { ...t, events: sortEvents([...(kept.get(t.id) ?? t.events), ...(arriving.get(t.id) ?? [])]) };
   })), set);
+}
+
+/**
+ * Sets a video track's Track Motion (or, with `parent`, its Parent Motion).
+ * A motion that is a single identity key with no halo stored is the same as
+ * none and is not kept.
+ */
+export function setTrackMotion(p: Project, id: Id, parent: boolean, m: TrackMotion | undefined): Project {
+  return withTracks(p, p.tracks.map((t) => {
+    if (t.id !== id || t.type !== 'video') return t;
+    const next: Track = { ...t };
+    const key = parent ? 'parentMotion' : 'motion';
+    const empty = !m || (m.keys.length === 1 && isIdentityBox(m.keys[0]) && !m.keys[0].smoothness && !m.shadow && !m.glow);
+    if (empty) delete next[key];
+    else next[key] = m;
+    return next;
+  }));
 }
 
 /**
@@ -578,6 +762,27 @@ export function duplicateEvents(p: Project, ids: Iterable<Id>): { project: Proje
   if (!clip) return { project: p, ids: [] };
   const end = Math.max(...clip.items.map((i) => eventEnd(i.event)));
   return pasteEvents(p, clip, end);
+}
+
+/**
+ * The event opacity and gain lines (0.2.2): video events' opacity moves by
+ * `delta` (clamped to 0–1); audio events' gain is multiplied by `factor`
+ * (clamped to 0–16, +24 dB) — or set to `absolute` when given (from
+ * silence, where a factor means nothing). Only events of the line's type
+ * change.
+ */
+export function setEventLevels(p: Project, ids: Iterable<Id>, change: { video: true; delta: number } | { video: false; factor: number; absolute?: number }): Project {
+  return mapEvents(p, new Set(ids), (e) => {
+    if (change.video) {
+      if (e.type !== 'video') return e;
+      const opacity = Math.min(1, Math.max(0, e.opacity + change.delta));
+      return opacity === e.opacity ? e : { ...e, opacity };
+    }
+    if (e.type !== 'audio') return e;
+    const raw = change.absolute !== undefined ? change.absolute : e.gain * change.factor;
+    const gain = Math.min(16, Math.max(0, raw));
+    return gain === e.gain ? e : { ...e, gain };
+  });
 }
 
 // Grouping
@@ -1098,6 +1303,28 @@ export function setAssetLoop(p: Project, id: Id, loop: boolean): Project | null 
   if (loop) next.loop = true;
   else delete next.loop;
   return { ...p, assets: { ...p.assets, [id]: next } };
+}
+
+/** Looping for several entries at once; null (with the entries refused) when one cannot stop looping. */
+export function setAssetsLoop(p: Project, ids: readonly Id[], loop: boolean): { project: Project; refused: Id[] } {
+  let next = p;
+  const refused: Id[] = [];
+  for (const id of ids) {
+    const r = setAssetLoop(next, id, loop);
+    if (r) next = r; else refused.push(id);
+  }
+  return { project: refused.length ? p : next, refused };
+}
+
+/** Removes the entries no event reads; entries in use stay. */
+export function removeAssets(p: Project, ids: readonly Id[]): Project {
+  return ids.reduce(removeAsset, p);
+}
+
+/** Gives entries fresh copies (new ids) of one entry's Media FX in place of their own chains. */
+export function copyAssetEffects(p: Project, from: Id, to: readonly Id[]): Project {
+  const src = p.assets[from]?.effects ?? [];
+  return to.filter((id) => id !== from).reduce((q, id) => setAssetEffects(q, id, src.map((fx) => ({ ...structuredClone(fx), id: newId() }))), p);
 }
 
 // Audio fades

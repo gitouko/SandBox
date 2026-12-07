@@ -47,7 +47,23 @@ interface Lane {
 
 interface ExactState {
   inFlight: boolean;
-  queued: { t: number; resolve: (s: VideoSample | null | typeof SUPERSEDED) => void } | null;
+  /** Waiting requests, all of one batch (one picture): a newer batch supersedes them. */
+  queued: { t: number; resolve: (s: VideoSample | null | typeof SUPERSEDED) => void; batch: number }[];
+}
+
+/** Frames kept per file for exact access: at least this many, more when one picture reads more times of it. */
+const CACHE_MIN = 3;
+const CACHE_MAX = 24;
+let batchSeq = 0;
+
+/**
+ * A new batch number for exact requests that belong to one picture: requests of
+ * the same batch never supersede each other (0.2.2: three events reading one file
+ * at different times left the paused preview undrawn), a newer batch supersedes
+ * the older ones still waiting.
+ */
+export function newFrameBatch(): number {
+  return ++batchSeq;
 }
 
 /** Resolution of an exact request that a newer request for the same file replaced. */
@@ -59,7 +75,8 @@ export class FrameProvider {
   private exactState = new Map<Id, ExactState>();
   /** Recently decoded frames per asset for exact access (owned here). */
   private cache = new Map<Id, VideoSample[]>();
-  private readonly cachePerAsset = 3;
+  /** Per file: the latest batch and how many times of the file it asked for (sizes the cache). */
+  private wanted = new Map<Id, { batch: number; n: number }>();
   private readonly library: MediaLibrary;
 
   constructor(library: MediaLibrary) {
@@ -173,29 +190,34 @@ export class FrameProvider {
    * Random-access frame: null when the file has no frame at `t` (before its
    * first frame), SUPERSEDED when a newer request for the same file replaced it.
    */
-  exact(asset: Id, t: number, channel = 'preview'): Promise<VideoSample | null | typeof SUPERSEDED> {
+  exact(asset: Id, t: number, channel = 'preview', batch = newFrameBatch()): Promise<VideoSample | null | typeof SUPERSEDED> {
     const assetId = this.library.resource(asset);
     if (!this.sink(assetId)) return Promise.resolve(null);
+    const w = this.wanted.get(assetId);
+    if (w?.batch === batch) w.n++;
+    else if (!w || batch > w.batch) this.wanted.set(assetId, { batch, n: 1 });
     const hit = this.cache.get(assetId)?.find((s) => covers(s, t));
     if (hit) return Promise.resolve(hit.clone());
     const key = `${channel}|${assetId}`;
     let st = this.exactState.get(key);
     if (!st) {
-      st = { inFlight: false, queued: null };
+      st = { inFlight: false, queued: [] };
       this.exactState.set(key, st);
     }
     return new Promise((resolve) => {
-      st.queued?.resolve(SUPERSEDED);
-      st.queued = { t, resolve };
+      // An older picture's waiting requests give way; this picture's own requests all wait their turn.
+      const keep = st.queued.filter((q) => q.batch >= batch);
+      for (const q of st.queued) if (q.batch < batch) q.resolve(SUPERSEDED);
+      st.queued = keep;
+      st.queued.push({ t, resolve, batch });
       if (!st.inFlight) void this.pump(assetId, st);
     });
   }
 
   private async pump(assetId: Id, st: ExactState): Promise<void> {
     st.inFlight = true;
-    while (st.queued) {
-      const { t, resolve } = st.queued;
-      st.queued = null;
+    while (st.queued.length) {
+      const { t, resolve } = st.queued.shift()!;
       try {
         const cached = this.cache.get(assetId)?.find((s) => covers(s, t));
         if (cached) { resolve(cached.clone()); continue; }
@@ -216,7 +238,8 @@ export class FrameProvider {
   private remember(assetId: Id, sample: VideoSample): void {
     const list = this.cache.get(assetId) ?? [];
     list.unshift(sample);
-    while (list.length > this.cachePerAsset) list.pop()!.close();
+    const keep = Math.max(CACHE_MIN, Math.min(CACHE_MAX, this.wanted.get(assetId)?.n ?? 0));
+    while (list.length > keep) list.pop()!.close();
     this.cache.set(assetId, list);
   }
 
@@ -226,11 +249,12 @@ export class FrameProvider {
     for (const [key, l] of this.lanes) if (l.assetId === assetId) this.closeLane(key);
     for (const s of this.cache.get(assetId) ?? []) s.close();
     this.cache.delete(assetId);
+    this.wanted.delete(assetId);
     this.sinks.delete(assetId);
     for (const [key, st] of this.exactState) {
       if (!key.endsWith(`|${assetId}`)) continue;
-      st.queued?.resolve(SUPERSEDED);
-      st.queued = null;
+      for (const q of st.queued) q.resolve(SUPERSEDED);
+      st.queued = [];
       // A pump still running finishes its current decode and stops.
       this.exactState.delete(key);
     }
@@ -239,7 +263,7 @@ export class FrameProvider {
   dispose(): void {
     this.releaseLanes(0);
     for (const id of new Set([...this.cache.keys(), ...this.sinks.keys()])) this.forget(id);
-    for (const st of this.exactState.values()) st.queued?.resolve(SUPERSEDED);
+    for (const st of this.exactState.values()) for (const q of st.queued) q.resolve(SUPERSEDED);
     this.exactState.clear();
   }
 }

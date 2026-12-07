@@ -5,10 +5,13 @@ import { App } from './app.ts';
 import { h } from './ui/dom.ts';
 import { Workspace } from './ui/workspace.ts';
 import { mixInto, neededAudio } from './audio/mixer.ts';
-import { moveEvents, setAssetEffects } from './core/edit.ts';
+import { addTrack, moveEvents, setAssetEffects, setTrack, setTrackMotion, updateTrackEnvelope } from './core/edit.ts';
+import { createHalo, createMotion, setBoxAt, DEFAULT_GLOW, DEFAULT_SHADOW } from './core/motion.ts';
 import { createEffect } from './core/effects.ts';
 import { recoverableCount } from './core/veg/recover.ts';
 import { settingsDialog } from './ui/dialogs.ts';
+import { loadUserPresets, allUserPresets } from './persist/userPresets.ts';
+import { currentCompatibility } from './core/veg/current.ts';
 
 function missingCapabilities(): string[] {
   const missing: string[] = [];
@@ -22,6 +25,7 @@ function missingCapabilities(): string[] {
 
 function boot(): void {
   const missing = missingCapabilities();
+  if (!missing.length) void loadUserPresets();
   if (missing.length) {
     document.body.append(h('main', { class: 'unsupported' },
       h('h1', {}, 'SandBox cannot run in this browser'),
@@ -38,7 +42,7 @@ function boot(): void {
   app.player.requestRender();
   void workspace.offerRecovery();
   // Exposed for automated end-to-end checks; not an API.
-  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace, mixer: { mixInto, neededAudio }, edit: { moveEvents, setAssetEffects }, effects: { createEffect }, recover: { recoverableCount }, dialogs: { settingsDialog: () => settingsDialog(app) } };
+  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace, mixer: { mixInto, neededAudio }, edit: { addTrack, moveEvents, setAssetEffects, setTrack, setTrackMotion, updateTrackEnvelope }, motion: { createHalo, createMotion, setBoxAt, DEFAULT_GLOW, DEFAULT_SHADOW }, effects: { createEffect }, recover: { recoverableCount }, presets: { allUserPresets }, reports: { current: currentCompatibility }, dialogs: { settingsDialog: () => settingsDialog(app) } };
 }
 
 boot();

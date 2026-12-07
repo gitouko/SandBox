@@ -4,7 +4,8 @@
  * whichever file it reads. Grouped view gathers the entries that read one file
  * under that file (expandable); Individual view lists every entry on its own.
  * Click selects an entry (Ctrl+click adds, Shift+click a range), so several
- * can be replaced by one file at once; a group's menu replaces all of it.
+ * can be replaced by one file at once. A group's menu offers the entries'
+ * commands for all of them, the selected ones or one of them.
  */
 
 import type { App } from '../app.ts';
@@ -13,7 +14,7 @@ import { entryName } from '../core/model.ts';
 import { physicalKey } from '../media/library.ts';
 import { TICKS_PER_SECOND } from '../core/time.ts';
 import { formatBytes, formatSeconds, h, icon } from './dom.ts';
-import { showMenu } from './menu.ts';
+import { showMenu, type MenuItem } from './menu.ts';
 import { ASSET_MIME } from './timeline.ts';
 
 export const MEDIA_ACCEPT = 'video/mp4,video/webm,video/quicktime,audio/*,image/png,image/jpeg,image/webp,.mp4,.m4v,.mov,.webm,.mkv,.mp3,.wav,.m4a,.aac,.ogg,.opus,.flac,.png,.jpg,.jpeg,.webp';
@@ -48,10 +49,11 @@ export class MediaPanel {
   /** Expanded groups, by file. */
   private open = new Set<string>();
   private viewBtns: HTMLButtonElement[];
-  onRelink: ((asset: Asset) => void) | null = null;
+  onRelink: ((assets: Asset | Asset[]) => void) | null = null;
   onReplace: ((assets: Asset[]) => void) | null = null;
   onMediaFx: ((asset: Asset) => void) | null = null;
   onProperties: ((asset: Asset) => void) | null = null;
+  onGroupProperties: ((assets: Asset[]) => void) | null = null;
 
   constructor(app: App) {
     this.app = app;
@@ -134,7 +136,7 @@ export class MediaPanel {
     return n;
   }
 
-  /** A file read by several entries: expand to see them; its menu acts on all of them. */
+  /** A file read by several entries: expand to see them; its menu acts on them all, a selection of them, or one. */
   private groupRow(key: string, members: Asset[]): HTMLElement {
     const a = members[0];
     const missing = !this.app.library.has(a.id);
@@ -152,16 +154,67 @@ export class MediaPanel {
     el.addEventListener('dblclick', toggle);
     el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } if (e.key === 'ArrowRight' && !open) toggle(); if (e.key === 'ArrowLeft' && open) toggle(); });
     el.addEventListener('click', () => { this.selected = new Set(members.map((m) => m.id)); this.anchor = a.id; this.lastAssets = null; this.render(); });
-    el.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      showMenu(e.clientX, e.clientY, [
-        { label: open ? 'Collapse' : 'Expand', run: toggle },
-        null,
-        { label: `Replace All ${members.length} Entries…`, run: () => this.onReplace?.(members) },
-        { label: 'Locate File…', run: () => this.onRelink?.(a), disabled: !missing },
-      ]);
-    });
+    el.addEventListener('contextmenu', (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY, this.groupMenu(members, open, toggle)); });
     return el;
+  }
+
+  /**
+   * The group's commands: the same commands as an entry's menu, aimed
+   * explicitly at all entries, the selected ones or one of them. Entries keep
+   * their own settings; where they differ the menu names each entry instead
+   * of picking one.
+   */
+  private groupMenu(members: Asset[], open: boolean, toggle: () => void): (MenuItem | null)[] {
+    const app = this.app;
+    const missing = !app.library.has(members[0].id);
+    const chosen = members.filter((m) => this.selected.has(m.id));
+    const some = chosen.length > 0 && chosen.length < members.length;
+    const label = (m: Asset) => {
+      const n = this.uses(m.id);
+      const fx = m.effects?.length ?? 0;
+      return `${entryName(m)}  (${n} event${n === 1 ? '' : 's'}${fx ? `, ${fx} Media FX` : ''}${m.loop ? ', looping' : ''})`;
+    };
+    const each = (run: (m: Asset) => void, disabled?: (m: Asset) => boolean): MenuItem[] => members.map((m) => ({ label: label(m), run: () => run(m), disabled: disabled?.(m) }));
+    const add = (m: Asset) => app.insertAsset(m.id, app.time, app.activeTrack, app.activeTrack);
+    // Entries that would add the same picture and sound: same Media FX (ignoring ids) and looping.
+    const config = (m: Asset) => JSON.stringify([(m.effects ?? []).map(({ id: _id, ...f }) => f), !!m.loop]);
+    const distinct = new Set(members.map(config)).size;
+    const addTarget = chosen.length === 1 ? chosen[0] : distinct === 1 ? members[0] : null;
+    const looping = members.filter((m) => m.loop).length;
+    const unused = members.filter((m) => this.uses(m.id) === 0);
+    const withFx = members.filter((m) => m.effects?.length);
+    const others = (from: Asset) => (some ? chosen : members).filter((m) => m.id !== from.id);
+    return [
+      { label: open ? 'Collapse' : 'Expand', run: toggle },
+      null,
+      addTarget
+        ? { label: 'Add at Cursor', key: 'Enter', run: () => add(addTarget), disabled: missing }
+        : { label: 'Add at Cursor', title: 'The entries differ (Media FX or looping): choose which one to add', run: () => {}, disabled: missing, items: each(add) },
+      null,
+      { label: `Replace All ${members.length} Entries…`, run: () => this.onReplace?.(members) },
+      ...(some ? [{ label: `Replace ${chosen.length} Selected Entr${chosen.length === 1 ? 'y' : 'ies'}…`, run: () => this.onReplace?.(chosen) }] : []),
+      { label: 'Replace One Entry', run: () => {}, items: each((m) => this.onReplace?.([m])) },
+      { label: 'Locate File…', title: 'Locate the file for the entries that read it', run: () => this.onRelink?.(members) },
+      null,
+      {
+        label: 'Media FX', run: () => {}, disabled: !members[0].video || members[0].kind === 'audio',
+        items: [
+          ...each((m) => this.onMediaFx?.(m)),
+          ...(withFx.length ? [null, ...withFx.map((m): MenuItem => ({ label: `Copy ${entryName(m)}'s Media FX to ${others(m).length} ${some ? 'Selected' : 'Other'} Entr${others(m).length === 1 ? 'y' : 'ies'}`, disabled: !others(m).length, run: () => app.copyMediaFx(m.id, others(m).map((x) => x.id)) }))] : []),
+        ],
+      },
+      { label: 'Media Properties', run: () => {}, items: [{ label: 'Shared File and All Entries…', run: () => this.onGroupProperties?.(members) }, null, ...each((m) => this.onProperties?.(m))] },
+      {
+        label: looping === 0 || looping === members.length ? 'Loop Media (all entries)' : `Loop Media (mixed: ${looping} of ${members.length})`,
+        checked: looping === members.length, disabled: members[0].kind === 'image',
+        title: looping && looping < members.length ? 'Some entries loop and some do not: choosing this makes all of them loop' : undefined,
+        run: () => app.setLoops(members.map((m) => m.id), looping !== members.length),
+      },
+      null,
+      unused.length === members.length
+        ? { label: 'Remove from Project', run: () => app.removeAssets(unused.map((m) => m.id), `Remove ${members.length} media entries`) }
+        : { label: unused.length ? `Remove ${unused.length} Unused Entr${unused.length === 1 ? 'y' : 'ies'}` : 'Remove from Project (in use)', disabled: !unused.length, title: 'Entries that events read stay in the project', run: () => app.removeAssets(unused.map((m) => m.id), `Remove ${unused.length} unused media entr${unused.length === 1 ? 'y' : 'ies'}`) },
+    ];
   }
 
   private select(a: Asset, e: MouseEvent): void {

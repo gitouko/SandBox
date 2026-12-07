@@ -3,7 +3,9 @@
  * inserting, trimming or moving events, the events downstream of the edit
  * move by the time the edit removed or added, so the timeline closes or opens
  * up around it. Event keyframes, fades and envelopes are stored relative to
- * their events and move with them.
+ * their events and move with them; a rippling track's own project-time
+ * automation (its envelope points, Track and Parent Motion keys) downstream
+ * of the edit moves by the same time (0.2.2).
  *
  * Scopes, as VEGAS names them:
  * - 'tracks': Affected Tracks. Each track where the edit happened ripples by
@@ -44,7 +46,51 @@ function shiftTrack(track: Track, shifts: readonly Shift[], exclude: ReadonlySet
     changed = true;
     return { ...e, start: Math.max(0, e.start + d) };
   });
-  return changed ? { ...track, events: events.sort(sortByStart) } : track;
+  let out = changed ? { ...track, events: events.sort(sortByStart) } : track;
+  // Project-time automation on the track ripples with its events (0.2.2): envelope points and Track and Parent Motion keys downstream of the edit.
+  if (track.envelopes) {
+    const envs = track.envelopes.map((e) => { const pts = rippleKeys(e.points, shifts); return pts ? { ...e, points: pts } : e; });
+    if (envs.some((e, i) => e !== track.envelopes![i])) out = { ...out, envelopes: envs };
+  }
+  for (const which of ['motion', 'parentMotion'] as const) {
+    const m = track[which];
+    if (!m) continue;
+    const keys = rippleKeys(m.keys, shifts);
+    const halo = (h: typeof m.shadow) => { if (!h) return h; const k = rippleKeys(h.keys, shifts); return k ? { ...h, keys: k } : h; };
+    const shadow = halo(m.shadow);
+    const glow = halo(m.glow);
+    if (keys || shadow !== m.shadow || glow !== m.glow) out = { ...out, [which]: { ...m, ...(keys ? { keys } : {}), ...(m.shadow ? { shadow } : {}), ...(m.glow ? { glow } : {}) } };
+  }
+  return out;
+}
+
+/**
+ * Keys (or envelope points) at or after each shift's position moved by its
+ * delta, as events are; keys inside time a shift closes are removed with it
+ * (one key always stays). Null when nothing changes. Keys that land on one
+ * time keep the later one.
+ */
+function rippleKeys<K extends { time: Ticks }>(keys: readonly K[], shifts: readonly Shift[]): K[] | null {
+  let changed = false;
+  // Time a shift closes takes its automation with it (one key always stays).
+  const inGap = (t: Ticks) => shifts.some((s) => s.delta < 0 && t >= s.at + s.delta && t < s.at);
+  let kept = keys.filter((k) => !inGap(k.time));
+  if (!kept.length && keys.length) kept = [{ ...keys[keys.length - 1], time: Math.max(0, Math.min(...shifts.filter((s) => s.delta < 0).map((s) => s.at + s.delta))) }];
+  if (kept.length !== keys.length) changed = true;
+  const moved = kept.map((k) => {
+    let d = 0;
+    for (const s of shifts) if (k.time >= s.at) d += s.delta;
+    if (!d) return k;
+    changed = true;
+    return { ...k, time: Math.max(0, k.time + d) };
+  });
+  if (!changed) return null;
+  const out: K[] = [];
+  for (const k of moved.sort((a, b) => a.time - b.time)) {
+    if (out.length && out[out.length - 1].time === k.time) out[out.length - 1] = k;
+    else out.push(k);
+  }
+  return out;
 }
 
 function shiftMarkers(markers: readonly Marker[], shifts: readonly Shift[]): Marker[] {

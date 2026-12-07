@@ -51,7 +51,7 @@ export interface MapNote {
   native?: string;
 }
 
-export type SandboxVideoKind = Extract<EffectKind, 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map'>;
+export type SandboxVideoKind = Extract<EffectKind, 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map' | 'gaussian-blur' | 'linear-blur'>;
 
 /** OFX keyframe interpolation numbers as SandBox curves (Bézier keys become linear, reported). */
 export function ofxInterp(n: number): { interp: Interp; bezier: boolean } {
@@ -90,6 +90,7 @@ const UI_ONLY: Record<string, string[]> = {
   convolutionkernel: ['Row1', 'Row2', 'Row3'],
   spherize: ['Scaling'],
   bumpmapfilter: ['Location'],
+  gaussianblur: ['Channels'],
 };
 
 const RULES: Record<SandboxVideoKind, Record<string, Rule>> = {
@@ -98,12 +99,12 @@ const RULES: Record<SandboxVideoKind, Record<string, Rule>> = {
   mirror: { Angle: scalar('angle'), Center: point('center'), Background: vector('background', 4) },
   spherize: {
     Center: point('center'), Amount: scalar('amount'), ScalingProportional: flag('proportional'),
-    // Two native numbers make SandBox's size vector: handled together below.
-    ScalingHorizontal: { id: 'size', read: () => undefined }, ScalingVertical: { id: 'size', read: () => undefined },
+    ScalingHorizontal: scalar('width'), ScalingVertical: scalar('height'),
   },
   convolution: {
     Rotation: scalar('rotation'), Scale: scalar('scale'), Offset: scalar('offset'), AutoNormalize: flag('normalize'),
-    ...Object.fromEntries([1, 2, 3].flatMap((r) => [1, 2, 3].map((c) => [`Row${r}Column${c}`, { id: `row${r}`, read: () => undefined }]))),
+    // Each weight is its own parameter with its own keyframes (0.2.2).
+    ...Object.fromEntries([1, 2, 3].flatMap((r) => [1, 2, 3].map((c) => [`Row${r}Column${c}`, scalar(`r${r}c${c}`)]))),
   },
   'bump-map': {
     LocationSrc: vector('source', 3), LocationDst: vector('destination', 2), Type: choice('light', ['directional', 'spotlight', 'omni']),
@@ -111,6 +112,8 @@ const RULES: Record<SandboxVideoKind, Record<string, Rule>> = {
     BumpHeight: scalar('height'), BumpChannel: choice('channel', ['red', 'green', 'blue', 'alpha']), WhiteIsHigh: flag('whiteIsHigh'),
   },
   'color-curves': { Property: { id: 'curves', read: () => undefined } },
+  'gaussian-blur': { HorizontalRange: scalar('horizontal'), VerticalRange: scalar('vertical'), R: flag('red'), G: flag('green'), B: flag('blue'), A: flag('alpha') },
+  'linear-blur': { Angle: scalar('angle'), Amount: scalar('amount') },
 };
 
 /** The short plug-in name (`com.sonycreativesoftware:mirror` → `mirror`). */
@@ -121,7 +124,7 @@ export const shortName = (plugin: string): string => plugin.replace(/^.*:/, '').
  * Notes describe what was not carried over exactly.
  */
 export function mapVideoFx(fx: NativeFx, kind: SandboxVideoKind, notes: MapNote[]): Effect | null {
-  if (fx.layout !== 'ofx') return kind === 'invert' ? legacyInvert(fx) : null;
+  if (fx.layout !== 'ofx') return kind === 'invert' ? legacyInvert(fx) : kind === 'linear-blur' ? legacyLinearBlur(fx) : null;
   const rules = RULES[kind];
   const params: Params = {};
   const anim: Channels = {};
@@ -148,18 +151,8 @@ export function mapVideoFx(fx: NativeFx, kind: SandboxVideoKind, notes: MapNote[
       if (out.length > 1) anim[rule.id] = out;
     }
   }
-  if (kind === 'spherize') {
-    const h = num(fx.params.ScalingHorizontal);
-    const v = num(fx.params.ScalingVertical);
-    if (h !== undefined || v !== undefined) params.size = [h ?? 1, v ?? h ?? 1];
-    if ((fx.keys.ScalingHorizontal?.length ?? 0) > 1 || (fx.keys.ScalingVertical?.length ?? 0) > 1) notes.push({ code: 'fx-keys-static', status: 'partial', title: 'Spherize size keyframes were not carried over (the first value is used)', native });
-  } else if (kind === 'convolution') {
-    for (const r of [1, 2, 3]) {
-      const row = [1, 2, 3].map((c) => num(fx.params[`Row${r}Column${c}`]));
-      if (row.some((x) => x !== undefined)) params[`row${r}`] = row.map((x, i) => x ?? (r === 2 && i === 1 ? 1 : 0));
-      if ([1, 2, 3].some((c) => (fx.keys[`Row${r}Column${c}`]?.length ?? 0) > 1)) notes.push({ code: 'fx-keys-static', status: 'partial', title: 'Convolution weight keyframes were not carried over (the first values are used)', native });
-    }
-  } else if (kind === 'color-curves') {
+  if (kind === 'spherize' && params.width !== undefined && params.height === undefined) params.height = params.width;
+  if (kind === 'color-curves') {
     const text = fx.params.Property;
     const decoded = typeof text === 'string' ? decodeColorCurves(text) : null;
     const preset = !decoded && text === undefined && fx.preset ? componentById('color-curves', 'video-fx')?.presets.find((p) => p.name === fx.preset) : undefined;
@@ -186,6 +179,36 @@ export function mapVideoFx(fx: NativeFx, kind: SandboxVideoKind, notes: MapNote[
   return e;
 }
 
+/**
+ * The legacy Linear Blur candidate (class 8DBE8301…): two 64-bit numbers per
+ * record and keyframe, read as Angle and Amount (inferred; see the catalog).
+ * Each keyframe holds both, so both animate on the keys' times.
+ */
+function legacyLinearBlur(fx: NativeFx): Effect | null {
+  const pair = (d: Uint8Array | undefined): [number, number] | undefined => {
+    if (!d || d.length < 16) return undefined;
+    const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    const a = v.getFloat64(0, true);
+    const b = v.getFloat64(8, true);
+    return Number.isFinite(a) && Number.isFinite(b) ? [((a % 360) + 360) % 360, Math.max(0, Math.min(1, b))] : undefined;
+  };
+  const curves: Interp[] = ['linear', 'fast', 'slow', 'smooth', 'hold', 'sharp'];
+  const keys = fx.nativeKeys.map((k) => ({ time: k.time, interp: curves[k.curve] ?? 'linear', value: pair(k.data) }))
+    .filter((x): x is { time: number; interp: Interp; value: [number, number] } => !!x.value)
+    .sort((a, b) => a.time - b.time).filter((x, i, a) => i === 0 || x.time !== a[i - 1].time);
+  const first = keys[0]?.value ?? pair(fx.data);
+  if (!first) return null;
+  const e = createEffect('linear-blur', { angle: first[0], amount: first[1] } as never);
+  e.bypass = fx.bypass;
+  if (keys.length > 1) {
+    const anim: Channels = {};
+    if (new Set(keys.map((k) => k.value[0])).size > 1) anim.angle = keys.map((k) => ({ time: k.time, interp: k.interp, value: k.value[0] }));
+    if (new Set(keys.map((k) => k.value[1])).size > 1) anim.amount = keys.map((k) => ({ time: k.time, interp: k.interp, value: k.value[1] }));
+    if (Object.keys(anim).length) e.anim = anim;
+  }
+  return e;
+}
+
 /** The legacy Invert: one 64-bit amount per keyframe. */
 function legacyInvert(fx: NativeFx): Effect {
   const amount = (d: Uint8Array | undefined) => (d && d.length >= 8 ? new DataView(d.buffer, d.byteOffset, d.byteLength).getFloat64(0, true) : undefined);
@@ -204,10 +227,15 @@ export const DISTORTION = '39224540-6F92-11D0-AEBC-00A0C9053912';
 export const EXPRESS_DISTORTION = '00000002-0F56-11D2-9887-00A0C969725B';
 export const PITCH_SHIFT = 'ED1B4100-93BE-11D0-AEBC-00A0C9053912';
 
+export const TRACK_NOISE_GATE = '869419DD-501F-11D3-8CDC-00C04F6B8E4C';
+export const TRACK_EQ = '8CB69A0A-10E8-11D2-9B89-00104B8D13C2';
+export const TRACK_COMPRESSOR = '23C9F225-40EC-11D2-9D36-00C04F8EDC1E';
+
 /** Which SandBox audio effect a DirectX class is (null: none yet). */
 export function audioFxKind(plugin: string): AudioEffect['kind'] | null {
   const g = plugin.toUpperCase();
-  return g === DISTORTION ? 'distortion' : g === EXPRESS_DISTORTION ? 'express-distortion' : g === PITCH_SHIFT ? 'pitch-shift-fx' : null;
+  return g === DISTORTION ? 'distortion' : g === EXPRESS_DISTORTION ? 'express-distortion' : g === PITCH_SHIFT ? 'pitch-shift-fx'
+    : g === TRACK_NOISE_GATE ? 'track-gate' : g === TRACK_EQ ? 'track-eq' : g === TRACK_COMPRESSOR ? 'track-compressor' : null;
 }
 
 /** A DirectX plug-in's settings record (format GUID first) as SandBox's effect; null when it cannot be read. */
@@ -219,7 +247,39 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
   const words = Math.floor(rec.length / 4);
   const r = (i: number): number | undefined => (i < words ? dv.getInt32(i * 4, true) : undefined);
   let fx: AudioEffect;
-  if (kind === 'express-distortion') {
+  const f32 = (i: number): number | undefined => (i < words ? dv.getFloat32(i * 4, true) : undefined);
+  if (kind === 'track-gate') {
+    // Attack (ms), release (ms), threshold (tenths of dB), the plug-in's own bypass word (BananaV's layout; the corpus holds VEGAS's defaults).
+    const [attack, release, thr] = [r(0), r(1), r(2)];
+    if (attack === undefined || release === undefined || thr === undefined) return null;
+    fx = createAudioEffect(kind, { threshold: thr / 10, attack, release });
+    // Every record ends with a −1 word; the bypass word exists only before it (not in VEGAS 8's shorter record).
+    if (words >= 5 && (r(3) ?? 0) !== 0) fx.bypass = true;
+  } else if (kind === 'track-compressor') {
+    // Input, output, threshold (dB), ratio, attack, release (ms) as floats; auto gain and smooth saturation words.
+    const v = [0, 1, 2, 3, 4, 5].map(f32);
+    if (v.some((x) => x === undefined || !Number.isFinite(x))) return null;
+    const [input, output, threshold, ratio, attack, release] = v as number[];
+    fx = createAudioEffect(kind, { input, output, threshold, ratio, attack, release, autoGain: (r(6) ?? 1) !== 0, smooth: (r(7) ?? 0) !== 0 });
+  } else if (kind === 'track-eq') {
+    // Per band (words 0–3 gain ×10, 4–7 bandwidth ×10, 8–11 frequency, 12–15 mode + 1, 16–19 rolloff + 1, 20–23 on), bypass at word 25.
+    if (words < 24) return null;
+    const modes = ['low', 'band', 'high'];
+    const params: Record<string, number | boolean | string> = {};
+    for (let b = 0; b < 4; b++) {
+      const n = b + 1;
+      params[`b${n}gain`] = r(b)! / 10;
+      params[`b${n}width`] = r(4 + b)! / 10;
+      params[`b${n}freq`] = r(8 + b)!;
+      params[`b${n}mode`] = modes[r(12 + b)! - 1] ?? 'band';
+      params[`b${n}rolloff`] = ['6', '12', '18', '24'][r(16 + b)! - 1] ?? '12';
+      params[`b${n}on`] = r(20 + b)! !== 0;
+    }
+    fx = createAudioEffect(kind, params);
+    if (words >= 27 && (r(25) ?? 0) !== 0) fx.bypass = true;
+    if (words < 27 && params.b1on !== undefined) notes.push({ code: 'track-eq-legacy', status: 'inferred', title: 'Track EQ from an older record layout (VEGAS 8): its rolloff words read as in later releases (inferred)', native: 'Track EQ' });
+    if (words >= 32 && [26, 27, 28, 29, 30, 31].some((i) => r(i) === 0)) notes.push({ code: 'track-eq-channels', status: 'partial', title: 'Track EQ channel switches are not applied (every channel is processed)', native: 'Track EQ' });
+  } else if (kind === 'express-distortion') {
     const [d, s, h, m] = [r(0), r(1), r(2), r(3)];
     if (d === undefined || s === undefined || h === undefined || m === undefined) return null;
     fx = createAudioEffect(kind, { distortion: d / 1000, slew: s / 1000, hard: h !== 0, mix: m / 1000 });

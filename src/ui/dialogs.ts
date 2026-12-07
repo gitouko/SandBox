@@ -16,6 +16,7 @@ import { RenderError } from '../engine/frame.ts';
 import { exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
 import { checkControl, dbField, formatSeconds, h, icon, numberControl } from './dom.ts';
 import { importReportDialog, nativeSummary } from './importReport.ts';
+import { currentCompatibility } from '../core/veg/current.ts';
 
 /**
  * A modal dialog. `clear` keeps the workspace undimmed behind it, for dialogs
@@ -75,14 +76,20 @@ export function exportDialog(app: App, selectionOnly = false): void {
   const progress = h('progress', { max: '1', value: '0', class: 'export-progress', hidden: true });
   const status = h('div', { class: 'export-status', 'aria-live': 'polite' });
   // An imported VEGAS project can hold native features SandBox keeps but does not render: say so before rendering.
-  const kept = nativeSummary(p);
+  // 0.2.2: from the Current Compatibility Report, so what the import found unsupported is listed even
+  // when it left nothing to keep (and a project imported before 0.2.2 says its history is missing).
+  const current = currentCompatibility(p);
+  const kept = (current?.items ?? []).filter((i) => i.area === 'processing' && (i.status === 'unsupported' || i.status === 'preserved' || i.status === 'unreadable')).map((i) => ({ name: i.title, count: i.count }));
+  const legacy = !!current && !current.original;
+  if (legacy && !kept.length) kept.push(...nativeSummary(p));
   const ackBox = h('input', { type: 'checkbox' });
-  const disclosure = kept.length ? h('div', { class: 'export-native', role: 'note' },
-    h('div', {}, `This project came from VEGAS Pro and keeps ${kept.reduce((n, k) => n + k.count, 0)} native item${kept.length === 1 && kept[0].count === 1 ? '' : 's'} SandBox does not render. The render will not include:`),
-    h('ul', {}, ...kept.slice(0, 6).map((k) => h('li', {}, `${k.name}${k.count > 1 ? ` (${k.count})` : ''}`)), kept.length > 6 ? h('li', {}, `and ${kept.length - 6} more kind${kept.length - 6 === 1 ? '' : 's'}`) : ''),
+  const disclosure = kept.length || legacy ? h('div', { class: 'export-native', role: 'note' },
+    h('div', {}, kept.length ? `This project came from VEGAS Pro and has ${kept.reduce((n, k) => n + k.count, 0)} native item${kept.length === 1 && kept[0].count === 1 ? '' : 's'} SandBox does not render or represent. The render will not include:` : 'This project came from VEGAS Pro.'),
+    kept.length ? h('ul', {}, ...kept.slice(0, 6).map((k) => h('li', {}, `${k.name}${k.count > 1 ? ` (${k.count})` : ''}`)), kept.length > 6 ? h('li', {}, `and ${kept.length - 6} more kind${kept.length - 6 === 1 ? '' : 's'}`) : '') : '',
+    legacy ? h('div', { class: 'hint' }, 'It was imported by a SandBox version before 0.2.2, which did not keep its import findings: properties that left nothing in the project cannot be listed here.') : '',
     h('div', { class: 'export-native-actions' },
       h('label', { class: 'check' }, ackBox, h('span', {}, 'Render without them')),
-      app.importReport ? button('Review Import Report…', () => importReportDialog(app, app.importReport!)) : ''),
+      button('Review Compatibility Report…', () => importReportDialog(app, app.importReport, 'current'))),
   ) : '';
   const d = modal('Render As',
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Format'), format),
@@ -191,14 +198,15 @@ export function exportDialog(app: App, selectionOnly = false): void {
   void describe();
 }
 
-export function relinkDialog(app: App, only?: Asset): void {
+export function relinkDialog(app: App, only?: Asset | readonly Asset[]): void {
+  const chosen = only === undefined ? null : Array.isArray(only) ? only as readonly Asset[] : [only as Asset];
   const list = h('div', { class: 'relink-list' });
   const native = app.missingAssets().some((a) => a.unresolved);
   const d = modal('Locate Missing Media', h('p', {}, 'SandBox references your media files where they are; it never copies or uploads them. Point it to each file again, or to a folder that contains them.'),
     native ? h('p', { class: 'hint' }, 'Media of an imported VEGAS project: choose the original file, or any file to use in its place. Each file is located once for all the events that use it, which keep their timing, offsets, rates, Pan/Crop and effects. Replace Media (Project Media) swaps it again later.') : '',
     list);
   const render = () => {
-    const missing = only ? [only].filter((a) => !app.library.has(a.id)) : app.missingAssets();
+    const missing = chosen ? chosen.map((a) => app.project.assets[a.id]).filter((a): a is Asset => !!a && !app.library.has(a.id)) : app.missingAssets();
     if (!missing.length) { d.close(); app.notify('All media is connected.'); return; }
     const uses = (id: string) => app.project.tracks.reduce((n, t) => n + t.events.filter((e) => e.source.kind === 'media' && e.source.assetId === id).length, 0);
     list.replaceChildren(...missing.map((a) => h('div', { class: 'relink-item' },
@@ -425,7 +433,7 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
 
 export const SHORTCUTS: [string, string][] = [
   ['Space', 'Play / pause'], ['Left / Right', 'Previous / next frame'], ['Home / End', 'Go to start / end'],
-  ['S', 'Split at cursor'], ['Delete', 'Delete selected events'], ['Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste at cursor'],
+  ['F2', 'Rename the active track'], ['S', 'Split at cursor'], ['Delete', 'Delete selected events'], ['Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste at cursor'],
   ['Ctrl+D', 'Duplicate'], ['Ctrl+Z / Ctrl+Y', 'Undo / redo'], ['Ctrl+A', 'Select all events'], ['G / U', 'Group / ungroup'],
   ['Alt+Enter', 'Event properties (nothing selected: Project Properties)'],
   ['Click / Shift+click', 'Select an event / select every event from the anchor to here'],
@@ -764,6 +772,43 @@ export function mediaPropertiesDialog(app: App, a0: Asset, onMediaFx: (a: Asset)
     button('Replace Media…', () => { d.close(); onReplace([a]); }),
     button('Close', () => d.close(), 'primary'),
   );
+  d.el.classList.add('properties');
+}
+
+/**
+ * Properties of a file read by several media entries (Project Media, Grouped
+ * view): what they share (the file) apart from what each entry keeps on its
+ * own (Media FX, looping, native origin, events).
+ */
+export function mediaGroupPropertiesDialog(app: App, members: readonly Asset[], onMediaFx: (a: Asset) => void, onProperties: (a: Asset) => void): void {
+  const list = members.map((m) => app.project.assets[m.id]).filter((a): a is Asset => !!a);
+  const a = list[0];
+  if (!a) return;
+  const connected = app.library.has(a.id);
+  const uses = (id: string) => app.project.tracks.reduce((n, t) => n + t.events.filter((e) => e.source.kind === 'media' && e.source.assetId === id).length, 0);
+  const row = (label: string, value: string) => h('div', { class: 'prop-row' }, h('span', { class: 'field-label' }, label), h('span', {}, value));
+  const fxText = (x: Asset) => (x.effects?.length ? x.effects.map((f) => `${f.bypass ? '(bypassed) ' : ''}${f.kind}`).join(', ') : 'none');
+  const table = h('table', { class: 'group-entries' },
+    h('thead', {}, h('tr', {}, ...['Entry', 'Events', 'Media FX', 'Looping', ''].map((c) => h('th', {}, c)))),
+    h('tbody', {}, ...list.map((x) => h('tr', {},
+      h('td', { title: x.origin ?? entryName(x) }, entryName(x)),
+      h('td', {}, String(uses(x.id))),
+      h('td', {}, fxText(x)),
+      h('td', {}, x.loop ? 'on' : 'off'),
+      h('td', {}, button('Media FX…', () => { d.close(); onMediaFx(x); }), button('Properties…', () => { d.close(); onProperties(x); })),
+    ))));
+  const d = modal('Media Properties',
+    h('div', { class: 'prop-section' },
+      h('h4', {}, 'Shared by all entries (the file)'),
+      row('File', connected ? a.name : `${a.name} (offline)`),
+      row('Content', `${a.kind}${a.video && a.kind !== 'audio' ? `, ${a.video.width}×${a.video.height}` : ''}${a.audio ? `, ${a.audio.sampleRate} Hz ${a.audio.channels === 1 ? 'mono' : 'stereo'}` : ''}${a.kind !== 'image' ? `, ${formatSeconds(a.duration / TICKS_PER_SECOND)}` : ''}`),
+      row('Size', `${(a.size / 1024 / 1024).toFixed(1)} MB`),
+      h('h4', {}, `Each entry's own settings (${list.length} entries)`),
+      table,
+      h('p', { class: 'hint' }, 'The entries share the decoded file, not their settings: Media FX, looping and replacement apply to each entry on its own unless a command says it acts on several.'),
+    ),
+  );
+  d.footer.append(button('Close', () => d.close(), 'primary'));
   d.el.classList.add('properties');
 }
 

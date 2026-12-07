@@ -31,6 +31,8 @@ export interface RecoveryResult {
   added: Map<string, number>;
   /** Where the native place could not be matched (appended instead). */
   appended: number;
+  /** Effects left out because their native place could not be matched (when not appending them). */
+  skipped: Map<string, number>;
   /** Records that name a SandBox component but could not be read (left as they were). */
   unreadable: Map<string, number>;
   notes: MapNote[];
@@ -48,13 +50,16 @@ function knownPositions<T extends { id: string }>(chain: readonly T[], records: 
   return free.length === chain.length ? [...free] : none;
 }
 
+/** Whether an effect at native position `pos` has a place in `chain` (some position in a non-empty chain is known). */
+const placeable = (chain: readonly unknown[], known: readonly (number | null)[]): boolean => !chain.length || known.some((k) => k !== null);
+
 /**
  * Inserts `fx` (native position `pos`) into `chain`, right after the last effect known to come
  * before it natively; `known` is kept in step. When no position in a non-empty chain is known, the
  * effect is appended and false returned (its place could not be matched).
  */
 function insertAt<T>(chain: T[], known: (number | null)[], fx: T, pos: number): boolean {
-  if (chain.length && !known.some((k) => k !== null)) {
+  if (!placeable(chain, known)) {
     chain.push(fx);
     known.push(pos);
     return false;
@@ -85,8 +90,19 @@ function panCropPosition(e: VideoEvent, records: readonly NativeRecord[]): numbe
   return flagged.length ? Math.max(...flagged.map((r) => r.position!)) + 1 : pci;
 }
 
-export function reevaluateNative(p: Project): RecoveryResult {
+export interface RecoveryOptions {
+  /** Effects whose native place cannot be matched (their chain was edited) go to the end of their chain; otherwise they are left as kept records. Default true. */
+  appendUnmatched?: boolean;
+}
+
+/**
+ * The project with the kept native records SandBox can carry now carried, and what that
+ * changes. Pure: the caller previews it, then commits it as one undo step or discards it.
+ */
+export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): RecoveryResult {
+  const appendUnmatched = opts.appendUnmatched ?? true;
   const added = new Map<string, number>();
+  const skipped = new Map<string, number>();
   const unreadable = new Map<string, number>();
   const notes: MapNote[] = [];
   let appended = 0;
@@ -108,8 +124,10 @@ export function reevaluateNative(p: Project): RecoveryResult {
     for (const r of [...todo].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))) {
       const fx = map(r);
       if (!fx) { count(unreadable, r.name); continue; }
+      if (!appendUnmatched && !placeable(out, known)) { count(skipped, r.name); continue; }
       if (!insertAt(out, known, fx, r.position ?? Number.MAX_SAFE_INTEGER)) appended++;
       next[records.indexOf(r)].mapped = fx.id;
+      next[records.indexOf(r)].recovered = true;
       count(added, r.name);
       changed = true;
     }
@@ -169,8 +187,10 @@ export function reevaluateNative(p: Project): RecoveryResult {
       if (!fx) { count(unreadable, r.name); continue; }
       const pos = r.position ?? Number.MAX_SAFE_INTEGER;
       const before = r.beforePanCrop ?? pos < b;
+      if (!appendUnmatched && !placeable(before ? pre : post, before ? knownPre : knownPost)) { count(skipped, r.name); continue; }
       if (!insertAt(before ? pre : post, before ? knownPre : knownPost, fx, pos)) appended++;
       next[records.indexOf(r)].mapped = fx.id;
+      next[records.indexOf(r)].recovered = true;
       count(added, r.name);
     }
     // What was found out about the native chain is kept on the records.
@@ -184,7 +204,7 @@ export function reevaluateNative(p: Project): RecoveryResult {
   let project: Project = { ...p, tracks };
   const out = carry(p.outputEffects, p.native?.records, 'video-fx', mapVideo, videoKnown);
   if (out) project = { ...project, outputEffects: out.chain, native: { ...project.native!, records: out.records } };
-  return { project, added, appended, unreadable, notes };
+  return { project, added, appended, skipped, unreadable, notes };
 }
 
 

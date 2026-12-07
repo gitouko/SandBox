@@ -7,12 +7,13 @@ import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
 import { TimelineBar } from './timelineBar.ts';
 import { RIPPLE_SCOPES } from '../core/ripple.ts';
-import { aboutDialog, eventPropertiesDialog, exportDialog, mediaPropertiesDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
+import { aboutDialog, eventPropertiesDialog, exportDialog, mediaGroupPropertiesDialog, mediaPropertiesDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
 import { ChainWindow } from './chainWindow.ts';
 import { importReportDialog, recoveryDialog } from './importReport.ts';
 import { VegFormatError } from '../core/veg/riff.ts';
 import { ExternalPreview } from './externalPreview.ts';
 import { transitionWindow } from './transitionWindow.ts';
+import { openTrackMotion, type TrackMotionWindow } from './trackMotionWindow.ts';
 import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, gridOf, rulerOf } from '../core/timing.ts';
 import { checkControl, numberControl } from './dom.ts';
 import { formatRuler } from '../core/timing.ts';
@@ -41,6 +42,8 @@ export class Workspace {
   private organizers: Record<ComponentType, Organizer>;
   private eventWindow: EventWindow;
   private chainWindow: ChainWindow;
+  /** The open Track Motion window, if any (tests reach it through the workspace). */
+  trackMotion: TrackMotionWindow | null = null;
   readonly external: ExternalPreview;
   private notices: HTMLElement;
   private titleEl: HTMLElement;
@@ -66,6 +69,7 @@ export class Workspace {
     app.externalPixels = () => this.external.pixels();
     this.external.onChange = () => app.changed();
     this.timeline.onTrackFx = (id) => this.chainWindow.open({ kind: 'track', trackId: id });
+    this.timeline.onTrackMotion = (id, parent) => { this.trackMotion = openTrackMotion(app, id, parent); };
     this.preview.onOutputFx = () => this.chainWindow.open({ kind: 'output' });
     this.preview.onExternal = () => this.external.toggle();
     this.preview.onSnapshot = (save) => void (save ? this.saveSnapshot() : this.copySnapshot());
@@ -84,6 +88,7 @@ export class Workspace {
     this.media.onReplace = (a) => void replaceMediaDialog(app, a);
     this.media.onMediaFx = (a) => this.chainWindow.open({ kind: 'media', assetId: a.id });
     this.media.onProperties = (a) => mediaPropertiesDialog(app, a, (x) => this.chainWindow.open({ kind: 'media', assetId: x.id }), (x) => void replaceMediaDialog(app, x));
+    this.media.onGroupProperties = (list) => mediaGroupPropertiesDialog(app, list, (x) => this.chainWindow.open({ kind: 'media', assetId: x.id }), (x) => this.media.onProperties?.(x));
     this.timeline.onAudioFx = (id) => this.chainWindow.open({ kind: 'event', eventId: id });
     this.timeline.onMediaFx = (id) => this.chainWindow.open({ kind: 'media', assetId: id });
     this.timeline.onProperties = () => eventPropertiesDialog(app);
@@ -101,7 +106,7 @@ export class Workspace {
         null,
         { label: 'Import Media…', key: 'Ctrl+I', run: () => void this.importMedia() },
         { label: 'Locate Missing Media…', run: () => relinkDialog(app), disabled: !app.missingAssets().length },
-        { label: 'Native Import Report…', run: () => { if (app.importReport) importReportDialog(app, app.importReport); }, disabled: !app.importReport },
+        { label: 'Native Compatibility Report…', title: 'The original import findings and the project\'s current compatibility', run: () => importReportDialog(app, app.importReport), disabled: !app.importReport && !app.project.native },
         { label: 'Re-evaluate Native Compatibility…', run: () => recoveryDialog(app), title: 'Native effects this project keeps without rendering become SandBox effects where SandBox has them now (one undo step)' },
         null,
         { label: 'Render As…', key: 'Ctrl+M', run: () => exportDialog(app) },
@@ -802,6 +807,8 @@ export class Workspace {
       case '-': case '_': run(() => this.timeline.zoom(1 / 1.5)); break;
       case '\\': run(() => this.timeline.fit()); break;
       case '?': run(() => shortcutsDialog()); break;
+      // Rename the active track (VEGAS: F2).
+      case 'F2': if (app.activeTrack) { const id = app.activeTrack; run(() => this.timeline.startRename(id)); } break;
       case 'Escape':
         if (this.timeline.escape()) e.preventDefault();
         else if (this.eventWindow.isOpen) run(() => this.eventWindow.close());
