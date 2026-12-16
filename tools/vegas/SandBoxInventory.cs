@@ -26,8 +26,12 @@
  * written as null instead of stopping the script. The language level is kept
  * to C# 5, which VEGAS's script compiler accepts.
  *
- * Status: compiled and exercised only against stand-in classes outside VEGAS
- * (see tools/vegas/README.md); not yet run inside VEGAS.
+ * Status: version 1 ran in the owner's VEGAS Pro 18 (2026-12). Version 2 (SandBox 0.2.4) adds, still
+ * read-only: compositor roots under more property names (with the property list of the Vegas object
+ * when none is found), every occurrence's place (track, event and chain index, capped), vector and
+ * color values as numbers, OFX parameters' keyframe counts, and the bus tracks (the Master Bus's
+ * volume, mute and effects where the API exposes them). Version 2 is compiled and exercised against
+ * stand-in classes outside VEGAS (see tools/vegas/README.md); it has not run inside VEGAS yet.
  */
 
 using System;
@@ -73,7 +77,8 @@ public class EntryPoint
 /** The collection itself, kept apart from the dialogs so it can be exercised outside VEGAS. */
 public class Inventory
 {
-    public const string Version = "1";
+    public const string Version = "2";
+    const int MaxOccurrences = 64;
     const int MaxPlugIns = 20000;
     const int MaxPresets = 400;
     const int MaxDepth = 10;
@@ -95,7 +100,8 @@ public class Inventory
         root["vegasVersion"] = Str(Get(vegas, "Version"));
 
         List<object> roots = new List<object>();
-        string[] names = { "VideoFX", "AudioFX", "Transitions", "Generators", "Compositors", "VideoCompositors" };
+        // Compositors: VEGAS 18's inventory found no root under the first two names, so other names are tried too.
+        string[] names = { "VideoFX", "AudioFX", "Transitions", "Generators", "Compositors", "VideoCompositors", "CompositorFX", "VideoCompositorFX", "CompositeFX", "Composites" };
         foreach (string name in names)
         {
             object node = Get(vegas, name);
@@ -106,6 +112,10 @@ public class Inventory
             if (node != null) Walk(node, name, "", 0);
         }
         root["roots"] = roots;
+        // The Vegas object's property names, to find the compositor list where none of the names above exists.
+        List<object> props = new List<object>();
+        try { foreach (PropertyInfo pi in vegas.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance)) props.Add(pi.Name + ":" + pi.PropertyType.Name); } catch { }
+        root["vegasProperties"] = props;
         root["plugIns"] = plugIns;
         PlugInCount = plugIns.Count;
 
@@ -168,26 +178,46 @@ public class Inventory
         foreach (object track in Items(Get(project, "Tracks"), 10000))
         {
             Dictionary<string, object> t = new Dictionary<string, object>();
+            int ti = index;
             t["index"] = index++;
+            t["name"] = Str(Get(track, "Name"));
             t["type"] = track == null ? null : track.GetType().Name;
             t["compositeMode"] = Str(Get(track, "CompositeMode"));
             t["parentCompositeMode"] = Str(Get(track, "ParentCompositeMode"));
             t["compositor"] = Compositor(Get(track, "Compositor"));
             t["parentCompositor"] = Compositor(Get(track, "ParentCompositor"));
             int trackFx = 0, events = 0, eventFx = 0;
-            foreach (object fx in Items(Get(track, "Effects"), 1000)) { Effect(fx, "track", effects, effectList); trackFx++; }
+            foreach (object fx in Items(Get(track, "Effects"), 1000)) { Effect(fx, "track", effects, effectList, ti, -1, trackFx); trackFx++; }
             foreach (object ev in Items(Get(track, "Events"), 100000))
             {
+                int chain = 0;
+                foreach (object fx in Items(Get(ev, "Effects"), 1000)) { Effect(fx, "event", effects, effectList, ti, events, chain++); eventFx++; }
                 events++;
-                foreach (object fx in Items(Get(ev, "Effects"), 1000)) { Effect(fx, "event", effects, effectList); eventFx++; }
             }
             t["trackEffects"] = trackFx;
             t["events"] = events;
             t["eventEffects"] = eventFx;
             tracks.Add(t);
         }
+        int outFx = 0;
         foreach (object fx in Items(Get(project, "VideoBus") == null ? null : Get(Get(project, "VideoBus"), "Effects"), 1000))
-            Effect(fx, "output", effects, effectList);
+            Effect(fx, "output", effects, effectList, -1, -1, outFx++);
+        // Bus tracks (the Master Bus first in VEGAS): what the API exposes of each, and their effects.
+        List<object> buses = new List<object>();
+        int bi = 0;
+        foreach (object bus in Items(Get(project, "BusTracks"), 64))
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["index"] = bi;
+            d["type"] = bus == null ? null : bus.GetType().Name;
+            foreach (string n in new string[] { "Name", "Volume", "Mute", "Solo", "PanX", "PanY", "IsMaster" }) d[Lower(n)] = Value(Get(bus, n));
+            int k = 0;
+            foreach (object fx in Items(Get(bus, "Effects"), 1000)) Effect(fx, "bus", effects, effectList, bi, -1, k++);
+            d["effects"] = k;
+            buses.Add(d);
+            bi++;
+        }
+        p["busTracks"] = buses;
         p["tracks"] = tracks;
         p["effects"] = effectList;
         return p;
@@ -204,7 +234,7 @@ public class Inventory
         return d;
     }
 
-    void Effect(object fx, string place, Dictionary<string, Dictionary<string, object>> effects, List<object> list)
+    void Effect(object fx, string place, Dictionary<string, Dictionary<string, object>> effects, List<object> list, int track, int ev, int chain)
     {
         if (fx == null) return;
         ProjectEffectCount++;
@@ -224,6 +254,7 @@ public class Inventory
             e["presets"] = new List<object>();
             e["withKeyframes"] = 0;
             e["parameters"] = null;
+            e["occurrences"] = new List<object>();
             effects[key] = e;
             list.Add(e);
         }
@@ -234,6 +265,16 @@ public class Inventory
         List<object> presets = (List<object>)e["presets"];
         if (!string.IsNullOrEmpty(preset) && !presets.Contains(preset) && presets.Count < MaxPresets) presets.Add(preset);
         if (Count(Get(fx, "Keyframes"), 2) > 1) e["withKeyframes"] = (int)e["withKeyframes"] + 1;
+        // Where it is: place, track index, event index on that track, position in its chain (capped).
+        List<object> occ = (List<object>)e["occurrences"];
+        if (occ.Count < MaxOccurrences)
+        {
+            Dictionary<string, object> o = new Dictionary<string, object>();
+            o["place"] = place; o["track"] = track; o["event"] = ev; o["chain"] = chain;
+            o["bypassed"] = Bool(Get(fx, "Bypass"));
+            if (!string.IsNullOrEmpty(preset)) o["preset"] = preset;
+            occ.Add(o);
+        }
         // OFX parameter names and types, from the first instance that has them (non-OFX effects have none).
         if (e["parameters"] == null && e["isOFX"] is bool && (bool)e["isOFX"])
         {
@@ -254,8 +295,9 @@ public class Inventory
             d["type"] = Str(Get(prm, "ParameterType"));
             d["class"] = prm == null ? null : prm.GetType().Name;
             d["animated"] = Bool(Get(prm, "IsAnimated"));
-            object v = Get(prm, "Value");
-            d["value"] = Simple(v) ? v : (v == null ? null : Str(v));
+            d["value"] = Value(Get(prm, "Value"));
+            int keys = Count(Get(prm, "Keyframes"), 100000);
+            if (keys > 0) d["keyframes"] = keys;
             List<object> choices = Names(Get(prm, "Choices"), MaxChoices);
             if (choices.Count > 0) d["choices"] = choices;
             list.Add(d);
@@ -322,6 +364,29 @@ public class Inventory
         if (path == null) return null;
         int cut = Math.Max(path.LastIndexOf('\\'), path.LastIndexOf('/'));
         return cut < 0 ? path : path.Substring(cut + 1);
+    }
+
+    /** A value as JSON: simple values as they are; vectors and colors (X/Y/Z/W or R/G/B/A) as numbers; anything else as text. */
+    static object Value(object v)
+    {
+        if (v == null || Simple(v)) return v;
+        foreach (string[] parts in new string[][] { new string[] { "R", "G", "B", "A" }, new string[] { "X", "Y", "Z", "W" } })
+        {
+            List<object> nums = new List<object>();
+            foreach (string n in parts)
+            {
+                object c = Get(v, n);
+                if (c is double || c is float || c is int) nums.Add(Convert.ToDouble(c, CultureInfo.InvariantCulture));
+                else if (c != null) { nums = null; break; }
+            }
+            if (nums != null && nums.Count >= 2) return nums;
+        }
+        return Str(v);
+    }
+
+    static string Lower(string s)
+    {
+        return s.Length == 0 ? s : char.ToLowerInvariant(s[0]) + s.Substring(1);
     }
 
     static bool Simple(object v)

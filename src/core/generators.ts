@@ -14,7 +14,17 @@
 import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeParams, sanitizeValue } from './params.ts';
 import type { Ticks } from './time.ts';
 
-export type GeneratorKind = 'text' | 'solid-color' | 'color-gradient' | 'checkerboard' | 'shapes';
+export type GeneratorKind = 'text' | 'solid-color' | 'color-gradient' | 'checkerboard' | 'shapes' | 'test-pattern';
+
+/**
+ * Test Pattern's patterns (0.2.4), named as VEGAS's presets are. Color bars follow their
+ * published layouts (SMPTE EG 1 for the NTSC bars: seven bars, the reversed blue row, then −I,
+ * white, +Q, black and the PLUGE; EBU's eight bars for PAL), in full-range RGB. VEGAS's own
+ * layouts of the porch patterns, the ramp and the gradient are not established: those are
+ * SandBox's reading of their names.
+ */
+export const TEST_PATTERNS: [string, string][] = [['smpte-ntsc', 'SMPTE Bars (NTSC)'], ['smpte-pal', 'SMPTE Bars (PAL)'], ['bars-ntsc', 'Color Bars (NTSC)'], ['bars-pal', 'Color Bars (PAL)'],
+  ['white-porches', 'White Porches'], ['yellow-porches', 'Yellow Porches'], ['pluge-porches', 'Pluge and Porches'], ['ramp', 'Ramp'], ['gradient', 'Gradient']];
 
 export interface GeneratorInfo {
   name: string;
@@ -77,7 +87,64 @@ export const GENERATOR_INFO: Record<GeneratorKind, GeneratorInfo> = {
     ],
     defaults: { shape: 'rectangle', size: [640, 360], center: [0.5, 0.5], color: [1, 1, 1, 1], opacity: 1 },
   },
+  'test-pattern': {
+    name: 'Test Pattern',
+    params: [
+      { id: 'pattern', label: 'Pattern', type: 'choice', options: TEST_PATTERNS.map(([value, label]) => ({ value, label })) },
+      { id: 'level', label: 'Bar level', type: 'number', min: 0.5, max: 1, step: 0.01, digits: 1, unit: '%', scale: 100, help: 'The color bars\' amplitude (75 % is the usual; white in the PAL patterns is always 100 %)' },
+    ],
+    defaults: { pattern: 'smpte-ntsc', level: 0.75 },
+  },
 };
+
+/** Test Pattern at (x, y) of a w×h frame (straight RGBA): the CPU reference of the GENERATE shader's kind 4. */
+export function testPatternPixel(pattern: number, level: number, x: number, y: number, w: number, h: number): RGBA {
+  const u = x / w;
+  const v = y / h;
+  const L = level;
+  // White, yellow, cyan, green, magenta, red, blue, black.
+  const BARS: [number, number, number][] = [[1, 1, 1], [1, 1, 0], [0, 1, 1], [0, 1, 0], [1, 0, 1], [1, 0, 0], [0, 0, 1], [0, 0, 0]];
+  const bar = (i: number, white: number): RGBA => { const b = BARS[i]; const k = i === 0 ? white : L; return [b[0] * k, b[1] * k, b[2] * k, 1]; };
+  const gray = (g: number): RGBA => [g, g, g, 1];
+  switch (pattern) {
+    case 0: {
+      const i = Math.min(6, Math.floor(u * 7));
+      if (v < 2 / 3) return bar(i, L);
+      if (v < 3 / 4) return i % 2 ? gray(0) : bar(6 - i, L);
+      const q = u * 28;
+      if (q < 5) return [0, 0.129, 0.298, 1];
+      if (q < 10) return gray(1);
+      if (q < 15) return [0.196, 0, 0.416, 1];
+      if (q < 20) return gray(0);
+      const pl = u * 21;
+      if (pl < 16) return gray(0);
+      if (pl < 17) return gray(0.035);
+      if (pl < 18) return gray(0.07);
+      return gray(0);
+    }
+    case 1: case 3: return bar(Math.min(7, Math.floor(u * 8)), 1);
+    case 2: return bar(Math.min(6, Math.floor(u * 7)), L);
+    case 4: case 5: case 6: {
+      if (u < 0.1 || u > 0.9) return gray(0);
+      if (pattern === 4) return gray(1);
+      if (pattern === 5) return [L, L, 0, 1];
+      const c = (u - 0.1) / 0.8;
+      return c > 0.35 && c < 0.65 && v > 0.3 && v < 0.7 ? gray(c < 0.45 ? 0 : c < 0.55 ? 0.035 : 0.07) : gray(0);
+    }
+    case 7: return gray(Math.min(1, Math.max(0, u)));
+    default: {
+      const rgb = hueRgb(u);
+      const k = 1 - v;
+      return [rgb[0] * k, rgb[1] * k, rgb[2] * k, 1];
+    }
+  }
+}
+
+/** Full-saturation hue `t` turns (red at 0) as RGB. */
+function hueRgb(t: number): [number, number, number] {
+  const f = (n: number) => { const k = (n + t * 6) % 6; return 1 - Math.max(0, Math.min(1, Math.min(k, 4 - k))); };
+  return [f(5), f(3), f(1)];
+}
 
 export const GENERATOR_KINDS = Object.keys(GENERATOR_INFO) as GeneratorKind[];
 export const isGeneratorKind = (k: unknown): k is GeneratorKind => typeof k === 'string' && Object.hasOwn(GENERATOR_INFO, k);
@@ -137,6 +204,8 @@ export function generatePixel(kind: GeneratorKind, q: Params, x: number, y: numb
   switch (kind) {
     case 'solid-color':
       return premul(q.color as number[]);
+    case 'test-pattern':
+      return premul(testPatternPixel(Math.max(0, TEST_PATTERNS.findIndex(([v]) => v === q.pattern)), Number(q.level), x, y, w, h));
     case 'color-gradient':
       return premul(mixStraight(q.color1 as number[], q.color2 as number[], clamp01(gradientT(q, x, y, w, h))));
     case 'checkerboard': {

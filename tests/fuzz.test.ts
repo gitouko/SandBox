@@ -20,6 +20,10 @@ import type { AudioEvent } from '../src/core/model.ts';
 import { S, sampleProject } from './helpers.ts';
 import { affineAbout, createMask, ellipsePath, rectanglePath, transformPath, writeMaskAt } from '../src/core/mask.ts';
 import type { VideoEvent } from '../src/core/model.ts';
+import { COMPOSITOR_KINDS, createCompositor } from '../src/core/compositors.ts';
+
+const FX024 = ['swirl', 'glow', 'border', 'lens-flare', 'unsharp-mask', 'tv-simulator', 'color-corrector-secondary'] as const;
+const AFX024 = ['reverb', 'chorus', 'express-delay', 'express-flange', 'smooth-enhance'] as const;
 
 const F = S / 30;
 
@@ -70,6 +74,8 @@ function step(p: Project, r: ReturnType<typeof rng>, clip: { c: E.Clipboard | nu
       ['transition', () => { const e = r.pick(evs); return E.setTransition(p, e.id, r.pick(['in', 'out'] as const), r.chance(0.2) ? null : createTransition(r.pick(TRANSITION_KINDS))); }],
       ['drop transition', () => { const e = r.pick(evs); return E.dropTransition(p, e.id, e.start + r.int(Math.max(1, e.length)), createTransition(r.pick(TRANSITION_KINDS)), S).project; }],
       ['effect', () => E.addEffect(p, ids(), 'hsl').project],
+      // 0.2.4: the new video effects go through splits, pastes and reopening like the others.
+      ['effect 0.2.4', () => E.addEffect(p, ids(), r.pick(FX024)).project],
     );
     const visual = evs.filter((e): e is VideoEvent => e.type === 'video');
     if (visual.length) {
@@ -109,15 +115,21 @@ function step(p: Project, r: ReturnType<typeof rng>, clip: { c: E.Clipboard | nu
       ['make parent', () => makeCompositingParent(p, r.pick(video).id, r.chance(0.5))],
       ['composite mode', () => E.setTrack(p, r.pick(video).id, r.chance(0.5) ? { compositeMode: r.pick(COMPOSITE_MODES) } : { parentMode: r.pick(COMPOSITE_MODES) })],
       ['track fx', () => E.setTrack(p, r.pick(video).id, { videoEffects: r.chance(0.3) ? [] : [createEffect('invert')] })],
+      // 0.2.4: Custom compositing (removed again by a built-in mode, kept across child/parent changes).
+      ['custom compositor', () => E.setTrack(p, r.pick(video).id, { compositor: r.chance(0.25) ? undefined : { ...createCompositor(r.pick(COMPOSITOR_KINDS), `c${r.int(1e6)}`, { flip: r.chance(0.3) }), bypass: r.chance(0.2) } })],
       ['mute', () => { const x = r.pick(p.tracks); return E.setTrack(p, x.id, { mute: !x.mute }); }],
       ['solo', () => { const x = r.pick(p.tracks); return E.setTrack(p, x.id, { solo: !x.solo }); }],
     );
   }
   const audio = p.tracks.filter((x) => x.type === 'audio');
   if (audio.length) ops.push(['audio fx', () => E.setTrack(p, r.pick(audio).id, { audioEffects: r.chance(0.3) ? [] : [createAudioEffect('gain', { gain: -6 }), createAudioEffect('pan', { pan: r.next() * 2 - 1 })] })]);
+  if (audio.length) ops.push(['audio fx 0.2.4', () => E.setTrack(p, r.pick(audio).id, { audioEffects: r.chance(0.3) ? [] : [createAudioEffect(r.pick(AFX024))] })]);
   ops.push(
     ['add marker', () => E.addMarker(p, t(), r.chance(0.5) ? 'm' : '').project],
     ['output fx', () => E.setOutputEffects(p, r.chance(0.3) ? [] : [createEffect('vignette')])],
+    // 0.2.4: the Master Bus (neutral values are not stored, so reopening must give the same project).
+    ['master', () => E.setMaster(p, r.pick([{ gain: [r.int(5) / 4, r.int(5) / 4] as [number, number] }, { mute: r.chance(0.5) || undefined }, { fader: r.chance(0.5) ? 'pre' as const : undefined }, { bypassFx: r.chance(0.5) || undefined }]))],
+    ['master fx', () => E.setMasterEffects(p, r.chance(0.3) ? [] : [createAudioEffect(r.pick(AFX024)), ...(r.chance(0.5) ? [createAudioEffect('gain', { gain: -3 })] : [])])],
   );
   if (p.markers?.length) {
     const m = p.markers;

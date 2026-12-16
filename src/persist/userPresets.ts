@@ -19,10 +19,11 @@ import { componentById } from '../core/components.ts';
 import { isEffectKind, sanitizeEffectParams } from '../core/effects.ts';
 import { isAudioEffectKind, sanitizeAudioEffectParams } from '../core/audioEffects.ts';
 import type { Params } from '../core/params.ts';
+import { compositorKindOf, sanitizeCompositorParams } from '../core/compositors.ts';
 import { newId } from '../core/model.ts';
 import { store } from './store.ts';
 
-export type PresetType = 'video-fx' | 'audio-fx' | 'track-motion';
+export type PresetType = 'video-fx' | 'audio-fx' | 'track-motion' | 'compositor';
 /** Track Motion presets: what part of the motion they hold. */
 export type MotionPresetPart = 'position' | 'shadow' | 'glow';
 
@@ -74,6 +75,8 @@ export function validatePreset(v: unknown): UserPreset | null {
   try {
     if (type === 'video-fx' && isEffectKind(component)) return { id, type, component, name, params: sanitizeEffectParams(component, o.params) as unknown as Params, version };
     if (type === 'audio-fx' && isAudioEffectKind(component)) return { id, type, component, name, params: sanitizeAudioEffectParams(component, o.params), version };
+    const ck = type === 'compositor' ? compositorKindOf(component) : null;
+    if (ck) return { id, type: 'compositor', component, name, params: sanitizeCompositorParams(ck, o.params), version };
     if (type === 'track-motion' && (component === 'position' || component === 'shadow' || component === 'glow')) {
       const src = o.params as Record<string, unknown>;
       const params: Params = {};

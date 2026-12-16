@@ -18,6 +18,7 @@ import { findEvent } from '../core/model.ts';
 import { removeEffect } from '../core/edit.ts';
 import { animateEffect, effectInfo, effectParams, isAnimated, isEffectKind, setEffectParamsAt, stopAnimation, type Effect, type EffectParams } from '../core/effects.ts';
 import { componentById } from '../core/components.ts';
+import { compositorKindOf } from '../core/compositors.ts';
 import { presetBar } from './presetBar.ts';
 import { colorCurvesControl } from './curveEditor.ts';
 import type { CurveDef } from '../core/params.ts';
@@ -81,7 +82,7 @@ export class EffectEditor {
     this.animate = checkControl('Animate', isAnimated(fx0), (v) => this.setAnimated(v), 'Animate every parameter with keyframes (or check single parameters in the keyframe view)');
     this.hint = h('p', { class: 'hint' });
     // Presets (0.2.2): factory and user presets of this effect; applying one sets its values at the keyframe cursor.
-    const type = isEffectKind(fx0.kind) ? 'video-fx' as const : 'audio-fx' as const;
+    const type = isEffectKind(fx0.kind) ? 'video-fx' as const : compositorKindOf(fx0.kind) ? 'compositor' as const : 'audio-fx' as const;
     const comp = componentById(fx0.kind, type);
     this.presets = presetBar({
       type, component: fx0.kind, label: info.name,

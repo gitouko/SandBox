@@ -104,7 +104,23 @@ test('THE EPICNESS OF FLIPPY imported by 0.2.2: Re-evaluate applies its 7 masks 
   // What 0.2.2 saved: no editable masks, kept masks never mapped, numbers for ids, no origin.
   const doc = JSON.parse(serializeProject(fresh, 'test'));
   doc.version = 8;
+  // (0.2.4 maps effects 0.2.2 had no kinds for: as 0.2.2 saved, they are not there and their records unmapped.)
+  const OLD_KINDS = new Set(['hsl', 'invert', 'vignette', 'color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'gaussian-blur', 'linear-blur', 'deform']);
+  const OLD_AUDIO = new Set(['gain', 'pan', 'eq', 'distortion', 'express-distortion', 'pitch-shift-fx', 'track-gate', 'track-compressor', 'track-eq']);
+  for (const t of doc.project.tracks) {
+    if (t.audioEffects) {
+      const gone = new Set(t.audioEffects.filter((f: { kind: string }) => !OLD_AUDIO.has(f.kind)).map((f: { id: string }) => f.id));
+      t.audioEffects = t.audioEffects.filter((f: { id: string }) => !gone.has(f.id));
+      for (const r of t.native?.records ?? []) if (gone.has(r.mapped)) delete r.mapped;
+      if (!t.audioEffects.length) delete t.audioEffects;
+    }
+  }
   for (const t of doc.project.tracks) for (const e of t.events) {
+    if (e.effects) {
+      const gone = new Set(e.effects.filter((f: { kind: string }) => !(t.type === 'video' ? OLD_KINDS : OLD_AUDIO).has(f.kind)).map((f: { id: string }) => f.id));
+      e.effects = e.effects.filter((f: { id: string }) => !gone.has(f.id));
+      for (const r of e.native?.records ?? []) if (gone.has(r.mapped)) delete r.mapped;
+    }
     if (e.panCrop) delete e.panCrop.mask;
     const m = e.native?.mask;
     if (!m) continue;

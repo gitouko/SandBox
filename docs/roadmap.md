@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated at the end of Prototype 0.1.5 (2026-12-06). Items past 0.1.4 are directions, not
+Updated at the end of Prototype 0.2.4 (2026-12-08). Items past 0.1.4 are directions, not
 commitments: each gets its own specification and owner approval before work starts.
 
 ## Product mission
@@ -111,30 +111,45 @@ are copied, split or pasted; the current report says how a sampled count is know
 for legacy plug-ins; a read-only VEGAS inventory script (`tools/vegas/`); format 9. Evidence and
 limits: [status.md](status.md).
 
-## Proposed 0.2.4
+## 0.2.4: broad VEGAS compatibility expansion and master audio processing (done)
 
-In order of value for the owner's projects (details in [status.md](status.md), "Inventory for 0.2.4"):
+Done: a stereo Master Bus (independent or linked faders −∞ … +12 dB with typed dB values, mute,
+Master FX with chain bypass, Pre/Post FX faders, volume automation, real sample-peak meters with
+hold and an overload lamp, playback-only Mono, Dim and metronome); stateful audio with declared
+histories, segment pre-roll and tails (region renders equal full renders); seven audio effects
+(Reverb, Smooth/Enhance, Chorus, Vibrato, ExpressFX Delay, Chorus, Flange/Wah-Wah); nineteen video
+effects (Swirl, Gradient Map, Light Rays, Soft Contrast, Threshold, Wave, Cookie Cutter, Radial
+Pixelate, TV Simulator, Pinch/Punch, Unsharp Mask, Pixelate, Glow, Film Effects, Secondary Color
+Corrector, Sepia, Starburst, Lens Flare, Border); a Test Pattern generator; custom compositors
+(Displacement Map, Height Map, Bump Map) as the track's Custom compositing mode; Video Preview
+statistics, guides, comparison and fullscreen; the timeline zoom toolbar; Flippy's custom
+compositor as Difference; nine OFX, one legacy and seven DirectX native mappings; host-correlated
+identities (Newsprint inferred); the inventory script's version 2; format 10. Evidence and limits:
+[status.md](status.md).
 
-- Legacy Deform (687 records in the corpus) once controlled VEGAS samples establish its value
-  order (the encoding is known since 0.2.3); then the other named legacy plug-ins with the most
-  uses (NewBlue Motion Blur 20, Dream Glow 19, Swirl 24, Gradient Map 18, Light Rays 14).
-- The Custom compositor `{C8C5F00A…}` once the inventory script names it.
-- Comparing masks (feathering, anti-aliasing, Apply to FX) and the 0.2.1–0.2.2 effects with VEGAS
-  renders of the same projects.
-- Mask workflow refinements the owner finds in use (for example mask presets).
-- Color Curves topology animation and OFX Bézier keyframes, only with samples that show them.
-- 3D Track Motion (the native records' 3D parts are kept and reported).
+## Proposed 0.2.5
+
+In order of value for the owner's projects (details in [status.md](status.md), "Inventory for 0.2.5"):
+
+- **Newsprint** (21 in Flippy; identity inferred from VEGAS Pro 18, dot size readable): implement
+  the effect and map its dot size, then its type once a sample shows the field.
+- **Legacy Deform** (687 records) and the other legacy plug-ins VEGAS lists under their own GUIDs
+  (Swirl 18+, Light Rays 14, Soft Contrast 13, Threshold 12, Gradient Map 12, NewBlue's): each needs
+  controlled samples (one control moved per saved project; `tools/vegas/README.md`).
+- **Comparisons with VEGAS renders** (none was done): the nineteen video effects, the seven audio
+  effects, the compositors, masks and the 0.2.1–0.2.3 components.
+- The Master Bus's native fields once a sample with a non-default master is saved.
+- Track meters; Starburst's VEGAS controls; tempo-synchronized Chorus.
 
 ## 0.2.x: what is still open from the 0.2.0–0.2.3 scopes
 
 - Event envelopes (velocity, transition progress), region import.
-- Window Layouts; the expanded Video Preview toolbar; an independent output frame rate in Render As;
-  track meters.
+- Window Layouts; an independent output frame rate in Render As; track meters.
 - MP3 render (needs the owner's approval of `@mediabunny/mp3-encoder`); WMV and AVI have no
   browser writer and stay listed as unavailable.
 - More native effects mapped by identity (each needs a measured parameter correspondence): the
   legacy Deform record's value order; Swirl, Light Rays, Soft Contrast, Gradient Map, NewBlue's
-  legacy plug-ins and the other named ones; the Custom compositor `{C8C5F00A…}` (unidentified);
+  legacy plug-ins and the other named ones (their settings layouts);
   VEGAS's Time Stretch modes for Pitch Shift's Preserve duration; the native track pan type.
 - Comparing the 0.2.1–0.2.3 effects, masks, Track Motion, envelopes and the audio plug-ins with
   VEGAS renders (none was compared; the owner's VEGAS is needed).
@@ -143,9 +158,9 @@ In order of value for the owner's projects (details in [status.md](status.md), "
 
 - Each new component is a definition in `core/components.ts` plus its parameter list, CPU reference,
   GPU shader, presets and a GPU-vs-reference check. Candidates: blur, sharpen, levels, color
-  correction, chroma key, mosaic, glow, Swirl, Radial Pixelate, Unsharp Mask; more wipes; noise and
-  pattern generators (Color Curves, Mirror, Spherize, Convolution Kernel and Bump Map came in 0.2.1;
-  Gaussian Blur, Linear Blur and Deform in 0.2.2).
+  correction, chroma key, Newsprint; more wipes; noise generators (Color Curves, Mirror, Spherize,
+  Convolution Kernel and Bump Map came in 0.2.1; Gaussian Blur, Linear Blur and Deform in 0.2.2;
+  nineteen more, Test Pattern and three compositors in 0.2.4).
 - Audio effects build on the Audio Track FX chain (0.1.4); stateful ones follow the block-independence
   rule in AGENTS.md.
 

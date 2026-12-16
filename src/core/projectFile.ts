@@ -40,6 +40,13 @@
  * pitch preserved, and a standalone source clock dropped (it was the
  * animation clock then).
  *
+ * Version 10 (SandBox 0.2.4) adds the Master Bus (`master`: left and right
+ * fader gains, mute, Master Audio FX with the chain's own bypass, Pre-FX fader
+ * placement, master volume automation), 0.2.4's video and audio effects, the
+ * Test Pattern generator and parameterized custom compositors. Every older
+ * project opens with a neutral bus (unity, unmuted, no effects), which mixes
+ * exactly as before.
+ *
  * Version 6 (SandBox 0.2.0) adds what importing native (VEGAS) projects
  * needs: playback rates and reverse playback on events (`rate`, `reverse`,
  * with the source clock `sourceStart`), unresolved assets that came from a
@@ -84,11 +91,11 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 9,
+ * version 2. They are never rewritten by opening. Saving writes version 10,
  * which older SandBox versions refuse rather than misread.
  */
 
-import type { Asset, AudioEvent, Crop, MaskAnchor, MaskKey, MaskPath, PanMask, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
+import type { Asset, AudioEvent, MasterBus, Crop, MaskAnchor, MaskKey, MaskPath, PanMask, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
 import { MAX_OFX_KEYS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
 import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
@@ -97,16 +104,18 @@ import { MASK_LIMITS } from './veg/read.ts';
 import { ANCHOR_KINDS, MASK_BOUNDS, MASK_FEATHERS, MASK_MODES, MAX_FEATHER, anchorTotal } from './mask.ts';
 import { isGridUnit, isRulerFormat, wholeCount } from './timing.ts';
 import { INTERPS, type Interp, type KeyBase } from './anim.ts';
+import { COMPOSITOR_KINDS, isCompositorKind, sanitizeCompositorChannels, sanitizeCompositorParams, type TrackCompositor } from './compositors.ts';
 import { EFFECT_INFO, EFFECT_SINCE, SPLIT_PARAMS, channelsFromKeys, isEffectKind, sanitizeChannels, sanitizeEffectParams, splitVectorParams, upgradeParams, type Effect, type EffectKind } from './effects.ts';
 import { isGeneratorKind, sanitizeGeneratorChannels, sanitizeGeneratorParams } from './generators.ts';
 import type { Channels, ParamKey } from './params.ts';
 import { isTransitionKind, sanitizeTransition, type TransitionSpec } from './transitions.ts';
 import { rateProblem, type Ticks } from './time.ts';
 import type { Halo, HaloKey, MotionKey, Rgba, TrackMotion } from './motion.ts';
+import { MASTER_MAX_GAIN } from './master.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 9;
+export const FORMAT_VERSION = 10;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -413,7 +422,7 @@ function validateSource(v: unknown, path: string, assets: Record<string, Asset>,
     return { kind: 'generated', generator: 'text', params: validateTextStyle(s, path) };
   }
   if (s.kind !== 'generated') fail(`${path}.kind`, 'expected media or generated');
-  const generator = isGeneratorKind(s.generator) ? s.generator : fail(`${path}.generator`, 'unknown generator');
+  const generator = isGeneratorKind(s.generator) && (s.generator !== 'test-pattern' || version >= 10) ? s.generator : fail(`${path}.generator`, 'unknown generator');
   const raw = obj(s.params, `${path}.params`);
   const params = generator === 'text' ? validateTextStyle(raw, `${path}.params`) : sanitizeGeneratorParams(generator, raw);
   const out: GeneratedSource = { kind: 'generated', generator, params };
@@ -484,10 +493,22 @@ function validateEffect(v: unknown, path: string, version: number): Effect {
   return fx;
 }
 
-/** The format version that introduced each audio effect. */
-const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7 };
+/** A track's custom compositor (format 10). */
+function validateCompositor(v: unknown, path: string, version: number): TrackCompositor {
+  const f = obj(v, path);
+  const kind = isCompositorKind(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${COMPOSITOR_KINDS.join(', ')}`);
+  const c: TrackCompositor = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params: sanitizeCompositorParams(kind, obj(f.params, `${path}.params`)) };
+  if (f.anim !== undefined) {
+    const anim = sanitizeCompositorChannels(kind, validateChannels(f.anim, `${path}.anim`, version));
+    if (anim) c.anim = anim;
+  }
+  return c;
+}
 
-function validateAudioEffect(v: unknown, path: string, version: number, scope: 'track' | 'event' = 'track'): AudioEffect {
+/** The format version that introduced each audio effect. */
+const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7, reverb: 10, 'smooth-enhance': 10, chorus: 10, vibrato: 10, 'express-delay': 10, 'express-chorus': 10, 'express-flange': 10 };
+
+function validateAudioEffect(v: unknown, path: string, version: number, scope: 'track' | 'event' | 'master' = 'track'): AudioEffect {
   const f = obj(v, path);
   const allowed = Object.keys(AUDIO_EFFECT_INFO).filter((k) => version >= (AUDIO_FX_SINCE[k] ?? 0) && (scope === 'event' || !EVENT_ONLY_AUDIO_FX.includes(k as AudioEffect['kind'])));
   const kind = isAudioEffectKind(f.kind) && allowed.includes(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${allowed.join(', ')}`);
@@ -992,6 +1013,10 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
           const fx = chain(o.videoEffects, `${path}.videoEffects`, (x, q) => validateEffect(x, q, version));
           if (fx.length) track.videoEffects = fx;
         }
+        if (o.compositor !== undefined) {
+          if (version < 10) fail(`${path}.compositor`, 'custom compositors need format 10');
+          track.compositor = validateCompositor(o.compositor, `${path}.compositor`, version);
+        }
       } else if (o.audioEffects !== undefined) {
         const fx = chain(o.audioEffects, `${path}.audioEffects`, (x, q) => validateAudioEffect(x, q, version));
         if (fx.length) track.audioEffects = fx;
@@ -1038,6 +1063,10 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
     }
   }
   if (version >= 6 && p.native !== undefined) project.native = validateNativeProject(p.native);
+  if (version >= 10 && p.master !== undefined) {
+    const m = validateMaster(p.master, version);
+    if (Object.keys(m).length) project.master = m;
+  }
   if (version >= 8 && p.trackGroups !== undefined) {
     const groups = arr(p.trackGroups, 'trackGroups');
     if (groups.length > MAX_TRACK_GROUPS) fail('trackGroups', 'too many groups');
@@ -1062,6 +1091,27 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
     }
   }
   return project;
+}
+
+/** The Master Bus (format 10): every field optional; neutral values are not stored. */
+function validateMaster(v: unknown, version: number): MasterBus {
+  const o = obj(v, 'master');
+  const out: MasterBus = {};
+  if (o.gain !== undefined) {
+    const g = arr(o.gain, 'master.gain');
+    if (g.length !== 2) fail('master.gain', 'expected two gains (left, right)');
+    const gain: [number, number] = [num(g[0], 'master.gain[0]', 0, MASTER_MAX_GAIN), num(g[1], 'master.gain[1]', 0, MASTER_MAX_GAIN)];
+    if (gain[0] !== 1 || gain[1] !== 1) out.gain = gain;
+  }
+  if (o.mute !== undefined && bool(o.mute, 'master.mute')) out.mute = true;
+  if (o.effects !== undefined) {
+    const fx = chain(o.effects, 'master.effects', (x, q) => validateAudioEffect(x, q, version, 'master'));
+    if (fx.length) out.effects = fx;
+  }
+  if (o.bypassFx !== undefined && bool(o.bypassFx, 'master.bypassFx')) out.bypassFx = true;
+  if (o.fader !== undefined && oneOf(o.fader, 'master.fader', ['pre', 'post'] as const) === 'pre') out.fader = 'pre';
+  if (o.volume !== undefined) out.volume = validateEnvelope(o.volume, 'master.volume', ['volume'], version);
+  return out;
 }
 
 /** Track groups a project may hold. */

@@ -188,7 +188,7 @@ export function recoveryDialog(app: App): void {
   const apply = h('button', { type: 'button', class: 'primary' }, 'Apply');
   const list = (m: Map<string, number>) => h('ul', {}, ...[...m].sort((a, b) => b[1] - a[1]).map(([name, n]) => h('li', {}, `${n}× ${name}`)));
   // Effects carried plus masks applied: what Apply would change.
-  const changes = (r: ReturnType<typeof plan>) => [...r.added.values()].reduce((a, b) => a + b, 0) + r.masks.applied;
+  const changes = (r: ReturnType<typeof plan>) => [...r.added.values()].reduce((a, b) => a + b, 0) + r.masks.applied + r.compositing.applied + r.generators.applied;
   const render = () => {
     const r = plan();
     const effects = [...r.added.values()].reduce((a, b) => a + b, 0);
@@ -198,8 +198,12 @@ export function recoveryDialog(app: App): void {
       parts.push(h('p', {}, recoverableCount(app.project) ? 'Nothing kept can be carried over as things are (see below).' : 'This project keeps no native effects or masks that SandBox has now. Nothing would change.'));
     } else {
       if (effects) parts.push(h('p', {}, `${effects} kept native effect${effects === 1 ? '' : 's'} would render as SandBox effect${effects === 1 ? '' : 's'}. Nothing changes until you choose Apply (one undo step); the native settings stay saved with the project.`), list(r.added));
+      if (r.compositing.applied) parts.push(h('p', { class: 'compositing-recovery' }, `${r.compositing.applied} track${r.compositing.applied === 1 ? '' : 's'} with a custom compositor class SandBox now knows would composite as ${r.compositing.applied === 1 ? 'it' : 'they'} did in VEGAS (Difference), instead of Source Alpha; level and hierarchy unchanged. Nothing changes until you choose Apply.`));
       if (r.masks.applied) parts.push(h('p', { class: 'mask-recovery' }, `${r.masks.applied} kept Pan/Crop mask${r.masks.applied === 1 ? '' : 's'} would be applied (editable in the Pan/Crop window's Mask mode)${r.masks.partial ? `; ${r.masks.partial} of them partly (see the report after applying)` : ''}. Nothing changes until you choose Apply.`));
     }
+    if (r.generators.applied) parts.push(h('p', { class: 'generator-recovery' }, `${r.generators.applied} Test Pattern event${r.generators.applied === 1 ? '' : 's'} that showed nothing would show SandBox's Test Pattern (the pattern the file stores); only ${r.generators.applied === 1 ? 'its' : 'their'} generated source changes. Nothing changes until you choose Apply.`));
+    if (r.generators.own) parts.push(h('p', { class: 'hint' }, `${r.generators.own} Test Pattern event${r.generators.own === 1 ? '' : 's'} already show${r.generators.own === 1 ? 's' : ''} media you chose: left as ${r.generators.own === 1 ? 'it is' : 'they are'}.`));
+    if (r.compositing.own) parts.push(h('p', { class: 'hint' }, `${r.compositing.own} track${r.compositing.own === 1 ? '' : 's'} with a known custom compositor class ${r.compositing.own === 1 ? 'has' : 'have'} a compositing mode you chose: left as ${r.compositing.own === 1 ? 'it is' : 'they are'}.`));
     if (r.masks.own) parts.push(h('p', { class: 'hint' }, `${r.masks.own} event${r.masks.own === 1 ? ' has' : 's have'} a mask of ${r.masks.own === 1 ? 'its' : 'their'} own: ${r.masks.own === 1 ? 'its' : 'their'} kept native mask${r.masks.own === 1 ? ' stays' : 's stay'} unapplied, never replacing your work.`));
     if (r.appended) parts.push(h('p', { class: 'warn-text' }, `${r.appended} of them would go to the end of their chain: those chains were edited, so their native place cannot be matched.`));
     const unmatched = r.skipped.size ? r.skipped : null;
@@ -227,8 +231,8 @@ export function recoveryDialog(app: App): void {
   apply.addEventListener('click', () => {
     const r = plan();
     const effects = [...r.added.values()].reduce((a, b) => a + b, 0);
-    const what = [effects ? `${effects} native effect${effects === 1 ? '' : 's'}` : '', r.masks.applied ? `${r.masks.applied} mask${r.masks.applied === 1 ? '' : 's'}` : ''].filter(Boolean).join(' and ');
-    if (app.applyProposal(owner)) app.notify(`${what} now ${effects + r.masks.applied === 1 ? 'renders' : 'render'} in SandBox. Edit › Undo reverts this in one step.`);
+    const what = [effects ? `${effects} native effect${effects === 1 ? '' : 's'}` : '', r.masks.applied ? `${r.masks.applied} mask${r.masks.applied === 1 ? '' : 's'}` : '', r.compositing.applied ? `${r.compositing.applied} track compositing mode${r.compositing.applied === 1 ? '' : 's'}` : '', r.generators.applied ? `${r.generators.applied} Test Pattern event${r.generators.applied === 1 ? '' : 's'}` : ''].filter(Boolean).join(', ');
+    if (app.applyProposal(owner)) app.notify(`${what} now ${effects + r.masks.applied + r.compositing.applied + r.generators.applied === 1 ? 'renders' : 'render'} in SandBox. Edit › Undo reverts this in one step.`);
     d.close();
   });
   d.onCancel = cancel;

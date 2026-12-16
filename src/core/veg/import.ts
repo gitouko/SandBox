@@ -20,8 +20,9 @@ import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, P
 import { DEFAULT_SETTINGS, newId, sortEvents } from '../model.ts';
 import { frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
 import { EFFECT_INFO, type Effect } from '../effects.ts';
-import { neutralEffect, type AudioEffect } from '../audioEffects.ts';
-import { normalizeCompositing, type CompositeMode } from '../compositing.ts';
+import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, neutralEffect, type AudioEffect } from '../audioEffects.ts';
+import { COMPOSITE_LABELS, normalizeCompositing, type CompositeMode } from '../compositing.ts';
+import { COMPOSITOR_INFO } from '../compositors.ts';
 import { defaultPanState } from '../pancrop.ts';
 import type { VegAudioFx, VegDocument, VegEffect, VegEvent, VegMedia, VegMotion, VegMotionKey, VegPanCrop, VegTrack } from './document.ts';
 import { DEFAULT_GLOW, DEFAULT_SHADOW, IDENTITY_BOX, createHalo, isIdentityBox, type Halo, type HaloKey, type HaloLook, type MotionKey, type TrackMotion } from '../motion.ts';
@@ -30,7 +31,8 @@ import { versionLabel } from './document.ts';
 import { NATIVE_CURVES } from './read.ts';
 import { unitsToTicks } from './units.ts';
 import { mapNativeMask, maskFindings, maskShape } from './nativeMask.ts';
-import { DEFAULT_TRACK_AUDIO_FX, audioFxName, generatorIdentity, videoFxIdentity } from './catalog.ts';
+import { DEFAULT_TRACK_AUDIO_FX, audioFxName, compositorIdentity, generatorIdentity, testPatternOf, videoFxIdentity } from './catalog.ts';
+import { TEST_PATTERNS, generatorDefaults } from '../generators.ts';
 import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
 import { MAX_OFX_KEYS } from '../model.ts';
 import { audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx, type NativeParamKey, type NativeValue, type SandboxVideoKind } from './nativeFx.ts';
@@ -423,13 +425,21 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       source = { kind: 'generated', generator: 'solid-color', params: { color: c } };
       if (fx.nativeKeys.length > 1) ctx.report.add('gen-animated', 'partial', 'processing', 'Animated generator settings were taken from their first keyframe', where, { native: ident.name });
       ctx.report.add('gen-solid', 'implemented', 'media', 'Solid Color generated media', where);
+    } else if (fx && ident.sandbox === 'test-pattern' && testPatternOf(fx.data)) {
+      // 0.2.4: Test Pattern by its stored pattern number (catalog.ts); the record is kept, marked mapped.
+      const tp = testPatternOf(fx.data)!;
+      source = { kind: 'generated', generator: 'test-pattern', params: { ...generatorDefaults('test-pattern'), pattern: tp.pattern } };
+      records.push(record(ctx, fx, 'generator', ident.name, undefined, offset, where, { mapped: 'test-pattern' }));
+      ctx.report.add('gen-test-pattern', 'inferred', 'media', `Test Pattern generated media: pattern number ${tp.value} read as ${TEST_PATTERNS.find(([v]) => v === tp.pattern)![1]} (the number VEGAS stores with its preset of that name in this corpus); SandBox draws the pattern its own way, not compared with VEGAS renders`, where, { native: ident.name });
+      if (fx.nativeKeys.length > 1) ctx.report.add('gen-animated', 'partial', 'processing', 'Animated generator settings were taken from their first keyframe', where, { native: ident.name });
     } else if (fx && ident.sandbox === 'text' && fx.data) {
       source = { kind: 'generated', generator: 'text', params: textOf(fx.data, ctx.frame) };
       ctx.report.add('gen-text', 'partial', 'media', 'Text generated media: text, font, size, bold, italic and alignment carried over; position, color, effects and layout approximated', where, { native: ident.name });
     } else {
       source = { kind: 'generated', generator: 'solid-color', params: { color: [0, 0, 0, 0] } };
       if (fx) records.push(record(ctx, fx, 'generator', ident.name, undefined, offset, where));
-      ctx.report.add('gen-unsupported', 'unsupported', 'media', 'Generated media SandBox does not have shows nothing (its settings are kept)', where, { native: ident.name });
+      if (ident.sandbox === 'test-pattern') ctx.report.add('gen-unsupported', 'unsupported', 'media', `Test Pattern with a pattern number SandBox cannot read yet${fx?.data?.length === 4 ? ` (${new DataView(fx.data.buffer, fx.data.byteOffset, 4).getInt32(0, true)})` : ''} shows nothing (its settings are kept)`, where, { native: ident.name });
+      else ctx.report.add('gen-unsupported', 'unsupported', 'media', 'Generated media SandBox does not have shows nothing (its settings are kept)', where, { native: ident.name });
       noteOn(base as TimelineEvent, 'generator-unsupported');
     }
   } else {
@@ -676,7 +686,17 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       if (mode.mode !== 'source-alpha') track.compositeMode = mode.mode;
       if (mode.inferred) ctx.report.add('composite-inferred', 'inferred', 'processing', `Compositing mode number ${t.compositeMode} read as ${mode.mode}`, { track: index });
     } else {
-      if (t.compositeMode === 0xffffffff && t.compositor) {
+      const known = t.compositeMode === 0xffffffff && t.compositor ? compositorIdentity(t.compositor) : null;
+      if (known?.mode) {
+        // 0.2.4: a custom compositor class whose effective mode the VEGAS host reported (catalog.ts).
+        track.compositeMode = known.mode;
+        records.push({ kind: 'compositor', plugin: t.compositor!, name: known.name, layout: 'track', mapped: known.mode });
+        ctx.report.add('composite-custom-mapped', 'implemented', 'processing', `Custom compositor class composited as ${COMPOSITE_LABELS[known.mode]} (${known.evidence}; SandBox's ${COMPOSITE_LABELS[known.mode]}, not yet compared with VEGAS renders)`, { track: index }, { native: `mode -1, compositor {${t.compositor}}` });
+      } else if (known?.compositor) {
+        // 0.2.4: a known compositor whose settings SandBox cannot read: identified, kept, not applied.
+        records.push({ kind: 'compositor', plugin: t.compositor!, name: known.name, layout: 'track' });
+        ctx.report.add('composite-custom-known', 'preserved', 'processing', `Custom track compositing by ${known.name}: identified, but its settings layout is not established, so Source Alpha is used and the class is kept (SandBox's own ${COMPOSITOR_INFO[known.compositor].name} can be chosen as the track's Custom compositing mode)`, { track: index }, { native: `mode -1, compositor {${t.compositor}}` });
+      } else if (t.compositeMode === 0xffffffff && t.compositor) {
         // Custom compositing: a compositor plug-in (its class is kept on the track).
         records.push({ kind: 'compositor', plugin: t.compositor, name: `Custom compositor {${t.compositor}}`, layout: 'track' });
         // 0.2.2 research (THE EPICNESS OF FLIPPY): the track block names the class and nothing else (no
@@ -700,7 +720,11 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
         }
       }
       records.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: index }));
-      ctx.report.add('track-fx-unsupported', 'preserved', 'processing', `Video Track FX ${ident.name}: kept, not rendered`, { track: index }, { native: fx.preset ? `${fx.plugin} — preset "${fx.preset}"` : fx.plugin });
+      // 0.2.4: a compositor plug-in class in a Track FX chain stays where it is (never moved into compositing).
+      const asCompositor = compositorIdentity(fx.plugin);
+      ctx.report.add('track-fx-unsupported', 'preserved', 'processing', asCompositor?.compositor
+        ? `Video Track FX ${ident.name}: a compositor plug-in found in the Track FX chain; kept in its place, not rendered and not moved into the track's compositing (its settings layout is not established)`
+        : `Video Track FX ${ident.name}: kept, not rendered`, { track: index }, { native: fx.preset ? `${fx.plugin} — preset "${fx.preset}"` : fx.plugin });
     });
     for (const [vm, parent] of [[t.motion, false], [t.parentMotion, true]] as const) {
       if (!vm) continue;
@@ -733,7 +757,7 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
     t.audioFx.forEach((a, i) => {
       const name = audioFxName(a.plugin, a.name);
       const kind = audioFxKind(a.plugin);
-      if (kind && kind !== 'pitch-shift-fx') {
+      if (kind && !EVENT_ONLY_AUDIO_FX.includes(kind)) {
         const notes: MapNote[] = [];
         const fx = mapAudioFx(a.plugin, a.settings, a.bypass, notes);
         if (fx) {
@@ -746,7 +770,7 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
         }
       }
       records.push(audioRecord(a, i));
-      if (kind === 'pitch-shift-fx') ctx.report.add('track-audio-fx-pitch', 'preserved', 'processing', `Audio Track FX ${name}: kept, not processed (SandBox has Pitch Shift on events only)`, { track: index }, { native: name });
+      if (kind && EVENT_ONLY_AUDIO_FX.includes(kind)) ctx.report.add('track-audio-fx-pitch', 'preserved', 'processing', `Audio Track FX ${name}: kept, not processed (SandBox has ${AUDIO_EFFECT_INFO[kind].name} on events only: it changes the sound's timing)`, { track: index }, { native: name });
       else if (DEFAULT_TRACK_AUDIO_FX.has(a.plugin.toUpperCase())) ctx.report.add('track-audio-fx-default', 'preserved', 'processing', `${name} (VEGAS's default track plug-in): kept, not processed; its settings are not interpreted yet`, { track: index }, { native: name });
       else ctx.report.add('track-audio-fx', 'preserved', 'processing', `Audio Track FX ${name}: kept, not processed`, { track: index }, { native: name });
     });

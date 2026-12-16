@@ -5,7 +5,8 @@
  * aligned.
  */
 
-import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
+import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, MasterBus, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
+import { withMaster } from './master.ts';
 import { isIdentityBox, type TrackMotion } from './motion.ts';
 import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
@@ -133,7 +134,7 @@ export function moveTrack(p: Project, id: Id, toIndex: number): Project {
   return tracks === p.tracks ? p : withTracks(p, tracks);
 }
 
-export type TrackPatch = Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume' | 'compositeMode' | 'parentMode' | 'videoEffects' | 'audioEffects' | 'pan' | 'panType' | 'invertPhase' | 'envelopes' | 'color' | 'groupId'>>;
+export type TrackPatch = Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume' | 'compositeMode' | 'parentMode' | 'compositor' | 'videoEffects' | 'audioEffects' | 'pan' | 'panType' | 'invertPhase' | 'envelopes' | 'color' | 'groupId'>>;
 
 export function setTrack(p: Project, id: Id, patch: TrackPatch): Project {
   return setTracks(p, [id], patch);
@@ -148,6 +149,7 @@ export function setTracks(p: Project, ids: readonly Id[], patch: TrackPatch): Pr
     // Defaults are not stored: Source Alpha, empty chains, center pan, Balance 0 dB, no envelopes, no color or group.
     if (next.compositeMode === 'source-alpha') delete next.compositeMode;
     if (next.parentMode === 'source-alpha') delete next.parentMode;
+    if (!next.compositor || next.type !== 'video') delete next.compositor;
     if (next.videoEffects && !next.videoEffects.length) delete next.videoEffects;
     if (next.audioEffects && !next.audioEffects.length) delete next.audioEffects;
     if (next.pan === 0 || next.type !== 'audio') delete next.pan;
@@ -220,6 +222,7 @@ export function duplicateTrack(p: Project, id: Id): { project: Project; trackId:
   const n = p.tracks.filter((t) => t.type === src.type).length + 1;
   const copy: Track = { ...structuredClone({ ...src, events: [] }), id: newId(), name: src.name ? `${src.name} (copy)` : `${src.type === 'video' ? 'Video' : 'Audio'} ${n}`, events };
   if (copy.videoEffects) copy.videoEffects = copy.videoEffects.map(reFx);
+  if (copy.compositor) copy.compositor = reFx(copy.compositor);
   if (copy.audioEffects) copy.audioEffects = copy.audioEffects.map(reFx);
   if (copy.native?.records) copy.native.records = copy.native.records.map((r) => (r.mapped && fxIds.has(r.mapped) ? { ...r, mapped: fxIds.get(r.mapped) } : r));
   // Below the original's family (a video track's compositing children; audio tracks between them come along).
@@ -1452,6 +1455,16 @@ export function deleteMarkers(p: Project, ids: Iterable<Id>): Project {
 /** Replaces a video track's effect chain (an empty chain is not stored). */
 export function setTrackVideoEffects(p: Project, trackId: Id, effects: Effect[]): Project {
   return setTrack(p, trackId, { videoEffects: effects });
+}
+
+/** Changes the Master Bus (0.2.4); neutral values are not stored (`withMaster`). */
+export function setMaster(p: Project, patch: Partial<MasterBus>): Project {
+  return withMaster(p, { ...p.master, ...patch });
+}
+
+/** Replaces the Master Audio FX (an empty chain is not stored). */
+export function setMasterEffects(p: Project, effects: AudioEffect[]): Project {
+  return setMaster(p, { effects: effects.length ? effects : undefined });
 }
 
 export function setOutputEffects(p: Project, effects: Effect[]): Project {

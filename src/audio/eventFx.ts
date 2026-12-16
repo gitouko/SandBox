@@ -38,7 +38,8 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
-import { activeChain, applyAudioChain, type AudioEffect } from '../core/audioEffects.ts';
+import { activeChain, applyAudioChain, longHistory, type AudioEffect } from '../core/audioEffects.ts';
+import { dbShare } from '../core/delayFx.ts';
 import { audioParts, chainOf } from '../core/timeline.ts';
 import { sampleTicks, type Ticks } from '../core/time.ts';
 import type { MediaLibrary } from '../media/library.ts';
@@ -56,21 +57,79 @@ export const PITCH_AHEAD = 0.25;
 /** Taps the resampler reads on each side. */
 const TAPS = 16;
 
-export type Stage =
-  | { kind: 'fx'; chain: AudioEffect[]; memory: boolean }
-  | { kind: 'resample'; ratio: number }
-  | { kind: 'preserve'; cents: number };
+/**
+ * Vibrato (0.2.4): the sound read at a speed that follows its graph, cycle after cycle from
+ * the unit's start. `prefix[k]` is the input read by the first k steps of a cycle (each step a
+ * thousandth of the cycle, whole samples as `floor(i · 1000 / cycle)` assigns them).
+ */
+export interface VaryStage { kind: 'vary'; speeds: Float64Array; prefix: Float64Array; cycle: number; gain: number; fastest: number }
 
-/** The chain as processing stages: runs of ordinary effects, cut at each Pitch Shift (one that changes nothing is left out). */
-export function stagesOf(chain: readonly AudioEffect[]): Stage[] {
+export type Stage =
+  | { kind: 'fx'; chain: AudioEffect[]; memory: boolean; history: number }
+  | { kind: 'resample'; ratio: number }
+  | { kind: 'preserve'; cents: number }
+  | VaryStage;
+
+/** Where output sample `j` of a Vibrato stage reads its input (input samples, from the unit's start). */
+export function varyPos(st: VaryStage, j: number): number {
+  const c = st.cycle;
+  const q = Math.floor(j / c);
+  const i = j - q * c;
+  const k = Math.floor((i * 1000) / c);
+  return q * st.prefix[1000] + st.prefix[k] + st.speeds[k] * (i - Math.ceil((k * c) / 1000));
+}
+
+/** A Vibrato's graph (x 0–1000 over the cycle, y ±100 % of its semitones) at `x`, straight between points. */
+function graphAt(points: readonly number[], x: number): number {
+  const n = points.length / 2;
+  if (n < 1) return 0;
+  if (x <= points[0]) return points[1];
+  for (let i = 0; i + 1 < n; i++) {
+    const x0 = points[2 * i];
+    const x1 = points[2 * i + 2];
+    if (x >= x0 && x <= x1) return x1 - x0 > 1e-9 ? points[2 * i + 1] + ((points[2 * i + 3] - points[2 * i + 1]) * (x - x0)) / (x1 - x0) : points[2 * i + 3];
+  }
+  return points[2 * n - 1];
+}
+
+/** A Vibrato as a stage (null: it changes nothing). Blend graph edges ramps the first and last 5 % to meet halfway between the graph's ends. */
+export function varyStage(p: { semitones: number; frequency: number; output: number; graph: number[]; blend: boolean }, sr: number): VaryStage | null {
+  const g = p.graph;
+  const ends = (g[1] + g[g.length - 1]) / 2;
+  const at = (x: number): number => {
+    if (!p.blend) return graphAt(g, x);
+    if (x < 50) return ends + ((graphAt(g, 50) - ends) * x) / 50;
+    if (x > 950) return graphAt(g, 950) + ((ends - graphAt(g, 950)) * (x - 950)) / 50;
+    return graphAt(g, x);
+  };
+  const speeds = new Float64Array(1000);
+  for (let k = 0; k < 1000; k++) speeds[k] = 2 ** ((Math.max(-100, Math.min(100, at(k + 0.5))) / 100) * (p.semitones / 12));
+  const gain = dbShare(p.output, -80);
+  if (gain === 1 && speeds.every((s) => s === 1)) return null;
+  const cycle = Math.max(1, Math.round(sr / Math.max(1e-6, p.frequency)));
+  const prefix = new Float64Array(1001);
+  for (let k = 0; k < 1000; k++) prefix[k + 1] = prefix[k] + speeds[k] * (Math.ceil(((k + 1) * cycle) / 1000) - Math.ceil((k * cycle) / 1000));
+  return { kind: 'vary', speeds, prefix, cycle, gain, fastest: Math.max(...speeds) };
+}
+
+/** The chain as processing stages: runs of ordinary effects, cut at each Pitch Shift or Vibrato (one that changes nothing is left out). */
+export function stagesOf(chain: readonly AudioEffect[], sr = 48000): Stage[] {
   const out: Stage[] = [];
   let run: AudioEffect[] = [];
   const flush = () => {
-    if (run.length) out.push({ kind: 'fx', chain: run, memory: run.some((fx) => fx.kind === 'eq' || fx.kind === 'distortion') });
+    // Parametric EQ and Distortion settle in one second (as before 0.2.4); 0.2.4's effects add their own history.
+    const legacy = run.some((fx) => fx.kind === 'eq' || fx.kind === 'distortion') ? FX_PREROLL : 0;
+    const history = legacy + longHistory(run);
+    if (run.length) out.push({ kind: 'fx', chain: run, memory: history > 0, history });
     run = [];
   };
   for (const fx of chain) {
     if (fx.bypass) continue;
+    if (fx.kind === 'vibrato') {
+      const st = varyStage(fx.params, sr);
+      if (st) { flush(); out.push(st); }
+      continue;
+    }
     if (fx.kind !== 'pitch-shift-fx') { run.push(fx); continue; }
     const cents = Number(fx.params.semitones) * 100 + Number(fx.params.cents);
     if (!cents) continue;
@@ -145,7 +204,7 @@ export function unitOf(p: Project, track: Track, e: AudioEvent, generation: (id:
     const asset = p.assets[m.source.assetId];
     return [m.source.assetId, generation(m.source.assetId), asset?.loop ? asset.duration : 0, m.start - first.start, m.length, m.offset - first.offset, m.sourceStart ?? '', m.rate ?? 1, m.reverse ? 1 : 0, m.pitch, m.preservePitch === false ? 0 : 1, m.channels ?? ''].join(',');
   }).join(';');
-  const unit: FxUnit = { key: `${sr}|${u0 * tps - first.start}|${n}|${clock}|${content}|${fxKey}`, track, members, u0, n, stages: stagesOf(e.effects!), clock };
+  const unit: FxUnit = { key: `${sr}|${u0 * tps - first.start}|${n}|${clock}|${content}|${fxKey}`, track, members, u0, n, stages: stagesOf(e.effects!, sr), clock };
   for (const m of members) map.set(m.id, unit);
   return unit;
 }
@@ -154,14 +213,18 @@ interface Range { a: number; b: number }
 
 /** The input range each stage reads for segment output `out` (index 0: the dry sound), clipped to the unit. */
 export function stageRanges(unit: Pick<FxUnit, 'n' | 'stages'>, out: Range, sr: number): Range[] {
-  const pre = Math.round(FX_PREROLL * sr);
   const ranges: Range[] = [out];
   let r = out;
   for (let s = unit.stages.length - 1; s >= 0; s--) {
     const st = unit.stages[s];
     let a = r.a;
     let b = r.b;
-    if (st.kind === 'fx' && st.memory) a = r.a - pre;
+    if (st.kind === 'fx' && st.memory) a = r.a - Math.round(st.history * sr);
+    else if (st.kind === 'vary') {
+      const reach = TAPS * Math.ceil(Math.max(1, st.fastest));
+      a = Math.floor(varyPos(st, r.a)) - reach;
+      b = Math.ceil(varyPos(st, Math.max(r.a, r.b - 1))) + reach + 1;
+    }
     else if (st.kind === 'resample') { a = Math.floor(r.a * st.ratio) - TAPS * Math.ceil(Math.max(1, st.ratio)); b = Math.ceil(r.b * st.ratio) + TAPS * Math.ceil(Math.max(1, st.ratio)) + 1; }
     else if (st.kind === 'preserve') { a = r.a - Math.round(PITCH_PREROLL * sr); b = r.b + Math.round(PITCH_AHEAD * sr); }
     a = Math.max(0, Math.min(unit.n, a));
@@ -195,6 +258,19 @@ function runSyncStage(st: Stage, input: [Float32Array, Float32Array], from: Rang
   if (st.kind === 'fx') {
     applyAudioChain(st.chain, clock + from.a, from.b - from.a, tps, input[0], input[1]);
     return [input[0].subarray(to.a - from.a, to.b - from.a), input[1].subarray(to.a - from.a, to.b - from.a)];
+  }
+  if (st.kind === 'vary') {
+    const n = to.b - to.a;
+    const l = new Float32Array(n);
+    const r = new Float32Array(n);
+    const cut = st.fastest > 1 ? 0.46 / st.fastest : 0.5;
+    const at: [number, number] = [0, 0];
+    for (let j = 0; j < n; j++) {
+      interpolateArrays(input[0], input[1], varyPos(st, to.a + j) - from.a, cut, at);
+      l[j] = at[0] * st.gain;
+      r[j] = at[1] * st.gain;
+    }
+    return [l, r];
   }
   if (st.kind === 'resample') {
     const n = to.b - to.a;

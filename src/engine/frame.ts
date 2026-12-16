@@ -14,7 +14,8 @@ import type { VideoSample } from 'mediabunny';
 import type { GeneratedSource, Project, TextStyle, VideoEvent } from '../core/model.ts';
 import { REVERSE_FRAME_BIAS, animTime, mediaTime, sourceSize, sourceTime } from '../core/model.ts';
 import { effectAt, type Effect } from '../core/effects.ts';
-import { generatorParamsAt } from '../core/generators.ts';
+import { TEST_PATTERNS, generatorParamsAt } from '../core/generators.ts';
+import { compositorParams } from '../core/compositors.ts';
 import type { Params } from '../core/params.ts';
 import { panAt, placement } from '../core/pancrop.ts';
 import { maskAt } from '../core/mask.ts';
@@ -40,6 +41,8 @@ export function generatedUniforms(kind: GeneratedSource['generator'], q: Params,
     }
     case 'checkerboard':
       return { kind: 2, c1: v('color1') as Color, c2: v('color2') as Color, a: [v('cell')[0], v('cell')[1], v('offset')[0], v('offset')[1]], b: [(Number(q.rotation) * Math.PI) / 180, 0, 0, 0] };
+    case 'test-pattern':
+      return { kind: 4, c1: [0, 0, 0, 1], c2: [0, 0, 0, 0], a: [Math.max(0, TEST_PATTERNS.findIndex(([v]) => v === q.pattern)), Number(q.level), 0, 0], b: [0, 0, 0, 0] };
     case 'shapes':
       return { kind: 3, c1: v('color') as Color, c2: [0, 0, 0, 0], a: [v('size')[0], v('size')[1], v('center')[0], v('center')[1]], b: [q.shape === 'ellipse' ? 1 : 0, Number(q.opacity), 0, 0] };
     default:
@@ -200,6 +203,8 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const track = node.track;
     const out: TrackInput = { opacity: trackLevelAt(track, t), layers: inputs };
     if (track.compositeMode) out.mode = track.compositeMode;
+    // A custom compositor (0.2.4) replaces the mode unless bypassed; animated in project time.
+    if (track.compositor && !track.compositor.bypass) out.compositor = { kind: track.compositor.kind, params: compositorParams(track.compositor, t) };
     if (kids.length) { out.children = kids; if (track.parentMode) out.parentMode = track.parentMode; }
     // Track FX are animated in project time: moving events does not move them.
     if (track.videoEffects?.length) out.effects = track.videoEffects.map((fx) => effectAt(fx, t));

@@ -14,6 +14,8 @@ import { generatePixel, generatorDefaults, type GeneratorKind } from '../../src/
 import { applyTransition, createTransition, over, type RGBA, type TransitionSpec } from '../../src/core/transitions.ts';
 import { generatedUniforms } from '../../src/engine/frame.ts';
 import { COMPOSITE_MODES, compositePixel, type CompositeMode } from '../../src/core/compositing.ts';
+import { COMPOSITOR_INFO, compositePicture, type CompositorKind } from '../../src/core/compositors.ts';
+import type { Params } from '../../src/core/params.ts';
 import { apply, boxMatrix, compose, DEFAULT_GLOW, DEFAULT_SHADOW, haloMatrix, haloSigma, IDENTITY_BOX, invert, type Affine, type HaloLook, type MotionAt, type MotionBox } from '../../src/core/motion.ts';
 
 const W = 96;
@@ -208,6 +210,68 @@ const v022: [string, Effect[]][] = [
 ];
 rows.push(...v022.map(([name, effects]) => row(name, checkImage(effects))));
 
+// 0.2.4 effects (FX24 against `effects024.ts`). Time-dependent ones at a fixed animation time, as `effectAt` gives them.
+const timed = (e: Effect, seconds: number): Effect => ({ ...e, params: { ...e.params, time: seconds } } as Effect);
+const v024: [string, Effect[]][] = [
+  ['Swirl: default', [fx('swirl', {})]],
+  ['Swirl: counter-clockwise, ellipse off centre', [fx('swirl', { amount: -0.8, center: [0.4, 0.6], width: 0.7, height: 0.5, proportional: false })]],
+  ['Gradient Map: black to white', [fx('gradient-map', {})]],
+  ['Gradient Map: four colors, half blend', [fx('gradient-map', { count: 4, p1: 0, c1: [0, 0, 0.3, 1], p2: 0.4, c2: [0, 0.8, 0.2, 1], p3: 0.7, c3: [1, 0.9, 0, 1], p4: 1, c4: [1, 1, 1, 1], blend: 0.5 })]],
+  ['Light Rays: default', [fx('light-rays', {})]],
+  ['Light Rays: low threshold, colored, long', [fx('light-rays', { origin: [0.8, 0.2], threshold: 0.2, length: 1, intensity: 1.5, color: [1, 0.6, 0.2, 1] })]],
+  ['Soft Contrast: contrast, saturation, vignette', [fx('soft-contrast', { contrast: 0.7, saturation: 1.4, vignette: 0.6, vignetteSize: 0.3 })]],
+  ['Soft Contrast: flattened', [fx('soft-contrast', { contrast: -0.8 })]],
+  ['Threshold: channels 50 %', [fx('threshold', {})]],
+  ['Wave: default', [fx('wave', {})]],
+  ['Wave: strong, phased', [fx('wave', { verticalWaves: 3, horizontalWaves: 2, verticalAmplitude: 0.1, horizontalAmplitude: 0.08, verticalPhase: 0.3, horizontalPhase: 0.7 })]],
+  ['Cookie Cutter: circle, keep', [fx('cookie-cutter', {})]],
+  ['Cookie Cutter: 3×3 diamonds cut, bordered, feathered', [fx('cookie-cutter', { shape: 'diamond', method: 'cut', repeatX: 3, repeatY: 3, size: 0.35, border: 0.2, feather: 0.1, color: [1, 0, 0, 1] })]],
+  ['Cookie Cutter: arrowheads right', [fx('cookie-cutter', { shape: 'arrow-right', size: 0.6 })]],
+  ['Radial Pixelate: radial', [fx('radial-pixelate', { strength: 0.9 })]],
+  ['Radial Pixelate: circular', [fx('radial-pixelate', { type: 'circular', strength: 0.4, center: [0.3, 0.5] })]],
+  ['TV Simulator: at 1.25 s', [timed(fx('tv-simulator', {}), 1.25)]],
+  ['TV Simulator: rolling, at 0.4 s', [timed(fx('tv-simulator', { roll: 0.5, jitter: 0.6, noise: 0.4 }), 0.4)]],
+  ['Pinch/Punch: punch', [fx('pinch-punch', {})]],
+  ['Pinch/Punch: pinch, ellipse', [fx('pinch-punch', { amount: -0.9, width: 0.8, height: 0.6, proportional: false })]],
+  ['Unsharp Mask: default', [fx('unsharp-mask', {})]],
+  ['Unsharp Mask: strong, wide, threshold', [fx('unsharp-mask', { amount: 4, radius: 0.1, threshold: 0.05 })]],
+  ['Pixelate: square blocks', [fx('pixelate', { horizontal: 0.3 })]],
+  ['Pixelate: horizontal lines', [fx('pixelate', { horizontal: 1, vertical: 0.05, proportional: false })]],
+  ['Glow: default', [fx('glow', {})]],
+  ['Glow: red, wide, intense', [fx('glow', { threshold: 0.3, radius: 0.5, intensity: 2, color: [1, 0.2, 0.2, 1] })]],
+  ['Film Effects: at 2 s', [timed(fx('film-effects', { specks: 1, lines: 1 }), 2)]],
+  ['Color Corrector (Secondary): reds rotated', [fx('color-corrector-secondary', { hueShift: 120, saturation: 1.5 })]],
+  ['Sepia: default', [fx('sepia', {})]],
+  ['Sepia: half, cold tone', [fx('sepia', { amount: 0.5, color: [0.3, 0.45, 0.6, 1] })]],
+  ['Starburst: default', [fx('starburst', {})]],
+  ['Starburst: eight rays, low threshold', [fx('starburst', { rays: 8, threshold: 0.3, length: 0.5, intensity: 1.2, color: [0.6, 0.8, 1, 1] })]],
+  ['Lens Flare: 35mm', [fx('lens-flare', {})]],
+  ['Lens Flare: 105mm, tinted, perspective', [fx('lens-flare', { lensType: '105mm', tint: 0.6, lightColor: [1, 0.7, 0.3, 1], perspective: 0.5, size: 1.4, lightPosition: [0.8, 0.25] })]],
+  ['Border: solid', [fx('border', {})]],
+  ['Border: blurred, translucent blue', [fx('border', { type: 'blurred', size: 0.5, color: [0.2, 0.4, 1, 0.6] })]],
+  ['Border: beveled', [fx('border', { type: 'beveled', size: 0.6, angle: 240 })]],
+  ['Chain: Swirl, Glow, Border', [fx('swirl', { amount: 0.3 }), fx('glow', {}), fx('border', { size: 0.3 })]],
+];
+rows.push(...v024.map(([name, effects]) => row(name, checkImage(effects))));
+{
+  // A hard threshold flips a pixel for the slightest difference, so its reference starts from the picture the GPU
+  // actually holds (premultiplied to 8 bits by the upload), at a level in the widest gap between its brightnesses.
+  const q8 = { w: W, h: H, px: srcImg.px.map((v) => Math.round(v * 255) / 255) };
+  const lumas: number[] = [];
+  for (let i = 0; i < W * H; i++) { const a = q8.px[i * 4 + 3]; if (a > 0) lumas.push((0.299 * q8.px[i * 4] + 0.587 * q8.px[i * 4 + 1] + 0.114 * q8.px[i * 4 + 2]) / a); }
+  lumas.sort((a, b) => a - b);
+  let level = 0.4;
+  let gap = 0;
+  for (let i = 1; i < lumas.length; i++) { const mid = (lumas[i] + lumas[i - 1]) / 2; if (mid > 0.35 && mid < 0.45 && lumas[i] - lumas[i - 1] > gap) { gap = lumas[i] - lumas[i - 1]; level = mid; } }
+  const effects = [fx('threshold', { mode: 'luma', threshold: level, low: [0.1, 0, 0.3, 1], high: [1, 0.9, 0.2, 1] })];
+  const layer: LayerInput = { key: 'src', version: '1', source: () => bitmap, srcSize: [W, H], orientation: 0, placement: pl, pre: [], effects, opacity: 1, mode: 'over', weight: 1 };
+  compositor.render([{ opacity: 1, layers: [layer] }], [W, H], 1);
+  const img = applyImage(q8, effects[0]);
+  rows.push(row('Threshold: brightness, two colors', compare((x, y) => texel(img, Math.floor(x), Math.floor(y)), W, H)));
+}
+// The selection's soft edges are steep in hue and saturation (ill-conditioned between float32 and float64): a few levels more.
+rows.push(row('Color Corrector (Secondary): show the selection of greens', checkImage([fx('color-corrector-secondary', { select: [0, 1, 0, 1], showMask: true, hueRange: 40 })]), 10));
+
 // 0.2.3 Pan/Crop masks: the coverage raster (`maskCoverage`, the CPU code the compositor uploads)
 // sampled bilinearly through the placement; cut = picture × coverage, Apply to FX = the picture
 // before its effects after Pan/Crop mixed toward the processed one by the coverage.
@@ -351,6 +415,7 @@ const genCases: [string, GeneratorKind, Record<string, unknown>][] = [
   ['Checkerboard rotated', 'checkerboard', { cell: [13, 9], offset: [5, -3], rotation: 20, color1: [1, 0.8, 0, 1], color2: [0, 0.2, 0.4, 1] }],
   ['Rectangle', 'shapes', { size: [80, 37], center: [0.45, 0.55], color: [0.2, 0.9, 0.3, 1], opacity: 0.8 }],
   ['Ellipse', 'shapes', { shape: 'ellipse', size: [100, 60], center: [0.5, 0.5], color: [1, 1, 1, 1] }],
+  ...(['smpte-ntsc', 'smpte-pal', 'bars-ntsc', 'pluge-porches', 'ramp', 'gradient'] as const).map((pattern): [string, GeneratorKind, Record<string, unknown>] => [`Test Pattern: ${pattern}`, 'test-pattern', { pattern, level: 0.75 }]),
 ];
 rows.push(...genCases.map(([name, kind, q]) => row(name, checkGenerator(kind, q))));
 
@@ -430,6 +495,63 @@ function checkGroup(): { max: number; mean: number } {
   }, W, H);
 }
 rows.push(row('Compositing: parent group (child Screen, parent Multiply, group Overlay)', checkGroup()));
+
+// Custom compositors (0.2.4): the gradient below, a map above (red ramp across, green ramp down,
+// blue in bands; partly see-through at the bottom right, fully transparent in a corner). The
+// reference is compositePicture on the same 8-bit premultiplied pictures the GPU uploads.
+const mapData = new Uint8ClampedArray(W * H * 4);
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+  const i = (y * W + x) * 4;
+  mapData[i] = Math.round((x * 255) / (W - 1));
+  mapData[i + 1] = Math.round(255 - (y * 255) / (H - 1));
+  mapData[i + 2] = (Math.floor(x / 12) + Math.floor(y / 9)) % 2 ? 230 : 30;
+  mapData[i + 3] = x < 10 && y < 10 ? 0 : x > 60 && y > 30 ? 120 : 255;
+}
+const bitmapMap = await createImageBitmap(new ImageData(mapData, W, H), { premultiplyAlpha: 'premultiply' });
+// Premultiplied as an 8-bit upload holds it.
+const premul8 = (data: Uint8ClampedArray, w: number, h: number): Img => {
+  const out = new Float64Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) { const a = data[i * 4 + 3]; for (let c = 0; c < 3; c++) out[i * 4 + c] = Math.round((data[i * 4 + c] * a) / 255) / 255; out[i * 4 + 3] = a / 255; }
+  return { w, h, px: out };
+};
+const map8 = premul8(mapData, W, H);
+const src8 = premul8(src, W, H);
+const flat8 = premul8(flat, W, H);
+const overBlack = (img: Img): Img => { const out = new Float64Array(img.px.length); for (let i = 0; i < img.w * img.h; i++) { const c = compositePixel('source-alpha', [img.px[i * 4], img.px[i * 4 + 1], img.px[i * 4 + 2], img.px[i * 4 + 3]], BLACK); out.set(c, i * 4); } return { w: img.w, h: img.h, px: out }; };
+function checkCompositor(kind: CompositorKind, q: Params, level = 1): { max: number; mean: number } {
+  const params = { ...COMPOSITOR_INFO[kind].defaults, ...q };
+  compositor.render([{ opacity: 1, layers: [layerOf('src', bitmap)] }, { opacity: level, compositor: { kind, params }, layers: [layerOf('map', bitmapMap)] }], [W, H], 1);
+  // At the top level, what is below includes the frame's opaque black background (render starts from it).
+  const ref = overBlack(compositePicture(kind, params, overBlack(src8), map8, level));
+  return compare((x, y) => texel(ref, Math.floor(x), Math.floor(y)), W, H);
+}
+const compCases: [string, CompositorKind, Params, number?][] = [
+  ['Displacement Map: default', 'displacement-map', {}],
+  ['Displacement Map: 30 %/20 %, wrap, X inverted, blue across', 'displacement-map', { scaleH: 0.3, scaleV: 0.2, edge: 'wrap', xInvert: true, xChannel: 'blue' }],
+  ['Displacement Map: alpha scales, Level 60 %', 'displacement-map', { scaleH: 0.25, alphaScales: true }, 0.6],
+  ['Displacement Map: flipped inputs', 'displacement-map', { scaleH: 0.2, scaleV: 0.15, flip: true }],
+  ['Height Map: default', 'height-map', {}],
+  ['Height Map: green, inverted, smoothness 4, wrap, elevation 30 %', 'height-map', { channel: 'green', invert: true, smoothness: 4, edge: 'wrap', elevation: 0.3, amplitude: 0.2 }],
+  ['Height Map: alpha scales, smoothness 31, flipped', 'height-map', { alphaScales: true, smoothness: 31, flip: true }],
+  ['Bump Map (compositor): default', 'bump-map', {}],
+  ['Bump Map (compositor): spotlight, blue bumps, Level 70 %', 'bump-map', { light: 'spotlight', source: [0.5, -0.3, 1], destination: [-0.2, 0.2], channel: 'blue', intensity: 0.6, height: 0.8 }, 0.7],
+];
+// Height Map moves pixels by the slopes of smoothed heights, which magnify the map's storage
+// precision (16-bit float targets vs the reference's exact 8-bit values) into sub-pixel position
+// differences; where they land on a jump of the gradient's blue sawtooth a pixel differs by a few
+// more levels (the mean stays at rounding). Those rows allow 10 levels.
+rows.push(...compCases.map(([name, kind, q, level]) => row(`Custom compositor: ${name}`, checkCompositor(kind, q, level ?? 1), kind === 'height-map' ? 10 : TOLERANCE)));
+// A parent with a custom compositor: its children's group (the gradient, over transparency) is the
+// source, the parent's picture the map; the group then goes over C by Source Alpha.
+{
+  const params = { ...COMPOSITOR_INFO['displacement-map'].defaults, scaleH: 0.2 };
+  compositor.render([
+    { opacity: 1, layers: [layerOf('C', bitmapC)] },
+    { opacity: 1, compositor: { kind: 'displacement-map', params }, layers: [layerOf('map', bitmapMap)], children: [{ opacity: 1, layers: [layerOf('src', bitmap)] }] },
+  ], [W, H], 1);
+  const group = compositePicture('displacement-map', params, src8, map8, 1);
+  rows.push(row('Custom compositor: parent (Displacement Map) over its child, the group over a flat color', compare((x, y) => compositePixel('source-alpha', texel(group, Math.floor(x), Math.floor(y)), compositePixel('source-alpha', texel(flat8, Math.floor(x), Math.floor(y)), BLACK)), W, H)));
+}
 // Generator texture cache under pressure: more distinct states than the cache holds (64) in a
 // row on one compositor (0.1.3 blacked out here), each identical to the same state rendered by a
 // compositor with an empty cache; then the first state again, and a state after rendering at

@@ -19,7 +19,7 @@ with sync_playwright() as p:
     srv = serve(); b, page, logs = launch(p)
     page.goto(f'http://127.0.0.1:{srv.server_port}/index.html'); page.wait_for_function('window.sandbox')
     ids = page.evaluate(IMPORT_JS, ['index.mp4', 'clipA.mp4'])
-    page.get_by_role('button', name='Keep').click()
+    page.get_by_role('button', name='Keep', exact=True).click()
     page.evaluate(f"window.sandbox.app.insertAsset('{ids[0]}', 0)")
     frames = [0, 1, 2, 29, 30, 31, 44, 45, 59, 60, 61, 100, 118, 119]
     got = {n: pix_at(page, n*FT) for n in frames}

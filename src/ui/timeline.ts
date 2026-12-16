@@ -24,7 +24,8 @@ import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMake
 import { dbField, fmt, h, icon, iconButton, numberControl, parseNumber, type NumberControl } from './dom.ts';
 import { PAN_MODES, PAN_MODE_LABELS } from '../core/audioEffects.ts';
 import { showMenu, type MenuItem } from './menu.ts';
-import { ENVELOPE_COLORS, envelopeFromUnit, envelopePointDialog, envelopeUnit, envelopeValueAt, formatEnvelopeValue, trackMenuItems } from './trackUi.ts';
+import { ENVELOPE_COLORS, activeCompositor, envelopeFromUnit, envelopePointDialog, envelopeUnit, envelopeValueAt, formatEnvelopeValue, trackMenuItems } from './trackUi.ts';
+import { COMPOSITOR_INFO, COMPOSITOR_KINDS, compositorKindOf, createCompositor } from '../core/compositors.ts';
 import { ENVELOPE_INFO, addEnvelopePoint, createEnvelope, envelopeAt, removeEnvelopePoints, setEnvelopeInterp, setEnvelopePoint, type EnvelopeKind } from '../core/envelopes.ts';
 import { INTERPS, INTERP_LABELS } from '../core/anim.ts';
 import { userPresetById } from '../persist/userPresets.ts';
@@ -47,6 +48,7 @@ export const FX_MIME = 'application/x-sandbox-fx';
 export const GEN_TYPE = 'application/x-sandbox-kind-generator';
 export const AUDIO_TYPE = 'application/x-sandbox-kind-audio';
 export const TRANSITION_TYPE = 'application/x-sandbox-kind-transition';
+export const COMPOSITOR_TYPE = 'application/x-sandbox-kind-compositor';
 /** Bottom of the time selection bar at the top of the ruler. */
 const SEL_BAR = RULER_TOP + 9;
 /** A track row in a collapsed track group. */
@@ -236,6 +238,8 @@ export class TimelineView {
     this.scrollbar(this.vTrack, this.vThumb, 'y');
     this.viewField = numberControl('View', 10, {
       step: 1, min: 0.01, max: 36000, digits: 2, unit: 's',
+      // At most five characters, so the value always fits the toolbar beside the headers (typed values stay exact).
+      format: (v) => fmt(v, v >= 1000 ? 0 : v >= 100 ? 1 : 2),
       title: 'Visible duration of the timeline, in seconds (or typed as timecode); zooms about the cursor',
       parse: (text) => { const v = parseTimecode(text, this.app.project.settings.rate, false); return v === null ? null : v / TICKS_PER_SECOND; },
       onInput: (v, final) => { if (final) this.setVisible(v); },
@@ -246,8 +250,9 @@ export class TimelineView {
       iconButton('zoomIn', 'Zoom in (=)', () => this.zoom(1.5)),
       iconButton('fit', 'Fit the project (\\)', () => this.fit()),
       this.viewField.el,
-      h('button', { type: 'button', class: 'toggle', title: 'Shorter track rows', 'aria-label': 'Shorter track rows', onclick: () => this.setRowScale(this.vScale / 1.25) }, '▾'),
-      h('button', { type: 'button', class: 'toggle', title: 'Taller track rows', 'aria-label': 'Taller track rows', onclick: () => this.setRowScale(this.vScale * 1.25) }, '▴'),
+      h('span', { class: 'tl-zoom-gap' }),
+      iconButton('rowsShorter', 'Shorter track rows', () => this.setRowScale(this.vScale / 1.25)),
+      iconButton('rowsTaller', 'Taller track rows', () => this.setRowScale(this.vScale * 1.25)),
     );
     this.el = h('div', { class: 'timeline' },
       h('div', { class: 'timeline-left' }, corner, this.headers),
@@ -1175,6 +1180,8 @@ export class TimelineView {
   }
   /** Opens a track's Track FX. */
   onTrackFx: ((trackId: Id) => void) | null = null;
+  /** Opens a track's custom compositor (0.2.4). */
+  onCompositor: ((trackId: Id) => void) | null = null;
   onTrackMotion: ((trackId: Id, parent: boolean) => void) | null = null;
 
   /** An inline field over the marker's tag: Enter renames, Esc keeps the name. */
@@ -1329,6 +1336,7 @@ export class TimelineView {
       rename: (id) => this.startRename(id),
       trackFx: (id) => this.onTrackFx?.(id),
       trackMotion: (id, parent) => this.onTrackMotion?.(id, parent),
+      compositor: (id) => this.onCompositor?.(id),
     });
   }
 
@@ -1366,7 +1374,10 @@ export class TimelineView {
       const generator = types.includes(GEN_TYPE);
       const audio = types.includes(AUDIO_TYPE);
       const hit = this.hit(x, y);
-      if (generator) {
+      if (types.includes(COMPOSITOR_TYPE)) {
+        e.dataTransfer!.dropEffect = row?.track.type === 'video' ? 'copy' : 'none';
+        this.dropHint = null;
+      } else if (generator) {
         e.dataTransfer!.dropEffect = row?.track.type === 'video' || !row ? 'copy' : 'none';
         this.dropHint = { trackIndex: row?.index ?? -1, t: this.snap(Math.max(0, this.t(x)), new Set()) };
       } else {
@@ -1448,6 +1459,11 @@ export class TimelineView {
       if (hit?.event.type !== 'video') { app.notify('Drop transitions onto video events: an overlap, a cut or an event edge.', 'warn'); return; }
       const target = app.dropTransition(createTransition(id, pr.params, pr.interp), hit.event.id, snapToFrame(t, app.project.settings.rate));
       if (target && !shift) this.onTransition?.(target.id, target.edge);
+    } else if (comp.type === 'compositor' && compositorKindOf(id)) {
+      // A compositor dropped on a video track becomes its Custom compositing mode.
+      const row = this.rowAt(y);
+      if (row?.track.type !== 'video') { app.notify('Drop compositors onto a video track.', 'warn'); return; }
+      if (app.setCompositor(row.track.id, compositorKindOf(id)!, structuredClone(pr.params))) this.onCompositor?.(row.track.id);
     } else if (comp.type === 'generator' && isGeneratorKind(id)) {
       const row = this.rowAt(y);
       const created = app.insertGenerator(id, structuredClone(pr.params), this.snap(t, new Set()), row?.track.type === 'video' ? row.track.id : null);
@@ -1562,16 +1578,29 @@ export class TimelineView {
     const app = this.app;
     const track = app.project.tracks.find((t) => t.id === trackId);
     if (!track) return;
+    const custom = parent ? null : activeCompositor(track);
     const current = parent ? parentMode(track) : trackMode(track);
     const owner = {};
     const r = anchor.getBoundingClientRect();
-    showMenu(r.left, r.bottom + 2, COMPOSITE_MENU.map((m: CompositeMode) => ({
+    const items: (MenuItem | null)[] = COMPOSITE_MENU.map((m: CompositeMode) => ({
       label: COMPOSITE_LABELS[m],
       title: COMPOSITE_HELP[m],
-      checked: m === current,
-      preview: () => app.propose(owner, `Compositing mode: ${COMPOSITE_LABELS[m]}`, (p) => setTrack(p, trackId, parent ? { parentMode: m } : { compositeMode: m })),
-      run: () => { if (m !== current) app.setCompositeMode(trackId, m, parent); },
-    })), anchor, { onClose: () => app.withdraw(owner) });
+      checked: !custom && m === current,
+      preview: () => app.propose(owner, `Compositing mode: ${COMPOSITE_LABELS[m]}`, (p) => setTrack(p, trackId, parent ? { parentMode: m } : { compositeMode: m, compositor: undefined })),
+      run: () => { if (m !== current || custom || track.compositor) app.setCompositeMode(trackId, m, parent); },
+    }));
+    // Custom compositing (0.2.4): the track's own mode only (a parent's group joins what is below by a built-in mode).
+    if (!parent) {
+      items.push(null, ...COMPOSITOR_KINDS.map((k) => ({
+        label: `Custom: ${COMPOSITOR_INFO[k].name}`,
+        title: COMPOSITOR_INFO[k].description,
+        checked: custom === k,
+        preview: () => app.propose(owner, `Compositing mode: Custom (${COMPOSITOR_INFO[k].name})`, (p) => setTrack(p, trackId, { compositor: track.compositor?.kind === k ? { ...track.compositor, bypass: false } : createCompositor(k, 'preview') })),
+        run: () => { if (track.compositor?.kind !== k || track.compositor.bypass) app.setCompositor(trackId, k, track.compositor?.kind === k ? track.compositor.params : undefined); this.onCompositor?.(trackId); },
+      })));
+      if (track.compositor) items.push({ label: 'Custom Compositor Settings…', run: () => this.onCompositor?.(trackId) });
+    }
+    showMenu(r.left, r.bottom + 2, items, anchor, { onClose: () => app.withdraw(owner) });
   }
 
   /**
@@ -1691,7 +1720,9 @@ export class TimelineView {
         const parent = isCompositingParent(app.project, track.id);
         const modeBtn = (which: 'track' | 'parent') => {
           const mode = which === 'parent' ? parentMode(track) : trackMode(track);
-          const b = h('button', { class: `composite-btn${mode !== 'source-alpha' ? ' on' : ''}`, type: 'button', title: which === 'parent' ? `Parent composite mode: how this group combines with the tracks below (${COMPOSITE_LABELS[mode]})` : `Compositing mode: how this track combines with ${parent ? 'its children' : 'the tracks below'} (${COMPOSITE_LABELS[mode]})` }, which === 'parent' ? `⇊ ${COMPOSITE_LABELS[mode]}` : COMPOSITE_LABELS[mode]);
+          const custom = which === 'track' && track.compositor ? `Custom: ${COMPOSITOR_INFO[track.compositor.kind].name}${track.compositor.bypass ? ' (bypassed)' : ''}` : null;
+          const label = custom ?? COMPOSITE_LABELS[mode];
+          const b = h('button', { class: `composite-btn${mode !== 'source-alpha' || custom ? ' on' : ''}`, type: 'button', title: which === 'parent' ? `Parent composite mode: how this group combines with the tracks below (${COMPOSITE_LABELS[mode]})` : `Compositing mode: how this track combines with ${parent ? 'its children' : 'the tracks below'} (${label})` }, which === 'parent' ? `⇊ ${COMPOSITE_LABELS[mode]}` : label);
           b.addEventListener('click', () => this.compositeMenu(b, track.id, which === 'parent'));
           return b;
         };

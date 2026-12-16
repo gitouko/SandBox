@@ -19,8 +19,8 @@
 
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
-import { TICKS_PER_SECOND, floorToFrame, nominalFrameTicks, sampleTicks, type Ticks } from '../core/time.ts';
-import { mixInto, neededAudio, prepareRange } from '../audio/mixer.ts';
+import { TICKS_PER_SECOND, floorToFrame, frameAt, sampleTicks, type Ticks } from '../core/time.ts';
+import { mixInto, neededAudio, newMeter, prepareRange } from '../audio/mixer.ts';
 import { addClicks, type MetronomeOptions } from '../audio/metronome.ts';
 import { AudioOutput } from '../audio/output.ts';
 import type { PcmCache } from '../audio/pcm.ts';
@@ -32,6 +32,36 @@ import type { Compositor } from '../render/compositor.ts';
 import { buildFrame, type FetchMode } from './frame.ts';
 
 const BLOCK = 2048;
+/** The window over which the measured update rate is averaged. */
+const RATE_WINDOW_MS = 1000;
+
+/**
+ * Application-level accounting of preview pictures (0.2.4): what SandBox drew into its canvas,
+ * not what a monitor displayed (browsers do not report that). Counts are since the page loaded
+ * or the last `resetStats`; `skipped` and `droppedFrames` use exact frame indices.
+ */
+export interface FrameStats {
+  /** Draws started, paused and playing. */
+  requested: number;
+  /** Draws that completed while still the newest request: pictures SandBox presented. */
+  rendered: number;
+  /** Draws dropped because a newer position replaced them (or playback started) before they were drawn. */
+  superseded: number;
+  /** Draws that failed (decoding or rendering). */
+  failed: number;
+  /** Presented pictures of the same project frame as the one before (redraws after edits, the same frame again). */
+  repeated: number;
+  /** Project frames playback passed over without presenting them. */
+  skipped: number;
+  /** Seeks (explicit position changes). */
+  seeks: number;
+  /** Wraps of loop playback. */
+  loops: number;
+  /** The project frame index of the last presented picture (−1: none). */
+  frame: number;
+}
+
+const emptyStats = (): FrameStats => ({ requested: 0, rendered: 0, superseded: 0, failed: 0, repeated: 0, skipped: 0, seeks: 0, loops: 0, frame: -1 });
 const AHEAD_SECONDS = 0.4;
 const PREFETCH_SECONDS = 3;
 
@@ -50,6 +80,26 @@ export interface PlayerDeps {
   loop: () => [Ticks, Ticks] | null;
   /** Metronome settings while it is on (playback only; renders never include it). */
   metronome?: () => MetronomeOptions | null;
+  /** Before/after Video Output FX comparison in the preview (0.2.4): the share of the width shown without them. */
+  compare?: () => number;
+  /** Monitor-only listening adjustments (0.2.4): never part of the project's mix or a render. */
+  monitor?: () => { mono: boolean; dim: number };
+}
+
+/**
+ * What one scheduled block measured (0.2.4), kept until it reaches the speakers: the project's
+ * output (after the Master Bus and the safety stage) per channel, the levels before the safety
+ * stage, and what the listener hears after monitoring (Mono, Dim, the metronome).
+ */
+export interface BlockLevels {
+  /** Output frame (AudioContext) at which the block starts playing. */
+  frame: number;
+  out: [number, number];
+  /** Before the safety stage. */
+  pre: [number, number];
+  over: number;
+  limited: number;
+  monitor: [number, number];
 }
 
 export class Player {
@@ -60,11 +110,19 @@ export class Player {
   position: Ticks = 0;
   onTime: ((t: Ticks) => void) | null = null;
   onState: ((playing: boolean) => void) | null = null;
-  /** Milliseconds the last frame took to build and draw. */
+  /** Milliseconds the last presented frame took to build and draw. */
   lastRenderMs = 0;
+  /** Project frames skipped since playback last started (exact frame indices). */
   droppedFrames = 0;
+  readonly stats: FrameStats = emptyStats();
+  /** Bumped by `resetStats`: draws in flight across a reset are not counted. */
+  private statsGen = 0;
+  /** When the last unique playback frames were presented (performance.now), for the measured rate. */
+  private shownAt: number[] = [];
   /** Some needed audio (decoding or pitch processing) was not ready for the latest mixed block: it played silent. */
   audioMissing = false;
+  /** Blocks mixed but not yet (all) heard, oldest first. */
+  private pendingLevels: BlockLevels[] = [];
 
   private output: AudioOutput | null = null;
   private deps: PlayerDeps;
@@ -145,11 +203,46 @@ export class Player {
         const p = this.deps.project();
         const t = floorToFrame(this.position, p.settings.rate);
         // A frame that fails to build is reported, and the next request draws again: one failure must not stop the preview.
-        try { await this.draw(p, t, 'exact'); } catch (e) { console.error('Preview frame failed', e); }
+        try { await this.present(p, t, 'exact'); } catch (e) { console.error('Preview frame failed', e); }
       }
     } finally {
       this.stillRunning = false;
     }
+  }
+
+  /** Draws frame time `t` and accounts for it: true only when the picture was drawn and still current. */
+  private async present(p: Project, t: Ticks, mode: FetchMode): Promise<boolean> {
+    const s = this.stats;
+    const gen = this.statsGen;
+    s.requested++;
+    let ok: boolean;
+    // A draw that started before `resetStats` is not counted after it (its request was not).
+    try { ok = await this.draw(p, t, mode); } catch (e) { if (gen === this.statsGen) s.failed++; throw e; }
+    if (gen !== this.statsGen) return ok;
+    if (!ok) { s.superseded++; return false; }
+    const n = frameAt(t, p.settings.rate);
+    if (n === s.frame) s.repeated++;
+    s.rendered++;
+    s.frame = n;
+    return true;
+  }
+
+  /**
+   * The rate at which playback presented new frames over the last second (frames per second), or
+   * null when paused or nothing was presented recently: a measurement, never the project's rate.
+   */
+  updateRate(now = performance.now()): number | null {
+    if (!this.playing) return null;
+    const a = this.shownAt;
+    while (a.length && now - a[0] > RATE_WINDOW_MS) a.shift();
+    if (a.length < 2 || now - a[a.length - 1] > RATE_WINDOW_MS / 2) return null;
+    return ((a.length - 1) * 1000) / (a[a.length - 1] - a[0]);
+  }
+
+  resetStats(): void {
+    this.statsGen++;
+    Object.assign(this.stats, emptyStats());
+    this.shownAt = [];
   }
 
   private async draw(p: Project, t: Ticks, mode: FetchMode): Promise<boolean> {
@@ -158,7 +251,7 @@ export class Player {
     try {
       if (!built.current) return false;
       if (mode === 'exact' && this.playing) return false;
-      this.deps.compositor.render(built.tracks, [p.settings.width, p.settings.height], this.deps.scale(), { output: built.output, quality: p.settings.quality });
+      this.deps.compositor.render(built.tracks, [p.settings.width, p.settings.height], this.deps.scale(), { output: built.output, quality: p.settings.quality, split: this.deps.compare?.() ?? 0 });
       this.lastRenderMs = performance.now() - t0;
       return true;
     } finally {
@@ -168,6 +261,7 @@ export class Player {
 
   seek(t: Ticks): void {
     this.position = Math.max(0, t);
+    this.stats.seeks++;
     if (this.playing) {
       void this.restart();
     } else {
@@ -207,12 +301,17 @@ export class Player {
       loads.push(this.deps.pitch.prepare(p, r0, r1).catch(() => {}));
       loads.push(this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, r0, r1).catch(() => {}));
     }
-    await Promise.race([Promise.all([...loads, this.draw(p, floorToFrame(start, p.settings.rate), 'sequential')]), new Promise((r) => setTimeout(r, 3000))]);
+    const first = floorToFrame(start, p.settings.rate);
+    let firstShown = false;
+    const firstDraw = this.present(p, first, 'sequential').then((ok) => { firstShown = ok; }, () => {});
+    await Promise.race([Promise.all([...loads, firstDraw]), new Promise((r) => setTimeout(r, 3000))]);
     if (generation !== this.generation) return;
     this.startFrame = out.earliestStartFrame();
     this.scheduledTo = 0;
-    this.lastShown = -1;
+    // The starting picture is already shown (when it was drawn in time): playback does not draw it twice.
+    this.lastShown = firstShown && this.deps.project() === p ? first : -1;
     this.droppedFrames = 0;
+    this.shownAt = [];
     out.start(this.startFrame);
     this.playing = true;
     this.schedule();
@@ -236,7 +335,27 @@ export class Player {
     else void this.play();
   }
 
+  /**
+   * The levels of every block that has started playing since the last call (dropped once read),
+   * combined: the meters show what is heard now, never blocks mixed ahead. Null when none.
+   */
+  levels(): BlockLevels | null {
+    const out = this.output;
+    if (!this.playing || !out) { this.pendingLevels = []; return null; }
+    const now = out.audibleFrame();
+    let n = 0;
+    while (n < this.pendingLevels.length && this.pendingLevels[n].frame <= now) n++;
+    if (!n) return null;
+    const heard = this.pendingLevels.splice(0, n);
+    const max = (k: 'out' | 'pre' | 'monitor', c: 0 | 1) => Math.max(...heard.map((b) => b[k][c]));
+    return {
+      frame: heard[n - 1].frame, out: [max('out', 0), max('out', 1)], pre: [max('pre', 0), max('pre', 1)],
+      over: heard.reduce((s, b) => s + b.over, 0), limited: heard.reduce((s, b) => s + b.limited, 0), monitor: [max('monitor', 0), max('monitor', 1)],
+    };
+  }
+
   private stopTransport(): void {
+    this.pendingLevels = [];
     this.playing = false;
     this.generation++;
     this.output?.stop();
@@ -264,20 +383,50 @@ export class Player {
       this.deps.pitch.prepare(p, r0, r1).catch(() => {});
       this.deps.fx.prepare(p, this.deps.pcm, this.deps.pitch, r0, r1).catch(() => {});
     }
+    const monitor = this.deps.monitor?.() ?? { mono: false, dim: 1 };
     while (this.scheduledTo < target) {
       const l = new Float32Array(BLOCK);
       const r = new Float32Array(BLOCK);
       // A block that crosses the loop's end is mixed in two parts.
       let missing = false;
+      const meter = newMeter();
+      const parts: [number, number][] = [];
       for (let i = 0; i < BLOCK;) {
         const s = this.projectSample(this.scheduledTo + i);
         const n = this.loopSamples ? Math.min(BLOCK - i, this.loopSamples[1] - s) : BLOCK - i;
-        missing = mixInto(p, this.deps.pcm, s, n, l.subarray(i, i + n), r.subarray(i, i + n), this.deps.pitch, this.deps.fx) || missing;
-        const click = this.deps.metronome?.();
-        if (click) addClicks(p.settings, s, n, l.subarray(i, i + n), r.subarray(i, i + n), click, this.loopSamples ? this.loopSamples[0] : -Infinity);
+        missing = mixInto(p, this.deps.pcm, s, n, l.subarray(i, i + n), r.subarray(i, i + n), this.deps.pitch, this.deps.fx, meter) || missing;
+        parts.push([s, n]);
         i += n;
       }
+      // The project's output as a render would hold it (after the Master Bus and the safety stage).
+      const outPeak: [number, number] = [0, 0];
+      for (let i = 0; i < BLOCK; i++) { outPeak[0] = Math.max(outPeak[0], Math.abs(l[i])); outPeak[1] = Math.max(outPeak[1], Math.abs(r[i])); }
+      // Monitoring, playback only: Mono (the channels' average, so a centred sound keeps its level), Dim,
+      // then the metronome's clicks at their own level (neither muted, dimmed nor folded to mono).
+      if (monitor.mono || monitor.dim !== 1) {
+        for (let i = 0; i < BLOCK; i++) {
+          const a = monitor.mono ? (l[i] + r[i]) * 0.5 : l[i];
+          const b = monitor.mono ? a : r[i];
+          l[i] = a * monitor.dim;
+          r[i] = b * monitor.dim;
+        }
+      }
+      const click = this.deps.metronome?.();
+      if (click) {
+        let i = 0;
+        for (const [s, n] of parts) { addClicks(p.settings, s, n, l.subarray(i, i + n), r.subarray(i, i + n), click, this.loopSamples ? this.loopSamples[0] : -Infinity); i += n; }
+      }
+      const mon: [number, number] = [0, 0];
+      for (let i = 0; i < BLOCK; i++) {
+        // What reaches the output device never exceeds full scale (the clicks come after the safety stage).
+        l[i] = Math.max(-1, Math.min(1, l[i]));
+        r[i] = Math.max(-1, Math.min(1, r[i]));
+        mon[0] = Math.max(mon[0], Math.abs(l[i]));
+        mon[1] = Math.max(mon[1], Math.abs(r[i]));
+      }
       this.audioMissing = missing;
+      this.pendingLevels.push({ frame: this.startFrame + this.scheduledTo, out: outPeak, pre: meter.peak, over: meter.over, limited: meter.limited, monitor: mon });
+      if (this.pendingLevels.length > 256) this.pendingLevels.shift();
       out.push(this.startFrame + this.scheduledTo, l, r);
       this.scheduledTo += BLOCK;
     }
@@ -304,16 +453,37 @@ export class Player {
     if (loop && aim >= loop[1]) aim = loop[0] + ((aim - loop[1]) % (loop[1] - loop[0]));
     const ft = floorToFrame(Math.min(end - 1, aim), p.settings.rate);
     if (!this.drawing && ft !== this.lastShown) {
-      if (this.lastShown >= 0 && ft - this.lastShown > nominalFrameTicks(p.settings.rate) + 1) this.droppedFrames += Math.round((ft - this.lastShown) / nominalFrameTicks(p.settings.rate)) - 1;
       this.drawing = true;
       const generation = this.generation;
-      void this.draw(p, ft, 'sequential').finally(() => {
-        this.drawing = false;
-        if (generation === this.generation) this.lastShown = ft;
-      });
+      // Only a picture actually drawn (and still current) counts as shown; a failed or superseded
+      // draw leaves the last shown frame as it was, so the next tick tries again.
+      void this.present(p, ft, 'sequential').then((ok) => {
+        if (ok && generation === this.generation) this.shown(p, ft, loop);
+      }, () => {}).finally(() => { this.drawing = false; });
     }
     this.raf = requestAnimationFrame(this.tick);
   };
+
+  /** Accounts for a presented playback frame: frames passed over (exact indices), loop wraps, the measured rate. */
+  private shown(p: Project, ft: Ticks, loop: [Ticks, Ticks] | null): void {
+    const rate = p.settings.rate;
+    const n = frameAt(ft, rate);
+    if (this.lastShown >= 0) {
+      const prev = frameAt(this.lastShown, rate);
+      let skipped = 0;
+      if (n > prev) skipped = n - prev - 1;
+      else if (loop && n < prev) {
+        // A wrap: the frames after the previous one to the loop's end, and from its start to this one.
+        this.stats.loops++;
+        skipped = Math.max(0, frameAt(loop[1] - 1, rate) - prev) + Math.max(0, n - frameAt(loop[0], rate));
+      }
+      this.droppedFrames += skipped;
+      this.stats.skipped += skipped;
+    }
+    this.lastShown = ft;
+    this.shownAt.push(performance.now());
+    if (this.shownAt.length > 512) this.shownAt.shift();
+  }
 
   dispose(): void {
     this.stopTransport();

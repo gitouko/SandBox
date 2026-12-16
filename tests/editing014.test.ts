@@ -136,7 +136,7 @@ test('format 4 values are validated; older files load without the new fields', (
   bad((d) => { d.project.settings.sampleRate = 12345; }, /sampleRate/);
   bad((d) => { audioTrack(d).events[0].fadeOutCurve = 'wobbly'; }, /fadeOutCurve/);
   bad((d) => { d.project.tracks[0].compositeMode = 'plasma'; }, /compositeMode/);
-  bad((d) => { audioTrack(d).audioEffects = [{ id: 'x1', kind: 'reverb', bypass: false, params: {} }]; }, /kind/);
+  bad((d) => { audioTrack(d).audioEffects = [{ id: 'x1', kind: 'plate-reverb', bypass: false, params: {} }]; }, /kind/);
   bad((d) => { d.project.markers = [{ id: 'm1', time: -1, name: '' }]; }, /time/);
   bad((d) => { d.project.markers = Array.from({ length: MAX_MARKERS + 1 }, (_, i) => ({ id: `m${i}`, time: i, name: '' })); }, /markers/);
   // Compositing belongs to video tracks: on an audio track it is an unknown field and dropped.

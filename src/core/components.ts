@@ -20,11 +20,12 @@
 import type { Interp } from './anim.ts';
 import { EFFECT_INFO, type EffectKind } from './effects.ts';
 import { AUDIO_EFFECT_INFO, type AudioEffectKind } from './audioEffects.ts';
-import { GENERATOR_INFO, type GeneratorKind } from './generators.ts';
+import { GENERATOR_INFO, TEST_PATTERNS, type GeneratorKind } from './generators.ts';
+import { COMPOSITOR_INFO, compositorComponentId, type CompositorKind } from './compositors.ts';
 import type { ParamDef, Params } from './params.ts';
 import { TRANSITION_INFO, type TransitionKind } from './transitions.ts';
 
-export type ComponentType = 'video-fx' | 'audio-fx' | 'transition' | 'generator';
+export type ComponentType = 'video-fx' | 'audio-fx' | 'transition' | 'generator' | 'compositor';
 
 export interface Preset {
   name: string;
@@ -49,6 +50,7 @@ export const TYPE_LABELS: Record<ComponentType, string> = {
   'audio-fx': 'Audio FX',
   transition: 'Transitions',
   generator: 'Media Generators',
+  compositor: 'Compositors',
 };
 
 const fx = (id: EffectKind, category: string, description: string, presets: Preset[]): Component =>
@@ -60,8 +62,17 @@ const afx = (id: AudioEffectKind, category: string, description: string, presets
 /** A Distortion preset: both halves' level curves (the negative one defaults to the positive one), levels and switches. */
 const dist = (name: string, positive: number[], extra: Params = {}, negative = positive): Preset => ({ name, params: { positive, negative, ...extra } });
 
+/** VEGAS's Reverb presets as its plug-in lists its values: mode, dry, reverb, early, style, decay, pre-delay, bass cut, its frequency, high cut, its frequency. */
+const rev = (name: string, v: number[]): Preset => ({ name, params: { mode: String(v[0]), dry: v[1], wet: v[2], early: v[3], style: String(v[4]), decay: v[5], predelay: v[6], bassCut: v[7] === 1, bassFreq: v[8], highCut: v[9] === 1, highFreq: v[10] } });
+/** VEGAS's Chorus presets: input, dry, chorus, invert, invert feedback, size, rate, depth, feedback, delay, attenuate, its frequency. */
+const cho = (name: string, v: number[]): Preset => ({ name, params: { input: v[0], dry: v[1], wet: v[2], invert: v[3] === 1, invertFeedback: v[4] === 1, size: v[5], rate: v[6], depth: v[7], feedback: v[8], delay: v[9], attenuate: v[10] === 1, cutoff: v[11] } });
+const vib = (name: string, semitones: number, frequency: number, graph: number[]): Preset => ({ name, params: { semitones, frequency, output: 0, graph, blend: false } });
+
 const tr = (id: TransitionKind, category: string, description: string, presets: Preset[]): Component =>
   ({ id, type: 'transition', name: TRANSITION_INFO[id].name, category, description, params: TRANSITION_INFO[id].params, presets });
+
+const comp = (kind: CompositorKind, category: string, presets: Preset[]): Component =>
+  ({ id: compositorComponentId(kind), type: 'compositor', name: COMPOSITOR_INFO[kind].name, category, description: COMPOSITOR_INFO[kind].description, params: COMPOSITOR_INFO[kind].params, presets: [{ name: 'Default', params: {} }, ...presets] });
 
 const gen = (id: GeneratorKind, category: string, description: string, presets: Preset[]): Component =>
   ({ id, type: 'generator', name: GENERATOR_INFO[id].name, category, description, params: GENERATOR_INFO[id].params, presets });
@@ -153,6 +164,117 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Compress Horizontally', params: { amount: 0.5, centerImage: true, squeezeTop: 1, squeezeBottom: 1 } },
     { name: 'Compress Vertically', params: { amount: 0.5, centerImage: true, squeezeLeft: 1, squeezeRight: 1 } },
   ]),
+  // 0.2.4. Presets are SandBox's own settings (VEGAS's preset values for these effects are not established; names say what they do).
+  fx('swirl', 'Distort', 'Twists the picture around a centre, most at the middle, nothing at the edge of its area.', [
+    { name: 'Full swirl, clockwise', params: { amount: 1 } },
+    { name: 'Medium swirl, clockwise', params: { amount: 0.5 } },
+    { name: 'Full swirl, counter-clockwise', params: { amount: -1 } },
+    { name: 'Medium swirl, counter-clockwise', params: { amount: -0.5 } },
+    { name: 'Full swirl, half size', params: { amount: 1, width: 0.5 } },
+  ]),
+  fx('pinch-punch', 'Distort', 'Pushes the picture out of a centre (punch) or draws it in toward it (pinch).', [
+    { name: 'Full punch', params: { amount: 1 } },
+    { name: 'Medium punch', params: { amount: 0.5 } },
+    { name: 'Full pinch', params: { amount: -1 } },
+    { name: 'Medium pinch', params: { amount: -0.5 } },
+    { name: 'Full punch, half size', params: { amount: 1, width: 0.5 } },
+  ]),
+  fx('wave', 'Distort', 'Ripples the picture across, up and down, or both.', [
+    { name: 'Large', params: { verticalWaves: 3, horizontalWaves: 3, verticalAmplitude: 0.1, horizontalAmplitude: 0.1 } },
+    { name: 'Small', params: { verticalWaves: 12, horizontalWaves: 12, verticalAmplitude: 0.015, horizontalAmplitude: 0.015 } },
+    { name: 'Up and down only', params: { horizontalAmplitude: 0 } },
+    { name: 'Across only', params: { verticalAmplitude: 0 } },
+  ]),
+  fx('radial-pixelate', 'Distort', 'Pixelates in rays from a centre (radial) or in rings around it (circular).', [
+    { name: 'Weak rays', params: { type: 'radial', strength: 0.5 } },
+    { name: 'Strong rays', params: { type: 'radial', strength: 0.95 } },
+    { name: 'Weak rings', params: { type: 'circular', strength: 0.1 } },
+    { name: 'Strong rings', params: { type: 'circular', strength: 0.5 } },
+  ]),
+  fx('pixelate', 'Stylize', 'Turns the picture into blocks of one color each.', [
+    { name: 'Small', params: { horizontal: 0.05 } },
+    { name: 'Large', params: { horizontal: 0.3 } },
+    { name: 'Horizontal lines', params: { horizontal: 1, vertical: 0.02, proportional: false } },
+    { name: 'Vertical bars', params: { horizontal: 0.04, vertical: 1, proportional: false } },
+  ]),
+  fx('cookie-cutter', 'Stylize', 'Cuts the picture to a shape (or the shape out of it), repeated across the frame, with a feathered edge and a border.', [
+    { name: 'Circle, centre', params: { shape: 'circle', size: 0.4 } },
+    { name: 'Square with white border', params: { shape: 'square', size: 0.4, border: 0.1, color: [1, 1, 1, 1] } },
+    { name: 'Diamond, soft', params: { shape: 'diamond', size: 0.45, feather: 0.3 } },
+    { name: 'Circle cut out', params: { shape: 'circle', method: 'cut', size: 0.3 } },
+    { name: 'Grid of circles', params: { shape: 'circle', repeatX: 4, repeatY: 3, size: 0.4 } },
+  ]),
+  fx('tv-simulator', 'Stylize', 'An old television: scan lines, static, rolling, bad sync, color bleed and glow. Changes every frame by itself.', [
+    { name: 'Clean set', params: { stripes: 0.3, noise: 0.03, jitter: 0, bleed: 0.2, glow: 0.1 } },
+    { name: 'Bad reception', params: { noise: 0.5, jitter: 0.5, bleed: 0.6 } },
+    { name: 'Rolling picture', params: { roll: 0.5, jitter: 0.2 } },
+  ]),
+  fx('film-effects', 'Stylize', 'Old film: grain, jitter, flicker, dust, scratches and a toned picture. Changes every frame by itself.', [
+    { name: 'Very old film', params: { grain: 0.5, jitter: 0.4, flicker: 0.5, specks: 0.6, lines: 0.5, tintAmount: 1 } },
+    { name: 'Worn color film', params: { grain: 0.3, jitter: 0.1, flicker: 0.2, specks: 0.3, lines: 0.2, tintAmount: 0.2 } },
+  ]),
+  fx('gradient-map', 'Color', 'Colors the picture by its brightness through a gradient of up to five colors.', [
+    { name: 'Night vision', params: { count: 3, p1: 0, c1: [0, 0.05, 0, 1], p2: 0.6, c2: [0.1, 0.8, 0.1, 1], p3: 1, c3: [0.8, 1, 0.8, 1] } },
+    { name: 'Thermal', params: { count: 5, p1: 0, c1: [0, 0, 0.3, 1], p2: 0.3, c2: [0.5, 0, 0.7, 1], p3: 0.55, c3: [1, 0.2, 0, 1], p4: 0.8, c4: [1, 0.8, 0, 1], p5: 1, c5: [1, 1, 1, 1] } },
+    { name: 'Warm duotone', params: { count: 2, c1: [0.2, 0.05, 0, 1], c2: [1, 0.85, 0.6, 1] } },
+    { name: 'Cool duotone', params: { count: 2, c1: [0, 0.05, 0.2, 1], c2: [0.7, 0.9, 1, 1] } },
+  ]),
+  fx('threshold', 'Color', 'Turns each of red, green and blue full or off at a threshold, or the picture into two colors by brightness.', [
+    { name: '25 %', params: { threshold: 0.25 } },
+    { name: '75 %', params: { threshold: 0.75 } },
+    { name: 'Black and white', params: { mode: 'luma' } },
+  ]),
+  fx('soft-contrast', 'Color', 'Softer, finer contrast (an S-curve), saturation and an optional vignette.', [
+    { name: 'Moderate contrast', params: { contrast: 0.4 } },
+    { name: 'Heavy contrast', params: { contrast: 0.9, saturation: 1.15 } },
+    { name: 'Vignette', params: { contrast: 0.3, vignette: 0.6, vignetteSize: 0.35 } },
+  ]),
+  fx('sepia', 'Color', 'Tones the picture by its brightness with a color (black and white stay), blended with the original.', [
+    { name: 'Warm', params: { color: [0.75, 0.5, 0.25, 1] } },
+    { name: 'Cold', params: { color: [0.35, 0.5, 0.65, 1] } },
+    { name: 'Neutral', params: { color: [0.5, 0.5, 0.5, 1] } },
+    { name: 'Half', params: { amount: 0.5 } },
+  ]),
+  fx('color-corrector-secondary', 'Color', 'Changes only the colors near a selected one (hue, saturation and luminance ranges with soft edges): hue, saturation, gain, offset and gamma.', [
+    { name: 'Desaturate all but reds', params: { select: [1, 0, 0, 1], invert: true, saturation: 0 } },
+    { name: 'Saturate greens', params: { select: [0, 0.8, 0, 1], hueRange: 35, saturation: 1.8 } },
+    { name: 'Invert the selection\'s color', params: { hueShift: 180 } },
+  ]),
+  fx('unsharp-mask', 'Sharpen', 'Sharpens by adding the difference between the picture and a blurred copy, where it exceeds a threshold.', [
+    { name: 'Light', params: { amount: 0.5, radius: 0.01 } },
+    { name: 'Strong', params: { amount: 2, radius: 0.02 } },
+    { name: 'Extreme', params: { amount: 6, radius: 0.04 } },
+    { name: 'Outline edges', params: { amount: 10, radius: 0.005, threshold: 0.02 } },
+  ]),
+  fx('glow', 'Light', 'The bright parts of the picture glow: extracted above a threshold, tinted, blurred and added.', [
+    { name: 'Soft white glow', params: { threshold: 0.5, radius: 0.3, intensity: 0.8 } },
+    { name: 'Intense white glow', params: { threshold: 0.4, radius: 0.2, intensity: 2 } },
+    { name: 'Red glow', params: { color: [1, 0.2, 0.15, 1], intensity: 1.5 } },
+    { name: 'Blue glow everywhere', params: { threshold: 0.1, color: [0.3, 0.5, 1, 1], radius: 0.4 } },
+  ]),
+  fx('light-rays', 'Light', 'Rays from a light source shining through the bright parts of the picture.', [
+    { name: 'Weak rays', params: { intensity: 0.4 } },
+    { name: 'Intense rays', params: { intensity: 1.6, threshold: 0.4, length: 0.8 } },
+    { name: 'Golden rays', params: { color: [1, 0.8, 0.4, 1], intensity: 1 } },
+  ]),
+  fx('starburst', 'Light', 'Star-shaped streaks from the picture\'s highlights.', [
+    { name: 'Simple 4 point', params: { rays: 4, rotation: 0 } },
+    { name: '8 point', params: { rays: 8, length: 0.4 } },
+    { name: 'Bright centre', params: { rays: 6, threshold: 0.5, intensity: 1.5 } },
+  ]),
+  fx('lens-flare', 'Light', 'The reflections a camera lens makes of a bright light: a glow at the light and reflections along the line through the centre, by lens type.', [
+    { name: '35mm lens', params: { lensType: '35mm' } },
+    { name: '105mm prime lens', params: { lensType: '105mm' } },
+    { name: '70-300mm zoom lens', params: { lensType: '70-300mm' } },
+    { name: 'Standard lens', params: { lensType: 'standard' } },
+    { name: 'Sunburst', params: { lensType: 'sunburst', lightColor: [1, 0.85, 0.5, 1] } },
+  ]),
+  fx('border', 'Stylize', 'A border around the picture: solid, blurred into it, or beveled (lit from an angle).', [
+    { name: 'Soft edge', params: { type: 'blurred', size: 0.4 } },
+    { name: 'Bevel', params: { type: 'beveled', size: 0.4 } },
+    { name: 'Solid white border', params: { type: 'solid', size: 0.15, color: [1, 1, 1, 1] } },
+    { name: 'Translucent blue border', params: { type: 'solid', size: 0.3, color: [0.2, 0.4, 1, 0.5] } },
+  ]),
   fx('bump-map', 'Stylize', 'Lights the picture as a relief whose heights come from one of its channels: a directional light, a spotlight or an omnidirectional light.', [
     { name: 'Spotlight', params: { light: 'spotlight', source: [-1, 1, 3], destination: [0, 0], focus: 0.8 } },
     { name: 'Omnidirectional', params: { light: 'omni', source: [0, 0, 1.5] } },
@@ -200,6 +322,86 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Fuzz', params: { distortion: 1, slew: 0.75, hard: false, mix: 0.5 } },
     { name: 'Gristle', params: { distortion: 0.75, slew: 0.25, hard: true, mix: 0.5 } },
     { name: 'Spaced', params: { distortion: 0.05, slew: 0, hard: false, mix: 1 } },
+  ]),
+  afx('reverb', 'Ambience', 'A room around the sound: early reflections, then a reverberation that falls 60 dB in the decay time, after a pre-delay, with bass and high attenuation; dry, early and reverb levels. VEGAS\'s Reverb settings and factory presets; SandBox\'s own processing (not compared with VEGAS).', [
+    rev('Bright hall', [0, 0, -35, -20, 3, 2.5, 30, 1, 20, 1, 12000]),
+    rev('Cathedral', [8, 0, -24, -20, 5, 3, 70, 1, 20, 1, 7000]),
+    rev('Dense room', [10, 0, -25, -20, 1, 0.6, 1, 1, 20, 1, 5000]),
+    rev('Long hall', [4, 0, -35, -30, 2, 2.5, 60, 1, 20, 1, 5000]),
+    rev('Medium hall', [2, 0, -30, -30, 1, 1.2, 5, 1, 20, 1, 5000]),
+    rev('Medium room', [13, 0, -20, -80, 0, 0.5, 1, 1, 20, 1, 5000]),
+    rev('Metal tank', [18, 0, -16, -20, 5, 2.5, 10, 1, 400, 1, 3000]),
+    rev('Plate', [16, 0, -35, -20, 3, 2, 15, 1, 20, 0, 5000]),
+    rev('Sewer', [18, 0, -16, -20, 3, 2, 15, 1, 20, 1, 10000]),
+    rev('Small hall', [2, 0, -24, -20, 1, 1, 10, 1, 20, 1, 8000]),
+    rev('Very long hall', [4, 0, -41.8, -30, 5, 5, 45, 1, 100, 1, 10000]),
+  ]),
+  afx('smooth-enhance', 'EQ', 'Softens the highs (Smooth, below 0) or brings them out (Enhance, above 0), with one first-order filter per channel. VEGAS\'s Smooth/Enhance setting; SandBox\'s own filters (not compared with VEGAS).', [
+    { name: 'Boost high frequencies', params: { operation: 3 } },
+  ]),
+  afx('chorus', 'Modulation', 'One to three voices of the sound, each delayed by a time that swings around the chorus delay, with feedback, high attenuation and phase inversion; dry and chorus levels. VEGAS\'s Chorus settings and factory presets (tempo sync is not offered); SandBox\'s own processing (not compared with VEGAS).', [
+    cho('Fast flange 1', [0, -3.4, -3.4, 0, 0, 1, 0.7, 1, 0.32, 1.2, 0, 5000]),
+    cho('Fast flange 2', [0, -5.7, -5.7, 0, 0, 1, 2.3, 0.16, 0.7, 5, 0, 5000]),
+    cho('Slow flange 1', [0, -4.9, -5.7, 0, 0, 1, 0.5, 0.75, 0.5, 0.8, 0, 5000]),
+    cho('Slow flange 2', [-2, -8, -4.4, 0, 0, 1, 0.5, 1, 0.6, 1.2, 0, 5000]),
+    cho('Slow flange 3', [0, -8, -3.1, 0, 0, 1, 0.7, 0.8, 0.2, 0.5, 0, 5000]),
+    cho('Slow flange 4', [0, -4.4, -3.1, 0, 0, 1, 0.2, 0.75, 0, 0.6, 0, 5000]),
+    cho('Chorus/vibrato 1', [0, -3.7, -3.7, 0, 0, 1, 0.5, 1, 0.57, 10, 0, 5000]),
+    cho('Chorus/vibrato 2', [0, -3.7, -6.9, 0, 0, 1, 7, 0.08, 0.37, 29.2, 0, 5000]),
+    cho('Chorus 1', [0, -6, -4.4, 0, 0, 3, 0.8, 0.03, 0, 40, 0, 5000]),
+    cho('Chorus 2', [0, -6, -6, 0, 0, 2, 0.5, 0.08, 0.15, 30, 0, 5000]),
+    cho('Chorus 3', [0, -6, -6, 0, 0, 3, 0.5, 0.08, 0.16, 40.5, 0, 5000]),
+    cho('Chorus 4', [0, -4.9, -5.2, 0, 0, 2, 0.5, 0.26, 0.26, 9, 0, 5000]),
+    cho('Chorus 5', [0, -4.9, -7.7, 0, 0, 2, 2.1, 0.12, 0.37, 29.2, 0, 5000]),
+    cho('Cheap TV', [-2, 0, 0, 1, 0, 2, 0.1, 1, 0, 0.1, 0, 5000]),
+    cho('Echo-vibrato 1', [0, -9.2, -14, 0, 0, 2, 6, 0.08, 0.15, 100, 0, 5000]),
+    cho('Echo-vibrato 2', [0, -9.2, -6, 0, 0, 1, 6, 0.05, 0, 100, 0, 5000]),
+    cho('Echo-vibrato 3', [0, -9.2, -8, 0, 0, 3, 20, 0.01, 0.5, 100, 0, 5000]),
+    cho('Echo-vibrato 4', [0, -9.2, -6, 0, 0, 1, 20, 0.01, 0.5, 100, 0, 5000]),
+    cho('Vibrato-verb 1', [0, -9.2, -14, 0, 0, 1, 5, 0.01, 0.6, 100, 0, 5000]),
+    cho('Vibrato-verb 2', [0, -9.2, -9.1, 0, 0, 3, 7, 0.01, 0.5, 100, 0, 5000]),
+    cho('Vibrato-verb 3', [0, -9.2, -6, 0, 0, 3, 5.6, 0.03, 0.6, 100, 0, 5000]),
+    cho('Hard flange', [-2, -3.1, -3.1, 0, 0, 1, 0.5, 0.75, 0.9, 0.8, 0, 5000]),
+  ]),
+  afx('vibrato', 'Pitch', 'Moves the pitch up and down by its graph (one cycle at the modulation frequency, ±100 % of the semitones): the sound is read faster and slower, so it may end early or be cut at the event\'s end. An Audio Event FX only, like Pitch Shift. VEGAS\'s Vibrato settings and factory presets; SandBox\'s own processing (not compared with VEGAS).', [
+    vib('Pitch shift octave up', 12, 1, [0, 100, 1000, 100]),
+    vib('Pitch shift octave down', 12, 1, [0, -100, 1000, -100]),
+    vib('Vibrato 1', 12, 5, [0, 0, 250, 100, 750, -100, 1000, 0]),
+    vib('Vibrato 2', 12, 9, [0, 0, 200, 90, 250, 100, 300, 90, 700, -90, 750, -100, 800, -90, 1000, 0]),
+    vib('Vibrato 3', 12, 9, [0, 0, 50, 100, 450, 100, 550, -100, 950, -100, 1000, 0]),
+    vib('Weird 1', 12, 9, [0, 0, 50, 90, 100, 100, 150, 90, 350, -70, 400, -80, 450, -70, 600, 20, 650, 30, 700, 40, 800, 70, 850, 60, 1000, 0]),
+    vib('Triangle', 6, 9, [0, -100, 500, 100, 1000, -100]),
+  ]),
+  afx('express-delay', 'Ambience', 'Echoes of the sound, each the decay\'s share of the one before, mixed with it. VEGAS\'s ExpressFX Delay settings and factory presets; SandBox\'s own processing.', [
+    { name: '1/2 second delay', params: { delay: 500, decay: 0, mix: 0.5 } },
+    { name: 'Phased', params: { delay: 3, decay: 0, mix: 0.5 } },
+    { name: 'Robot', params: { delay: 10, decay: 0.9, mix: 1 } },
+    { name: 'Echo chamber', params: { delay: 250, decay: 0.5, mix: 0.35 } },
+    { name: 'Grand canyon', params: { delay: 1000, decay: 0.25, mix: 0.25 } },
+    { name: 'Dreamscape', params: { delay: 100, decay: 0.7, mix: 0.4 } },
+  ]),
+  afx('express-chorus', 'Modulation', 'One to three swinging voices of the sound mixed with it. VEGAS\'s ExpressFX Chorus settings and factory presets; SandBox\'s own processing. A separate effect from Chorus.', [
+    { name: 'Wacky 1', params: { size: 1, rate: 4, depth: 0.5, mix: 1 } },
+    { name: 'Wacky 2', params: { size: 1, rate: 1, depth: 0.5, mix: 1 } },
+    { name: 'Wacky 3', params: { size: 3, rate: 5, depth: 0.1, mix: 0.75 } },
+    { name: 'Wacky 4', params: { size: 2, rate: 10, depth: 0.5, mix: 1 } },
+    { name: 'Slow light chorus', params: { size: 1, rate: 0.15, depth: 0.25, mix: 0.5 } },
+    { name: 'Slow medium chorus', params: { size: 2, rate: 0.3, depth: 0.25, mix: 0.5 } },
+    { name: 'Slow heavy chorus', params: { size: 3, rate: 0.3, depth: 0.4, mix: 0.75 } },
+    { name: 'Fast light chorus', params: { size: 1, rate: 5, depth: 0.03, mix: 0.4 } },
+    { name: 'Fast medium chorus', params: { size: 2, rate: 5, depth: 0.05, mix: 0.5 } },
+    { name: 'Fast heavy chorus', params: { size: 3, rate: 4, depth: 0.07, mix: 0.75 } },
+    { name: 'Guitar', params: { size: 3, rate: 4, depth: 0.01, mix: 1 } },
+  ]),
+  afx('express-flange', 'Modulation', 'A flange (a short swinging delay fed back) or a wah-wah (a swept band-pass) mixed with the sound. VEGAS\'s ExpressFX Flange/Wah-Wah settings and factory presets; SandBox\'s own processing.', [
+    { name: 'Bouncing flange', params: { effect: 'flange', rate: 1, depth: 0.5, mix: 0.5 } },
+    { name: 'Slow flange', params: { effect: 'flange', rate: 0.2, depth: 0.8, mix: 0.5 } },
+    { name: 'Mad flange', params: { effect: 'flange', rate: 20, depth: 1, mix: 1 } },
+    { name: 'Tremolo flange', params: { effect: 'flange', rate: 15, depth: 0.25, mix: 0.5 } },
+    { name: 'Bouncing wah', params: { effect: 'wah', rate: 1, depth: 0.5, mix: 0.5 } },
+    { name: 'Slow wah', params: { effect: 'wah', rate: 0.2, depth: 0.8, mix: 0.5 } },
+    { name: 'Mad wah', params: { effect: 'wah', rate: 20, depth: 1, mix: 1 } },
+    { name: 'Tremolo wah', params: { effect: 'wah', rate: 15, depth: 0.25, mix: 0.5 } },
   ]),
   afx('gain', 'Level', 'Raises or lowers the event\'s sound in its chain.', [
     { name: '−6 dB', params: { gain: -6 } },
@@ -285,6 +487,26 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Letterbox bar', params: { size: [1920, 140], center: [0.5, 0.935], color: [0, 0, 0, 1] } },
     { name: 'Ellipse', params: { shape: 'ellipse' } },
   ]),
+  // Custom compositors (0.2.4): SandBox's own presets (VEGAS's preset values are not established).
+  comp('displacement-map', 'Distort', [
+    { name: 'Strong', params: { scaleH: 0.3, scaleV: 0.3 } },
+    { name: 'Across only', params: { scaleV: 0 } },
+    { name: 'Up and down only', params: { scaleH: 0 } },
+    { name: 'Wrapped edges', params: { scaleH: 0.25, scaleV: 0.25, edge: 'wrap' } },
+    { name: 'Inputs flipped', params: { flip: true } },
+  ]),
+  comp('height-map', 'Distort', [
+    { name: 'Shallow water', params: { amplitude: 0.05, elevation: 0.05 } },
+    { name: 'Deep water', params: { amplitude: 0.15, elevation: 0.4 } },
+    { name: 'Smooth surface', params: { smoothness: 31 } },
+    { name: 'Fine ripples', params: { smoothness: 2, amplitude: 0.03 } },
+  ]),
+  comp('bump-map', 'Light', [
+    { name: 'Spotlight', params: { light: 'spotlight', source: [0, 0, 1.5], destination: [0, 0] } },
+    { name: 'Omnidirectional', params: { light: 'omni', source: [0.5, 0.5, 1] } },
+    { name: 'Strong bumps', params: { height: 1, intensity: 0.5 } },
+  ]),
+  gen('test-pattern', 'Test', 'Color bars and test patterns, drawn at any size (VEGAS\'s Test Pattern presets; the color bars follow their published layouts in full-range RGB).', TEST_PATTERNS.map(([value, label]) => ({ name: label, params: { pattern: value } }))),
 ];
 
 export const componentById = (id: string, type?: ComponentType): Component | undefined =>

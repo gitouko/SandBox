@@ -27,6 +27,7 @@ import { FORMAT_VERSION } from '../core/projectFile.ts';
 import { GENERATOR_INFO, GENERATOR_KINDS } from '../core/generators.ts';
 import type { ComponentType } from '../core/components.ts';
 import { PreviewView } from './preview.ts';
+import { MasterPanel } from './masterPanel.ts';
 import { TimelineView } from './timeline.ts';
 
 interface RecentEntry { name: string; handle: FileSystemFileHandle; at: number }
@@ -42,6 +43,9 @@ export class Workspace {
   private organizers: Record<ComponentType, Organizer>;
   private eventWindow: EventWindow;
   private chainWindow: ChainWindow;
+  private master: MasterPanel;
+  private masterSplit: HTMLElement | null = null;
+  private upper: HTMLElement | null = null;
   /** The open Track Motion window, if any (tests reach it through the workspace). */
   trackMotion: TrackMotionWindow | null = null;
   readonly external: ExternalPreview;
@@ -61,16 +65,22 @@ export class Workspace {
       'audio-fx': new Organizer(app, 'audio-fx'),
       transition: new Organizer(app, 'transition'),
       generator: new Organizer(app, 'generator'),
+      compositor: new Organizer(app, 'compositor'),
     };
     this.eventWindow = new EventWindow(app);
     this.chainWindow = new ChainWindow(app);
+    this.master = new MasterPanel(app);
+    this.master.onFx = () => this.chainWindow.open({ kind: 'master' });
+    this.master.onClose = () => app.setPref('masterPanel', false);
     this.external = new ExternalPreview(app, () => app.compositor.canvas as HTMLCanvasElement);
     app.compositor.onPresent = () => this.external.draw();
     app.externalPixels = () => this.external.pixels();
     this.external.onChange = () => app.changed();
     this.timeline.onTrackFx = (id) => this.chainWindow.open({ kind: 'track', trackId: id });
+    this.timeline.onCompositor = (id) => this.chainWindow.open({ kind: 'compositor', trackId: id });
     this.timeline.onTrackMotion = (id, parent) => { this.trackMotion = openTrackMotion(app, id, parent); };
     this.preview.onOutputFx = () => this.chainWindow.open({ kind: 'output' });
+    this.preview.onProjectProperties = () => settingsDialog(app);
     this.preview.onExternal = () => this.external.toggle();
     this.preview.onSnapshot = (save) => void (save ? this.saveSnapshot() : this.copySnapshot());
     this.preview.externalOpen = () => this.external.isOpen;
@@ -80,6 +90,7 @@ export class Workspace {
     for (const o of Object.values(this.organizers)) {
       o.onOpenEvent = openEvent;
       o.onOpenAudioFx = (id) => this.chainWindow.open({ kind: 'event', eventId: id });
+      o.onCompositor = (id) => this.chainWindow.open({ kind: 'compositor', trackId: id });
     }
     this.timeline.onTransition = (id, edge) => transitionWindow(app, id, edge);
     this.timeline.onTimeSelection = () => timeSelectionDialog(app);
@@ -153,6 +164,8 @@ export class Workspace {
         { label: 'Event FX and Pan/Crop', run: () => { const f = app.focusEvent(); if (f) this.eventWindow.open(f.event.id); else app.notify('Select a video event first.', 'warn'); } },
         { label: 'Video Output FX', run: () => this.chainWindow.open({ kind: 'output' }) },
         { label: 'External Video Preview', checked: this.external.isOpen, run: () => this.external.toggle() },
+        { label: 'Master Bus', checked: app.prefs.masterPanel, run: () => app.setPref('masterPanel', !app.prefs.masterPanel), title: 'The Master Bus panel: master faders, meters, Master FX and monitoring (hiding it never turns the bus off)' },
+        { label: 'Master Audio FX', run: () => this.chainWindow.open({ kind: 'master' }) },
         null,
         { label: 'Zoom In', key: '= (no audio selected)', run: () => this.timeline.zoom(1.5) },
         { label: 'Zoom Out', key: '- (no audio selected)', run: () => this.timeline.zoom(1 / 1.5) },
@@ -263,6 +276,7 @@ export class Workspace {
       'audio-fx': tab('audio-fx', 'Audio FX'),
       transition: tab('transition', 'Transitions'),
       generator: tab('generator', 'Media Generators'),
+      compositor: tab('compositor', 'Compositors'),
     };
     for (const o of Object.values(this.organizers)) o.el.hidden = true;
     const left = h('section', { class: 'side panel', 'aria-label': 'Media, effects, transitions and generators' },
@@ -271,7 +285,10 @@ export class Workspace {
     this.notices = h('div', { class: 'notices', 'aria-live': 'polite' });
     const vSplit = h('div', { class: 'splitter vertical', role: 'separator', 'aria-orientation': 'vertical', tabindex: '0', title: 'Drag to resize' });
     const hSplit = h('div', { class: 'splitter horizontal', role: 'separator', 'aria-orientation': 'horizontal', tabindex: '0', title: 'Drag to resize' });
-    const upper = h('div', { class: 'upper' }, left, vSplit, this.preview.el);
+    const mSplit = h('div', { class: 'splitter vertical master-split', role: 'separator', 'aria-orientation': 'vertical', tabindex: '0', title: 'Drag to resize the Master Bus' });
+    const upper = h('div', { class: 'upper' }, left, vSplit, this.preview.el, mSplit, this.master.el);
+    this.masterSplit = mSplit;
+    this.upper = upper;
     this.bar = new TimelineBar(app, this.timeline.zoomBar, { toggleCrossfades: () => this.toggleCrossfades(), trim: (edge) => app.trimToCursor(edge) });
     const timelineSection = h('section', { class: 'timeline-panel panel', 'aria-label': 'Timeline' }, this.timeline.el, this.bar.el);
     this.el = h('div', { class: 'workspace' },
@@ -282,6 +299,8 @@ export class Workspace {
     document.body.append(this.eventWindow.el, this.chainWindow.el);
     this.splitter(vSplit, 'x', (v) => this.el.style.setProperty('--side-width', `${v}px`), () => left.getBoundingClientRect().width, 220, 700);
     this.splitter(hSplit, 'y', (v) => this.el.style.setProperty('--upper-height', `${v}px`), () => upper.getBoundingClientRect().height, 200, window.innerHeight - 200);
+    // The Master Bus's width is a preference (it grows to the left).
+    this.splitter(mSplit, 'x', (v) => this.el.style.setProperty('--master-width', `${-v}px`), () => -this.master.el.getBoundingClientRect().width, -600, -96, (v) => app.setPref('masterWidth', Math.round(-v)));
     void store.loadPref<{ side?: number; upper?: number }>('layout').then((l) => {
       if (l?.side) this.el.style.setProperty('--side-width', `${l.side}px`);
       if (l?.upper) this.el.style.setProperty('--upper-height', `${l.upper}px`);
@@ -300,11 +319,14 @@ export class Workspace {
     this.render();
   }
 
-  private splitter(el: HTMLElement, axis: 'x' | 'y', set: (v: number) => void, current: () => number, min: number, max: number): void {
-    const save = () => void store.savePref('layout', {
-      side: parseFloat(this.el.style.getPropertyValue('--side-width')) || undefined,
-      upper: parseFloat(this.el.style.getPropertyValue('--upper-height')) || undefined,
-    }).catch(() => {});
+  private splitter(el: HTMLElement, axis: 'x' | 'y', set: (v: number) => void, current: () => number, min: number, max: number, done?: (v: number) => void): void {
+    const save = () => {
+      if (done) { done(current()); return; }
+      void store.savePref('layout', {
+        side: parseFloat(this.el.style.getPropertyValue('--side-width')) || undefined,
+        upper: parseFloat(this.el.style.getPropertyValue('--upper-height')) || undefined,
+      }).catch(() => {});
+    };
     el.addEventListener('pointerdown', (e) => {
       const start = axis === 'x' ? e.clientX : e.clientY;
       const base = current();
@@ -343,6 +365,12 @@ export class Workspace {
     this.media.render();
     this.eventWindow.render();
     this.chainWindow.render();
+    const showMaster = app.prefs.masterPanel;
+    this.master.el.hidden = !showMaster;
+    if (this.masterSplit) this.masterSplit.hidden = !showMaster;
+    this.upper?.classList.toggle('with-master', showMaster);
+    this.el.style.setProperty('--master-width', `${app.prefs.masterWidth}px`);
+    this.master.render();
     this.toggles.undo.disabled = !app.history.canUndo;
     this.toggles.redo.disabled = !app.history.canRedo;
     for (const [btn, on] of [[this.toggles.quantize, app.prefs.quantize], [this.toggles.metronome, app.prefs.metronome]] as const) {

@@ -1,0 +1,139 @@
+/**
+ * 0.2.4 native mappings: VEGAS's first-party OFX identities by vendor
+ * (Sony's and VEGAS Creative Software's prefixes, never another vendor's
+ * plug-in of the same short name), the nine OFX effects SandBox now renders,
+ * the legacy Border record, the host-correlated identities (Newsprint, the
+ * legacy Invert, classes VEGAS Pro 18 lists under their own GUIDs), the
+ * DirectX audio layouts of Reverb, Smooth/Enhance, Chorus, Vibrato and the
+ * ExpressFX Delay, Chorus and Flange/Wah-Wah, and the current report's scope
+ * of project-level audio records (Master Audio FX).
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { videoFxIdentity } from '../src/core/veg/catalog.ts';
+import { CHORUS, EXPRESS_CHORUS, EXPRESS_DELAY, EXPRESS_FLANGE, REVERB, SMOOTH_ENHANCE, VIBRATO, audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx } from '../src/core/veg/nativeFx.ts';
+import { createProject } from '../src/core/model.ts';
+import { currentCompatibility } from '../src/core/veg/current.ts';
+
+test('OFX identities: VEGAS\'s own vendors (old and new prefixes, with or without Svfx), not other vendors\' namesakes', () => {
+  for (const id of ['com.sonycreativesoftware:glow', '{Svfx:com.vegascreativesoftware:glow}', 'Svfx:com.vegascreativesoftware:glow', 'glow']) {
+    assert.equal(videoFxIdentity('ofx', id).sandbox, 'glow', id);
+  }
+  const other = videoFxIdentity('ofx', 'com.borisfx:glow');
+  assert.equal(other.source, 'unknown');
+  assert.equal(other.sandbox, undefined);
+  assert.equal(videoFxIdentity('ofx', 'com.vegascreativesoftware:border').sandbox, 'border');
+  assert.equal(videoFxIdentity('ofx', 'com.vegascreativesoftware:newsprint').name, 'Newsprint');
+  // Starburst's controls do not correspond: identified only.
+  assert.equal(videoFxIdentity('ofx', 'com.sonycreativesoftware:starburstvelvetmatter').sandbox, undefined);
+});
+
+test('Legacy identities: Newsprint inferred from VEGAS Pro 18; listed classes host-confirmed; Border mapped', () => {
+  const n = videoFxIdentity('legacy', 'F32240A5-0996-475C-973A-BFCCF166E472');
+  assert.equal(n.name, 'Newsprint (legacy)');
+  assert.equal(n.source, 'inferred');
+  assert.equal(n.sandbox, undefined);
+  assert.match(n.evidence ?? '', /0\.254/);
+  assert.equal(videoFxIdentity('legacy', 'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E').source, 'host');
+  assert.equal(videoFxIdentity('legacy', 'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538').sandbox, undefined, 'Deform: identity, no parameter mapping');
+  assert.equal(videoFxIdentity('legacy', '7F6B9FB2-61D8-4D24-999B-405396B27769').sandbox, 'border');
+});
+
+type Loose = { params: Record<string, any>; bypass: boolean; anim?: Record<string, unknown[]> };
+const mv = (fx: NativeFx, kind: Parameters<typeof mapVideoFx>[1], notes: MapNote[]): Loose => mapVideoFx(fx, kind, notes) as unknown as Loose;
+const ma = (plugin: string, settings: Uint8Array, notes: MapNote[] = []): Loose => mapAudioFx(plugin, settings, false, notes) as unknown as Loose;
+const ofx = (plugin: string, params: NativeFx['params'], keys: NativeFx['keys'] = {}): NativeFx => ({ plugin, layout: 'ofx', bypass: false, params, keys, nativeKeys: [] });
+
+test('OFX mappings read VEGAS\'s parameter names, choice orders and lower-left positions', () => {
+  const notes: MapNote[] = [];
+  const cc = mv(ofx('com.sonycreativesoftware:cookiecutter', { Color: [0, 0.082901, 1], Shape: 0, Method: 1, Feather: 0, Border: 0.168, RepeatX: 3, RepeatY: 3, Size: 0.210526, Center: [0.5, 0.25], StereoscopicDepth: 0 }), 'cookie-cutter', notes);
+  assert.deepEqual(cc.params.color, [0, 0.082901, 1, 1]);
+  assert.equal(cc.params.shape, 'circle');
+  assert.equal(cc.params.method, 'cut');
+  assert.equal(cc.params.repeatX, 3);
+  assert.deepEqual(cc.params.center, [0.5, 0.75]);
+  assert.ok(!notes.some((n) => n.code === 'fx-param-unmapped'), 'Stereoscopic depth 0 changes nothing');
+  assert.ok(notes.some((n) => n.code === 'fx-units'));
+  const depth: MapNote[] = [];
+  mv(ofx('com.sonycreativesoftware:cookiecutter', { StereoscopicDepth: 0.3 }), 'cookie-cutter', depth);
+  assert.ok(depth.some((n) => n.code === 'fx-param-unmapped'));
+  const lf = mv(ofx('com.sonycreativesoftware:lensflare', { LightColor: [1, 1, 1], LightPosition: [0.5886956521739131, -0.28260869565217395], LensType: 3, Tint: 0, Intensity: 0.97, Blend: 1, Size: 1, Perspective: -0.0105 }), 'lens-flare', []);
+  assert.equal(lf.params.lensType, 'standard');
+  assert.ok(Math.abs((lf.params.lightPosition as number[])[1] - 1.2826) < 1e-4);
+  const us = mv(ofx('com.sonycreativesoftware:unsharpmask', { Amount: -4, Radius: 0.084211, Threshold: 0 }), 'unsharp-mask', []);
+  assert.equal(us.params.amount, -4, 'negative amounts are VEGAS\'s too');
+  const px = mv(ofx('com.sonycreativesoftware:pixelate', { HorizontalPixelization: 0.75, VerticalPixelization: 0.5 }), 'pixelate', []);
+  assert.deepEqual([px.params.horizontal, px.params.vertical, px.params.proportional], [0.75, 0.5, false]);
+  const sp = mv(ofx('com.sonycreativesoftware:sepia', { Color: [0.65098, 0.247059, 0], BlendingStrength: 0.48, BlendingFalloff: 0 }), 'sepia', []);
+  assert.equal(sp.params.amount, 0.48);
+  const rp = mv(ofx('com.sonycreativesoftware:radialpixelate', { Center: [0.5, 0.5], Type: 1, Strength: 0.6 }), 'radial-pixelate', []);
+  assert.equal(rp.params.type, 'circular');
+  const bd = mv(ofx('com.vegascreativesoftware:border', { Type: 1, Size: 1, Angle: 240, color: [0.7, 0.1, 0, 1], color_rgb: [0.7, 0.1, 0] }), 'border', []);
+  assert.deepEqual([bd.params.type, bd.params.size, bd.params.angle], ['beveled', 1, 240]);
+});
+
+test('Secondary Color Corrector: corrections read directly; limits off select everything, on become the selection', () => {
+  const base = { Chrominance: [0, 0], RotateHue: 180, Saturation: 1, Gamma: 1, Gain: 1, Offset: 0, Alpha: 1, ShowMask: 0, InvertMask: 0, LimitLuminance: 0, EnableLimitLuminance: 1, LimitLuminanceLow: 0, LimitLuminanceHigh: 255, LimitLuminanceSmooth: 0, LimitSaturation: 0, EnableLimitSaturation: 1, LimitSaturationLow: 0, LimitSaturationHigh: 162, LimitSaturationSmooth: 0, LimitHue: 0, EnableLimitHue: 1, LimitHueCenter: 180, LimitHueWidth: 360, LimitHueSmooth: 0 };
+  const notes: MapNote[] = [];
+  const all = mv(ofx('com.sonycreativesoftware:colorcorrectorsecondary', base), 'color-corrector-secondary', notes);
+  assert.equal(all.params.hueShift, 180);
+  assert.deepEqual([all.params.hueRange, all.params.satMin, all.params.satMax, all.params.lumMin, all.params.lumMax], [180, 0, 1, 0, 1]);
+  assert.ok(!notes.some((n) => n.code === 'fx-param-unmapped'), notes.map((n) => n.native).join());
+  const lim = mv(ofx('com.sonycreativesoftware:colorcorrectorsecondary', { ...base, LimitHue: 1, LimitHueCenter: 120, LimitHueWidth: 60, LimitSaturation: 1, LimitSaturationLow: 51, LimitSaturationHigh: 204 }), 'color-corrector-secondary', []);
+  assert.equal(lim.params.hueRange, 30);
+  const sel = lim.params.select as number[];
+  assert.ok(sel[1] > 0.99 && sel[0] < 0.01 && sel[2] < 0.01, `green selected: ${sel}`);
+  assert.deepEqual([lim.params.satMin, lim.params.satMax], [0.2, 0.8]);
+});
+
+test('Legacy Border: type, size, angle and color from the record and its keyframes', () => {
+  const rec = (type: number, size: number, angle: number, c: number[]) => {
+    const b = new Uint8Array(28);
+    const dv = new DataView(b.buffer);
+    dv.setInt32(0, type, true);
+    [size, angle, ...c].forEach((v, i) => dv.setFloat32(4 + i * 4, v, true));
+    return b;
+  };
+  const fx: NativeFx = { plugin: '7F6B9FB2-61D8-4D24-999B-405396B27769', layout: 'legacy', bypass: true, params: {}, keys: {}, data: new Uint8Array(28), nativeKeys: [{ time: 0, curve: 0, data: rec(1, 1, 240, [0.73684, 0.14737, 0, 1]) }, { time: 1000, curve: 0, data: rec(1, 0.5, 240, [0.73684, 0.14737, 0, 1]) }] };
+  const e = mv(fx, 'border', []);
+  assert.equal(e.params.type, 'beveled');
+  assert.equal(e.params.angle, 240);
+  assert.ok(Math.abs((e.params.color as number[])[0] - 0.73684) < 1e-5);
+  assert.equal(e.bypass, true);
+  assert.equal(e.anim?.size?.length, 2);
+  assert.equal(e.anim?.angle, undefined);
+});
+
+/** A DirectX settings blob: the 16-byte format GUID (zeros here), then 32-bit words. */
+const dx = (words: number[]) => { const b = new Uint8Array(16 + words.length * 4); const dv = new DataView(b.buffer); words.forEach((w, i) => dv.setInt32(16 + i * 4, w, true)); return b; };
+
+test('DirectX audio layouts (BananaV\'s tables, checked against the corpus\'s defaults)', () => {
+  for (const [g, k] of [[REVERB, 'reverb'], [SMOOTH_ENHANCE, 'smooth-enhance'], [CHORUS, 'chorus'], [VIBRATO, 'vibrato'], [EXPRESS_DELAY, 'express-delay'], [EXPRESS_CHORUS, 'express-chorus'], [EXPRESS_FLANGE, 'express-flange']] as const) assert.equal(audioFxKind(g), k);
+  const rv = ma(REVERB, dx([0, -350, -200, 0, 3, 25, 30, 1, 20, 1, 12000, 0, -1]), []);
+  assert.deepEqual(rv.params, { mode: '0', dry: 0, wet: -35, early: -20, style: '3', decay: 2.5, predelay: 30, bassCut: true, bassFreq: 20, highCut: true, highFreq: 12000 });
+  assert.equal(ma(REVERB, dx([0, -350, -200, 0, 3, 25, 30, 1, 20, 1, 12000, 1, -1]), []).bypass, true, 'the plug-in\'s own bypass word');
+  const ch = ma(CHORUS, dx([0, -60, -44, 3, 7, 1, 400, 20000, 8, 0, 5000, 1, 0, 18, 1000, 0, -1]), []);
+  assert.deepEqual([ch.params.dry, ch.params.wet, ch.params.size, ch.params.delay, ch.params.rate, ch.params.depth, ch.params.feedback, ch.params.invert, ch.params.invertFeedback], [-6, -4.4, 3, 40, 20, 0.08, 0.07, true, true]);
+  const synced: MapNote[] = [];
+  ma(CHORUS, dx([0, -60, -44, 3, 7, 1, 400, 20000, 8, 0, 5000, 1, 0, 18, 1000, 1, -1]), synced);
+  assert.ok(synced.some((n) => n.code === 'chorus-sync'));
+  const vb = ma(VIBRATO, dx([0, 1200, 5000, 0, 4, 0, 0, 250, 100, 750, -100, 1000, 0]), []);
+  assert.deepEqual([vb.params.semitones, vb.params.frequency, vb.params.output, vb.params.graph], [12, 5, 0, [0, 0, 250, 100, 750, -100, 1000, 0]]);
+  assert.deepEqual(ma(EXPRESS_DELAY, dx([500, 234, 900, -1]), []).params, { delay: 23.4, decay: 0.9, mix: 0.5 });
+  assert.deepEqual(ma(EXPRESS_CHORUS, dx([3, 12565, 50, 1000, -1]), []).params, { size: 3, rate: 12.565, depth: 0.5, mix: 1 });
+  assert.deepEqual(ma(EXPRESS_FLANGE, dx([0, -800, 0, 20000, 100, 500, 75, 1000, 4]), []).params, { effect: 'flange', rate: 20, depth: 1, mix: 1 });
+  assert.equal(ma(EXPRESS_FLANGE, dx([2, -800, 0, 20000, 100, 500, 75, 1000, 4]), []).params.effect, 'wah');
+  assert.equal(ma(SMOOTH_ENHANCE, dx([-3, 0, -1]), []).params.operation, -3);
+  assert.equal(mapAudioFx(CHORUS, dx([0, 1, 2]), false, []), null, 'too short: kept, not guessed');
+});
+
+test('Current report: project-level audio records are Master Audio FX, video ones Video Output FX', () => {
+  const p = createProject();
+  p.native = { format: 'veg', file: 'test.veg', version: 1, label: 'test', records: [
+    { kind: 'audio-fx', plugin: REVERB, name: 'Reverb', layout: 'chain' },
+    { kind: 'video-fx', plugin: 'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538', name: 'Deform (legacy)', layout: 'legacy' },
+  ] };
+  const titles = currentCompatibility(p)!.items.map((i) => i.title);
+  assert.ok(titles.some((t) => t.startsWith('Reverb (Master Audio FX)')), titles.join(' | '));
+  assert.ok(titles.some((t) => t.startsWith('Deform (legacy) (Video Output FX)')));
+});

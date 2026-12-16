@@ -1,15 +1,143 @@
 # Status and continuation
 
-Updated: 2026-12-07, at the end of the Prototype 0.2.3 session ("Advanced Masking, Animation & Native Compatibility Recovery").
+Updated: 2026-12-08, at the end of the Prototype 0.2.4 session ("Broad VEGAS Compatibility Expansion & Master Audio Processing").
 
 ## Where things stand
+
+- **Version:** 0.2.4 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.4`).
+- **Base:** 0.2.3 (`f58193d`), continued in place (same architecture). The work is committed in the agent's clone as stage commits after `f58193d` (history in `sandbox-history-0.2.4.bundle`) and delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects, media and VEGAS inventory stay private: the projects and media in the git-ignored `tests/e2e/media/`, the inventory JSON nowhere in the repository (only its facts, in [veg-format.md](veg-format.md)).
+- **Project format 10.** 0.2.4 opens formats 1–9 with their meaning and saves format 10 (Master Bus, custom compositors, the new effects and generator), which 0.2.3 refuses with its "newer SandBox" message. Opening an older project changes nothing; Re-evaluate offers what 0.2.4 can now apply. Native `.veg` files are only read; no native script or plug-in binary is ever run.
+- **Dependencies:** unchanged; no new or upgraded dependency. **No third-party code copied or translated.** BananaV (`b90f413…`) was consulted for *facts* only. **The owner approved (2026-12-08)** every 0.2.4 use of those facts (DirectX audio plug-ins' settings layouts, legacy video plug-in controls, compositor facts) and the open 0.2.3 request (mask facts, VegTips names). The owner's VEGAS Pro 18 inventory was used as host evidence (identities, OFX parameter names and choice orders, compositing modes, occurrence counts) and is not distributed.
+
+## What 0.2.4 changed
+
+| Area | 0.2.3 | 0.2.4 |
+|---|---|---|
+| Timeline zoom toolbar | The View field absorbed the free space and pushed its unit against the row buttons | Fixed-width field with its unit beside it, at most five characters; row-height controls as icon buttons of one size |
+| Preview accounting | One dropped-frames count estimated from gaps between shown frames | Only drawn, current pictures count as presented; superseded, failed, repeated and skipped frames (exact frame indices), seeks and loop wraps counted separately; a **measured update rate** |
+| Master Bus | Track sum straight into the safety soft clipper | **Stereo Master Bus** (View › Master Bus, docked beside the preview): L/R faders, linked or not, −∞ to +12 dB, typed dB, unity reset; mute; **Master FX** with chain bypass; faders Pre or Post FX; master **volume automation**; **sample-peak meters** of what is heard (hold, overload lamp, safety-stage lamp). A neutral bus renders bit-identically to 0.2.3 |
+| Monitoring | Metronome | **Mono** and **Dim** (−20 dB) for listening only, the metronome after them; renders never contain them (byte-identical WAVs) |
+| Effects with memory | Track chains in 4 s segments with a fixed 1 s pre-roll; nothing after the last event | Each effect **declares its history** (to −96 dB, at most 60 s); pre-roll of at least the chain's history in track, master and event segments; **tails continue after the last event** on tracks and the master; a region render equals the same samples of the full render (0 LSB); oscillators anchored to project or event time |
+| Audio FX | 9 | **+7**: Reverb, Smooth/Enhance, Chorus, Vibrato (event only), ExpressFX Delay, ExpressFX Chorus, ExpressFX Flange/Wah-Wah, with VEGAS's controls, factory presets and SandBox's own DSP |
+| Video FX | 11 | **+19**: Swirl, Gradient Map, Light Rays, Soft Contrast, Threshold, Wave, Cookie Cutter, Radial Pixelate, TV Simulator, Pinch/Punch, Unsharp Mask, Pixelate, Glow, Film Effects, Color Corrector (Secondary), Sepia, Starburst, Lens Flare, Border; CPU reference and one GPU shader; noise deterministic per frame |
+| Generators | 5 | **Test Pattern** (SMPTE NTSC/PAL, colour bars, porches, ramp, gradient) |
+| Compositing | 15 built-in modes; Custom kept and reported | **Custom compositing**: Displacement Map, Height Map, Bump Map as the track's compositing mode (map = the track, source = what is below or the group), Flip, Level, bypass, keyframes, presets; Compositors tab; compositing menu with hover preview |
+| Video Preview | Picture only | **Status bar** (project size and rate, frame, preview size and quality, display size, update rate) and **toolbar** (Project Properties, before/after Video Output FX split, grid, safe areas, full screen); preview-only, persisted as preferences, never rendered |
+| Native import | — | Flippy's custom compositor class composites as **Difference** (VEGAS Pro 18 reports it so); nine OFX effects, the legacy Border, seven DirectX audio plug-ins and Test Pattern number 5 mapped; only VEGAS's own OFX vendors accepted; host-confirmed names; Newsprint identified (inferred); project-level audio records reported as Master Audio FX; Re-evaluate offers the new mappings to older imports |
+| Research tools | Inventory script version 1 | Version 2: occurrence places, numeric vectors and colours, keyframe counts, bus tracks, more compositor root names |
+| Format | 9 | 10 |
+
+**Defects found and fixed during verification** (each has a check): adding the first point to an empty master volume envelope crashed the automation dialog (`addEnvelopePoint` now handles an empty envelope); the preview's Display size cell did not follow panel resizes; a draw in flight across a statistics reset was counted after it (presented could exceed requested). Older browser checks were updated only for intended changes: format 10, Flippy's Difference tracks, recovery from a 0.2.2-era file, and exact "Keep" button names (the Master panel's titles also mention keeping).
+
+## Verified here (Linux VM, headless Chrome with software WebGL)
+
+Every result below was produced in this session on the final code (2026-12-08), not carried over. The WebGL renderer Chrome reports is **ANGLE on Mesa's llvmpipe**: software, no GPU.
+
+- `npm run check` and `npm run build` pass. **`npm test`: 382 tests pass** (new: `audiofx024` 9, `master024` 9, `compositors024` 13, `compositor024` 6, `native024` 7, `testpattern024` 7; extended: `recover`, `research023`, `maskRecover`, `fuzz`). **The random-edit fuzz passes 300 seeds** (`FUZZ_SEEDS=300`), now with the Master Bus, Master FX, custom compositors and the new video and audio effects mixed into the edits (every state saves and reopens exactly).
+- **`check_v024.py`: 87/87** through the real interface (see AGENTS.md): the Master Bus panel, typed and linked faders, Master FX, Pre/Post FX, real meters and the overload lamp, automation, bypass, mute, save and reopen, WAVs read back with Python (**A**); ExpressFX Delay and Reverb on an impulse: echoes at the delay, a decaying tail, a region render equal to the full render sample for sample, a changed delay moving the echo, tails continuing past the event on the track and the master, Event FX tails ending with the event (**B**); Mono, Dim and the metronome change what plays, never the render (byte-identical WAVs) (**C**); the preview's status bar, statistics, rapid seeks, guides, comparison, full screen, preferences over a reload, renders without guides (**D**); each of the 19 Video FX from the organizer changes the picture, three in depth (typed parameter, factory and user preset, animation, bypass, order, reopen, an MP4 frame decoded by ffmpeg) (**E**); each of the 7 Audio FX processes a controlled input, Track and Master scopes, order, reopen (**F**); Test Pattern and the three compositors from the menus, animation, reopen and an MP4 frame (**G**); THE EPICNESS OF FLIPPY: 7 tracks, 1,455 events, four Difference tracks at their levels, the new mappings, Deform and Newsprint kept and reported, playback, a short render, reopen (**H**); a CoolVEGReplace import as 0.2.3 saved it: opened unchanged, Re-evaluate previewed, Cancel, one undo step, no duplicates on a second run, the user's change kept (**I**).
+- **GPU vs CPU references** (`check_effects.py`): **all 149 rows pass**, including 40 rows for the nineteen video effects, Test Pattern rows and **10 custom-compositor rows** (a parent group among them). Largest difference 8.9 levels of 255 in one Height Map row (sparse pixels where the map's slope changes sign; tolerance 10 documented), 7.0 in a Secondary Color Corrector selection view, all others ≤ 5; mean differences ≤ 0.5.
+- **Older suites, final build:** `check_v023` 51/51, `check_v022` 84/84, `check_v021` 45/45, `check_v020` 52/52, `check_export` 12, `check_integrity` 19, `check_features` (all 11 checks true) and `check_timeline` (all 12 true), `check_rotation` (within 8.4 levels of ffmpeg's autorotation), `check_sync_scale` (A/V offset 0.0 ms). **With the owner's own projects** (`test 0.1.2.sbx`, `test 0.1.3.sbx` and their renders in the git-ignored media folder): `check_pancrop` 47, `check_lifecycle` 16 (12 reopen-and-relink cycles: JS heap 10.6 → 10.8 MB), `check_owner_project` 17, `check_v012` 68, `check_v013` 46, on the final code before the version-string change; no failures.
+- **0.2.3 → 0.2.4 parity** (`check_v015.py` with a 0.2.3 build made from `f58193d`): a project made and saved by that build opens unchanged in 0.2.4, shows **all 40 preview frames identical**, saves as format 10 and reopens to itself; part B passes. (Its first check fails as expected: it expects the 0.1.4-era format.) **The 0.2.3 build refuses the format 10 file** with "This project was saved by a newer SandBox (format 10); this version reads formats up to 9." and leaves its open project unchanged.
+- **Renders read back independently**: WAVs with Python's `wave` module and MP4 frames with ffmpeg in `check_v024`; renders in `check_v013`, `check_v022` and `check_v023`.
+- **The inventory script version 2** compiled with Mono `mcs -langversion:5` together with stand-in classes and produced the expected JSON (outside VEGAS only).
+
+### The owner's `.veg` projects, compared with the 0.2.3 reports
+
+Findings counted per status (instances), 0.2.3 → 0.2.4; the full 0.2.4 reports are delivered next to the 0.2.3 ones (`… REPORT 0.2.4.txt` and `.json`).
+
+| Project | Tracks, events | Implemented | Inferred | Partial | Preserved | Unsupported |
+|---|---|---|---|---|---|---|
+| THE EPICNESS OF FLIPPY (VEGAS 11.1) | 7, 1,455 | 2,915 → **2,936** | 143 → 151 | 270 → **264** | 875 → **858** | 4 → **0** |
+| X Goes Crazy (11.1) | 2, 628 | 618 → **631** | 67 → 78 | 1 → **0** | 36 → **23** | — |
+| CoolVEGReplace (12) | 7, 774 | 524 → **528** | 2 → 3 | 5 → **3** | 14 → **10** | 1 → **0** |
+| scan (VEGAS 8) | 24, 7,943 | 14,225 → **14,232** | 500 → 500 | 1 → 1 | 10 → **3** | — |
+
+- **THE EPICNESS OF FLIPPY:** its 4 Custom-compositor tracks composite as **Difference** at their levels (was Source Alpha, "unsupported"); Cookie Cutter (4), Unsharp Mask (2), Lens Flare and the legacy Border are applied (inferred where their units are SandBox's scale, said per mapping); every audio plug-in is processed (ExpressFX Delay, Vibrato, Chorus), so no Event FX chain is partly skipped any more. Still kept, not rendered: 685 legacy Deform, 21 Newsprint (now named, identity inferred), 18 Swirl, 14 Light Rays, 13 Soft Contrast, 12 Threshold, 12 Gradient Map and the NewBlue classes (their settings layouts are unknown; SandBox's own Swirl, Threshold etc. are not applied with guessed settings). Its 7 masks stay applied.
+- **X Goes Crazy:** Radial Pixelate (5), Cookie Cutter (2), Pixelate, Glow, Secondary Color Corrector and Sepia applied; Sony Chorus and ExpressFX Delay processed. Kept: legacy Gradient Map, Swirl, Wave, TV Simulator, Threshold.
+- **CoolVEGReplace:** its Test Pattern media are generated as Gradient (stored number 5, inferred); Vibrato, ExpressFX Chorus and Flange/Wah-Wah processed. The legacy Displacement Map compositor found in a **Track FX** chain stays there, kept (its layout is not established).
+- **scan:** Reverb and Smooth/Enhance on its audio tracks are processed.
+
+### Research outcomes
+
+- **Custom compositor `{C8C5F00A…}`:** resolved for SandBox's purposes. VEGAS Pro 18 reports these tracks' compositing mode as Difference; the class itself is not named in VEGAS's list. Applied as Difference at import and by Re-evaluate (Source Alpha tracks only, level kept, one undo step).
+- **Newsprint `{F32240A5…}` (21, "Newspaper"):** identity **inferred** by correlation: VEGAS Pro 18 reports 21 OFX Newsprint instances in the same project, all on events, and its Dot size 0.254 is exactly the first record's leading float64; Invert (87 ↔ 87) and Border (1 ↔ 1) convert the same way. The Type field is not decoded. SandBox has no Newsprint effect yet: kept, not rendered (first item for 0.2.5).
+- **Legacy Border `{7F6B9FB2…}`:** decoded (int type, float size and angle, four float colour components) and checked against VEGAS's report of the same instance (Beveled, 1, 240); mapped, colour order inferred.
+- **Deform (legacy, 687):** unchanged; the order of its ten 16-bit values still needs controlled samples (none was available). **Modern OFX Deform:** not in the corpus or the inventory's project; not mapped.
+- **Linear Blur (legacy, scan 214):** stays inferred; VEGAS's list does not include this class.
+- **Test Pattern:** the generator's settings are one int32; CoolVEGReplace stores 5 with VEGAS's "Gradient" preset (not the preset's index). Only 5 is mapped.
+- **DirectX audio layouts:** Reverb, Smooth/Enhance, Chorus, Vibrato and the three ExpressFX layouts follow BananaV's tables (facts only) and agree with the corpus's defaults and presets; every audio record of the four projects is now mapped.
+- **Master Bus in `.veg`:** the bus chunks were located (a list with an output device and "Preview" and "Master" busses) but all four projects keep defaults, so no field can be identified; nothing is read (collection request).
+- **Unidentified:** `2246E033` (8) and `8EFD2490` (1) do not appear in VEGAS Pro 18's list.
+
+### Performance
+
+Measured with `measure_v024.py` on this VM (headless Chrome, **software WebGL**: ANGLE on Mesa llvmpipe; no GPU; these are not RTX 4070 figures). Paused redraws are the wall-clock time from the redraw request to the end of a read-back of the picture (median of 10; a 1280 × 720 clip in a 1920 × 1080 project, each effect at its defaults).
+
+- **Video FX:** at the preview's Auto size (782 × 440) no effect 19 ms; fifteen of the nineteen 27–53 ms; Unsharp Mask 94; Starburst 216, Glow 216 and Light Rays 223. At Full (1920 × 1080) no effect 93 ms; the same fifteen 181–260 ms; Unsharp Mask 733; Starburst 1,237; Light Rays 1,265; Glow 1,941. The many-sample effects (Glow's and Unsharp Mask's blurs, Light Rays' and Starburst's rays) are the ones that cost most in software GL. TV Simulator and Film Effects drawn twice at the same frame give identical pictures.
+- **Compositors** (a second clip above as the map): Auto: Source Alpha 25 ms, Displacement Map 54, Bump Map 53, **Height Map 581**; Full: 107, 284, 328 and **3,893**. Height Map smooths its heights with a Gaussian whose reach grows with the frame (smoothness 14 at 1080p: about 130 taps a side, two passes in float targets); it is by far the most expensive item of 0.2.4 in software GL.
+- **Test Pattern** at Full 1080p: 107 ms (about the cost of an empty redraw and read-back).
+- **Audio:** WAV renders of 20 s with 40 events: 1.1 s with no effects (the first render, which also decodes the source), 2.1 s with Reverb (decay 4 s) on the master, 0.8 s with ExpressFX Delay and Reverb on each of the 40 events. **A seek 15 s into a project whose Master FX are an ExpressFX Delay with 0.8 decay and a 5 s Reverb took 4.2 s to the first audible block** (the chain's history is 33.7 s, so everything from the project's start to the seek point's segment is processed before the first block); later seeks into processed segments took 0.13 s. Long-feedback master and track chains therefore make the first playback after a seek slow here; renders are not affected in correctness.
+- **Correction to 0.2.3's figures:** `measure_v023.py` timed paused redraws as the player's `lastRenderMs` (the CPU's submission of the WebGL calls) plus a read-back; the GPU's work could finish during the wait and be left out, so its "paused redraw" figures understate the cost. Both scripts now take the wall clock; 0.2.3's mask figures are not comparable with the ones above.
+
+**Owner-side check (Dell G16 / RTX 4070):** `npm run build`; the four `.veg` files in `tests/e2e/media/veg/`, `fredcrazy.mp4` and `tests/e2e/make_media.sh`'s media in `tests/e2e/media/`; Python with Playwright; then `python tests/e2e/measure_v024.py` (writes `tests/e2e/out/measure_v024.json`). For GPU figures remove the software-WebGL flags in `harness.py`'s `launch` for that run. By hand: Height Map and Glow on a 1080p clip at Full, played; a long Delay and Reverb on the Master FX, then a seek and Play (how long until sound starts).
+
+## Decisions made without the owner's guidance
+
+1. **Flippy's custom compositor is Difference**, on the strength of VEGAS Pro 18's own report of those tracks; disclosed as "not compared with VEGAS renders". Re-evaluate changes only tracks still at Source Alpha.
+2. **The Master Bus sits after the unclipped track sum and before the existing safety soft clipper**; the meters read the samples before and after the safety stage (two lamps). A neutral bus is bit-identical to 0.2.3.
+3. **Mono, Dim (−20 dB) and the metronome are monitoring only**: never rendered; Mono and Dim are browser preferences, never stored in projects; the master's mute does not mute the metronome.
+4. **Effect histories** are computed to −96 dB and capped at 60 s; segments crossfade over 20 ms; earlier effects declare 1 s. **Event FX tails end with their event** (the event's audio ends there); track and master tails continue after the last event.
+5. **Vibrato is an event stage** (like Pitch Shift): on a native track or master chain it is kept and reported, not processed.
+6. **The DSP of the seven audio effects and the formulas of the nineteen video effects are SandBox's own**, behind VEGAS's controls and ranges; where VEGAS's units are not established, native values are read on SandBox's scales and each mapping says so. Chorus's tempo sync is not implemented (reported).
+7. **Noise in TV Simulator and Film Effects** comes from a hash of the pixel and the frame's time, identical on CPU and GPU, so a frame is always the same picture (renders are reproducible).
+8. **Custom compositors:** the track's picture is the map and what is below (or the parent's group) is the source; at the top level the source starts from opaque black; a track with no event at a time leaves what is below unchanged; Level mixes the result with what is below; Flip swaps the two. Height Map's smoothing is a separable Gaussian with the variance of four box passes. Native compositor classes are **never applied with guessed settings**.
+9. **OFX identities are VEGAS's vendors only** (Sony and VEGAS Creative Software prefixes); another vendor's plug-in with the same short name stays unknown.
+10. **Newsprint is identified but not approximated** with another effect; Starburst and Newsprint are identity-only.
+11. **Test Pattern presets** are drawn SandBox's way (full-range RGB; NTSC SMPTE with 75 % bars, PAL as EBU bars); only stored number 5 is mapped.
+12. **Preview statistics count SandBox's draws**, not what a monitor displayed; guides, comparison and the status bar are browser preferences, never in projects or renders.
+
+## For the owner
+
+- **Approved by the owner on 2026-12-08:** reusing BananaV's *facts* about the DirectX audio plug-ins' settings layouts (word order and units of Reverb, Smooth/Enhance, Chorus, Vibrato and the ExpressFX Delay, Chorus and Flange/Wah-Wah), and the 0.2.3 request (mask facts, VegTips names); no code was copied or translated.
+- **Also approved by the owner on 2026-12-08:** the other BananaV facts 0.2.4 relies on, listed in `THIRD_PARTY_NOTICES.md`: the controls (names, ranges, defaults) of the legacy video plug-ins VEGAS's inventory does not describe (Swirl, Gradient Map, Light Rays, Soft Contrast, Threshold, Wave, TV Simulator, Pinch/Punch, Film Effects), and for the Displacement Map and Height Map compositors their controls, the roles of their two inputs, the neutral value 128, the edge handling and the unit of Height Map's smoothness. No code or formula was copied; the compositor arithmetic is SandBox's own.
+- **Your inventory** was used as evidence and is not in the repository or any delivered file; only the facts derived from it are in [veg-format.md](veg-format.md). None of its presets were imported into SandBox's factory library.
+- **Collection requests** (`tools/vegas/README.md`): Newsprint with Type changed (to decode its type field), Deform with one control moved per saved project, a project with a non-default Master Bus (fader, mute, one Master FX), Test Pattern media with other presets, and short VEGAS renders of a few of the new effects for comparison. Running the inventory script version 2 on THE EPICNESS OF FLIPPY adds occurrence places and keyframe counts.
+- **Please check in the app (nothing was compared with VEGAS):** the Master Bus on your own projects, how Reverb, Chorus and the ExpressFX effects sound next to VEGAS, Flippy's Difference tracks, and the new video effects on your footage.
+- **Owner-side performance check (Dell G16 / RTX 4070):** see "Performance" above.
+
+## Not verified / open
+
+- **Nothing in 0.2.4 was compared with VEGAS output**: the nineteen video effects, the seven audio effects, the three compositors, Test Pattern and Flippy's Difference tracks are SandBox's own processing behind VEGAS's controls.
+- **Not mapped:** legacy Deform (value order), Newsprint (no SandBox effect yet; type not decoded), the legacy Swirl, Light Rays, Soft Contrast, Threshold, Gradient Map, Wave, TV Simulator and NewBlue classes (settings layouts), the legacy Displacement Map and Height Map compositors, the Master Bus's native fields, Test Pattern numbers other than 5, Chorus tempo sync, Starburst's native settings. Unidentified: `2246E033`, `8EFD2490`.
+- **The inventory script version 2 has not run inside VEGAS** (compiled with Mono against stand-in classes only).
+- **Not run here:** `check_legacy.py`, `check_format1.py`, `check_v014.py` (0.1.x builds; the step that matters, 0.2.3 → 0.2.4, was checked with `check_v015.py` against the 0.2.3 build), `monkey.py`.
+- **Performance on real hardware is unmeasured**: every figure above is software WebGL.
+- No track meters, no event envelopes, no tempo-synchronized effects yet.
+
+## Inventory for 0.2.5 (prioritized)
+
+1. **Newsprint** (21 in Flippy): implement the effect, map its dot size, decode its type from one controlled sample.
+2. **Legacy Deform** (687 records) and the most-used legacy plug-ins VEGAS lists under their own GUIDs (Swirl 24, Gradient Map 18, Light Rays 14, Soft Contrast 13, Threshold 13; NewBlue Motion Blur 20, Dream Glow 19, Zoom Blur 10): SandBox now has Swirl, Gradient Map, Light Rays, Soft Contrast, Threshold, Wave and TV Simulator, so each needs only its settings correspondence from controlled samples.
+3. **Compare with VEGAS renders:** the new video and audio effects, the compositors, Flippy's Difference tracks, masks; adjust where VEGAS differs.
+4. **The Master Bus's native fields** from a project saved with a non-default master.
+5. **Pitch Shift's Preserve duration** with VEGAS's stretch modes (still partial in Flippy).
+6. **Track meters**, **event envelopes**, regions, tempo sync for Chorus.
+7. **Real-hardware performance** on the RTX 4070 (procedure above) and any optimization it calls for; on this VM the costs to address are the first block after a seek with long-history master chains (4.2 s) and Height Map at full size (3.9 s per frame in software GL).
+
+---
+
+# Record of 0.2.3 (kept for reference)
+
+Written at the end of the Prototype 0.2.3 session; superseded where 0.2.4 above says so.
+
+### Where things stood at 0.2.3
 
 - **Version:** 0.2.3 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.3`).
 - **Base:** 0.2.2 (`4214e73`), continued in place (same architecture). The work is committed in the agent's clone as stage commits after `4214e73` (history in `sandbox-history-0.2.3.bundle`) and delivered as files into the owner's working folder. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects and media stay in the git-ignored `tests/e2e/media/`.
 - **Project format 9.** 0.2.3 opens formats 1–8 with their meaning and saves format 9, which 0.2.2 refuses with its "newer SandBox" message. Opening a format 8 project never applies its kept native masks (Re-evaluate does, on request). Native `.veg` files are only read.
 - **Dependencies:** unchanged; no new or upgraded dependency. **No third-party code copied.** BananaV (`b90f413…`, still its current revision) was consulted for mask facts only; the VegTips list (MIT) for plug-in names only. Both are listed in `THIRD_PARTY_NOTICES.md` and [veg-format.md](veg-format.md).
 
-## What 0.2.3 changed
+### What 0.2.3 changed
 
 | Area | 0.2.2 | 0.2.3 |
 |---|---|---|
@@ -27,7 +155,7 @@ Updated: 2026-12-07, at the end of the Prototype 0.2.3 session ("Advanced Maskin
 
 **Defects found and fixed during verification** (each has a check): the mask editor's pen dropped a new anchor when the pointer moved before release (the drag was recomputed from the transaction's base); the transform box mixed source and reference coordinates; ending a gesture with no movement reverted it; clicks of click-only tools fell through to panning; THE EPICNESS OF FLIPPY's 7th mask was described in 0.2.2's notes as the 17-anchor shape (it has 59 anchors, feathered out by 3 %); a mapped mask with no paths reported as applied (now "removed"); **the mask path's X field had the same accessible name as the Pan/Crop window's X** (an older check, `check_v012`, found two fields named "X"; the mask fields are now "Path X", "Path Y", "Path width", "Path height", "Path opacity", shown short).
 
-## Verified here (Linux VM, headless Chrome with software WebGL)
+### Verified here (Linux VM, headless Chrome with software WebGL)
 
 Every result below was produced in this session on the final code (2026-12-07), not carried over. The harness asks Chrome for SwiftShader; the WebGL renderer Chrome reports is **ANGLE on Mesa's llvmpipe**: software, no GPU.
 
@@ -40,7 +168,7 @@ Every result below was produced in this session on the final code (2026-12-07), 
 - **Renders read back independently** with ffmpeg in `check_v023` (a masked event with Apply to FX: inside inverted, outside untouched, within 2 levels), `check_v013`, `check_v014` and `check_v022`.
 - **The inventory script** compiled with Mono `mcs -langversion:5` together with stand-in classes and produced the expected JSON (outside VEGAS only).
 
-### The owner's `.veg` projects, compared with the 0.2.2 reports
+#### The owner's `.veg` projects, compared with the 0.2.2 reports
 
 Findings counted per status (instances), 0.2.2 → 0.2.3; the full 0.2.3 reports are delivered next to the 0.2.2 ones (`… REPORT 0.2.3.txt`).
 
@@ -55,7 +183,7 @@ Findings counted per status (instances), 0.2.2 → 0.2.3; the full 0.2.3 reports
 - **X Goes Crazy, CoolVEGReplace:** names only (Threshold, Wave; NewBlue Wiggle, Wave, the legacy Displacement Map compositor as a Track FX).
 - **scan:** unchanged (no masks, no newly named classes).
 
-### Research outcomes
+#### Research outcomes
 
 - **Custom compositor `{C8C5F00A-EA00-429D-8611-9B07E90692D1}` (Flippy, 4 tracks): still not identified.** Checked this session: the VegTips Video FX list (it gives VEGAS's legacy Displacement Map `A0EA25A6` and Height Map `784AC605` compositor classes and the OFX Bump Map; this class is none of them) and a web search for the GUID (no result). The VEGAS Pro 18 manual names Displacement Map, Height Map and Bump Map as the bundled compositors, so a legacy Bump Map class is possible but not established. **Blocker:** the class's name in a VEGAS installation; the inventory script lists it. Source Alpha stays in use, disclosed.
 - **Legacy Deform `{F4205AB4…}` (687 records): encoding established, order not.** New, measured on every record (`tests/research023.test.ts`): each instance has exactly one keyframe at time 0 that holds a full copy of the 112-byte settings, and 446 records keep all-zero settings with their values only in that keyframe; slot 0 and the ten values of slots 4–13 are **16-bit slider positions** ((n − 32767.5) / 32767.5, n an integer 0–65535); words 1 and 2 are the integers 1 and 0; slot 3 holds no setting. Which control each of the ten values is cannot be read from the corpus, and VEGAS's scripting interface cannot read non-OFX parameters (forum finding), so **controlled samples** are the only route (one control moved per saved project). Not mapped.
@@ -68,7 +196,7 @@ Findings counted per status (instances), 0.2.2 → 0.2.3; the full 0.2.3 reports
 - **Non-effect recovery:** masks are now recovered by Re-evaluate (above); other kept native data (3D Track Motion parts, event envelopes, regions, unknown track switches) has nothing new SandBox can apply yet.
 - **The VEGAS-side inventory utility** (`tools/vegas/SandBoxInventory.cs`): written, compiled with Mono `mcs` at C# 5 and run against stand-in classes (folder walk, duplicates across folders, ClassID refusals for OFX, IsOFX throwing for legacy plug-ins, OFX parameter names, types, values and choices, track compositors, the project's file name without its folder, JSON escaping). **Not run inside VEGAS.**
 
-### Mask performance
+#### Mask performance
 
 Measured with `measure_v023.py` on this VM (headless Chrome, **software WebGL**: ANGLE on Mesa llvmpipe; no GPU; numbers are not RTX 4070 figures, and repeated runs vary by up to about ±40 % here). The mask's coverage is rasterized on the CPU once per shape and size and cached as a texture; it is then applied on the GPU in one pass.
 
@@ -79,7 +207,7 @@ Measured with `measure_v023.py` on this VM (headless Chrome, **software WebGL**:
 
 **Owner-side check (Dell G16 / RTX 4070):** as for 0.2.2 (`npm run build`; the four `.veg` files in `tests/e2e/media/veg/`, `fredcrazy.mp4` and `tests/e2e/make_media.sh`'s media in `tests/e2e/media/`; Python with Playwright), then `python tests/e2e/measure_v023.py` (writes `tests/e2e/out/measure_v023.json`). For GPU figures remove the software-WebGL flags in `harness.py`'s `launch` for that run. By hand: in THE EPICNESS OF FLIPPY, play over a masked shot with the preview at Auto and note whether the picture keeps up; draw an ellipse mask with 20 % feather on a 1080p clip, animate it over two seconds and play it.
 
-## Decisions made without the owner's guidance
+### Decisions made without the owner's guidance
 
 1. **Feathering model is SandBox's own**: a Gaussian over the filled shape with reach r = amount × the shorter side of the event's reference picture (σ = r / √(2 ln 255)); Out = min(1, 2v), In = max(0, 2v − 1), Both as blurred. VEGAS's exact falloff is not documented and was not measured.
 2. **Apply to FX** follows the manual and BananaV's reading: effects after Pan/Crop are limited to the mask (a mix of the picture before and after them); effects before Pan/Crop are never masked; without post effects Apply to FX changes nothing.
@@ -96,15 +224,15 @@ Measured with `measure_v023.py` on this VM (headless Chrome, **software WebGL**:
 13. **VegTips names** are shown as "NewBlue … (legacy)" or "… (legacy)" to keep them apart from SandBox's own components; none is mapped to processing.
 14. **The inventory script** reads VEGAS objects only through reflection (so a missing property is `null`, never a crash), uses C# 5, records the project's file name but not its folder, and writes only the file chosen in the Save dialog.
 
-## For the owner
+### For the owner
 
-- **Approval asked:** reusing BananaV's *facts* about masks (anchor kinds, path composition order, feather amount basis, Apply to FX placement) and the VegTips list's *names* (MIT), as listed in `THIRD_PARTY_NOTICES.md`; no code copied or translated.
+- **Approval asked:** reusing BananaV's *facts* about masks (anchor kinds, path composition order, feather amount basis, Apply to FX placement) and the VegTips list's *names* (MIT), as listed in `THIRD_PARTY_NOTICES.md`; no code copied or translated. *(Approved by the owner on 2026-12-08.)*
 - **Run the inventory script once** (`tools/vegas/README.md`): with THE EPICNESS OF FLIPPY open and **Yes**, it should name the Custom compositor `{C8C5F00A…}` and list the OFX parameters VEGAS exposes. Nothing is changed and nothing is sent; share the JSON only if you want to.
 - **Controlled VEGAS samples** (the table in `tools/vegas/README.md`): Deform with one control moved per project (the encoding is known; the order is not), the legacy Linear Blur, OFX Bézier keyframes, Color Curves with two keys, and a few masks rendered to stills by VEGAS (positive, negative, each feather type, Apply to FX on and off) to compare SandBox's feathering and anti-aliasing.
 - **Please check in the app (none was compared with VEGAS):** the mask tools on your own footage, Flippy's masked shots, how feathering looks next to VEGAS, and the track colours on your timelines.
 - **Owner-side performance check (Dell G16 / RTX 4070):** see "Mask performance" above.
 
-## Not verified / open
+### Not verified / open
 
 - **Nothing in 0.2.3 was compared with VEGAS output**: mask feathering, anti-aliasing, path composition and Apply to FX follow the manual, BananaV's reading and SandBox's own model.
 - **Not identified:** the Custom compositor `{C8C5F00A…}`, `F32240A5` ("Newspaper", 21), `2246E033` (8), `4F0EAA90`, `8EFD2490`; the legacy Linear Blur and Invert stay inferred.
@@ -113,7 +241,7 @@ Measured with `measure_v023.py` on this VM (headless Chrome, **software WebGL**:
 - **Not run here:** `check_legacy.py` and `check_format1.py` (0.1.1–0.1.2 builds; the step that matters, 0.2.2 → 0.2.3, was checked with `check_v015.py` against the 0.2.2 build), `monkey.py`.
 - **Performance on real hardware is unmeasured**: every figure above is software WebGL.
 
-## Inventory for 0.2.4 (prioritized)
+### Inventory for 0.2.4 (prioritized)
 
 1. **Legacy Deform** (687 records, the largest unrendered item in the corpus): map it once controlled samples give the order of its ten 16-bit values (the reader, the 16-bit decoding and SandBox's Deform exist; only the correspondence is missing).
 2. **Compare masks with VEGAS** on Flippy's shots and a few controlled masks (feather falloff, anti-aliasing, Apply to FX), and adjust SandBox's model where VEGAS differs.

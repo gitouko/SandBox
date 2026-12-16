@@ -23,15 +23,24 @@
  *
  * Preset names alone never establish an identity: an unidentified class is
  * listed with its presets as hints only.
+ *
+ * 0.2.4: `host` marks what the owner's VEGAS Pro 18 (build 482) itself reported
+ * through the read-only inventory script (`tools/vegas/`, run 2026-12-07 on THE
+ * EPICNESS OF FLIPPY): plug-in names, unique ids and classes of the installation,
+ * and the open project's tracks with their compositing modes.
  */
 
-export type IdentitySource = 'file' | 'bananav' | 'list' | 'inferred' | 'unknown';
+import type { CompositeMode } from '../compositing.ts';
+import type { CompositorKind } from '../compositors.ts';
+
+export type IdentitySource = 'file' | 'host' | 'bananav' | 'list' | 'inferred' | 'unknown';
 
 export interface VideoFxIdentity {
   name: string;
   source: IdentitySource;
   /** SandBox's component and how the native parameters map to it (`nativeFx.ts`). */
-  sandbox?: 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map' | 'gaussian-blur' | 'linear-blur';
+  sandbox?: 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map' | 'gaussian-blur' | 'linear-blur'
+    | 'cookie-cutter' | 'radial-pixelate' | 'unsharp-mask' | 'pixelate' | 'glow' | 'color-corrector-secondary' | 'sepia' | 'lens-flare' | 'border';
   /** Why an inferred identity is believed, for the report. */
   evidence?: string;
 }
@@ -46,16 +55,24 @@ const OFX: Record<string, VideoFxIdentity> = {
   spherize: { name: 'Spherize', source: 'file', sandbox: 'spherize' },
   bumpmapfilter: { name: 'Bump Map', source: 'file', sandbox: 'bump-map' },
   gaussianblur: { name: 'Gaussian Blur', source: 'file', sandbox: 'gaussian-blur' },
-  cookiecutter: { name: 'Cookie Cutter', source: 'file' },
-  radialpixelate: { name: 'Radial Pixelate', source: 'file' },
+  // 0.2.4: the parameter names, types and choice lists of these are VEGAS Pro 18's own (the owner's
+  // inventory of the Flippy project lists them); radialpixelate, pixelate, glow, colorcorrectorsecondary
+  // and sepia are from the corpus's files only. Units SandBox cannot confirm are reported per mapping.
+  cookiecutter: { name: 'Cookie Cutter', source: 'host', sandbox: 'cookie-cutter' },
+  radialpixelate: { name: 'Radial Pixelate', source: 'file', sandbox: 'radial-pixelate' },
   linearblur: { name: 'Linear Blur', source: 'file', sandbox: 'linear-blur' },
-  unsharpmask: { name: 'Unsharp Mask', source: 'file' },
+  unsharpmask: { name: 'Unsharp Mask', source: 'host', sandbox: 'unsharp-mask' },
+  // Starburst's controls (Brilliance, Strength, Radius, Center Burst, Aspect, Soften Edges…) do not
+  // correspond to SandBox's Starburst closely enough: identified, kept, not rendered.
   starburstvelvetmatter: { name: 'Starburst', source: 'file' },
-  lensflare: { name: 'Lens Flare', source: 'file' },
-  pixelate: { name: 'Pixelate', source: 'file' },
-  glow: { name: 'Glow', source: 'file' },
-  colorcorrectorsecondary: { name: 'Secondary Color Corrector', source: 'file' },
-  sepia: { name: 'Sepia', source: 'file' },
+  lensflare: { name: 'Lens Flare', source: 'host', sandbox: 'lens-flare' },
+  pixelate: { name: 'Pixelate', source: 'file', sandbox: 'pixelate' },
+  glow: { name: 'Glow', source: 'file', sandbox: 'glow' },
+  colorcorrectorsecondary: { name: 'Secondary Color Corrector', source: 'file', sandbox: 'color-corrector-secondary' },
+  sepia: { name: 'Sepia', source: 'file', sandbox: 'sepia' },
+  border: { name: 'Border', source: 'host', sandbox: 'border' },
+  // Newsprint (0.2.4 research): identified, kept; SandBox has no Newsprint yet (a 0.2.5 candidate).
+  newsprint: { name: 'Newsprint', source: 'host' },
   vignette: { name: 'Vignette', source: 'file' },
 };
 
@@ -63,53 +80,110 @@ const OFX: Record<string, VideoFxIdentity> = {
 const NATIVE_VIDEO: Record<string, VideoFxIdentity> = {
   'C3062BE7-E69D-11D1-9AA9-00A0C99B12C5': {
     name: 'Invert (legacy)', source: 'inferred', sandbox: 'invert',
-    evidence: 'preset "100% Inversion"; its settings are one 64-bit number in 0–1 (1 for that preset)',
+    evidence: 'preset "100% Inversion"; its settings are one 64-bit number in 0–1 (1 for that preset); VEGAS Pro 18 reports the 87 instances of the Flippy project as its OFX Invert, Blend amount 1 (0.2.4)',
   },
   '8DBE8301-D9A5-4FD5-8901-1D8BF4D3A6C0': {
     name: 'Linear Blur (legacy)', source: 'inferred', sandbox: 'linear-blur',
     evidence: 'its settings are two 64-bit numbers, read as Angle (degrees) and Amount (0–1) in the order of the OFX Linear Blur; the values seen (0, and 0.05–0.1 animated to 0) fit them',
   },
   // Names from the public VEGAS plug-in list (vegascreativesoftware.info forum, "Plugin Missing - Common Numbering System?").
-  'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538': { name: 'Deform (legacy)', source: 'list' },
-  'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E': { name: 'Swirl (legacy)', source: 'list' },
+  // 0.2.4: 'host' where VEGAS Pro 18 (the owner's inventory) lists the class under its own GUID; their
+  // settings layouts are still not established, so they are kept, not rendered.
+  'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538': { name: 'Deform (legacy)', source: 'host' },
+  'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E': { name: 'Swirl (legacy)', source: 'host' },
   'C8E20570-4059-4EDF-9CAE-EEF966DF3B19': { name: 'Pinch/Punch (legacy)', source: 'list' },
   'D9A65BA3-0D06-11D2-9AAC-00A0C99B12C5': { name: 'Film Effects (legacy)', source: 'list' },
-  '1EF9E213-8361-48F6-9911-7221ED1DBC4A': { name: 'Light Rays (legacy)', source: 'list' },
-  'B892D510-9487-4022-B261-738123B55E47': { name: 'TV Simulator (legacy)', source: 'list' },
-  '300F2F5F-D7C7-48BE-B796-90FC740B654E': { name: 'Gradient Map (legacy)', source: 'list' },
-  '0065ED0E-1232-42BF-A455-133867EE9A4A': { name: 'Soft Contrast (legacy)', source: 'list' },
+  '1EF9E213-8361-48F6-9911-7221ED1DBC4A': { name: 'Light Rays (legacy)', source: 'host' },
+  'B892D510-9487-4022-B261-738123B55E47': { name: 'TV Simulator (legacy)', source: 'host' },
+  '300F2F5F-D7C7-48BE-B796-90FC740B654E': { name: 'Gradient Map (legacy)', source: 'host' },
+  '0065ED0E-1232-42BF-A455-133867EE9A4A': { name: 'Soft Contrast (legacy)', source: 'host' },
   '929DBBC0-641E-4887-BB4E-1A0CC2697101': { name: 'Rays (legacy)', source: 'list' },
   '56122D6B-4FD1-481A-8700-3F79603E2D1C': { name: 'Glint (legacy)', source: 'list' },
   'B78CBE2C-9292-4C7C-9682-5D8A71CC984B': { name: 'Film Grain (legacy)', source: 'list' },
   // Names from the VegTips Video FX list (0.2.3; see above). VEGAS's own legacy (DXT) classes:
-  'C3062BE8-E69D-11D1-9AA9-00A0C99B12C5': { name: 'Threshold (legacy)', source: 'list' },
-  'EC1A2314-0C38-11D2-9AAC-00A0C99B12C5': { name: 'Wave (legacy)', source: 'list' },
-  '7F6B9FB2-61D8-4D24-999B-405396B27769': { name: 'Border (legacy)', source: 'list' },
+  'C3062BE8-E69D-11D1-9AA9-00A0C99B12C5': { name: 'Threshold (legacy)', source: 'host' },
+  'EC1A2314-0C38-11D2-9AAC-00A0C99B12C5': { name: 'Wave (legacy)', source: 'host' },
+  // VEGAS Pro 18 reports the Flippy project's one instance as its OFX Border (Beveled, Size 1, Angle 240), and the
+  // record holds exactly those: a 32-bit type (1, Beveled in the OFX order), then 32-bit floats size 1.0,
+  // angle 240.0 and four color components. Read so (nativeFx.ts); the color's component order is inferred.
+  '7F6B9FB2-61D8-4D24-999B-405396B27769': {
+    name: 'Border (legacy)', source: 'host', sandbox: 'border',
+    evidence: 'VEGAS Pro 18 reports the instance as its OFX Border with Type Beveled, Size 1, Angle 240; the record stores 1, 1.0 and 240.0 in that order, then four color floats',
+  },
+  // 0.2.4 research: VEGAS Pro 18 reports 21 Newsprint (OFX) instances in the Flippy project, which has 21
+  // records of this class (all on events, preset "Newspaper"), and its representative Dot size 0.254 is
+  // exactly the first record's leading 64-bit number (the 21 hold 0.186–0.318). VEGAS converts other legacy
+  // classes the same way (Invert: 87 and 87, Border: 1 and 1). Strong evidence, not a diagnostic of the class
+  // itself; its Type is not decoded (the record's next field is 0 while VEGAS reports Monochrome).
+  'F32240A5-0996-475C-973A-BFCCF166E472': {
+    name: 'Newsprint (legacy)', source: 'inferred',
+    evidence: 'VEGAS Pro 18 reports the 21 instances as Newsprint (OFX), Dot size 0.254 = the first record\'s leading number',
+  },
   'BA0529A7-3E80-4383-89D0-608A403E19DA': { name: 'Chroma Blur (legacy)', source: 'list' },
   // Listed as a custom compositing plug-in (Composite Mode FX), not a Video FX.
   'A0EA25A6-851F-481D-ABE4-9359422497C2': { name: 'Displacement Map (legacy compositor)', source: 'list' },
   '784AC605-39D0-4AA0-9CEF-1BD943BA4442': { name: 'Height Map (legacy compositor)', source: 'list' },
   // NewBlue's legacy (DXT) plug-ins, which older VEGAS releases bundled (group "NewBlue DXT").
-  '11C9191D-D44C-4FE9-85BB-3FE627BB4661': { name: 'NewBlue Motion Blur (legacy)', source: 'list' },
-  'DBB1EF99-3DEB-4BBA-8461-A4226CACB4C5': { name: 'NewBlue Dream Glow (legacy)', source: 'list' },
-  '26367F65-7462-453A-B16F-F3A90E9D5969': { name: 'NewBlue Zoom Blur (legacy)', source: 'list' },
-  '65D82D1B-0629-4A62-8EB5-BBEA16D56FB2': { name: 'NewBlue Film Camera (legacy)', source: 'list' },
-  'ECCD97FA-0799-4982-9EF1-0C0EC7C58A23': { name: 'NewBlue Warp (legacy)', source: 'list' },
-  'B0BE237A-5B9F-4F9E-8660-0B5B2F0F5039': { name: 'NewBlue Spin Blur (legacy)', source: 'list' },
-  'A5D0E7A3-E80B-42DC-ABCC-43D7EA0BE402': { name: 'NewBlue Film Pro (legacy)', source: 'list' },
-  '58FA9B1F-2C60-4CDF-B68F-1DA10F18E199': { name: 'NewBlue Earthquake (legacy)', source: 'list' },
+  '11C9191D-D44C-4FE9-85BB-3FE627BB4661': { name: 'NewBlue Motion Blur (legacy)', source: 'host' },
+  'DBB1EF99-3DEB-4BBA-8461-A4226CACB4C5': { name: 'NewBlue Dream Glow (legacy)', source: 'host' },
+  '26367F65-7462-453A-B16F-F3A90E9D5969': { name: 'NewBlue Zoom Blur (legacy)', source: 'host' },
+  '65D82D1B-0629-4A62-8EB5-BBEA16D56FB2': { name: 'NewBlue Film Camera (legacy)', source: 'host' },
+  'ECCD97FA-0799-4982-9EF1-0C0EC7C58A23': { name: 'NewBlue Warp (legacy)', source: 'host' },
+  'B0BE237A-5B9F-4F9E-8660-0B5B2F0F5039': { name: 'NewBlue Spin Blur (legacy)', source: 'host' },
+  'A5D0E7A3-E80B-42DC-ABCC-43D7EA0BE402': { name: 'NewBlue Film Pro (legacy)', source: 'host' },
+  '58FA9B1F-2C60-4CDF-B68F-1DA10F18E199': { name: 'NewBlue Earthquake (legacy)', source: 'host' },
   'CED66F98-947B-4616-95BF-1EF3D4A6A906': { name: 'NewBlue Wiggle (legacy)', source: 'list' },
-  '0ABA150B-7B80-4FE6-945D-5F7A74D2BC48': { name: 'NewBlue Film Damage (legacy)', source: 'list' },
-  'C6001E1F-0DBF-456B-A844-E17EFD873B67': { name: 'NewBlue Ripple (legacy)', source: 'list' },
-  'EF36937C-ED89-4587-A052-A51F966DA593': { name: 'NewBlue Shear Energy (legacy)', source: 'list' },
+  '0ABA150B-7B80-4FE6-945D-5F7A74D2BC48': { name: 'NewBlue Film Damage (legacy)', source: 'host' },
+  'C6001E1F-0DBF-456B-A844-E17EFD873B67': { name: 'NewBlue Ripple (legacy)', source: 'host' },
+  'EF36937C-ED89-4587-A052-A51F966DA593': { name: 'NewBlue Shear Energy (legacy)', source: 'host' },
 };
 
 export function videoFxIdentity(layout: string, plugin: string): VideoFxIdentity {
   if (layout === 'ofx') {
-    const short = plugin.replace(/^.*:/, '').toLowerCase();
-    return OFX[short] ?? { name: plugin, source: 'unknown' };
+    // VEGAS's own OFX plug-ins: Sony's prefix (the corpus) and VEGAS Creative Software's (VEGAS Pro 18),
+    // optionally after "Svfx:", or a bare name. Other vendors' plug-ins of the same short name are not VEGAS's.
+    const m = /^(?:svfx:)?(?:com\.(?:sonycreativesoftware|vegascreativesoftware):)?([a-z0-9_]+)$/i.exec(plugin.replace(/^\{|\}$/g, ''));
+    return (m && OFX[m[1].toLowerCase()]) || { name: plugin, source: 'unknown' };
   }
   return NATIVE_VIDEO[plugin.toUpperCase()] ?? { name: `Unidentified video plug-in {${plugin}}`, source: 'unknown' };
+}
+
+/**
+ * Custom compositing (track mode 0xFFFFFFFF): the compositor class a video track
+ * block names, and the built-in mode it composites as where that is established.
+ */
+export interface CompositorIdentity {
+  name: string;
+  source: IdentitySource;
+  /** The SandBox compositing mode the class composites as. */
+  mode?: CompositeMode;
+  /**
+   * The SandBox custom compositor of the same kind (0.2.4). Not applied on import while the
+   * class's settings layout is not established (`settingsKnown`): SandBox never guesses them.
+   */
+  compositor?: CompositorKind;
+  settingsKnown?: boolean;
+  evidence?: string;
+}
+
+const CUSTOM_COMPOSITORS: Record<string, CompositorIdentity> = {
+  // 0.2.4: THE EPICNESS OF FLIPPY stores this class (and no settings) on four of its five
+  // video tracks (mode 0xFFFFFFFF, level 1.0); VEGAS Pro 18 reports exactly those four tracks,
+  // in the same order with the same event counts, as Difference (the fifth, mode 4, as Source
+  // Alpha). What plug-in wrote the class in older VEGAS is not established.
+  'C8C5F00A-EA00-429D-8611-9B07E90692D1': {
+    name: 'Difference (custom compositor class)', source: 'host', mode: 'difference',
+    evidence: 'VEGAS Pro 18 reports tracks that store this class as Difference',
+  },
+  // 0.2.4: VEGAS's legacy compositor plug-ins named by the VegTips list (names only). Their settings
+  // layouts are not established (one Displacement Map record, in a Track FX chain of
+  // CoolVEGReplace, is the corpus's only sample), so SandBox's compositors are not applied for them.
+  'A0EA25A6-851F-481D-ABE4-9359422497C2': { name: 'Displacement Map (legacy compositor)', source: 'list', compositor: 'displacement-map' },
+  '784AC605-39D0-4AA0-9CEF-1BD943BA4442': { name: 'Height Map (legacy compositor)', source: 'list', compositor: 'height-map' },
+};
+
+export function compositorIdentity(plugin: string): CompositorIdentity | null {
+  return CUSTOM_COMPOSITORS[plugin.toUpperCase()] ?? null;
 }
 
 /** VEGAS's DirectX audio plug-ins by class (BananaV's table); the file's own name is preferred for display. */
@@ -166,15 +240,31 @@ export function audioFxName(plugin: string, fileName: string): string {
 
 export interface GeneratorIdentity {
   name: string;
-  sandbox?: 'solid-color' | 'text';
+  sandbox?: 'solid-color' | 'text' | 'test-pattern';
 }
 
 /** Generators by class; names come from the media entries of the corpus files themselves. */
 const GENERATORS: Record<string, GeneratorIdentity> = {
   'D9DD0DFC-274F-45A7-B874-3D2BCFA61FE9': { name: 'Solid Color', sandbox: 'solid-color' },
   '0FE8789D-0C47-442A-AFB0-0DAF97669317': { name: 'Text', sandbox: 'text' },
-  'C55DDAF9-B236-11D2-BAD4-00C04F8EDC09': { name: 'Test Pattern' },
+  'C55DDAF9-B236-11D2-BAD4-00C04F8EDC09': { name: 'Test Pattern', sandbox: 'test-pattern' },
 };
+
+/**
+ * Test Pattern's stored pattern number (0.2.4): the generator's settings are one 32-bit number.
+ * Established for one value only: 5 on all three Test Pattern media of CoolVEGReplace, each
+ * saved with VEGAS's preset "Gradient". Other numbers are not mapped (the order of VEGAS's
+ * patterns is not its preset list's: Gradient is the ninth preset).
+ */
+const TEST_PATTERN_NUMBERS: Record<number, string> = { 5: 'gradient' };
+
+/** The SandBox pattern of a native Test Pattern's settings, or null when not established. */
+export function testPatternOf(data: Uint8Array | undefined): { pattern: string; value: number } | null {
+  if (!data || data.length !== 4) return null;
+  const value = new DataView(data.buffer, data.byteOffset, 4).getInt32(0, true);
+  const pattern = TEST_PATTERN_NUMBERS[value];
+  return pattern ? { pattern, value } : null;
+}
 
 export function generatorIdentity(plugin: string, fileName: string): GeneratorIdentity {
   const g = GENERATORS[plugin.toUpperCase()];

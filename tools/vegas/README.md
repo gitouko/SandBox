@@ -6,11 +6,19 @@ its tests, and nothing here is needed to use SandBox.
 
 ## `SandBoxInventory.cs` (read-only inventory script)
 
-**Status: not yet run inside VEGAS.** It has been compiled (C# 5, Mono `mcs`)
-and exercised against stand-in classes outside VEGAS (`check/`), which proves
-the JSON writer, the folder walk, the error handling and the privacy rule work.
-It does not prove that VEGAS exposes every property under the names the script
-asks for: a property VEGAS lacks is written as `null`.
+**Status:** version 1 ran in the owner's VEGAS Pro 18 (December 2026) and
+settled several questions (the Custom compositor of THE EPICNESS OF FLIPPY's
+four tracks is reported as Difference; Newsprint and Border are OFX conversions
+of legacy classes; parameter names, types and choice lists of the OFX effects
+in that project). **Version 2 (SandBox 0.2.4), not yet run inside VEGAS**,
+adds what version 1's output showed missing: compositor lists under more
+property names, plus the Vegas object's property names when none is found;
+every occurrence's place (track, event and chain index, up to 64 per plug-in,
+with bypass and preset); vector and color values as numbers instead of type
+names; each OFX parameter's keyframe count; and the bus tracks (the Master
+Bus's volume, mute and effects, where the API exposes them). It is compiled (C#
+5, Mono `mcs`) and exercised against stand-in classes (`check/`); a property
+VEGAS lacks is written as `null`.
 
 What it lists:
 
@@ -65,10 +73,14 @@ with the project. Save each as its own `.veg` and keep the VEGAS version.
 
 | Question | Samples |
 | --- | --- |
-| Legacy Deform `{F4205AB4…}` (687 uses in the corpus): which of its 14 stored numbers is which control | Deform at its default; then one project per control moved to one end of its range (VEGAS's Deform window lists the controls); one with two keyframes on one control |
+| Legacy Deform `{F4205AB4…}` (687 uses in the corpus; VEGAS Pro 18 confirms the class as **VEGAS Deform**, legacy, with no readable parameters): which of its 14 stored numbers is which control | In VEGAS Pro 18 on a Solid Color event: (1) Deform with **Reset to None**; (2)–(11) one project each with exactly one control moved to its maximum, then (12)–(21) the same at its minimum; (22) one control keyed at two times with different values; (23) two controls moved together; (24)–(26) the factory presets Squeeze Top, Shear Horizontally and Curve Left unchanged. Also render frame 0 of (1)–(11) to PNG next to each `.veg`. Note the control order VEGAS's Deform window shows. Please do not include the personal Deform presets. |
+| Newsprint `{F32240A5…}` (21 uses in Flippy; VEGAS Pro 18 reports them as OFX Newsprint, Dot size 0.254 = the first record's first number) | In VEGAS Pro 18: the Newsprint effect at defaults; Dot size moved; each Type (Color, Monochrome, Offset color); then the same project opened and resaved, to see whether VEGAS writes the legacy class or the OFX one |
+| Master Bus (all four corpus projects have it at unity, no Master FX) | One project with the master volume at −6 dB (linked), one with left and right unlinked (−3/−9 dB), one with the master muted, one with VEGAS Reverb on the Master Bus FX, one with Reverb bypassed |
+| Test Pattern `{C55DDAF9…}` (pattern number 5 = Gradient in the corpus) | one project per VEGAS Test Pattern preset (SMPTE Bars NTSC/PAL, Color Bars NTSC/PAL, White/Yellow Porches, Pluge and Porches, Ramp, Gradient), each unchanged, plus a frame-0 PNG of each |
 | Legacy Linear Blur `{8DBE8301…}` (214 uses, identity inferred) | the plug-in's name as VEGAS shows it (from the inventory or the FX window); defaults; Angle moved; Amount moved |
-| Custom compositor `{C8C5F00A…}` (THE EPICNESS OF FLIPPY, 4 tracks) | the inventory with **Yes** on that project: the compositor's name and parameters if VEGAS exposes them |
+| Custom compositor `{C8C5F00A…}` (THE EPICNESS OF FLIPPY, 4 tracks) | Answered in 0.2.4: VEGAS Pro 18 reports those tracks as Difference. Still open: the legacy Displacement Map `{A0EA25A6…}` and Height Map `{784AC605…}` compositors' settings — a track with Custom compositing by each at defaults, then each control moved alone |
 | OFX Bézier keyframes (interpolation numbers 7–10; none in the corpus) | one OFX effect (e.g. Gaussian Blur) with two keyframes set to each of VEGAS's Bézier-type curves, handles moved |
 | Color Curves animation (no keyed Color Curves in the corpus) | Color Curves with two keyframes whose curves differ (one point moved; one point added) |
 | Modern OFX Deform (no instance in the corpus) | the inventory with **Yes** on a project using it (parameter names), plus a saved sample at defaults and one per control |
 | Pan/Crop mask parity | a mask (positive, negative, feathered In/Out/Both, Apply to FX on/off) rendered to stills by VEGAS next to the saved `.veg` |
+| 0.2.4 effect parity (none compared with VEGAS yet) | next to each saved `.veg`, VEGAS's render: Reverb, Chorus, ExpressFX Delay and Flange/Wah-Wah on a short click or tone (WAV, a few seconds, at defaults and one preset each); Swirl, Glow, Unsharp Mask, Lens Flare, Cookie Cutter, Radial Pixelate and Film Effects on one still picture (PNG of frame 0); a Displacement Map, Height Map and Bump Map Custom compositor over a still at defaults |

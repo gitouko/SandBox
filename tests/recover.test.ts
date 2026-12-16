@@ -213,7 +213,13 @@ for (const name of ['THE EPICNESS OF FLIPPY VEG FILE.veg', 'X Goes Crazy.veg', '
       for (const f of [...(t.videoEffects ?? []), ...(t.audioEffects ?? [])]) ids.add(f.id);
       for (const e of t.events) for (const f of (e.type === 'video' ? e.effects : e.effects ?? []) as { id: string }[]) ids.add(f.id);
     }
-    for (const t of project.tracks) for (const e of t.events) for (const r of e.native?.records ?? []) if (r.mapped) assert.ok(ids.has(r.mapped));
+    // (Generator records, 0.2.4, are marked with the generator they became.)
+    for (const t of project.tracks) for (const e of t.events) for (const r of e.native?.records ?? []) if (r.mapped && r.kind !== 'generator') assert.ok(ids.has(r.mapped));
+    if (name.startsWith('CoolVEG')) {
+      const tp = project.tracks.flatMap((t) => t.events).filter((e) => e.type === 'video' && e.source.kind === 'generated' && e.source.generator === 'test-pattern');
+      assert.ok(tp.length > 0, 'Test Pattern generated');
+      for (const e of tp) assert.ok(e.native?.records?.some((r) => r.kind === 'generator' && r.mapped === 'test-pattern'));
+    }
     // A fresh import has nothing left to re-evaluate.
     assert.equal(recoverableCount(project), 0);
     if (name.startsWith('THE EPICNESS')) {

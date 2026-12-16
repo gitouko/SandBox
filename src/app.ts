@@ -20,7 +20,8 @@
 
 import { History } from './core/history.ts';
 import type { Asset, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
-import { assetMismatch, createProject, DEFAULT_SETTINGS, entryName, findEvent, projectEnd, sourceRange } from './core/model.ts';
+import { assetMismatch, createProject, DEFAULT_SETTINGS, entryName, findEvent, newId, projectEnd, sourceRange } from './core/model.ts';
+import { COMPOSITOR_INFO, createCompositor, type CompositorKind } from './core/compositors.ts';
 import { grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, copyAssetEffects, removeAsset, removeAssets, replaceAssets, replacementPlan, resolveAsset, setAssetLoop, setAssetsLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, getNewTrackDefaults, setNewTrackDefaults, type TrackDefaults, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
 import { makeCompositingChild, makeCompositingParent, type CompositeMode, COMPOSITE_LABELS } from './core/compositing.ts';
 import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
@@ -44,7 +45,7 @@ import { readVeg } from './core/veg/read.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.3';
+export const APP_VERSION = '0.2.4';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -82,6 +83,26 @@ export interface Prefs {
   stretchTool: boolean;
   /** Project Media: entries sharing one file shown as one expandable group, or each on its own. */
   mediaView: 'grouped' | 'individual';
+  /** View › Master Bus (0.2.4): the panel is shown (closing it never turns the bus off). */
+  masterPanel: boolean;
+  /** The Master Bus panel's width in pixels. */
+  masterWidth: number;
+  /** Master faders move together (keeping their balance). */
+  faderLink: boolean;
+  /** The meters' range: how many dB below full scale they show. */
+  meterRange: number;
+  /** Monitor Mono: playback folded to mono (never rendered). */
+  monitorMono: boolean;
+  /** Dim: playback lowered by `dimDb` (never rendered). */
+  monitorDim: boolean;
+  dimDb: number;
+  /** Audio track headers show their meters. */
+  trackMeters: boolean;
+  /** Video Preview: its status bar of project, preview and display sizes and frame statistics. */
+  previewStatusBar: boolean;
+  /** Video Preview overlays (preview only, never rendered or in snapshots): a grid and safe areas. */
+  previewGrid: boolean;
+  previewSafeAreas: boolean;
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -90,6 +111,8 @@ export const DEFAULT_PREFS: Prefs = {
   livePreview: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
   ignoreGrouping: false, autoRipple: false, rippleScope: 'tracks', bypassAudioFx: false,
   stretchTool: false, mediaView: 'grouped',
+  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, trackMeters: false,
+  previewStatusBar: true, previewGrid: false, previewSafeAreas: false,
 };
 
 const RIPPLE_VALUES = new Set<string>(RIPPLE_SCOPES.map((r) => r.value));
@@ -105,6 +128,9 @@ function validPrefs(stored: unknown): Partial<Prefs> {
     if (k === 'rippleScope' && !RIPPLE_VALUES.has(v as string)) continue;
     if (k === 'previewQuality' && !['auto', 'full', 'half', 'quarter'].includes(v as string)) continue;
     if (k === 'mediaView' && v !== 'grouped' && v !== 'individual') continue;
+    if (k === 'meterRange' && ![36, 48, 60, 96].includes(v as number)) continue;
+    if (k === 'masterWidth' && ((v as number) < 96 || (v as number) > 600)) continue;
+    if (k === 'dimDb' && ((v as number) < -60 || (v as number) > 0)) continue;
     out[k] = v;
   }
   return out as Partial<Prefs>;
@@ -128,6 +154,8 @@ function withoutAudioFx(p: Project): Project {
         const audioEffects = t.audioEffects?.some((fx) => !fx.bypass) ? off(t.audioEffects) : t.audioEffects;
         return events === t.events && audioEffects === t.audioEffects ? t : { ...t, events, ...(audioEffects ? { audioEffects } : {}) };
       }),
+      // 0.2.4: Master FX too (the faders, mute and automation are not effects and stay).
+      ...(p.master?.effects?.some((fx) => !fx.bypass) ? { master: { ...p.master, effects: off(p.master.effects) } } : {}),
     };
     bypassed.set(p, out);
   }
@@ -177,6 +205,8 @@ export class App {
   missingNotice: number | null = null;
   /** Display size of the preview canvas in device pixels, for 'auto' quality. */
   previewPixels: [number, number] = [960, 540];
+  /** Before/after Video Output FX in the preview (0.2.4): the left share shown without them; 0 is off. Session only, never saved, never rendered. */
+  compareSplit = 0;
   /** Display size of the External Video Preview, when it is open (Auto quality serves the larger of the two). */
   externalPixels: () => [number, number] | null = () => null;
   /**
@@ -207,6 +237,8 @@ export class App {
     this.player = new Player({
       project: () => this.playProject(this.viewProject),
       metronome: () => (this.prefs.metronome ? { volume: this.prefs.metronomeVolume, accent: this.prefs.metronomeAccent } : null),
+      monitor: () => ({ mono: this.prefs.monitorMono, dim: this.prefs.monitorDim ? 10 ** (this.prefs.dimDb / 20) : 1 }),
+      compare: () => this.compareSplit,
       library: this.library,
       frames: this.frames,
       pcm: this.pcm,
@@ -692,8 +724,27 @@ export class App {
 
   // Track compositing
 
+  /** A built-in mode; on the track itself it also ends Custom compositing (its compositor is removed; undo restores it). */
   setCompositeMode(trackId: Id, mode: CompositeMode, parent = false): void {
-    this.edit(`${parent ? 'Parent composite mode' : 'Compositing mode'}: ${COMPOSITE_LABELS[mode]}`, (p) => setTrack(p, trackId, parent ? { parentMode: mode } : { compositeMode: mode }));
+    this.edit(`${parent ? 'Parent composite mode' : 'Compositing mode'}: ${COMPOSITE_LABELS[mode]}`, (p) => setTrack(p, trackId, parent ? { parentMode: mode } : { compositeMode: mode, compositor: undefined }));
+  }
+
+  /**
+   * Custom compositing (0.2.4): the track's compositor becomes `kind` with `params` over its
+   * defaults (the same kind keeps its id and keyframes, its values replaced); null removes it.
+   * Video tracks only. Returns the track id when it changed.
+   */
+  setCompositor(trackId: Id, kind: CompositorKind | null, params?: Params): Id | null {
+    const t = this.project.tracks.find((x) => x.id === trackId);
+    if (!t || t.type !== 'video') return null;
+    if (!kind) {
+      if (!t.compositor) return null;
+      this.edit('Compositing mode: built-in', (p) => setTrack(p, trackId, { compositor: undefined }));
+      return trackId;
+    }
+    const c = createCompositor(kind, t.compositor?.kind === kind ? t.compositor.id : newId(), params);
+    this.edit(`Compositing mode: Custom (${COMPOSITOR_INFO[kind].name})`, (p) => setTrack(p, trackId, { compositor: c }));
+    return trackId;
   }
 
   makeChild(trackId: Id, family = false): void {

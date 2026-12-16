@@ -258,7 +258,7 @@ with sync_playwright() as p:
         app("app.newProject()")
         tone = page.evaluate(IMPORT_JS, ['tone.wav'])[0]
         page.wait_for_timeout(100)
-        for btn in page.get_by_role('button', name='Keep').all(): btn.click()
+        for btn in page.get_by_role('button', name='Keep', exact=True).all(): btn.click()
         app(f"app.insertAsset('{tone}', 0)")
         return tone
     fresh_tone()

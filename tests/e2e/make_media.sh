@@ -28,4 +28,7 @@ ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -t 2 -vf "select=
 ffmpeg -v error -y -f lavfi -i "testsrc2=size=640x360:rate=30" -f lavfi -i "sine=frequency=330:sample_rate=44100" -t 1 -c:v libx264 -pix_fmt yuv420p -g 15 -c:a aac -ac 2 onesec.mp4
 # Three minutes of a slowly rising tone with a beat, for long pitched events (measure_pitch_seek.py).
 ffmpeg -v error -y -f lavfi -i "aevalsrc='0.4*sin(2*PI*(220*t+0.5*t*t/60))*(0.6+0.4*sin(2*PI*2*t))|0.4*sin(2*PI*(330*t+0.5*t*t/60))*(0.6+0.4*sin(2*PI*2*t))':s=48000" -t 180 -c:a aac -b:a 160k long180.m4a
+# 0.2.4: an impulse (5 ms at 0.8, then silence) for stateful audio effects, and a left-only tone for monitoring.
+ffmpeg -v error -y -f lavfi -i "aevalsrc='if(lt(t,0.005),0.8,0)|if(lt(t,0.005),0.8,0)':s=48000" -t 2 -c:a pcm_s16le impulse.wav
+ffmpeg -v error -y -f lavfi -i "aevalsrc='0.5*sin(2*PI*440*t)|0':s=48000" -t 3 -c:a pcm_s16le left.wav
 echo "Test media written to $(pwd)"

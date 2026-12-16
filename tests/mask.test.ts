@@ -260,7 +260,7 @@ test('replaced media: the mask follows the Pan/Crop reference (fitted, centred),
 test('format 9: masks round-trip exactly; malformed masks are refused; format 8 native masks become lossless text and stay unapplied', () => {
   const p = maskedProject();
   const text = serializeProject(p, 'test');
-  assert.equal(JSON.parse(text).version, 9);
+  assert.ok(JSON.parse(text).version >= 9, 'format 9 or later');
   assert.deepEqual(parseProject(text), p);
   const bad = (f: (d: { project: { tracks: { events: { panCrop: { mask: PanMask } }[] }[] } }) => void) => {
     const d = JSON.parse(text);

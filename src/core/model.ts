@@ -15,6 +15,7 @@ import type { GeneratorKind } from './generators.ts';
 import type { Channels, Params } from './params.ts';
 import type { TransitionSpec } from './transitions.ts';
 import type { CompositeMode } from './compositing.ts';
+import type { TrackCompositor } from './compositors.ts';
 import type { AudioEffect, PanMode } from './audioEffects.ts';
 import type { TrackEnvelope } from './envelopes.ts';
 
@@ -491,6 +492,11 @@ export interface Track {
   compositeMode?: CompositeMode;
   /** Video, with compositing children: how its group combines with what is below the group; absent: Source Alpha. */
   parentMode?: CompositeMode;
+  /**
+   * Video: the Custom compositing mode's plug-in (0.2.4; `compositors.ts`): when present and not
+   * bypassed it replaces `compositeMode` (which is kept and used while it is bypassed).
+   */
+  compositor?: TrackCompositor;
   /** Video: compositing depth; a track is a child of the nearest video track above with a smaller depth. Absent: 0. */
   compositeDepth?: number;
   /** Video Track FX: effects on the track's picture before it composites, animated in project time. */
@@ -544,6 +550,28 @@ export interface Project {
   trackGroups?: TrackGroup[];
   /** Provenance of a project imported from a native project file, and what it kept that SandBox does not interpret. */
   native?: NativeProjectInfo;
+  /** The stereo Master Bus (0.2.4; `master.ts`). Absent: neutral (unity faders, unmuted, no Master FX). */
+  master?: MasterBus;
+}
+
+/**
+ * The project's stereo Master Bus (0.2.4): the last stage of its sound, for
+ * playback and renders alike. Everything absent is neutral, so a project that
+ * never touches it is written and mixed exactly as before.
+ */
+export interface MasterBus {
+  /** Left and right fader gains, linear (0 is −∞ dB; at most `MASTER_MAX_GAIN`). Absent: [1, 1]. */
+  gain?: [number, number];
+  /** The project's output is silent (renders too). */
+  mute?: boolean;
+  /** Master Audio FX, in order, animated in project time. */
+  effects?: AudioEffect[];
+  /** The whole Master FX chain skipped (each effect keeps its own bypass). */
+  bypassFx?: boolean;
+  /** The faders before the Master FX ('pre') or after them (absent: 'post'). */
+  fader?: 'pre';
+  /** Master volume automation in project time (an envelope of kind 'volume': 0 … 2, 1 is 0 dB). */
+  volume?: TrackEnvelope;
 }
 
 /**

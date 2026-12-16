@@ -566,7 +566,7 @@ def part_n(page):
         return
     expect = {
         'scan.veg': lambda k, c: k.get('linear-blur', 0) >= 200 and k.get('track-eq', 0) == 10 and k.get('track-gate', 0) == 10 and k.get('track-compressor', 0) == 10,
-        'THE EPICNESS OF FLIPPY VEG FILE.veg': lambda k, c: k.get('gaussian-blur', 0) == 5 and sum(i[2] for i in c['items'] if str(i[0]).startswith('pan-mask')) == 7 and any(i[0] == 'composite-custom' and i[2] == 4 for i in c['items']),
+        'THE EPICNESS OF FLIPPY VEG FILE.veg': lambda k, c: k.get('gaussian-blur', 0) == 5 and sum(i[2] for i in c['items'] if str(i[0]).startswith('pan-mask')) == 7 and any(i[0] in ('composite-custom', 'composite-custom-mapped') and i[2] == 4 for i in c['items']),  # 0.2.4 composites these four as Difference
         'X Goes Crazy.veg': lambda k, c: k.get('linear-blur', 0) == 3 and k.get('gaussian-blur', 0) == 1,
         'CoolVEGReplace.veg': lambda k, c: True,
     }

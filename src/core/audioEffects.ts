@@ -43,6 +43,7 @@
 import { newId } from './model.ts';
 import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeParams, sanitizeValue } from './params.ts';
 import { TICKS_PER_SECOND, type Ticks } from './time.ts';
+import { REVERB_MODES, REVERB_STYLES, applyChorus, applyExpressDelay, applyExpressFlange, applyReverb, applySmoothEnhance, chorusHistory, dbShare, expressDelayHistory, reverbHistory, type ChorusSettings, type Stepper } from './delayFx.ts';
 
 export type GainParams = { gain: number };
 export type PanParams = { pan: number; mode: PanMode };
@@ -65,7 +66,18 @@ export type CompressorParams = { input: number; output: number; threshold: numbe
 /** Track EQ: four bands, each on/off, a mode (low shelf, band, high shelf), frequency (Hz), gain (dB), bandwidth (octaves, bands) and rolloff (dB per octave, shelves). */
 export type TrackEqParams = Record<`b${1 | 2 | 3 | 4}${'on' | 'mode' | 'freq' | 'gain' | 'width' | 'rolloff'}`, number | boolean | string>;
 
+/** 0.2.4: VEGAS's Reverb, Smooth/Enhance, Chorus, Vibrato and the ExpressFX Delay, Chorus and Flange/Wah-Wah (`delayFx.ts`). */
+export type ReverbParams = { mode: string; dry: number; wet: number; early: number; style: string; decay: number; predelay: number; bassCut: boolean; bassFreq: number; highCut: boolean; highFreq: number };
+export type SmoothEnhanceParams = { operation: number };
+export type ChorusParams = { input: number; dry: number; wet: number; invert: boolean; invertFeedback: boolean; size: number; rate: number; depth: number; feedback: number; delay: number; attenuate: boolean; cutoff: number };
+export type VibratoParams = { semitones: number; frequency: number; output: number; graph: number[]; blend: boolean };
+export type ExpressDelayParams = { delay: number; decay: number; mix: number };
+export type ExpressChorusParams = { size: number; rate: number; depth: number; mix: number };
+export type ExpressFlangeParams = { effect: string; rate: number; depth: number; mix: number };
+
 export type AudioEffect = Instance<'gain', GainParams> | Instance<'pan', PanParams> | Instance<'eq', EqParams>
+  | Instance<'reverb', ReverbParams> | Instance<'smooth-enhance', SmoothEnhanceParams> | Instance<'chorus', ChorusParams> | Instance<'vibrato', VibratoParams>
+  | Instance<'express-delay', ExpressDelayParams> | Instance<'express-chorus', ExpressChorusParams> | Instance<'express-flange', ExpressFlangeParams>
   | Instance<'distortion', DistortionParams> | Instance<'express-distortion', ExpressDistortionParams> | Instance<'pitch-shift-fx', PitchShiftParams>
   | Instance<'track-gate', GateParams> | Instance<'track-compressor', CompressorParams> | Instance<'track-eq', TrackEqParams>;
 export type AudioEffectKind = AudioEffect['kind'];
@@ -93,6 +105,11 @@ const LEVEL_CURVE = { type: 'curve' as const, stride: 2 as const, x: [-84, 0] as
 
 /** VEGAS Time Stretch's modes (Pitch Shift with Preserve duration names one); SandBox's stretch does not use them. */
 const STRETCH_MODES = ['Music 1 (minimum flange, may echo)', 'Music 2', 'Music 3 (less echo)', 'Music 4 (fast, good for bass)', 'Music 5', 'Music 6', 'Speech 1', 'Speech 2', 'Speech 3 (fast)', 'Solo instruments 1', 'Solo instruments 2', 'Solo instruments 3', 'Solo instruments 4 (less echo)', 'Solo instruments 5', 'Solo instruments 6', 'Solo instruments 7 (fast)', 'Drums, unpitched (minimum echo)', 'Drums (better for toms)', 'Drums (tiny echo)'];
+
+const DB_LEVEL = (id: string, label: string, min: number, help: string) => ({ id, label, type: 'number' as const, min, max: 0, step: 0.1, digits: 1, unit: 'dB', help: `${help}; ${min} dB is none` });
+const SHARE = (id: string, label: string, help: string) => ({ id, label, type: 'number' as const, min: 0, max: 1, step: 0.001, digits: 1, unit: '%', scale: 100, help });
+const RATE = (def: string) => ({ id: 'rate', label: 'Rate', type: 'number' as const, min: 0.001, max: 20, step: 0.01, digits: 3, unit: 'Hz', help: def });
+const DEPTH = { id: 'depth', label: 'Depth', type: 'number' as const, min: 0.01, max: 1, step: 0.001, digits: 1, unit: '%', scale: 100 };
 
 export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
   gain: {
@@ -201,13 +218,95 @@ export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
     }),
     defaults: Object.fromEntries(TRACK_EQ_BANDS.flatMap((b, i) => [[`b${i + 1}on`, true], [`b${i + 1}mode`, b.mode], [`b${i + 1}freq`, b.freq], [`b${i + 1}gain`, 0], [`b${i + 1}width`, 1], [`b${i + 1}rolloff`, b.rolloff]])),
   },
+  reverb: {
+    name: 'Reverb',
+    params: [
+      { id: 'mode', label: 'Reverberation mode', type: 'choice', fixed: true, options: REVERB_MODES.map((m, i) => ({ value: String(i), label: m.label })), help: 'The space: its size, brightness and density' },
+      DB_LEVEL('dry', 'Dry out', -80, 'Level of the untouched sound'),
+      DB_LEVEL('wet', 'Reverb out', -80, 'Level of the reverberation'),
+      DB_LEVEL('early', 'Early out', -80, 'Level of the early reflections'),
+      { id: 'style', label: 'Early reflection style', type: 'choice', fixed: true, options: REVERB_STYLES.map((s, i) => ({ value: String(i), label: s.label })), help: 'When the first reflections arrive, and from which side' },
+      { id: 'decay', label: 'Decay time', type: 'number', min: 0.5, max: 5, step: 0.1, digits: 1, unit: 's', help: 'How long the reverberation takes to fall by 60 dB' },
+      { id: 'predelay', label: 'Pre-delay', type: 'number', min: 0, max: 200, step: 1, digits: 0, unit: 'ms', help: 'The time before the reverberation begins' },
+      { id: 'bassCut', label: 'Attenuate bass frequencies', type: 'bool' },
+      { id: 'bassFreq', label: 'Bass attenuation frequency', type: 'number', min: 10, max: 5000, step: 1, digits: 0, unit: 'Hz', help: 'Sound below this reaches the reverberation weaker' },
+      { id: 'highCut', label: 'Attenuate high frequencies', type: 'bool' },
+      { id: 'highFreq', label: 'High attenuation frequency', type: 'number', min: 100, max: 15000, step: 1, digits: 0, unit: 'Hz', help: 'Sound above this reaches the reverberation weaker' },
+    ],
+    defaults: { mode: '0', dry: 0, wet: -35, early: -20, style: '3', decay: 2.5, predelay: 30, bassCut: true, bassFreq: 20, highCut: true, highFreq: 12000 },
+  },
+  'smooth-enhance': {
+    name: 'Smooth/Enhance',
+    params: [{ id: 'operation', label: 'Operation', type: 'number', min: -5, max: 5, step: 1, digits: 0, help: 'Below 0 smooths (softens the highs, more at −5); above 0 enhances them (more at 5); 0 changes nothing' }],
+    defaults: { operation: 0 },
+  },
+  chorus: {
+    name: 'Chorus',
+    params: [
+      DB_LEVEL('input', 'Input gain', -60, 'Level of the sound entering the chorus'),
+      DB_LEVEL('dry', 'Dry out', -60, 'Level of the untouched sound'),
+      DB_LEVEL('wet', 'Chorus out', -60, 'Level of the chorus voices'),
+      { id: 'invert', label: 'Invert chorus phase', type: 'bool' },
+      { id: 'invertFeedback', label: 'Invert feedback phase', type: 'bool' },
+      { id: 'size', label: 'Chorus size', type: 'number', min: 1, max: 3, step: 1, digits: 0, help: 'How many voices' },
+      RATE('How fast the voices\' delay swings'),
+      { ...DEPTH, help: 'How far the voices\' delay swings: 100 % from none to twice the chorus delay' },
+      { id: 'feedback', label: 'Feedback', type: 'number', min: 0, max: 1, step: 0.001, digits: 1, unit: '%', scale: 100, help: 'How much of each voice goes round again (held below 99 %)' },
+      { id: 'delay', label: 'Chorus out delay', type: 'number', min: 0.1, max: 100, step: 0.1, digits: 1, unit: 'ms', help: 'The voices\' delay around which they swing' },
+      { id: 'attenuate', label: 'Attenuate high frequencies', type: 'bool' },
+      { id: 'cutoff', label: 'Attenuation frequency', type: 'number', min: 100, max: 10000, step: 1, digits: 0, unit: 'Hz', help: 'The voices are softened above this' },
+    ],
+    defaults: { input: 0, dry: -6, wet: -4.4, invert: false, invertFeedback: false, size: 3, rate: 0.8, depth: 0.03, feedback: 0, delay: 40, attenuate: false, cutoff: 5000 },
+  },
+  vibrato: {
+    name: 'Vibrato',
+    params: [
+      { id: 'semitones', label: 'Semitones', type: 'number', fixed: true, min: 0.01, max: 24, step: 0.01, digits: 2, unit: 'st', help: 'How far the pitch moves at the graph\'s top and bottom' },
+      { id: 'frequency', label: 'Modulation freq.', type: 'number', fixed: true, min: 0.001, max: 1000, step: 0.1, digits: 3, unit: 'Hz', help: 'How many times a second the graph repeats' },
+      { id: 'output', label: 'Output gain', type: 'number', fixed: true, min: -80, max: 24, step: 0.1, digits: 1, unit: 'dB', help: '−80 dB is silence' },
+      { id: 'graph', label: 'Graph', type: 'curve', fixed: true, stride: 2, x: [0, 1000], y: [-100, 100], minPoints: 2, maxPoints: 32, pinned: true, xUnit: 'cycle', yUnit: '%', digits: 0, help: 'The pitch over one cycle: 100 is the semitones up, −100 down, 0 the sound\'s own pitch' },
+      { id: 'blend', label: 'Blend graph edges', type: 'bool', fixed: true, help: 'Smooths the jump where the graph\'s end meets its start' },
+    ],
+    defaults: { semitones: 12, frequency: 1, output: 0, graph: [0, 0, 1000, 0], blend: false },
+  },
+  'express-delay': {
+    name: 'ExpressFX Delay',
+    params: [
+      { id: 'delay', label: 'Delay', type: 'number', min: 0, max: 1000, step: 1, digits: 1, unit: 'ms', help: 'The time between echoes' },
+      { id: 'decay', label: 'Decay', type: 'number', min: 0, max: 0.9, step: 0.001, digits: 1, unit: '%', scale: 100, help: 'Each echo\'s level as a share of the one before (0: a single echo)' },
+      SHARE('mix', 'Delay / Original', 'Share of the echoes in the result'),
+    ],
+    defaults: { delay: 250, decay: 0, mix: 0.5 },
+  },
+  'express-chorus': {
+    name: 'ExpressFX Chorus',
+    params: [
+      { id: 'size', label: 'Size', type: 'number', min: 1, max: 3, step: 1, digits: 0, help: 'How many voices' },
+      RATE('How fast the voices\' delay swings'),
+      { ...DEPTH, help: 'How far the voices\' delay swings' },
+      SHARE('mix', 'Chorus / Original', 'Share of the chorus in the result'),
+    ],
+    defaults: { size: 1, rate: 0.1, depth: 0.5, mix: 0.5 },
+  },
+  'express-flange': {
+    name: 'ExpressFX Flange/Wah-Wah',
+    params: [
+      { id: 'effect', label: 'Effect', type: 'choice', fixed: true, options: [{ value: 'flange', label: 'Flange' }, { value: 'wah', label: 'Wah-Wah' }] },
+      RATE('How fast the effect sweeps'),
+      { ...DEPTH, help: 'How far it sweeps' },
+      SHARE('mix', 'Effect / Original', 'Share of the effect in the result'),
+    ],
+    defaults: { effect: 'flange', rate: 1, depth: 0.5, mix: 0.5 },
+  },
 };
 
 
 
 export const AUDIO_EFFECT_KINDS = Object.keys(AUDIO_EFFECT_INFO) as AudioEffectKind[];
 /** Effects that change the sound's length: Audio Event FX only (processed by the event renderer). */
-export const EVENT_ONLY_AUDIO_FX: readonly AudioEffectKind[] = ['pitch-shift-fx'];
+export const EVENT_ONLY_AUDIO_FX: readonly AudioEffectKind[] = ['pitch-shift-fx', 'vibrato'];
+/** Master Audio FX kinds (0.2.4): the track kinds (the master is one continuous stream, so effects that change the sound's length cannot run there). */
+export const MASTER_AUDIO_FX = AUDIO_EFFECT_KINDS.filter((k) => !EVENT_ONLY_AUDIO_FX.includes(k));
 /** Audio Track FX kinds. */
 export const TRACK_AUDIO_FX = AUDIO_EFFECT_KINDS.filter((k) => !EVENT_ONLY_AUDIO_FX.includes(k));
 export const isAudioEffectKind = (k: unknown): k is AudioEffectKind => typeof k === 'string' && Object.hasOwn(AUDIO_EFFECT_INFO, k);
@@ -332,11 +431,129 @@ export function neutralEffect(fx: AudioEffect): boolean {
   if (fx.kind === 'track-gate') return fx.params.threshold <= -80 && !animated(['threshold']);
   if (fx.kind === 'track-compressor') return fx.params.ratio <= 1 && fx.params.input === 0 && fx.params.output === 0 && !animated(['ratio', 'input', 'output']);
   if (fx.kind === 'track-eq') return [1, 2, 3, 4].every((n) => !fx.params[`b${n}on` as 'b1on'] || fx.params[`b${n}gain` as 'b1gain'] === 0) && !animated([1, 2, 3, 4].flatMap((n) => [`b${n}on`, `b${n}gain`]));
+  // 0.2.4: Smooth/Enhance at 0; the ExpressFX mixes at 0 % of the effect; a Reverb with only the dry sound at 0 dB.
+  if (fx.kind === 'smooth-enhance') return Math.round(fx.params.operation) === 0 && !animated(['operation']);
+  if (fx.kind === 'express-delay' || fx.kind === 'express-chorus' || fx.kind === 'express-flange') return fx.params.mix === 0 && !animated(['mix']);
+  if (fx.kind === 'reverb') return fx.params.dry === 0 && fx.params.wet <= -80 && fx.params.early <= -80 && !animated(['dry', 'wet', 'early']);
   return false;
 }
 
 /** Effects with memory: their output depends on earlier samples. */
-const hasMemory = (fx: AudioEffect): boolean => fx.kind === 'eq' || fx.kind === 'distortion' || fx.kind === 'track-gate' || fx.kind === 'track-compressor' || fx.kind === 'track-eq';
+const hasMemory = (fx: AudioEffect): boolean => LEGACY_MEMORY.has(fx.kind) || LONG_MEMORY.has(fx.kind);
+/** The effects with memory before 0.2.4: a fixed pre-roll of `LEGACY_HISTORY` seconds settles them (as it always did). */
+const LEGACY_MEMORY = new Set<AudioEffectKind>(['eq', 'distortion', 'track-gate', 'track-compressor', 'track-eq']);
+/** 0.2.4's effects with memory: each states how long its memory lasts (`effectHistory`). */
+const LONG_MEMORY = new Set<AudioEffectKind>(['reverb', 'smooth-enhance', 'chorus', 'express-delay', 'express-chorus', 'express-flange']);
+export const LEGACY_HISTORY = 1;
+/** The longest history a chain is given (seconds): memory older than this is treated as gone. */
+export const MAX_HISTORY = 60;
+
+/** One effect's history in seconds for parameters `q` (0.2.4 effects only). */
+function historyOf(fx: AudioEffect, q: Params): number {
+  switch (fx.kind) {
+    case 'reverb': return reverbHistory(q);
+    case 'smooth-enhance': return 0.05;
+    case 'chorus': return chorusHistory({ delayMs: Number(q.delay), depth: Number(q.depth), feedback: Number(q.feedback) });
+    case 'express-chorus': return chorusHistory({ delayMs: EXPRESS_CHORUS_MS, depth: Number(q.depth), feedback: 0 });
+    case 'express-delay': return expressDelayHistory(q);
+    case 'express-flange': return q.effect === 'wah' ? 0.05 : chorusHistory({ delayMs: 1, depth: 1, feedback: 0.5 });
+    default: return 0;
+  }
+}
+
+/**
+ * How many seconds of earlier input an effect's output depends on, to −96 dB (0: none): the
+ * longest over its static settings and every keyframe, so automation never cuts a tail short.
+ */
+export function effectHistory(fx: AudioEffect): number {
+  if (fx.bypass || neutralEffect(fx) || !LONG_MEMORY.has(fx.kind)) return 0;
+  let h = historyOf(fx, fx.params as Params);
+  for (const keys of Object.values(fx.anim ?? {})) for (const k of keys) h = Math.max(h, historyOf(fx, paramsAt(fx.params as Params, fx.anim, k.time)));
+  return Math.min(MAX_HISTORY, h);
+}
+
+/**
+ * A chain's history (0.2.4): the pre-roll its fixed segments need so that every sample is
+ * settled. Effects in a row add up (a delay feeding a reverb reaches back through both); the
+ * effects with memory before 0.2.4 keep their one second, so chains of them only are mixed
+ * exactly as before. At most `MAX_HISTORY` (beyond it the result is an approximation).
+ */
+export function chainHistory(chain: readonly AudioEffect[] | undefined): number {
+  if (!chain) return 0;
+  let legacy = false;
+  let sum = 0;
+  for (const fx of chain) {
+    if (fx.bypass || neutralEffect(fx)) continue;
+    if (LEGACY_MEMORY.has(fx.kind)) legacy = true;
+    else sum += effectHistory(fx);
+  }
+  if (sum <= 0) return legacy ? LEGACY_HISTORY : 0;
+  return Math.min(MAX_HISTORY, sum + (legacy ? LEGACY_HISTORY : 0));
+}
+
+/** The history of a chain's 0.2.4 effects alone (Audio Event FX add it to their own pre-roll). */
+export function longHistory(chain: readonly AudioEffect[]): number {
+  return Math.min(MAX_HISTORY, chain.reduce((s, fx) => s + effectHistory(fx), 0));
+}
+
+/** ExpressFX Chorus's voices swing around this delay. */
+export const EXPRESS_CHORUS_MS = 20;
+
+const frac = (x: number) => x - Math.floor(x);
+/** Automation steps between cached oscillator phases (about 5.5 s at 48 kHz). */
+const PHASE_MARK = 4096;
+const phaseMarks = new WeakMap<AudioEffect, { sr: number; id: string; marks: number[] }>();
+
+/**
+ * An oscillator's phase (turns) at sample `s` of its clock: the integral of its rate parameter
+ * `id` (Hz) from sample 0, the rate held over each automation step as the processing holds it,
+ * so it never restarts at a segment, a seek or a loop. Before 0 the first value holds.
+ */
+export function lfoPhase(fx: AudioEffect, id: string, s: number, tps: number): number {
+  const sr = Math.round(TICKS_PER_SECOND / tps);
+  const q = fx.params as Params;
+  if (!fx.anim?.[id]?.length) return frac((Number(q[id]) * s) / sr);
+  const rateAt = (point: number) => Number(paramsAt(q, fx.anim, Math.max(0, point) * tps)[id]);
+  if (s < 0) return frac((rateAt(0) * s) / sr);
+  let entry = phaseMarks.get(fx);
+  if (!entry || entry.sr !== sr || entry.id !== id) { entry = { sr, id, marks: [0] }; phaseMarks.set(fx, entry); }
+  const stepIdx = Math.floor(s / AUTOMATION_STEP);
+  const k = Math.floor(stepIdx / PHASE_MARK);
+  const marks = entry.marks;
+  while (marks.length <= k) {
+    const m = marks.length - 1;
+    let ph = marks[m];
+    for (let j = m * PHASE_MARK; j < (m + 1) * PHASE_MARK; j++) ph = frac(ph + (rateAt(j * AUTOMATION_STEP) * AUTOMATION_STEP) / sr);
+    marks.push(ph);
+  }
+  let ph = marks[k];
+  for (let j = k * PHASE_MARK; j < stepIdx; j++) ph = frac(ph + (rateAt(j * AUTOMATION_STEP) * AUTOMATION_STEP) / sr);
+  return frac(ph + (rateAt(stepIdx * AUTOMATION_STEP) * (s - stepIdx * AUTOMATION_STEP)) / sr);
+}
+
+const chorusSettings = (q: Params): ChorusSettings => ({
+  input: dbShare(Number(q.input), -60), dry: dbShare(Number(q.dry), -60), wet: dbShare(Number(q.wet), -60) * (q.invert === true ? -1 : 1),
+  voices: Number(q.size), rate: Number(q.rate), depth: Number(q.depth), feedback: Number(q.feedback) * (q.invertFeedback === true ? -1 : 1),
+  delayMs: Number(q.delay), cutoff: q.attenuate === true ? Number(q.cutoff) : null,
+});
+const expressChorusSettings = (q: Params): ChorusSettings => ({
+  input: 1, dry: 1, wet: Math.max(0, Math.min(1, Number(q.mix))), voices: Number(q.size), rate: Number(q.rate), depth: Number(q.depth), feedback: 0, delayMs: EXPRESS_CHORUS_MS, cutoff: null,
+});
+
+/** Runs one of 0.2.4's effects with memory over the call (from silence at `start`). */
+function applyLong(fx: AudioEffect, start: number, frames: number, tps: number, l: Float32Array, r: Float32Array): void {
+  const sr = Math.round(TICKS_PER_SECOND / tps);
+  const step: Stepper = (each) => stepParams(fx, start, tps, each, frames);
+  switch (fx.kind) {
+    case 'reverb': applyReverb(step, sr, l, r, fx.anim ? paramsAt(fx.params as Params, fx.anim, start * tps) : (fx.params as Params)); return;
+    case 'smooth-enhance': applySmoothEnhance(step, sr, l, r); return;
+    case 'chorus': applyChorus(step, sr, l, r, chorusSettings, lfoPhase(fx, 'rate', start, tps)); return;
+    case 'express-chorus': applyChorus(step, sr, l, r, expressChorusSettings, lfoPhase(fx, 'rate', start, tps), true); return;
+    case 'express-delay': applyExpressDelay(step, sr, l, r); return;
+    case 'express-flange': applyExpressFlange(step, sr, l, r, lfoPhase(fx, 'rate', start, tps)); return;
+    default:
+  }
+}
 
 /** Whether a chain has an active effect with memory (Parametric EQ, Distortion, the dynamics and Track EQ): such tracks are mixed in fixed segments. */
 export const statefulChain = (chain: readonly AudioEffect[] | undefined): boolean => !!chain && chain.some((fx) => !fx.bypass && hasMemory(fx) && !neutralEffect(fx));
@@ -362,6 +579,7 @@ export function applyAudioChain(chain: readonly AudioEffect[], start: number, fr
     else if (fx.kind === 'track-gate' || fx.kind === 'track-compressor') applyDynamics(fx, start, frames, tps, l, r);
     else if (fx.kind === 'distortion') applyDistortion(fx, start, frames, tps, l, r);
     else if (fx.kind === 'express-distortion') applyExpressDistortion(fx, start, frames, tps, l, r);
+    else if (LONG_MEMORY.has(fx.kind)) applyLong(fx, start, frames, tps, l, r);
     // Pitch Shift changes the sound's timing: the event renderer runs it (`audio/eventFx.ts`).
   }
   if (run.length) applyMatrices(run, start, frames, tps, l, r);

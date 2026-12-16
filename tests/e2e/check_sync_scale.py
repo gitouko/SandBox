@@ -6,7 +6,7 @@ with sync_playwright() as p:
     srv = serve(); b, page, logs = launch(p)
     page.goto(f'http://127.0.0.1:{srv.server_port}/index.html'); page.wait_for_function('window.sandbox')
     ids = page.evaluate(IMPORT_JS, ['rotated.mp4', 'sync.mp4', 'clipA.mp4'])
-    page.get_by_role('button', name='Keep').click()
+    page.get_by_role('button', name='Keep', exact=True).click()
     ROT, SYNC, A = ids
     # Rotated phone-style video: displayed portrait, pillarboxed in the 16:9 frame.
     page.evaluate(f"window.sandbox.app.insertAsset('{ROT}', 0)")

@@ -143,6 +143,8 @@ export function activeEnvelope(envs: readonly TrackEnvelope[] | undefined, kind:
 
 export function addEnvelopePoint(env: TrackEnvelope, t: Ticks, value?: number): TrackEnvelope {
   const discrete = ENVELOPE_INFO[env.kind].discrete;
+  // An empty envelope (a new automation) starts at the kind's neutral level.
+  if (!env.points.length) return { ...env, points: [{ time: t, interp: discrete ? 'hold' : 'linear', value: clampEnvelopeValue(env.kind, value ?? ENVELOPE_INFO[env.kind].initial) }] };
   let points = insertKey(env.points, t, (k) => k.value, (base, v) => ({ ...base, time: t, value: v }));
   if (value !== undefined) points = points.map((p) => (p.time === t ? { ...p, value: clampEnvelopeValue(env.kind, value) } : p));
   if (discrete) points = points.map((p) => ({ ...p, interp: 'hold' as Interp }));

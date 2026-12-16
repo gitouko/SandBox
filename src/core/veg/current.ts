@@ -29,9 +29,11 @@
  * as missing history, never as "nothing unsupported".
  */
 
-import type { Id, NativeRecord, OriginalFinding, OriginalImport, Project, Track } from '../model.ts';
+import type { Id, NativeRecord, OriginalFinding, OriginalImport, Project, TimelineEvent, Track } from '../model.ts';
 import type { CompatItem, CompatLocation, CompatStatus, ImportReport } from './import.ts';
-import { videoFxIdentity } from './catalog.ts';
+import { compositorIdentity, videoFxIdentity } from './catalog.ts';
+import { COMPOSITE_LABELS } from '../compositing.ts';
+import { COMPOSITOR_INFO } from '../compositors.ts';
 import { maskFindings, maskShape } from './nativeMask.ts';
 
 export const ORIGINAL_SCHEMA = 1;
@@ -96,7 +98,7 @@ export interface CurrentReport {
 const RECOMPUTED = new Set([
   'fx-mapped', 'fx-inferred', 'fx-unsupported', 'track-fx-unsupported', 'track-audio-fx', 'track-audio-fx-mapped', 'track-audio-fx-neutral', 'track-audio-fx-default',
   'track-audio-fx-pitch', 'audio-event-fx', 'audio-event-fx-mapped', 'transition', 'pan-mask', 'pan-mask-off', 'composite-custom', 'track-flags', 'takes', 'gen-unsupported',
-  'output-fx', 'track-fx-mapped', 'track-envelope', 'event-envelope',
+  'output-fx', 'track-fx-mapped', 'track-envelope', 'event-envelope', 'composite-custom-mapped', 'composite-custom-known', 'gen-test-pattern',
 ]);
 
 class Items {
@@ -114,6 +116,7 @@ class Items {
 function effectIds(p: Project): Set<Id> {
   const ids = new Set<Id>();
   for (const fx of p.outputEffects ?? []) ids.add(fx.id);
+  for (const fx of p.master?.effects ?? []) ids.add(fx.id);
   for (const a of Object.values(p.assets)) for (const fx of a.effects ?? []) ids.add(fx.id);
   for (const t of p.tracks) {
     for (const fx of t.videoEffects ?? []) ids.add(fx.id);
@@ -157,11 +160,12 @@ export function currentCompatibility(p: Project): CurrentReport | null {
   p.tracks.forEach((t, i) => { for (const e of t.events) eventPlace.set(e.id, { track: i, event: e.id, time: e.start }); });
 
   const scopeName = (r: NativeRecord, where: 'event' | 'track' | 'output', track?: Track): string => {
-    if (where === 'output') return 'Video Output FX';
+    // Project-level records (0.2.4): video plug-ins are the Video Output FX, audio ones the master bus's.
+    if (where === 'output') return r.kind === 'audio-fx' ? 'Master Audio FX' : 'Video Output FX';
     if (where === 'track') return track?.type === 'audio' ? 'Audio Track FX' : 'Video Track FX';
     return r.kind === 'audio-fx' ? 'Audio Event FX' : 'Event FX';
   };
-  const record = (r: NativeRecord, where: 'event' | 'track' | 'output', loc: CompatLocation | undefined, track?: Track) => {
+  const record = (r: NativeRecord, where: 'event' | 'track' | 'output', loc: CompatLocation | undefined, track?: Track, event?: TimelineEvent) => {
     if (r.kind === 'video-fx' || r.kind === 'audio-fx') {
       const scope = scopeName(r, where, track);
       if (r.mapped && ids.has(r.mapped)) {
@@ -178,7 +182,24 @@ export function currentCompatibility(p: Project): CurrentReport | null {
       return;
     }
     if (r.kind === 'transition') { items.add('transition', 'preserved', 'processing', 'Transition plug-in kept; the fade plays as a dissolve', loc, r.plugin); return; }
-    if (r.kind === 'compositor') { items.add('composite-custom', 'unsupported', 'processing', 'Custom track compositing by an unidentified compositor plug-in: Source Alpha is used, the class is kept', loc, r.plugin); return; }
+    if (r.kind === 'compositor') {
+      const known = compositorIdentity(r.plugin);
+      const mode = track?.compositeMode ?? 'source-alpha';
+      // 0.2.4: a class whose mode is established composites as that mode (at import, or after Re-evaluate);
+      // a mode the user chose since is the user's.
+      if (r.mapped && mode === r.mapped) items.add('composite-custom-mapped', 'implemented', 'processing', `Custom compositor class composited as ${COMPOSITE_LABELS[mode]}${r.recovered ? ' — recovered after the import' : ''} (${known?.evidence ?? 'mapped'}; not yet compared with VEGAS renders)`, loc, r.plugin);
+      else if (r.mapped) items.add('composite-custom-changed', 'preserved', 'processing', `Custom compositor class (composited as ${COMPOSITE_LABELS[r.mapped as keyof typeof COMPOSITE_LABELS] ?? r.mapped} at first): the track's mode was changed since (${COMPOSITE_LABELS[mode]}); the class is kept`, loc, r.plugin);
+      else if (known?.compositor) items.add('composite-custom-known', 'preserved', 'processing', `Custom track compositing by ${known.name}: identified, settings layout not established; the class is kept (${track?.compositor ? `the track now uses SandBox's ${COMPOSITOR_INFO[track.compositor.kind].name}` : 'Source Alpha is used'})`, loc, r.plugin);
+      else if (known?.mode) items.add('composite-custom', 'unsupported', 'processing', `Custom compositor class SandBox now composites as ${COMPOSITE_LABELS[known.mode]}, not applied in this project yet: Source Alpha is used (Re-evaluate Native Compatibility applies it)`, loc, r.plugin);
+      else items.add('composite-custom', 'unsupported', 'processing', 'Custom track compositing by an unidentified compositor plug-in: Source Alpha is used, the class is kept', loc, r.plugin);
+      return;
+    }
+    if (r.kind === 'generator' && r.mapped === 'test-pattern') {
+      // 0.2.4: generated while the event still shows it; media the user put there since is theirs.
+      const shown = event?.type === 'video' && event.source.kind === 'generated' && event.source.generator === 'test-pattern';
+      items.add(shown ? 'gen-test-pattern' : 'gen-replaced', shown ? 'inferred' : 'preserved', 'media', shown ? `${r.name}: generated by SandBox's Test Pattern${r.recovered ? ' — recovered after the import' : ''} (pattern read from the number VEGAS stores; drawn SandBox's way, not compared with VEGAS renders)` : `${r.name}: the event shows other media now; the native settings are kept`, loc, r.plugin);
+      return;
+    }
     if (r.kind === 'generator') { items.add('gen-kept', r.mapped ? 'implemented' : 'unsupported', 'processing', r.mapped ? `${r.name}: generated by SandBox` : `${r.name} (generated media): kept, not generated (the event shows nothing)`, loc, r.plugin); return; }
     if (r.kind === 'take') { items.add('takes', 'preserved', 'structure', 'Alternative takes kept (the active one plays)', loc); return; }
     if (r.kind === 'track-motion') return; // its parts are reported from the original findings below
@@ -196,7 +217,7 @@ export function currentCompatibility(p: Project): CurrentReport | null {
     }
     for (const e of t.events) {
       const loc = { track: ti, event: e.id, time: e.start };
-      for (const r of e.native?.records ?? []) record(r, 'event', loc, t);
+      for (const r of e.native?.records ?? []) record(r, 'event', loc, t, e);
       const mask = e.native?.mask;
       // Masks (0.2.3): applied, recovered, switched off, removed by the user, kept unapplied — from the event now.
       if (mask) for (const f of maskFindings(mask, e.type === 'video' ? e.panCrop.mask : undefined)) items.add(f.code, f.status, f.area, f.title, loc, maskShape(mask));

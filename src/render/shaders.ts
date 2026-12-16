@@ -278,7 +278,7 @@ void main() {
  */
 export const GENERATE = `#version 300 es
 precision highp float;
-uniform int u_kind;         // 0 solid color, 1 gradient, 2 checkerboard, 3 shape
+uniform int u_kind;         // 0 solid color, 1 gradient, 2 checkerboard, 3 shape, 4 test pattern (u_a.x pattern, u_a.y level)
 uniform vec2 u_frame;
 uniform vec2 u_scale;
 uniform vec4 u_c1;          // straight RGBA
@@ -287,9 +287,49 @@ uniform vec4 u_a;           // gradient: mode, angle (rad), size, extent | check
 uniform vec4 u_b;           // gradient: cx, cy, half diagonal | checker: rotation (rad) | shape: kind, opacity
 out vec4 o;
 vec4 premul(vec4 c, float k) { float a = clamp(c.a, 0.0, 1.0) * k; return vec4(clamp(c.rgb, 0.0, 1.0) * a, a); }
+// Test Pattern (generators.ts testPatternPixel).
+vec4 bar(int i, float white, float L) {
+  vec3 b = i == 0 ? vec3(1.0) : i == 1 ? vec3(1.0, 1.0, 0.0) : i == 2 ? vec3(0.0, 1.0, 1.0) : i == 3 ? vec3(0.0, 1.0, 0.0) : i == 4 ? vec3(1.0, 0.0, 1.0) : i == 5 ? vec3(1.0, 0.0, 0.0) : i == 6 ? vec3(0.0, 0.0, 1.0) : vec3(0.0);
+  return vec4(b * (i == 0 ? white : L), 1.0);
+}
+vec3 hueRgb(float t) {
+  vec3 k = mod(vec3(5.0, 3.0, 1.0) + t * 6.0, 6.0);
+  return 1.0 - clamp(min(k, 4.0 - k), 0.0, 1.0);
+}
+vec4 testPattern(int pat, float L, vec2 p) {
+  float u = p.x / u_frame.x, v = p.y / u_frame.y;
+  if (pat == 0) {
+    int i = min(6, int(floor(u * 7.0)));
+    if (v < 2.0 / 3.0) return bar(i, L, L);
+    if (v < 0.75) return i % 2 == 1 ? vec4(0.0, 0.0, 0.0, 1.0) : bar(6 - i, L, L);
+    float q = u * 28.0;
+    if (q < 5.0) return vec4(0.0, 0.129, 0.298, 1.0);
+    if (q < 10.0) return vec4(1.0);
+    if (q < 15.0) return vec4(0.196, 0.0, 0.416, 1.0);
+    if (q < 20.0) return vec4(0.0, 0.0, 0.0, 1.0);
+    float pl = u * 21.0;
+    if (pl < 16.0) return vec4(0.0, 0.0, 0.0, 1.0);
+    if (pl < 17.0) return vec4(vec3(0.035), 1.0);
+    if (pl < 18.0) return vec4(vec3(0.07), 1.0);
+    return vec4(0.0, 0.0, 0.0, 1.0);
+  }
+  if (pat == 1 || pat == 3) return bar(min(7, int(floor(u * 8.0))), 1.0, L);
+  if (pat == 2) return bar(min(6, int(floor(u * 7.0))), L, L);
+  if (pat >= 4 && pat <= 6) {
+    if (u < 0.1 || u > 0.9) return vec4(0.0, 0.0, 0.0, 1.0);
+    if (pat == 4) return vec4(1.0);
+    if (pat == 5) return vec4(L, L, 0.0, 1.0);
+    float c = (u - 0.1) / 0.8;
+    return c > 0.35 && c < 0.65 && v > 0.3 && v < 0.7 ? vec4(vec3(c < 0.45 ? 0.0 : c < 0.55 ? 0.035 : 0.07), 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
+  }
+  if (pat == 7) return vec4(vec3(clamp(u, 0.0, 1.0)), 1.0);
+  return vec4(hueRgb(u) * (1.0 - v), 1.0);
+}
+
 void main() {
   vec2 p = gl_FragCoord.xy / u_scale;
   if (u_kind == 0) { o = premul(u_c1, 1.0); return; }
+  if (u_kind == 4) { o = premul(testPattern(int(u_a.x), u_a.y, p), 1.0); return; }
   if (u_kind == 1) {
     vec2 d = p - u_b.xy * u_frame;
     float t;
@@ -592,3 +632,517 @@ uniform vec4 u_color;     // premultiplied
 uniform float u_amount;
 out vec4 o;
 void main() { o = u_color * (texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0).a * u_amount); }`;
+
+/**
+ * 0.2.4's video effects (`core/effects024.ts` is the CPU reference this mirrors line by line).
+ * Positions are frame pixels from the top left. u_kind indexes KINDS_024; 100 is Glow's
+ * extraction pass, 101 Unsharp Mask's and 102 Glow's combination with the blurred u_aux.
+ */
+export const FX24 = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform sampler2D u_aux;
+uniform float u_scale;
+uniform vec2 u_frame;
+uniform int u_kind;
+uniform float u_time;
+uniform float u_p[24];
+uniform vec4 u_c[6];
+uniform vec4 u_el[24];
+out vec4 o;
+
+const float PI = 3.14159265358979;
+vec4 at(vec2 p) {
+  vec2 size = u_frame * u_scale;
+  vec2 r = clamp(p * u_scale, vec2(0.5), size - 0.5);
+  return texture(u_tex, r / vec2(textureSize(u_tex, 0)));
+}
+vec4 straight(vec4 c) { return c.a > 1e-6 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); }
+vec4 premul(vec3 rgb, float a) { return vec4(clamp(rgb, 0.0, 1.0) * a, a); }
+float luma(vec3 c) { return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b; }
+float smooth_(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
+float hash3(int x, int y, int z) {
+  uint h = (uint(x) * 0x8da6b343u) ^ (uint(y) * 0xd8163841u) ^ (uint(z) * 0xcb1ab31fu);
+  h = (h ^ (h >> 16)) * 0x7feb352du;
+  h = (h ^ (h >> 15)) * 0x846ca68bu;
+  h = h ^ (h >> 16);
+  return float(h) / 4294967296.0;
+}
+vec3 hsl2rgb(vec3 c) {
+  float l = c.z, s = c.y;
+  float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+  float pp = 2.0 * l - q;
+  vec3 t = fract(vec3(c.x + 1.0 / 3.0, c.x, c.x - 1.0 / 3.0));
+  vec3 r;
+  for (int i = 0; i < 3; i++) {
+    float v = t[i];
+    r[i] = v < 1.0 / 6.0 ? pp + (q - pp) * 6.0 * v : v < 0.5 ? q : v < 2.0 / 3.0 ? pp + (q - pp) * (2.0 / 3.0 - v) * 6.0 : pp;
+  }
+  return r;
+}
+vec3 rgb2hsl(vec3 c) {
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+  float l = (mx + mn) * 0.5, d = mx - mn;
+  if (d <= 1e-7) return vec3(0.0, 0.0, l);
+  float s = l <= 0.5 ? d / (mx + mn) : d / (2.0 - mx - mn);
+  float h;
+  if (mx == c.r) h = mod(mod((c.g - c.b) / d, 6.0) + 6.0, 6.0);
+  else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+  else h = (c.r - c.g) / d + 4.0;
+  return vec3(h / 6.0, s, l);
+}
+float tri(int dir, float sx, float sy) {
+  float a = sx, b = sy;
+  if (dir == 1) { a = -sy; b = sx; } else if (dir == 2) { b = -sy; } else if (dir == 3) { a = sy; b = -sx; }
+  float qx = abs(a), qy = -b - 0.25;
+  return max(qx * sqrt(3.0) * 0.5 + qy * 0.5, -qy) - 0.5;
+}
+float boxSd(float x, float y, float bx, float by) { float qx = abs(x) - bx, qy = abs(y) - by; return length(max(vec2(qx, qy), 0.0)) + min(max(qx, qy), 0.0); }
+float shapeSd(int k, float x, float y) {
+  if (k == 0) return length(vec2(x, y)) - 1.0;
+  if (k == 1) return (length(vec2(x / 1.5, y)) - 1.0) * 1.2;
+  if (k == 2) return (length(vec2(x, y / 1.5)) - 1.0) * 1.2;
+  if (k == 3) return boxSd(x, y, 1.5, 1.0);
+  if (k == 4) return (abs(x) + abs(y) - 1.0) / sqrt(2.0);
+  if (k == 5) return boxSd(x, y, 1.0, 1.0);
+  if (k <= 9) return tri(k - 6, x, y);
+  int d = k - 10;
+  return max(tri(d, x, y), -tri(d, x * 1.7 + (d == 1 ? 1.1 : d == 3 ? -1.1 : 0.0), y * 1.7 + (d == 0 ? 1.1 : d == 2 ? -1.1 : 0.0)));
+}
+float softCurve(float v, float k) {
+  float c = clamp(v, 0.0, 1.0);
+  if (k >= 0.0) return c + (c * c * (3.0 - 2.0 * c) - c) * k;
+  float inv = 0.5 - sin(asin(clamp(1.0 - 2.0 * c, -1.0, 1.0)) / 3.0);
+  return c + (inv - c) * -k;
+}
+
+void main() {
+  vec2 p = gl_FragCoord.xy / u_scale;
+  float x = p.x, y = p.y, w = u_frame.x, h = u_frame.y;
+  vec4 own = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0);
+  int k = u_kind;
+  if (k == 0 || k == 9) {
+    float dx = (x - u_p[0]) / u_p[2], dy = (y - u_p[1]) / u_p[3];
+    float rho = length(vec2(dx, dy));
+    if (rho >= 1.0 || rho < 1e-9) { o = own; return; }
+    if (k == 0) {
+      float th = u_p[4] * 2.0 * PI * (1.0 - rho) * (1.0 - rho);
+      float cs = cos(th), sn = sin(th);
+      o = at(vec2(u_p[0] + (dx * cs + dy * sn) * u_p[2], u_p[1] + (-dx * sn + dy * cs) * u_p[3]));
+      return;
+    }
+    float a = clamp(u_p[4], -1.0, 1.0);
+    float rs = a >= 0.0 ? pow(rho, 1.0 + a) : pow(rho, 1.0 / (1.0 - a));
+    o = at(vec2(u_p[0] + dx / rho * rs * u_p[2], u_p[1] + dy / rho * rs * u_p[3]));
+    return;
+  }
+  if (k == 1) {
+    vec4 s = straight(own);
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    float l = luma(s.rgb);
+    int n = int(u_p[5]);
+    vec4 g = u_c[0];
+    if (l >= u_p[n - 1]) g = u_c[n - 1];
+    else for (int i = 0; i < 4; i++) {
+      if (i + 1 >= n) break;
+      if (l >= u_p[i] && l <= u_p[i + 1]) {
+        float t = u_p[i + 1] - u_p[i] > 1e-6 ? (l - u_p[i]) / (u_p[i + 1] - u_p[i]) : 1.0;
+        g = mix(u_c[i], u_c[i + 1], t);
+        break;
+      }
+    }
+    float m = u_p[6] * g.a;
+    o = premul(s.rgb + (g.rgb - s.rgb) * m, s.a);
+    return;
+  }
+  if (k == 2) {
+    vec4 s = straight(own);
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    float acc = 0.0;
+    for (int j = 1; j <= 48; j++) {
+      float f = u_p[3] * float(j) / 48.0;
+      vec4 q = straight(at(vec2(x + (u_p[0] - x) * f, y + (u_p[1] - y) * f)));
+      acc += max(0.0, luma(q.rgb) - u_p[4]) / max(1e-3, 1.0 - u_p[4]) * q.a * (1.0 - float(j) / 49.0);
+    }
+    float amt = acc / 48.0 * u_p[2] * 2.0;
+    o = premul(s.rgb + u_c[0].rgb * u_c[0].a * amt, s.a);
+    return;
+  }
+  if (k == 3) {
+    vec4 s = straight(own);
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    vec3 r = vec3(softCurve(s.r, u_p[0]), softCurve(s.g, u_p[0]), softCurve(s.b, u_p[0]));
+    float l = luma(r);
+    r = l + (r - l) * u_p[1];
+    float v = smooth_(u_p[3], 1.0001, length(vec2((x - w * 0.5) / (w * 0.5), (y - h * 0.5) / (h * 0.5))) / sqrt(2.0)) * u_p[2];
+    o = premul(r * (1.0 - v), s.a);
+    return;
+  }
+  if (k == 4) {
+    vec4 s = straight(own);
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    if (u_p[1] > 0.5) { o = premul((luma(s.rgb) >= u_p[0] ? u_c[1] : u_c[0]).rgb, s.a); return; }
+    o = premul(vec3(s.r >= u_p[0] ? 1.0 : 0.0, s.g >= u_p[0] ? 1.0 : 0.0, s.b >= u_p[0] ? 1.0 : 0.0), s.a);
+    return;
+  }
+  if (k == 5) {
+    float dx = u_p[3] * sin(2.0 * PI * (u_p[1] * (y / h) + u_p[5]));
+    float dy = u_p[2] * sin(2.0 * PI * (u_p[0] * (x / w) + u_p[4]));
+    o = at(vec2(x - dx, y - dy));
+    return;
+  }
+  if (k == 6) {
+    float lx = mod(x - u_p[0] + u_p[2] * 0.5, u_p[2]) - u_p[2] * 0.5;
+    float ly = mod(y - u_p[1] + u_p[3] * 0.5, u_p[3]) - u_p[3] * 0.5;
+    float sd = shapeSd(int(u_p[5]), lx / u_p[4], ly / u_p[4]) * u_p[4];
+    float f = max(0.5, u_p[7]);
+    float inside = 1.0 - smooth_(-f, f, sd);
+    float band = u_p[8] > 0.0 ? smooth_(-0.5, 0.5, sd) * (1.0 - smooth_(u_p[8] - 0.5, u_p[8] + 0.5, sd)) : 0.0;
+    vec4 border = vec4(u_c[0].rgb, 1.0);
+    if (u_p[6] < 0.5) { o = own * inside + border * band; return; }
+    o = own * (1.0 - inside) * (1.0 - band) + border * band;
+    return;
+  }
+  if (k == 7) {
+    if (u_p[3] <= 0.0) { o = own; return; }
+    float dx = x - u_p[0], dy = y - u_p[1];
+    float r = length(vec2(dx, dy));
+    float phi = atan(dy, dx);
+    if (u_p[2] < 0.5) {
+      float n = max(3.0, floor(720.0 * (1.0 - u_p[3]) + 6.0 * u_p[3] + 0.5));
+      float st = 2.0 * PI / n;
+      float q = (floor(phi / st) + 0.5) * st;
+      o = at(vec2(u_p[0] + r * cos(q), u_p[1] + r * sin(q)));
+      return;
+    }
+    float ring = max(1.0, u_p[3] * u_p[4] * 0.25);
+    float rq = (floor(r / ring) + 0.5) * ring;
+    o = at(vec2(u_p[0] + rq * cos(phi), u_p[1] + rq * sin(phi)));
+    return;
+  }
+  if (k == 8) {
+    int frame = int(floor(u_time * 60.0));
+    float sy = y + u_p[3] * u_time * h;
+    sy -= floor(sy / h) * h;
+    int line = int(floor(sy / 2.0));
+    float sx = x + u_p[4] * w * 0.02 * (hash3(line, frame, 7) - 0.5) * 2.0;
+    vec4 c = straight(at(vec2(sx, sy)));
+    vec4 l0 = straight(at(vec2(sx - 2.0, sy)));
+    vec4 r0 = straight(at(vec2(sx + 2.0, sy)));
+    c.rgb += ((l0.rgb + r0.rgb) * 0.5 - c.rgb) * (u_p[5] * 0.5);
+    float scan = 1.0 - u_p[0] * 0.5 * (1.0 + cos(2.0 * PI * y / u_p[1]));
+    float n = (hash3(int(floor(x)), int(floor(y)), frame) - 0.5) * u_p[2];
+    o = premul((c.rgb + u_p[6] * c.rgb * c.rgb) * scan + n, c.a);
+    return;
+  }
+  if (k == 11) {
+    float X = (floor(x / u_p[0]) + 0.5) * u_p[0];
+    float Y = (floor(y / u_p[1]) + 0.5) * u_p[1];
+    o = at(vec2(min(w - 0.5, X), min(h - 0.5, Y)));
+    return;
+  }
+  if (k == 13) {
+    int frame = int(floor(u_time * 24.0));
+    float jy = u_p[1] * (hash3(frame, 1, 11) - 0.5) * 2.0;
+    vec4 s = straight(at(vec2(x, y + jy)));
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    float l = luma(s.rgb);
+    vec3 c = s.rgb + (l * u_c[0].rgb - s.rgb) * u_p[5];
+    float fl = 1.0 + u_p[2] * 0.3 * (hash3(frame, 2, 11) - 0.5) * 2.0;
+    float g = u_p[0] * 0.25 * (hash3(int(floor(x)), int(floor(y)), frame) - 0.5);
+    int cx = int(floor(x / 32.0)), cy = int(floor(y / 32.0));
+    float dust = 0.0;
+    if (hash3(cx, cy, frame + 101) < u_p[3] * 0.05) {
+      float px = (float(cx) + hash3(cx, cy, frame + 102)) * 32.0;
+      float py = (float(cy) + hash3(cx, cy, frame + 103)) * 32.0;
+      float r = 1.0 + 2.0 * hash3(cx, cy, frame + 104);
+      dust = 1.0 - smooth_(r - 0.5, r + 0.5, length(vec2(x - px, y - py)));
+    }
+    float scratch = 0.0;
+    for (int i = 0; i < 3; i++) {
+      if (hash3(frame, i, 21) < u_p[4] * 0.5) {
+        float lx = hash3(frame, i, 22) * w;
+        scratch = max(scratch, 1.0 - smooth_(0.5, 1.5, abs(x - lx)));
+      }
+    }
+    o = premul((c * fl + g) * (1.0 - 0.8 * dust) * (1.0 - 0.5 * scratch), s.a);
+    return;
+  }
+  if (k == 14) {
+    vec4 s = straight(own);
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    vec3 hsl = rgb2hsl(clamp(s.rgb, 0.0, 1.0));
+    float sm = u_p[8];
+    float dh = abs(hsl.x - u_p[0]);
+    dh = min(dh, 1.0 - dh);
+    float mh = 1.0 - smooth_(u_p[3], u_p[3] + sm / 6.0 + 1e-4, dh);
+    float bs = smooth_(u_p[4] - sm * 0.1 - 1e-4, u_p[4], hsl.y) * (1.0 - smooth_(u_p[5], u_p[5] + sm * 0.1 + 1e-4, hsl.y));
+    float bl = smooth_(u_p[6] - sm * 0.1 - 1e-4, u_p[6], hsl.z) * (1.0 - smooth_(u_p[7], u_p[7] + sm * 0.1 + 1e-4, hsl.z));
+    float m = mh * bs * bl;
+    if (u_p[14] > 0.5) m = 1.0 - m;
+    if (u_p[15] > 0.5) { o = premul(vec3(m), s.a); return; }
+    vec3 r = hsl2rgb(vec3(fract(hsl.x + u_p[9]), hsl.y * u_p[10], hsl.z));
+    r = pow(max(vec3(0.0), clamp(r, 0.0, 1.0) * u_p[11] + u_p[12]), vec3(1.0 / u_p[13]));
+    o = premul(s.rgb + (r - s.rgb) * m, s.a);
+    return;
+  }
+  if (k == 15) {
+    vec4 s = straight(own);
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    float l = clamp(luma(s.rgb), 0.0, 1.0);
+    vec3 t = u_c[0].rgb;
+    vec3 tone = l < 0.5 ? 2.0 * l * t : t + (2.0 * l - 1.0) * (1.0 - t);
+    o = premul(s.rgb + (tone - s.rgb) * u_p[0], s.a);
+    return;
+  }
+  if (k == 16) {
+    vec4 s = straight(own);
+    float acc = 0.0;
+    int rays = int(floor(u_p[1] + 0.5));
+    for (int r = 0; r < 16; r++) {
+      if (r >= rays) break;
+      float a = u_p[3] + 2.0 * PI * float(r) / float(rays);
+      vec2 d = vec2(cos(a), sin(a));
+      for (int j = 1; j <= 16; j++) {
+        vec4 q = straight(at(p - d * (u_p[2] * float(j) / 16.0)));
+        acc += max(0.0, luma(q.rgb) - u_p[0]) / max(1e-3, 1.0 - u_p[0]) * q.a * (1.0 - float(j) / 17.0);
+      }
+    }
+    float amt = acc / 16.0 * u_p[4];
+    vec4 sc = u_c[0];
+    o = vec4(clamp(own.rgb + sc.rgb * sc.a * amt, 0.0, 1.0), clamp(s.a + amt * sc.a, 0.0, 1.0));
+    return;
+  }
+  if (k == 17) {
+    vec4 lc = u_c[0];
+    float d0 = length(vec2(x - u_p[0], y - u_p[1])) / max(1.0, u_p[5] * 0.08);
+    float glow = exp(-d0 * d0) + 0.25 * exp(-d0 * 0.8);
+    vec3 add = lc.rgb * glow;
+    int n = int(floor(u_p[8] + 0.5));
+    for (int i = 0; i < 24; i++) {
+      if (i >= n) break;
+      vec4 e = u_el[i];
+      float ex = u_p[0] + (u_p[6] - u_p[0]) * (1.0 + e.x);
+      float ey = u_p[1] + (u_p[7] - u_p[1]) * (1.0 + e.x);
+      float r = e.y * u_p[5] * 0.5 + 1.0;
+      float disc = (1.0 - smooth_(r * 0.7, r, length(vec2(x - ex, y - ey)))) * e.z;
+      vec3 hue = hsl2rgb(vec3(e.w, 0.6, 0.6));
+      add += disc * (hue + (lc.rgb - hue) * u_p[2]);
+    }
+    float m = u_p[3] * u_p[4];
+    o = vec4(clamp(own.rgb + add * m, 0.0, 1.0), clamp(own.a + max(add.r, max(add.g, add.b)) * m, 0.0, 1.0));
+    return;
+  }
+  if (k == 18) {
+    float d = min(min(x, y), min(w - x, h - y));
+    vec4 bc = u_c[0];
+    if (u_p[0] > 1.5 || u_p[0] < 0.5) {
+      float m = (u_p[0] > 1.5 ? 1.0 - smooth_(u_p[1] - 0.5, u_p[1] + 0.5, d) : 1.0 - smooth_(0.0, u_p[1], d)) * bc.a;
+      o = vec4(own.rgb + (bc.rgb - own.rgb) * m, own.a + (1.0 - own.a) * m);
+      return;
+    }
+    if (d >= u_p[1]) { o = own; return; }
+    float nx = d == x ? -1.0 : d == w - x ? 1.0 : 0.0;
+    float ny = d == y ? -1.0 : d == h - y ? 1.0 : 0.0;
+    float shade = nx * cos(u_p[2]) + ny * -sin(u_p[2]);
+    vec4 s = straight(own);
+    o = premul(s.rgb * (1.0 + 0.6 * shade * (1.0 - d / u_p[1])), s.a);
+    return;
+  }
+  if (k == 100) {
+    vec4 c = straight(own);
+    float b = max(0.0, luma(c.rgb) - u_p[0]) / max(1e-3, 1.0 - u_p[0]) * c.a * u_c[0].a;
+    o = vec4(clamp(c.rgb * u_c[0].rgb, 0.0, 1.0) * b, b);
+    return;
+  }
+  vec4 b = texelFetch(u_aux, ivec2(gl_FragCoord.xy), 0);
+  if (k == 101) {
+    vec4 s = straight(own);
+    if (s.a <= 0.0) { o = vec4(0.0); return; }
+    vec4 bs = straight(b);
+    float diff = luma(s.rgb) - luma(bs.rgb);
+    if (abs(diff) < u_p[2]) { o = own; return; }
+    o = premul(s.rgb + u_p[0] * (s.rgb - bs.rgb), s.a);
+    return;
+  }
+  if (k == 102) { o = clamp(own + b * u_p[2], 0.0, 1.0); return; }
+  o = own;
+}`;
+
+/**
+ * Custom compositors (0.2.4; `core/compositors.ts` is the reference). Inputs:
+ * u_below (what is below: the base the track's Level mixes back to), u_src
+ * (the input drawn), u_map (the input that guides), u_heights (Height Map's
+ * smoothed heights in r). Positions are frame pixels, top-down
+ * (gl_FragCoord / u_scale; targets are y-down). Reads are bilinear between
+ * pixel centres with texelFetch: the drawn input transparent outside or
+ * tiled (wrap), the guiding inputs with edges held.
+ */
+export const CUSTOM_COMPOSITE = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D u_below;
+uniform sampler2D u_src;
+uniform sampler2D u_map;
+uniform sampler2D u_heights;
+uniform float u_scale;
+uniform vec2 u_frame;
+uniform ivec2 u_rs;          // render size
+uniform int u_kind;          // 0 displacement, 1 height, 2 bump
+uniform float u_level;
+uniform vec4 u_a;            // displacement: reach x, reach y (frame px), x channel, y channel | bump: source xyz, light type
+uniform vec4 u_b;            // displacement: alpha scales, wrap | height: channel, invert, alpha scales, wrap | bump: destination xy, focus, shininess
+uniform vec4 u_c;            // height: amplitude (px), elevation depth (px), height scale | bump: intensity, ambience, height, channel
+uniform vec4 u_d;            // bump: white is high
+uniform int u_packed;        // Height Map: heights in 16-bit fixed point (r, g)
+out vec4 o;
+
+int wrapI(int i, int s) { return i - s * int(floor(float(i) / float(s))); }
+vec4 texelEdge(sampler2D t, ivec2 i, bool wrap) {
+  if (wrap) i = ivec2(wrapI(i.x, u_rs.x), wrapI(i.y, u_rs.y));
+  else if (i.x < 0 || i.y < 0 || i.x >= u_rs.x || i.y >= u_rs.y) return vec4(0.0);
+  return texelFetch(t, i, 0);
+}
+vec4 sampleEdge(sampler2D t, vec2 p, bool wrap) {
+  vec2 f = p * u_scale - 0.5;
+  vec2 fl = floor(f);
+  vec2 uv = f - fl;
+  ivec2 i = ivec2(fl);
+  vec4 a = texelEdge(t, i, wrap), b = texelEdge(t, i + ivec2(1, 0), wrap), c = texelEdge(t, i + ivec2(0, 1), wrap), d = texelEdge(t, i + ivec2(1, 1), wrap);
+  return (a * (1.0 - uv.x) + b * uv.x) * (1.0 - uv.y) + (c * (1.0 - uv.x) + d * uv.x) * uv.y;
+}
+vec4 texelHeld(sampler2D t, ivec2 i) { return texelFetch(t, clamp(i, ivec2(0), u_rs - 1), 0); }
+vec4 sampleHeld(sampler2D t, vec2 p) {
+  vec2 f = clamp(p * u_scale, vec2(0.5), vec2(u_rs) - 0.5) - 0.5;
+  vec2 fl = floor(f);
+  vec2 uv = f - fl;
+  ivec2 i = ivec2(fl);
+  vec4 a = texelHeld(t, i), b = texelHeld(t, i + ivec2(1, 0)), c = texelHeld(t, i + ivec2(0, 1)), d = texelHeld(t, i + ivec2(1, 1));
+  return (a * (1.0 - uv.x) + b * uv.x) * (1.0 - uv.y) + (c * (1.0 - uv.x) + d * uv.x) * uv.y;
+}
+vec4 straight(vec4 c) { return c.a > 1e-6 ? vec4(c.rgb / c.a, c.a) : vec4(0.0); }
+float pick(vec4 c, int ch) { return ch == 0 ? c.r : ch == 1 ? c.g : ch == 2 ? c.b : c.a; }
+float displacement(vec4 m, int ch, bool alphaScales) {
+  if (m.a <= 0.0) return 0.0;
+  float s = pick(m, ch) / m.a;
+  float v = alphaScales ? 128.0 / 255.0 + (s - 128.0 / 255.0) * m.a : s;
+  return (255.0 * v - 128.0) / 128.0;
+}
+float bumpHeight(vec2 p) {
+  float v = pick(straight(sampleHeld(u_map, p)), int(u_c.w));
+  return u_d.x > 0.5 ? v : 1.0 - v;
+}
+float hTexel(ivec2 i) {
+  vec4 c = texelFetch(u_heights, clamp(i, ivec2(0), u_rs - 1), 0);
+  return u_packed == 1 ? (floor(c.r * 255.0 + 0.5) * 256.0 + floor(c.g * 255.0 + 0.5)) / 65535.0 : c.r;
+}
+float H(vec2 p) {
+  vec2 f = clamp(p * u_scale, vec2(0.5), vec2(u_rs) - 0.5) - 0.5;
+  vec2 fl = floor(f);
+  vec2 uv = f - fl;
+  ivec2 i = ivec2(fl);
+  float v = (hTexel(i) * (1.0 - uv.x) + hTexel(i + ivec2(1, 0)) * uv.x) * (1.0 - uv.y) + (hTexel(i + ivec2(0, 1)) * (1.0 - uv.x) + hTexel(i + ivec2(1, 1)) * uv.x) * uv.y;
+  return v * u_c.x;
+}
+
+void main() {
+  vec2 p = gl_FragCoord.xy / u_scale;
+  vec4 below = texelFetch(u_below, ivec2(gl_FragCoord.xy), 0);
+  vec4 own = sampleEdge(u_src, p, false);
+  vec4 r;
+  if (u_kind == 0) {
+    vec4 m = sampleHeld(u_map, p);
+    bool as_ = u_b.x > 0.5;
+    vec2 d = vec2(displacement(m, int(u_a.z), as_) * u_a.x, displacement(m, int(u_a.w), as_) * u_a.y);
+    r = sampleEdge(u_src, p + d, u_b.y > 0.5);
+  } else if (u_kind == 1) {
+    float depth = H(p) * u_c.z + u_c.y;
+    float gx = (H(p + vec2(1.0, 0.0)) - H(p - vec2(1.0, 0.0))) * 0.5;
+    float gy = (H(p + vec2(0.0, 1.0)) - H(p - vec2(0.0, 1.0))) * 0.5;
+    r = depth > 0.0 ? sampleEdge(u_src, p + vec2(gx, gy) * depth, u_b.w > 0.5) : own;
+  } else {
+    vec4 cs = straight(own);
+    if (cs.a <= 0.0) r = vec4(0.0);
+    else {
+      float gx = (bumpHeight(p + vec2(1.0, 0.0)) - bumpHeight(p - vec2(1.0, 0.0))) * 0.5;
+      float gy = (bumpHeight(p + vec2(0.0, 1.0)) - bumpHeight(p - vec2(0.0, 1.0))) * 0.5;
+      float k = 8.0 * u_c.z;
+      vec3 n = normalize(vec3(-gx * k, gy * k, 1.0));
+      float half_ = max(u_frame.x, u_frame.y) * 0.5;
+      vec3 P = vec3((p.x - u_frame.x * 0.5) / half_, -(p.y - u_frame.y * 0.5) / half_, 0.0);
+      vec3 S = u_a.xyz;
+      vec3 L;
+      float spot = 1.0;
+      if (u_a.w < 0.5) L = S;
+      else {
+        L = S - P;
+        if (u_a.w < 1.5) {
+          vec3 axis = vec3(u_b.xy, 0.0) - S;
+          float al = length(axis);
+          float ll = length(L);
+          float cosA = -dot(L, axis) / (max(al, 1e-9) * max(ll, 1e-9));
+          float cone = cos(u_b.z * 0.785398163397448);
+          spot = clamp((cosA - cone) / max(1e-5, 1.0 - cone), 0.0, 1.0);
+        }
+      }
+      L = length(L) > 0.0 ? normalize(L) : vec3(0.0, 0.0, 1.0);
+      float diffuse = max(0.0, dot(n, L)) * spot;
+      vec3 Hh = vec3(L.xy, L.z + 1.0);
+      float nh = max(0.0, dot(n, Hh) / max(length(Hh), 1e-9));
+      float specular = u_b.w * pow(nh, 2.0 + 98.0 * u_b.w) * spot;
+      float m = u_c.y + 4.0 * u_c.x * diffuse;
+      float add = 4.0 * u_c.x * specular;
+      r = vec4(clamp(cs.rgb * m + add, 0.0, 1.0) * cs.a, cs.a);
+    }
+  }
+  o = mix(below, r, clamp(u_level, 0.0, 1.0));
+}`;
+
+/**
+ * Height Map's heights (0.2.4): u_kind 0 writes the map's unsmoothed height
+ * (`heightValue`) at each pixel; 1 smooths along u_dir with u_n Gaussian taps
+ * every u_step pixels, edges held (`smoothPass`). Heights are in r; with
+ * u_packed (no float targets) they are 16-bit fixed point in r and g.
+ */
+export const HEIGHTS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D u_tex;
+uniform int u_kind;
+uniform vec4 u_b;            // channel (0 intensity, 1-3 rgb), invert, alpha scales
+uniform ivec2 u_dir;
+uniform int u_n;
+uniform int u_step;
+uniform float u_sigma;
+uniform int u_packed;
+out vec4 o;
+float decode(vec4 c) { return u_packed == 1 ? (floor(c.r * 255.0 + 0.5) * 256.0 + floor(c.g * 255.0 + 0.5)) / 65535.0 : c.r; }
+vec4 encode(float h) {
+  if (u_packed == 0) return vec4(h, 0.0, 0.0, 1.0);
+  float q = floor(clamp(h, 0.0, 1.0) * 65535.0 + 0.5);
+  return vec4(floor(q / 256.0) / 255.0, mod(q, 256.0) / 255.0, 0.0, 1.0);
+}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  if (u_kind == 0) {
+    vec4 m = texelFetch(u_tex, p, 0);
+    int ch = int(u_b.x);
+    float sum = ch == 0 ? (m.r + m.g + m.b) / 3.0 : ch == 1 ? m.r : ch == 2 ? m.g : m.b;
+    float v = u_b.z > 0.5 ? sum : (m.a > 1e-6 ? sum / m.a : 0.0);
+    v = clamp(v, 0.0, 1.0);
+    o = encode(u_b.y > 0.5 ? 1.0 - v : v);
+    return;
+  }
+  ivec2 size = textureSize(u_tex, 0);
+  float k = -0.5 / (u_sigma * u_sigma);
+  float acc = 0.0;
+  float total = 0.0;
+  for (int i = -128; i <= 128; i++) {
+    if (i < -u_n || i > u_n) continue;
+    int d = i * u_step;
+    float w = exp(k * float(d * d));
+    acc += decode(texelFetch(u_tex, clamp(p + u_dir * d, ivec2(0), size - 1), 0)) * w;
+    total += w;
+  }
+  o = encode(acc / total);
+}`;

@@ -31,7 +31,8 @@ import { showMenu } from './menu.ts';
 import { promptName } from './trackUi.ts';
 import { deleteUserPreset, exportUserPresets, importUserPresets, onUserPresetsChange, renameUserPreset, userPresetsOf, type UserPreset } from '../persist/userPresets.ts';
 import type { App as AppT } from '../app.ts';
-import { AUDIO_TYPE, FX_MIME, GEN_TYPE, TRANSITION_TYPE } from './timeline.ts';
+import { AUDIO_TYPE, COMPOSITOR_TYPE, FX_MIME, GEN_TYPE, TRANSITION_TYPE } from './timeline.ts';
+import { COMPOSITOR_INFO, compositorKindOf } from '../core/compositors.ts';
 
 let favorites = new Set<string>();
 const favoritesLoaded = store.loadPref<string[]>('organizerFavorites').then((f) => { if (Array.isArray(f)) favorites = new Set(f.filter((x) => typeof x === 'string')); }).catch(() => {});
@@ -41,6 +42,7 @@ const HINTS: Record<ComponentType, string> = {
   'audio-fx': 'Double-click a preset (or Apply) to add it to the Audio Event FX of the selected audio events (Event Pitch sets their own pitch), or drag it onto an audio event.',
   transition: 'Drag onto an overlap, a cut or an event edge; double-click (or Apply) to use it on the selected events\' existing fades.',
   generator: 'Double-click a preset (or Apply) to add it at the cursor, or drag it onto a video track.',
+  compositor: 'Drag onto a video track (or double-click / Apply for the active video track) to make it the track\'s Custom compositing mode: the track\'s picture guides what is below it.',
 };
 
 export class Organizer {
@@ -58,6 +60,8 @@ export class Organizer {
   onOpenEvent: ((id: string, tab?: string) => void) | null = null;
   /** Opens an audio event's Audio Event FX. */
   onOpenAudioFx: ((eventId: string) => void) | null = null;
+  /** Opens a track's custom compositor (0.2.4). */
+  onCompositor: ((trackId: string) => void) | null = null;
 
   constructor(app: App, type: ComponentType) {
     this.app = app;
@@ -203,6 +207,7 @@ export class Organizer {
     if (c.type === 'generator') dt.setData(GEN_TYPE, '');
     if (c.type === 'audio-fx') dt.setData(AUDIO_TYPE, '');
     if (c.type === 'transition') dt.setData(TRANSITION_TYPE, '');
+    if (c.type === 'compositor') dt.setData(COMPOSITOR_TYPE, '');
     dt.effectAllowed = 'copy';
   }
 
@@ -222,6 +227,10 @@ export class Organizer {
     } else if (c.type === 'generator' && isGeneratorKind(c.id)) {
       const id = app.insertGenerator(c.id, structuredClone(p.params), app.time);
       if (id) this.onOpenEvent?.(id);
+    } else if (c.type === 'compositor' && compositorKindOf(c.id)) {
+      const t = app.project.tracks.find((x) => x.id === app.activeTrack);
+      if (t?.type !== 'video') { app.notify('Select a video track (click its header), or drag the compositor onto one.', 'warn'); return; }
+      if (app.setCompositor(t.id, compositorKindOf(c.id)!, structuredClone(p.params))) this.onCompositor?.(t.id);
     }
   }
 }
@@ -319,6 +328,11 @@ function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset, cacheKe
         : { ...base, key: `preview:gen:${key}`, version: key, srcSize: FRAME, placement: placement(defaultPanState(FRAME, FRAME), FRAME, FRAME, true), generate: generatedUniforms(c.id, { ...GENERATOR_DEFAULTS(c.id), ...q }, FRAME) };
       // Generators show over a dark checkerboard so transparency is visible.
       tracks = [{ opacity: 1, layers: [{ ...layerOf('preview:bg', checker()) }, id] }];
+    } else if (c.type === 'compositor' && compositorKindOf(c.id)) {
+      // The color chart below, the striped "B" picture above as the map.
+      const q = { ...structuredClone(COMPONENTS.find((x) => x.id === c.id)!.presets[0].params), ...structuredClone(p.params) };
+      const kind = compositorKindOf(c.id)!;
+      tracks = [{ opacity: 1, layers: [layerOf('preview:a', a)] }, { opacity: 1, compositor: { kind, params: { ...structuredClone(COMPOSITOR_INFO[kind].defaults), ...q } }, layers: [layerOf('preview:b', b)] }];
     } else return;
     previewer.render(tracks, FRAME, scale);
     const copy = new OffscreenCanvas(THUMB[0], THUMB[1]);

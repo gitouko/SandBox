@@ -11,7 +11,7 @@ import { animTime, eventEnd, findEvent, projectEnd, sourceSize } from '../core/m
 import { updateEvent } from '../core/edit.ts';
 import { fromObject, mapToFrame, mapToSource, panAt, placement, toObject, writePanAt, type ObjectTransform } from '../core/pancrop.ts';
 import { videoLayers } from '../core/timeline.ts';
-import { rateLabel } from '../core/time.ts';
+import { frameAt, rateLabel } from '../core/time.ts';
 import { formatRuler } from '../core/timing.ts';
 import { h, icon, iconButton } from './dom.ts';
 
@@ -51,12 +51,29 @@ export class PreviewView {
   externalOpen: () => boolean = () => false;
   private fxBtn: HTMLButtonElement;
   private extBtn: HTMLButtonElement;
+  /** Opens Project Properties. */
+  onProjectProperties: (() => void) | null = null;
+  private statusBar: HTMLElement;
+  private statusCells: Record<'project' | 'preview' | 'frame' | 'display', HTMLElement>;
+  private toggles: Record<'grid' | 'safe' | 'compare' | 'full' | 'status', HTMLButtonElement>;
 
   constructor(app: App) {
     this.app = app;
     this.fxBtn = iconButton('fx', 'Video Output FX: effects on the whole project\'s finished picture', () => this.onOutputFx?.());
     this.extBtn = iconButton('monitor', 'External Video Preview: the picture in its own window, for a second display', () => this.onExternal?.());
     for (const b of [this.fxBtn, this.extBtn]) b.classList.add('toggle-btn');
+    const tog = (name: string, title: string, run: () => void) => { const b = iconButton(name, title, run); b.classList.add('toggle-btn'); b.setAttribute('aria-pressed', 'false'); return b; };
+    this.toggles = {
+      grid: tog('grid', 'Grid overlay (preview only: never rendered or in snapshots)', () => app.setPref('previewGrid', !app.prefs.previewGrid)),
+      safe: tog('safe', 'Safe areas: action safe (90 %) and title safe (80 %) (preview only)', () => app.setPref('previewSafeAreas', !app.prefs.previewSafeAreas)),
+      compare: tog('compare', 'Before/after Video Output FX: the left half without them, the right half with them (preview only; the effects stay as they are)', () => { app.compareSplit = app.compareSplit ? 0 : 0.5; app.player.requestRender(); app.changed(); }),
+      full: tog('fullscreen', 'Full screen preview (Esc leaves)', () => this.toggleFullscreen()),
+      status: tog('stats', 'Show the status bar: project, preview and display sizes, the frame and the measured update rate', () => app.setPref('previewStatusBar', !app.prefs.previewStatusBar)),
+    };
+    const cell = (label: string) => h('span', { class: 'stat-cell', 'data-label': label });
+    this.statusCells = { project: cell('Project'), preview: cell('Preview'), frame: cell('Frame'), display: cell('Display') };
+    this.statusBar = h('div', { class: 'preview-statusbar', 'aria-label': 'Video Preview statistics' }, this.statusCells.project, this.statusCells.frame, this.statusCells.preview, this.statusCells.display);
+    document.addEventListener('fullscreenchange', () => this.render());
     const glCanvas = app.compositor.canvas as HTMLCanvasElement;
     glCanvas.classList.add('preview-canvas');
     this.overlay = h('canvas', { class: 'preview-overlay', tabindex: '0', 'aria-label': 'Video preview. Drag the selected event to transform it.' });
@@ -85,12 +102,18 @@ export class PreviewView {
     );
     this.el = h('section', { class: 'preview panel', 'aria-label': 'Video Preview' },
       h('header', { class: 'panel-title preview-title' }, h('span', {}, 'Video Preview'), h('span', { class: 'spacer' }),
+        iconButton('properties', 'Project Properties…', () => this.onProjectProperties?.()),
         this.fxBtn,
+        this.toggles.compare,
+        this.extBtn,
+        h('span', { class: 'sep' }),
         iconButton('camera', 'Copy Snapshot: the current frame at project resolution to the clipboard', () => this.onSnapshot?.(false)),
         iconButton('save', 'Save Snapshot to a PNG or JPEG file…', () => this.onSnapshot?.(true)),
-        this.extBtn),
+        h('span', { class: 'sep' }),
+        this.toggles.grid, this.toggles.safe, this.toggles.full, this.toggles.status),
       this.stage,
       transport,
+      this.statusBar,
     );
     new ResizeObserver(() => this.layout()).observe(this.stage);
     this.overlay.addEventListener('pointerdown', (e) => this.pointerDown(e));
@@ -118,12 +141,55 @@ export class PreviewView {
     this.app.previewPixels = [w * dpr, hh * dpr];
     this.app.player.requestRender();
     this.drawOverlay();
+    // The Display cell shows the new size at once (a resize is not a project change).
+    this.renderStatus();
+  }
+
+  private toggleFullscreen(): void {
+    if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); return; }
+    if (!this.stage.requestFullscreen) { this.app.notify('This browser cannot show the preview full screen.', 'warn'); return; }
+    this.stage.requestFullscreen().catch((e: Error) => this.app.notify(`Full screen was refused: ${e.message}`, 'warn'));
+  }
+
+  /** The status bar: what the project asks for, what the preview renders, what the screen shows, and what playback measured. */
+  private renderStatus(): void {
+    const app = this.app;
+    const show = app.prefs.previewStatusBar;
+    this.statusBar.hidden = !show;
+    if (!show) return;
+    const p = app.viewProject;
+    const s = p.settings;
+    const gl = app.compositor.canvas as HTMLCanvasElement;
+    const pl = app.player;
+    const scale = app.previewScale();
+    const q = app.prefs.previewQuality;
+    const fmt = app.compositor.usesFloatTargets ? 'RGBA16F' : 'RGBA8';
+    this.statusCells.project.textContent = `${s.width}×${s.height}, ${rateLabel(s.rate)} fps`;
+    this.statusCells.project.title = `Project: ${s.width}×${s.height} pixels, ${rateLabel(s.rate)} frames per second (progressive; SandBox has no interlaced processing), ${s.sampleRate} Hz audio`;
+    this.statusCells.preview.textContent = `${gl.width}×${gl.height}${q === 'auto' ? ` (Auto ${Math.round(scale * 100)} %)` : ` (${q[0].toUpperCase()}${q.slice(1)})`}`;
+    this.statusCells.preview.title = `Preview: the rendered picture is ${gl.width}×${gl.height} pixels (${Math.round(scale * 100)} % of the project), composited in ${fmt} and presented as 8-bit RGBA`;
+    this.statusCells.frame.textContent = frameAt(app.time, s.rate).toLocaleString('en-US');
+    const st = pl.stats;
+    this.statusCells.frame.title = `Frame: the project frame at the cursor. Presented by SandBox: ${st.rendered} (repeated ${st.repeated}); superseded ${st.superseded}; failed ${st.failed}; skipped in playback ${st.skipped}; seeks ${st.seeks}; loop wraps ${st.loops}. These count pictures drawn into the preview, not what the monitor displayed.`;
+    const dpr = window.devicePixelRatio || 1;
+    const [w, hh] = this.display;
+    const rate = pl.updateRate();
+    this.statusCells.display.textContent = `${w}×${hh}${dpr !== 1 ? ` @${+dpr.toFixed(2)}×` : ''}${rate !== null ? `, ${rate.toFixed(1)} fps` : pl.playing ? ', measuring…' : ''}`;
+    this.statusCells.display.title = `Display: the preview occupies ${w}×${hh} CSS pixels (${Math.round(w * dpr)}×${Math.round(hh * dpr)} device pixels). ${rate !== null ? `Playback presented ${rate.toFixed(1)} new frames per second over the last second (measured).` : 'The update rate is measured during playback.'} Last frame ${pl.lastRenderMs.toFixed(1)} ms; ${pl.droppedFrames} frames skipped since playback started.`;
   }
 
   render(): void {
     const app = this.app;
     const p = app.project;
     this.layout();
+    this.renderStatus();
+    const on = (b: HTMLButtonElement, v: boolean) => { b.classList.toggle('on', v); b.setAttribute('aria-pressed', String(v)); };
+    on(this.toggles.grid, app.prefs.previewGrid);
+    on(this.toggles.safe, app.prefs.previewSafeAreas);
+    on(this.toggles.compare, app.compareSplit > 0);
+    on(this.toggles.full, document.fullscreenElement === this.stage);
+    on(this.toggles.status, app.prefs.previewStatusBar);
+    this.toggles.compare.disabled = !(p.outputEffects ?? []).some((f) => !f.bypass) && !app.compareSplit;
     this.timecode.textContent = formatRuler(app.time, p.settings);
     const outFx = (p.outputEffects ?? []).filter((f) => !f.bypass).length;
     this.fxBtn.classList.toggle('on', outFx > 0);
@@ -185,11 +251,48 @@ export class PreviewView {
     return list;
   }
 
+  /** Guides drawn over the picture only (never into it): the grid, safe areas, the comparison's divider. */
+  private drawGuides(g: CanvasRenderingContext2D): void {
+    const [w, hh] = this.display;
+    const app = this.app;
+    g.save();
+    g.lineWidth = 1;
+    if (app.prefs.previewGrid) {
+      g.strokeStyle = 'rgba(229, 231, 234, 0.45)';
+      g.beginPath();
+      for (let k = 1; k < 3; k++) {
+        const x = Math.round((w * k) / 3) + 0.5;
+        const y = Math.round((hh * k) / 3) + 0.5;
+        g.moveTo(x, 0); g.lineTo(x, hh);
+        g.moveTo(0, y); g.lineTo(w, y);
+      }
+      g.stroke();
+    }
+    if (app.prefs.previewSafeAreas) {
+      for (const [share, color] of [[0.9, 'rgba(118, 157, 220, 0.8)'], [0.8, 'rgba(224, 184, 76, 0.8)']] as const) {
+        g.strokeStyle = color;
+        g.strokeRect(Math.round((w * (1 - share)) / 2) + 0.5, Math.round((hh * (1 - share)) / 2) + 0.5, Math.round(w * share), Math.round(hh * share));
+      }
+    }
+    if (app.compareSplit > 0) {
+      const x = Math.round(w * app.compareSplit) + 0.5;
+      g.strokeStyle = 'rgba(229, 231, 234, 0.9)';
+      g.beginPath(); g.moveTo(x, 0); g.lineTo(x, hh); g.stroke();
+      g.font = '11px sans-serif';
+      g.fillStyle = 'rgba(0, 0, 0, 0.55)';
+      g.fillRect(x - 60, 4, 56, 16); g.fillRect(x + 4, 4, 48, 16);
+      g.fillStyle = '#e5e7ea';
+      g.fillText('Before', x - 54, 16); g.fillText('After', x + 10, 16);
+    }
+    g.restore();
+  }
+
   private drawOverlay(): void {
     const g = this.og;
     const dpr = window.devicePixelRatio || 1;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, this.overlay.width, this.overlay.height);
+    this.drawGuides(g);
     const geo = this.geometry();
     if (!geo) return;
     g.strokeStyle = '#769ddc';

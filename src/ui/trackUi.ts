@@ -12,6 +12,7 @@ import { ENVELOPE_INFO, envelopeAt, envelopeKindsFor, setEnvelopePoint, type Env
 import { PAN_MODES, PAN_MODE_LABELS } from '../core/audioEffects.ts';
 import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMakeParent, isCompositingParent, parentMode, trackMode } from '../core/compositing.ts';
 import { INTERPS, INTERP_LABELS } from '../core/anim.ts';
+import { COMPOSITOR_INFO, COMPOSITOR_KINDS, type CompositorKind } from '../core/compositors.ts';
 import { formatTimecode, framesToTicks, parseTimecode, ticksToFrames, type Ticks } from '../core/time.ts';
 import { modal } from './dialogs.ts';
 import { checkControl, fmt, h, numberControl, parseNumber } from './dom.ts';
@@ -163,9 +164,14 @@ export interface TrackMenuHooks {
   rename: (trackId: Id) => void;
   trackFx: (trackId: Id) => void;
   trackMotion: (trackId: Id, parent: boolean) => void;
+  /** Opens the track's custom compositor (0.2.4). */
+  compositor?: (trackId: Id) => void;
 }
 
 /** The Video or Audio track context menu (VEGAS's organization; only commands SandBox carries out). */
+/** The compositor in effect on a track (none while bypassed). */
+export const activeCompositor = (t: Track): CompositorKind | null => (t.compositor && !t.compositor.bypass ? t.compositor.kind : null);
+
 export function trackMenuItems(app: App, track: Track, hooks: TrackMenuHooks): (MenuItem | null)[] {
   const p = app.project;
   const index = p.tracks.indexOf(track);
@@ -193,7 +199,12 @@ export function trackMenuItems(app: App, track: Track, hooks: TrackMenuHooks): (
       { label: 'Track Motion…', run: () => hooks.trackMotion(id, false) },
       ...(parent ? [{ label: 'Parent Motion…', title: 'Moves the whole compositing group', run: () => hooks.trackMotion(id, true) }] : []),
       { label: 'Video Track FX…', run: () => hooks.trackFx(id) },
-      { label: 'Compositing Mode', run: () => {}, items: COMPOSITE_MENU.map((m) => ({ label: COMPOSITE_LABELS[m], title: COMPOSITE_HELP[m], checked: trackMode(track) === m, run: () => app.setCompositeMode(id, m, false) })) },
+      { label: 'Compositing Mode', run: () => {}, items: [
+        ...COMPOSITE_MENU.map((m) => ({ label: COMPOSITE_LABELS[m], title: COMPOSITE_HELP[m], checked: !activeCompositor(track) && trackMode(track) === m, run: () => app.setCompositeMode(id, m, false) })),
+        null,
+        ...COMPOSITOR_KINDS.map((k) => ({ label: `Custom: ${COMPOSITOR_INFO[k].name}`, title: COMPOSITOR_INFO[k].description, checked: activeCompositor(track) === k, run: () => { if (track.compositor?.kind !== k) app.setCompositor(id, k); hooks.compositor?.(id); } })),
+        ...(track.compositor ? [{ label: 'Custom Compositor Settings…', run: () => hooks.compositor?.(id) }] : []),
+      ] },
       ...(parent ? [{ label: 'Parent Composite Mode', run: () => {}, items: COMPOSITE_MENU.map((m) => ({ label: COMPOSITE_LABELS[m], title: COMPOSITE_HELP[m], checked: parentMode(track) === m, run: () => app.setCompositeMode(id, m, true) })) }] : []),
       { label: 'Make Compositing Parent', disabled: !canMakeParent(p, id), run: () => app.makeParent(id) },
       { label: 'Make Compositing Child', disabled: !canMakeChild(p, id), run: () => app.makeChild(id, false) },

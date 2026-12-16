@@ -22,7 +22,10 @@ import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
 import type { Placement } from '../core/pancrop.ts';
 import type { TransitionStep } from '../core/timeline.ts';
 import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
-import { BLUR, COMPOSITE, COPY, EFFECT, GENERATE, HALO, MASK, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
+import { BLUR, COMPOSITE, COPY, CUSTOM_COMPOSITE, EFFECT, FX24, GENERATE, HALO, HEIGHTS, MASK, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
+import { isKind024, pack } from '../core/effects024.ts';
+import { compositorNumbers, heightTaps, type CompositorKind } from '../core/compositors.ts';
+import type { Params } from '../core/params.ts';
 import { maskCoverage, maskSignature, type MaskState } from '../core/mask.ts';
 import { affinePlacement, boxMatrix, compose, haloMatrix, haloSigma, isIdentityBox, type HaloLook, type MotionAt } from '../core/motion.ts';
 
@@ -30,7 +33,7 @@ export type Upload = TexImageSource | VideoFrame;
 
 /** A built-in generator drawn by the GPU (not text): `generators.ts` parameters as uniforms. */
 export interface Generated {
-  kind: 0 | 1 | 2 | 3;
+  kind: 0 | 1 | 2 | 3 | 4;
   c1: [number, number, number, number];
   c2: [number, number, number, number];
   a: [number, number, number, number];
@@ -71,6 +74,11 @@ export interface TrackInput {
   mode?: CompositeMode;
   /** A parent's group against what is below; default Source Alpha. */
   parentMode?: CompositeMode;
+  /**
+   * Custom compositing (0.2.4), in place of `mode`: the track's picture is the map that guides
+   * what is below it (a parent's: its children's group), parameters at the frame's time.
+   */
+  compositor?: { kind: CompositorKind; params: Params };
   /** Track FX, evaluated at the frame's time, applied before the Level. */
   effects?: readonly Effect[];
   /** Compositing children, bottom first. */
@@ -90,6 +98,11 @@ export interface RenderOptions {
   transparent?: boolean;
   /** Read the finished frame back into `captured` (snapshots): premultiplied RGBA8, top row first. */
   capture?: boolean;
+  /**
+   * Before/after comparison (0.2.4, the Video Preview only): this share of the frame's width,
+   * from the left, shows the picture without the Video Output FX.
+   */
+  split?: number;
 }
 
 interface Program {
@@ -197,6 +210,11 @@ export class Compositor {
   private blurProg!: Program;
   private haloProg!: Program;
   private maskProg!: Program;
+  private fx24!: Program;
+  private customProg!: Program;
+  private heightsProg!: Program;
+  /** Height Map's two height planes at the render size (RGBA32F with float targets, else packed RGBA8). */
+  private heightTargets: { size: string; t: [Target, Target] } | null = null;
   /** Free frame-sized targets; acquired for groups, mode composites and effect chains, returned after the frame. */
   private pool: Target[] = [];
   private inUse = new Set<Target>();
@@ -257,6 +275,10 @@ export class Compositor {
     this.blurProg = this.program(BLUR, ['u_tex', 'u_size', 'u_dir', 'u_sigma', 'u_edge', 'u_orig', 'u_pick', 'u_usePick']);
     this.haloProg = this.program(HALO, ['u_tex', 'u_color', 'u_amount']);
     this.maskProg = this.program(MASK, ['u_tex', 'u_plain', 'u_mask', 'u_scale', 'u_m', 'u_mo', 'u_src', 'u_fx']);
+    this.fx24 = this.program(FX24, ['u_tex', 'u_aux', 'u_scale', 'u_frame', 'u_kind', 'u_time', 'u_p', 'u_c', 'u_el']);
+    this.customProg = this.program(CUSTOM_COMPOSITE, ['u_below', 'u_src', 'u_map', 'u_heights', 'u_scale', 'u_frame', 'u_rs', 'u_kind', 'u_level', 'u_a', 'u_b', 'u_c', 'u_d', 'u_packed']);
+    this.heightsProg = this.program(HEIGHTS, ['u_tex', 'u_kind', 'u_b', 'u_dir', 'u_n', 'u_step', 'u_sigma', 'u_packed']);
+    this.heightTargets = null;
     this.vao = gl.createVertexArray()!;
   }
 
@@ -508,7 +530,25 @@ export class Compositor {
     try {
       let out = this.drawTracks(tracks, master, frame, scale);
       const output = (opts.output ?? []).filter((e) => !e.bypass);
-      if (output.length) out = this.applyEffects(out, output, frame, scale);
+      if (output.length) {
+        const split = Math.max(0, Math.min(1, opts.split ?? 0));
+        let before: Target | null = null;
+        if (split > 0) {
+          before = this.acquire();
+          gl.disable(gl.BLEND);
+          this.drawCopy(before, out, 1);
+        }
+        out = this.applyEffects(out, output, frame, scale);
+        if (before) {
+          gl.disable(gl.BLEND);
+          gl.viewport(0, 0, w, h);
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(0, 0, Math.round(w * split), h);
+          this.drawCopy(out, before, 1);
+          gl.disable(gl.SCISSOR_TEST);
+          this.releaseTarget(before);
+        }
+      }
       gl.disable(gl.BLEND);
       if (opts.capture) this.captured = this.readTarget(out, w, h);
       this.presentTarget(out, w, h, !!opts.transparent);
@@ -550,11 +590,20 @@ export class Compositor {
           let pic = this.trackPicture(track, frame, scale, null)!;
           if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
           if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale);
-          group = this.composite(group, pic, mode, track.opacity);
+          group = track.compositor ? this.customComposite(group, pic, track.compositor, track.opacity, frame, scale) : this.composite(group, pic, mode, track.opacity);
         }
         if (track.parentMotion) group = this.applyMotion(group, track.parentMotion, frame, scale);
         acc = this.composite(acc, group, track.parentMode ?? 'source-alpha', 1);
         this.releaseTarget(group);
+        continue;
+      }
+      // A custom compositor guides what is below by the track's picture; with no event here it changes nothing.
+      if (track.compositor) {
+        if (!track.layers.length) continue;
+        let pic = this.trackPicture(track, frame, scale, null)!;
+        if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
+        if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale);
+        acc = this.customComposite(acc, pic, track.compositor, track.opacity, frame, scale);
         continue;
       }
       const direct = mode === 'source-alpha' && !fx.length && !track.motion && track.opacity >= 1 && track.layers.every((l) => l.mode === 'over');
@@ -818,6 +867,101 @@ export class Compositor {
     gl.activeTexture(gl.TEXTURE0);
     this.releaseTarget(under);
     return out;
+  }
+
+  /**
+   * A custom compositor (0.2.4): `under` (what is below) and the track's `pic` into a new pooled
+   * target, mixed back to `under` by the Level. `under` is released when it came from the pool.
+   */
+  private customComposite(under: Target, pic: Target, c: { kind: CompositorKind; params: Params }, level: number, frame: [number, number], scale: number): Target {
+    const gl = this.gl;
+    const n = compositorNumbers(c.kind, c.params, frame);
+    const source = n.flip ? pic : under;
+    const map = n.flip ? under : pic;
+    const heights = n.kind === 1 ? this.heightPlane(map, n.b, n.c[3] * scale) : null;
+    const out = this.acquire();
+    gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
+    gl.disable(gl.BLEND);
+    const p = this.customProg;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
+    gl.useProgram(p.prog);
+    const bind = (unit: number, t: Target, name: string) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t.tex); gl.uniform1i(p.u[name], unit); };
+    bind(0, under, 'u_below');
+    bind(1, source, 'u_src');
+    bind(2, map, 'u_map');
+    bind(3, heights ?? map, 'u_heights');
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
+    gl.uniform2i(p.u.u_rs, this.targetSize[0], this.targetSize[1]);
+    gl.uniform1i(p.u.u_kind, n.kind);
+    gl.uniform1f(p.u.u_level, level);
+    gl.uniform1i(p.u.u_packed, this.floatTargets ? 0 : 1);
+    if (n.kind === 2) {
+      const v = n.bump!;
+      gl.uniform4f(p.u.u_a, v.source[0], v.source[1], v.source[2], v.light === 'directional' ? 0 : v.light === 'spotlight' ? 1 : 2);
+      gl.uniform4f(p.u.u_b, v.destination[0], v.destination[1], v.focus, v.shininess);
+      gl.uniform4f(p.u.u_c, v.intensity, v.ambience, v.height, ({ red: 0, green: 1, blue: 2, alpha: 3 } as Record<string, number>)[v.channel] ?? 1);
+      gl.uniform4f(p.u.u_d, v.whiteIsHigh ? 1 : 0, 0, 0, 0);
+    } else {
+      gl.uniform4fv(p.u.u_a, n.a);
+      gl.uniform4fv(p.u.u_b, n.b);
+      gl.uniform4fv(p.u.u_c, n.c);
+      gl.uniform4f(p.u.u_d, 0, 0, 0, 0);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    for (let i = 3; i >= 0; i--) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); }
+    this.releaseTarget(under);
+    return out;
+  }
+
+  /** Height Map's smoothed heights of `map` (`heightPlane` in compositors.ts), Gaussian `sigma` render pixels. */
+  private heightPlane(map: Target, b: [number, number, number, number], sigma: number): Target {
+    const gl = this.gl;
+    const [w, h] = this.targetSize;
+    const packed = !this.floatTargets;
+    const key = `${w}x${h}`;
+    if (this.heightTargets?.size !== key) {
+      if (this.heightTargets) for (const t of this.heightTargets.t) this.deleteTarget(t);
+      const make = (): Target => {
+        const tex = gl.createTexture()!;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, packed ? gl.RGBA8 : gl.RGBA32F, w, h);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        const fb = gl.createFramebuffer()!;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        return { tex, fb };
+      };
+      this.heightTargets = { size: key, t: [make(), make()] };
+    }
+    const [a, c] = this.heightTargets.t;
+    const p = this.heightsProg;
+    gl.viewport(0, 0, w, h);
+    gl.disable(gl.BLEND);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform1i(p.u.u_packed, packed ? 1 : 0);
+    gl.uniform4f(p.u.u_b, b[0], b[1], b[2], 0);
+    const { n, step } = heightTaps(sigma);
+    gl.uniform1i(p.u.u_n, n);
+    gl.uniform1i(p.u.u_step, step);
+    gl.uniform1f(p.u.u_sigma, sigma);
+    const pass = (dest: Target, src: WebGLTexture, kind: number, dir: [number, number]) => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+      gl.bindTexture(gl.TEXTURE_2D, src);
+      gl.uniform1i(p.u.u_kind, kind);
+      gl.uniform2i(p.u.u_dir, dir[0], dir[1]);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    };
+    pass(a, map.tex, 0, [0, 0]);
+    pass(c, a.tex, 1, [1, 0]);
+    pass(a, c.tex, 1, [0, 1]);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return a;
   }
 
   /** An effect chain on a frame-sized picture, ping-ponging through pooled targets; returns the result. */
@@ -1092,7 +1236,63 @@ export class Compositor {
     gl.activeTexture(gl.TEXTURE0);
   }
 
+  /** One FX24 pass (0.2.4's effects): `kind` overrides the effect's own pass number; `aux` is a second picture. */
+  private drawFx24Pass(dest: Target, src: Target, u: ReturnType<typeof pack>, kind: number, frame: [number, number], scale: number, aux: Target | null = null): void {
+    const gl = this.gl;
+    const p = this.fx24;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, aux?.tex ?? null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, src.tex);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform1i(p.u.u_aux, 1);
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
+    gl.uniform1i(p.u.u_kind, kind);
+    gl.uniform1f(p.u.u_time, u.time);
+    gl.uniform1fv(p.u.u_p, u.p);
+    gl.uniform4fv(p.u.u_c, u.c);
+    gl.uniform4fv(p.u.u_el, u.el);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  /** 0.2.4's effects: one pass, or for Glow and Unsharp Mask the shared blur and a combining pass. */
+  private drawFx24(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    const gl = this.gl;
+    const kind = fx.kind as Parameters<typeof pack>[0];
+    if (kind !== 'glow' && kind !== 'unsharp-mask') {
+      this.drawFx24Pass(dest, src, pack(kind, fx.params as Params, frame[0], frame[1]), pack(kind, {}, 1, 1).kind, frame, scale);
+      return;
+    }
+    // Blur sizes are in render pixels (the preview's lower resolution scales them).
+    const u = pack(kind, fx.params as Params, frame[0] * scale, frame[1] * scale);
+    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
+    let base = src;
+    let extracted: Target | null = null;
+    if (kind === 'glow') {
+      extracted = this.acquire();
+      this.drawFx24Pass(extracted, src, u, 100, frame, scale);
+      base = extracted;
+    }
+    const mid = this.scratch(vp[2], vp[3]);
+    const blurred = this.acquire();
+    this.drawBlur(mid, base, [1, 0], u.p[1], true);
+    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    this.drawBlur(blurred, mid, [0, 1], u.p[1], true);
+    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    this.drawFx24Pass(dest, src, u, kind === 'glow' ? 102 : 101, frame, scale, blurred);
+    this.releaseTarget(blurred);
+    if (extracted) this.releaseTarget(extracted);
+  }
+
   private drawEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    if (isKind024(fx.kind)) { this.drawFx24(dest, src, fx, frame, scale); return; }
     if (fx.kind === 'gaussian-blur' || fx.kind === 'linear-blur') { this.drawBlurEffect(dest, src, fx, frame, scale); return; }
     if (fx.kind !== 'hsl' && fx.kind !== 'invert' && fx.kind !== 'vignette') { this.drawSampleEffect(dest, src, fx, frame, scale); return; }
     const gl = this.gl;

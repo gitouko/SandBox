@@ -31,9 +31,11 @@ REDRAW = """async ([n, step]) => {
   const t0 = pl.time();
   for (let i = 0; i < n; i++) {
     if (step) { a.seek(t0 + (i % 20) * frame); while (pl.stillRunning) await new Promise((r) => setTimeout(r, 1)); }
-    pl.lastRenderMs = -1; pl.requestRender();
+    // Wall clock from the request to the read-back's end (0.2.4 correction: lastRenderMs alone is
+    // the CPU submission; the GPU's work could finish during the wait and be left out).
+    pl.lastRenderMs = -1; const t0 = performance.now(); pl.requestRender();
     while (pl.lastRenderMs < 0 || pl.stillRunning) await new Promise((r) => setTimeout(r, 1));
-    const t1 = performance.now(); a.compositor.readPixels(); ts.push(pl.lastRenderMs + performance.now() - t1);
+    a.compositor.readPixels(); ts.push(performance.now() - t0);
   }
   if (step) a.seek(t0);
   const mean = ts.reduce((x, y) => x + y, 0) / n; ts.sort((x, y) => x - y);

@@ -289,7 +289,7 @@ def part_a(page):
     before = page.evaluate(MASK, vid)
     doc = reopen(page, 'a.sbx')
     after = page.evaluate(MASK, vid)
-    check(f'A save (format {doc["version"]}) and reopen: the mask is exactly as it was', doc['version'] == 9 and after == before)
+    check(f'A save (format {doc["version"]}) and reopen: the mask is exactly as it was', doc['version'] >= 9 and after == before)
 
 
 def part_b(page):
@@ -501,6 +501,30 @@ def part_e(page):
     # What 0.2.2 saved: format 8, no editable masks, kept masks never mapped, numeric ids.
     old = json.loads(page.evaluate('() => window.sandbox.app.serialize()'))
     old['version'] = 8
+    # (Later releases map more: as 0.2.2 saved it, those effects, modes and the master are not there and their records unmapped.)
+    OLDV = {'hsl', 'invert', 'vignette', 'color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'gaussian-blur', 'linear-blur', 'deform'}
+    OLDA = {'gain', 'pan', 'eq', 'distortion', 'express-distortion', 'pitch-shift-fx', 'track-gate', 'track-compressor', 'track-eq'}
+    old['project'].pop('master', None)
+    def strip(chain, ok, records):
+        gone = {f['id'] for f in chain or [] if f['kind'] not in ok}
+        for r in records or []:
+            if r.get('mapped') in gone:
+                r.pop('mapped')
+        return [f for f in chain or [] if f['id'] not in gone]
+    for t in old['project']['tracks']:
+        recs = (t.get('native') or {}).get('records')
+        if t.get('compositeMode') == 'difference' and any(r['kind'] == 'compositor' for r in recs or []):
+            t.pop('compositeMode')
+            for r in recs:
+                r.pop('mapped', None)
+        for key, ok in (('audioEffects', OLDA), ('videoEffects', OLDV)):
+            if t.get(key) is not None:
+                t[key] = strip(t[key], ok, recs)
+                if not t[key]:
+                    t.pop(key)
+        for e in t['events']:
+            if 'effects' in e:
+                e['effects'] = strip(e['effects'], OLDV if t['type'] == 'video' else OLDA, (e.get('native') or {}).get('records'))
     mask_only = 0
     for t in old['project']['tracks']:
         for e in t['events']:

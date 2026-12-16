@@ -27,7 +27,9 @@ import { type Channels, type ParamDef, type Params, animatable, animateParam, ch
 import type { KeyBase } from './anim.ts';
 import { AUDIO_EFFECT_INFO } from './audioEffects.ts';
 import { curveAt, curvePoints } from './curves.ts';
-import type { Ticks } from './time.ts';
+import { TICKS_PER_SECOND, type Ticks } from './time.ts';
+import { INFO_024, TIME_KINDS, isKind024, type Kind024 } from './effects024Info.ts';
+import { apply024 } from './effects024.ts';
 
 export type HslParams = { hue: number; saturation: number; lightness: number };
 export type InvertParams = { amount: number };
@@ -87,7 +89,8 @@ export type DeformParams = {
 export type Effect = Instance<'hsl', HslParams> | Instance<'invert', InvertParams> | Instance<'vignette', VignetteParams>
   | Instance<'color-curves', ColorCurvesParams> | Instance<'convolution', ConvolutionParams> | Instance<'mirror', MirrorParams>
   | Instance<'spherize', SpherizeParams> | Instance<'bump-map', BumpMapParams>
-  | Instance<'gaussian-blur', GaussianBlurParams> | Instance<'linear-blur', LinearBlurParams> | Instance<'deform', DeformParams>;
+  | Instance<'gaussian-blur', GaussianBlurParams> | Instance<'linear-blur', LinearBlurParams> | Instance<'deform', DeformParams>
+  | Instance<Kind024, Params>;
 
 export type EffectKind = Effect['kind'];
 export type EffectParams = Effect['params'];
@@ -102,7 +105,7 @@ export interface EffectInfo {
 export const STRAIGHT_CURVE = [0, 0, -0.2, 0, 0.2, 0.2, 1, 1, -0.2, -0.2, 0.2, 0];
 
 /** The format version that introduced each video effect (0.2.1's five are format 7). */
-export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8 };
+export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8, ...Object.fromEntries(Object.keys(INFO_024).map((k) => [k, 10])) };
 
 export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   hsl: {
@@ -224,6 +227,7 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
       shearHorizontal: 0, shearVertical: 0, curveLeft: 0, curveRight: 0, curveTop: 0, curveBottom: 0,
     },
   },
+  ...INFO_024,
 };
 
 export const isEffectKind = (k: unknown): k is EffectKind => typeof k === 'string' && Object.hasOwn(EFFECT_INFO, k);
@@ -233,8 +237,14 @@ export const isEffectKind = (k: unknown): k is EffectKind => typeof k === 'strin
  * the keyframe view handle both the same way (they share the parameter
  * machinery); the renderer and the mixer each read only their own kinds.
  */
+/**
+ * Parameter sets edited through the effect windows that are not effects (0.2.4: custom
+ * compositors, as `compositor:<kind>`); their modules register them here.
+ */
+export const EXTRA_EFFECT_INFO: Record<string, EffectInfo> = {};
+
 export function effectInfo(kind: string): EffectInfo {
-  return (EFFECT_INFO as Record<string, EffectInfo>)[kind] ?? (AUDIO_EFFECT_INFO as Record<string, EffectInfo>)[kind];
+  return (EFFECT_INFO as Record<string, EffectInfo>)[kind] ?? (AUDIO_EFFECT_INFO as Record<string, EffectInfo>)[kind] ?? EXTRA_EFFECT_INFO[kind];
 }
 
 export function defaultParams<K extends EffectKind>(kind: K): Extract<Effect, { kind: K }>['params'] {
@@ -321,10 +331,16 @@ export function effectParams<E extends Effect>(fx: E, t: Ticks): E['params'] {
   return paramsAt(fx.params, fx.anim, t);
 }
 
-/** The effect as it renders at animation time `t`: static parameters, no keys. */
+/**
+ * The effect as it renders at animation time `t`: static parameters, no keys. Effects whose
+ * picture changes by itself (0.2.4: TV Simulator's static and roll, Film Effects' grain and
+ * jitter) also get the time in seconds (`time`), so each frame is always the same picture.
+ */
 export function effectAt(fx: Effect, t: Ticks): Effect {
-  if (!fx.anim) return fx;
-  return { id: fx.id, kind: fx.kind, bypass: fx.bypass, params: effectParams(fx, t) } as Effect;
+  const timed = TIME_KINDS.includes(fx.kind);
+  if (!fx.anim && !timed) return fx;
+  const params = fx.anim ? effectParams(fx, t) : fx.params;
+  return { id: fx.id, kind: fx.kind, bypass: fx.bypass, params: timed ? { ...params, time: t / TICKS_PER_SECOND } : params } as Effect;
 }
 
 /**
@@ -778,6 +794,7 @@ export function applyImage(img: Picture, fx: Effect): Picture {
     for (let i = 0; i < w * h * 4; i++) out[i] = keep[i % 4] ? blurred.px[i] : img.px[i];
     return { w, h, px: out };
   }
+  if (!fx.bypass && isKind024(fx.kind)) return apply024(img, fx.kind, fx.params as Params);
   if (!fx.bypass && fx.kind === 'linear-blur') {
     const line = linearBlurLine(fx.params, w, h);
     return line ? blurPass(img, line.dir, line.sigma) : { w, h, px: img.px.slice() };

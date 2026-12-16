@@ -21,7 +21,8 @@ test('VegTips names: legacy VEGAS and NewBlue classes are named from the list, w
   for (const [guid, name] of cases) {
     const id = videoFxIdentity('legacy', guid);
     assert.equal(id.name, name);
-    assert.equal(id.source, 'list');
+    // 0.2.4: classes VEGAS Pro 18 lists under their own GUID (the owner's inventory) are 'host'.
+    assert.ok(id.source === 'list' || id.source === 'host', name);
     assert.equal(id.sandbox, undefined, `${name} must not be mapped from a name alone`);
   }
 });
@@ -29,7 +30,12 @@ test('VegTips names: legacy VEGAS and NewBlue classes are named from the list, w
 test('identities the list does not establish stay as they were', () => {
   assert.equal(videoFxIdentity('legacy', '8DBE8301-D9A5-4FD5-8901-1D8BF4D3A6C0').source, 'inferred');
   assert.equal(videoFxIdentity('legacy', 'C3062BE7-E69D-11D1-9AA9-00A0C99B12C5').source, 'inferred');
-  for (const guid of ['F32240A5-0996-475C-973A-BFCCF166E472', '2246E033-7543-42B7-AE6C-AF60237216FA', '4F0EAA90-82B6-11D8-9DB5-000000000000', '8EFD2490-1362-4EE2-90F1-158ED2EA24AC']) {
+  // 0.2.4: F32240A5 is Newsprint by VEGAS Pro 18's conversion (inferred; not rendered).
+  const news = videoFxIdentity('legacy', 'F32240A5-0996-475C-973A-BFCCF166E472');
+  assert.equal(news.name, 'Newsprint (legacy)');
+  assert.equal(news.source, 'inferred');
+  assert.equal(news.sandbox, undefined);
+  for (const guid of ['2246E033-7543-42B7-AE6C-AF60237216FA', '4F0EAA90-82B6-11D8-9DB5-000000000000', '8EFD2490-1362-4EE2-90F1-158ED2EA24AC']) {
     const id = videoFxIdentity('legacy', guid);
     assert.equal(id.source, 'unknown');
     assert.match(id.name, /^Unidentified video plug-in/);

@@ -18,10 +18,13 @@
 
 import type { App } from '../app.ts';
 import type { Asset, AudioEvent, Id, Project, Track, VideoEvent } from '../core/model.ts';
-import { entryName, findEvent, projectEnd } from '../core/model.ts';
-import { addEventAudioEffects, setAssetEffects, setEventAudioEffects, setOutputEffects, setTrack } from '../core/edit.ts';
+import { entryName, findEvent, newId, projectEnd } from '../core/model.ts';
+import { COMPOSITOR_INFO, COMPOSITOR_KINDS, compositorComponentId, compositorKindOf, createCompositor, type TrackCompositor } from '../core/compositors.ts';
+import { isCompositingParent } from '../core/compositing.ts';
+import type { Params } from '../core/params.ts';
+import { addEventAudioEffects, setAssetEffects, setEventAudioEffects, setMasterEffects, setOutputEffects, setTrack } from '../core/edit.ts';
 import { createEffect, effectInfo, isEffectKind, type Effect } from '../core/effects.ts';
-import { AUDIO_EFFECT_KINDS, TRACK_AUDIO_FX, createAudioEffect, type AudioEffect } from '../core/audioEffects.ts';
+import { AUDIO_EFFECT_KINDS, MASTER_AUDIO_FX, TRACK_AUDIO_FX, createAudioEffect, type AudioEffect } from '../core/audioEffects.ts';
 import { componentsOf } from '../core/components.ts';
 import { TICKS_PER_SECOND } from '../core/time.ts';
 import { h, icon, iconButton } from './dom.ts';
@@ -31,7 +34,23 @@ import { KeyframeView, type Row } from './keyframes.ts';
 import { showMenu } from './menu.ts';
 import { paramRows, type ParamAccess } from './params.ts';
 
-export type ChainOwner = { kind: 'track'; trackId: Id } | { kind: 'output' } | { kind: 'event'; eventId: Id } | { kind: 'media'; assetId: Id };
+export type ChainOwner = { kind: 'track'; trackId: Id } | { kind: 'output' } | { kind: 'event'; eventId: Id } | { kind: 'media'; assetId: Id } | { kind: 'master' } | { kind: 'compositor'; trackId: Id };
+
+/** A track's custom compositor shown to the editors as a one-effect chain (kind `compositor:<kind>`), one wrapper per compositor object. */
+const wrapped = new WeakMap<TrackCompositor, readonly Effect[]>();
+function compositorChain(c: TrackCompositor | undefined): readonly Effect[] {
+  if (!c) return [];
+  let w = wrapped.get(c);
+  if (!w) { w = [{ ...c, kind: compositorComponentId(c.kind) } as unknown as Effect]; wrapped.set(c, w); }
+  return w;
+}
+function compositorOf(fx: AnyFx | undefined): TrackCompositor | undefined {
+  const kind = fx ? compositorKindOf(fx.kind) : null;
+  if (!fx || !kind) return undefined;
+  const c: TrackCompositor = { id: fx.id, kind, bypass: fx.bypass, params: fx.params as Params };
+  if (fx.anim && Object.keys(fx.anim).length) c.anim = fx.anim;
+  return c;
+}
 
 /** The id of the stand-in event the editors see. */
 const HOST_ID = 'chain';
@@ -101,7 +120,7 @@ export class ChainWindow {
 
   private track(p: Project = this.app.project): Track | null {
     const o = this.owner;
-    return o?.kind === 'track' ? p.tracks.find((t) => t.id === o.trackId) ?? null : null;
+    return o?.kind === 'track' || o?.kind === 'compositor' ? p.tracks.find((t) => t.id === o.trackId) ?? null : null;
   }
 
   /** The audio event whose Audio Event FX are shown. */
@@ -119,16 +138,18 @@ export class ChainWindow {
   }
 
   private audio(): boolean {
-    return this.track()?.type === 'audio' || this.owner?.kind === 'event';
+    return this.track()?.type === 'audio' || this.owner?.kind === 'event' || this.owner?.kind === 'master';
   }
 
   private chainOf(p: Project): readonly AnyFx[] {
     const o = this.owner;
     if (!o) return [];
     if (o.kind === 'output') return p.outputEffects ?? [];
+    if (o.kind === 'master') return p.master?.effects ?? [];
     if (o.kind === 'event') return this.audioEvent(p)?.effects ?? [];
     if (o.kind === 'media') return this.asset(p)?.effects ?? [];
     const t = p.tracks.find((x) => x.id === o.trackId);
+    if (o.kind === 'compositor') return compositorChain(t?.compositor);
     return (t?.type === 'audio' ? t.audioEffects : t?.videoEffects) ?? [];
   }
 
@@ -136,10 +157,12 @@ export class ChainWindow {
     const o = this.owner;
     if (!o) return p;
     if (o.kind === 'output') return setOutputEffects(p, chain as Effect[]);
+    if (o.kind === 'master') return setMasterEffects(p, chain as AudioEffect[]);
     if (o.kind === 'event') return setEventAudioEffects(p, o.eventId, chain as AudioEffect[]);
     if (o.kind === 'media') return setAssetEffects(p, o.assetId, chain as Effect[]);
     const t = p.tracks.find((x) => x.id === o.trackId);
     if (!t) return p;
+    if (o.kind === 'compositor') return setTrack(p, t.id, { compositor: compositorOf(chain[chain.length - 1]) });
     return setTrack(p, t.id, t.type === 'audio' ? { audioEffects: chain as AudioEffect[] } : { videoEffects: chain as Effect[] });
   }
 
@@ -150,7 +173,7 @@ export class ChainWindow {
    */
   private eventOf(p: Project): VideoEvent | null {
     const o = this.owner;
-    if (!o || (o.kind === 'track' && !this.track(p))) return null;
+    if (!o || ((o.kind === 'track' || o.kind === 'compositor') && !this.track(p))) return null;
     let start = 0;
     let offset = 0;
     let length = Math.max(60 * TICKS_PER_SECOND, projectEnd(p) + 10 * TICKS_PER_SECOND);
@@ -208,6 +231,8 @@ export class ChainWindow {
 
   private ownerName(): string {
     if (this.owner?.kind === 'output') return 'Video Output FX';
+    if (this.owner?.kind === 'master') return 'Master Audio FX';
+    if (this.owner?.kind === 'compositor') { const t = this.track(); return `Custom Compositing${t ? `: ${t.name}` : ''}`; }
     if (this.owner?.kind === 'event') {
       const e = this.audioEvent();
       const a = e?.source.kind === 'media' ? this.app.project.assets[e.source.assetId] : undefined;
@@ -241,7 +266,9 @@ export class ChainWindow {
         const host: ChainHost = {
           event: () => this.event(),
           remove: (id) => this.commit(`Remove ${effectInfo(chain.find((f) => f.id === id)?.kind ?? '').name}`, this.chainOf(this.app.project).filter((f) => f.id !== id)),
-          where: this.owner?.kind === 'output' ? 'on the finished frame, in project time'
+          where: this.owner?.kind === 'compositor' ? (this.track() && isCompositingParent(this.app.project, this.track()!.id) ? 'in place of the compositing mode: this track\'s picture guides its children\'s group, in project time (the track\'s Level mixes the result with the group)' : 'in place of the compositing mode: this track\'s picture guides the tracks below it, in project time (the track\'s Level mixes the result with them)')
+            : this.owner?.kind === 'output' ? 'on the finished frame, in project time'
+            : this.owner?.kind === 'master' ? 'on the project\'s whole sound (the Master Bus), before or after its faders, in project time'
             : this.owner?.kind === 'event' ? 'on this event\'s sound before its gain and fades, in the event\'s own time'
               : this.owner?.kind === 'media' ? 'on every event of this media, before its Event FX and Pan/Crop, in media time'
                 : this.audio() ? 'on the track\'s sound before its volume, in project time' : 'on the track\'s picture before its level and compositing mode, in project time',
@@ -250,8 +277,11 @@ export class ChainWindow {
         this.editor = new EffectEditor(this.app, this.keys, HOST_ID, fxId, (l, f, fin) => this.edit(l, f, fin), () => this.cancelEdit(), (dir) => this.move(fxId, dir), host);
         this.body.replaceChildren(this.editor.el);
       } else {
-        this.body.replaceChildren(h('p', { class: 'hint' }, this.owner?.kind === 'output'
+        this.body.replaceChildren(h('p', { class: 'hint' }, this.owner?.kind === 'compositor'
+          ? 'Custom compositing replaces the track\'s compositing mode with a compositor: the track\'s picture (after its Track FX and Track Motion) guides what is below it — the tracks below, or a parent\'s children. Add one of SandBox\'s compositors to begin; removing it returns the track to its compositing mode.'
+          : this.owner?.kind === 'output'
           ? 'Video Output FX process the finished frame of the whole project (after every track has been composited). Add an effect to begin.'
+          : this.owner?.kind === 'master' ? 'Master Audio FX process the sum of every track, in order, before or after the master faders (Pre/Post FX in the Master Bus), and before the output safety stage. Renders include them. Add an effect to begin.'
           : this.owner?.kind === 'event' ? 'Audio Event FX process this event\'s sound, in order, before its gain and fades (and before Audio Track FX). Split parts with the same chain sound as one. Add an effect to begin.'
             : this.owner?.kind === 'media' ? 'Media FX process the picture of this media entry wherever it is used, before each event\'s Event FX and Pan/Crop. Their keyframes follow the media\'s own time. Add an effect to begin.'
               : this.audio() ? 'Audio Track FX process the sum of this track\'s events before its volume. Add an effect to begin.'
@@ -307,7 +337,7 @@ export class ChainWindow {
     add.addEventListener('click', () => {
       const r = add.getBoundingClientRect();
       const event = this.owner?.kind === 'event';
-      const kinds = this.audio() ? (event ? AUDIO_EFFECT_KINDS : TRACK_AUDIO_FX).map((k) => ({ id: k, name: effectInfo(k).name })) : componentsOf('video-fx').map((c) => ({ id: c.id, name: c.name }));
+      const kinds = this.owner?.kind === 'compositor' ? COMPOSITOR_KINDS.map((k) => ({ id: compositorComponentId(k), name: COMPOSITOR_INFO[k].name })) : this.audio() ? (event ? AUDIO_EFFECT_KINDS : this.owner?.kind === 'master' ? MASTER_AUDIO_FX : TRACK_AUDIO_FX).map((k) => ({ id: k, name: effectInfo(k).name })) : componentsOf('video-fx').map((c) => ({ id: c.id, name: c.name }));
       const items = kinds.map((k) => ({ label: k.name, run: () => this.add(k.id) }));
       // Audio Event FX: the same effect can go to every selected audio event at once (one undo step).
       const others = event ? this.app.selectedEvents().filter((e) => e.type === 'audio').map((e) => e.id) : [];
@@ -323,6 +353,17 @@ export class ChainWindow {
 
   /** Adds an effect (with `params` over its defaults) to the end of the chain and selects it. */
   add(kind: string, params?: Record<string, unknown>): void {
+    const ck = compositorKindOf(kind);
+    if (this.owner?.kind === 'compositor') {
+      // One compositor per track: adding replaces it.
+      if (!ck) return;
+      const c = createCompositor(ck, newId(), params as Params | undefined);
+      this.commit(`Compositing mode: Custom (${COMPOSITOR_INFO[ck].name})`, compositorChain(c));
+      this.tab = c.id;
+      this.structure = '';
+      this.render();
+      return;
+    }
     const fx: AnyFx = this.audio() ? createAudioEffect(kind as AudioEffect['kind'], params as never) : isEffectKind(kind) ? createEffect(kind, params as never) : (null as never);
     if (!fx) return;
     this.commit(`Add ${effectInfo(kind).name} (${this.ownerName()})`, [...this.chainOf(this.app.project), fx]);

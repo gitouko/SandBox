@@ -14,7 +14,7 @@ with sync_playwright() as p:
     srv = serve(); b, page, logs = launch(p)
     page.goto(f'http://127.0.0.1:{srv.server_port}/index.html'); page.wait_for_function('window.sandbox')
     ids = page.evaluate(IMPORT_JS, ['clipA.mp4', 'clipB.webm', 'still.png', 'tone.mp3'])
-    page.get_by_role('button', name='Keep').click()
+    page.get_by_role('button', name='Keep', exact=True).click()
     A, B, IMG, MP3 = ids
     vt = page.evaluate("window.sandbox.app.project.tracks[0].id")
     page.evaluate(f"window.sandbox.app.insertAsset('{A}', 0, '{vt}')")

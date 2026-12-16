@@ -21,8 +21,9 @@
 
 import type { AudioEvent, NativeMask, NativeRecord, Project, TimelineEvent, Track, VideoEvent } from '../model.ts';
 import type { Effect } from '../effects.ts';
-import type { AudioEffect } from '../audioEffects.ts';
-import { videoFxIdentity } from './catalog.ts';
+import { EVENT_ONLY_AUDIO_FX, type AudioEffect } from '../audioEffects.ts';
+import { compositorIdentity, generatorIdentity, testPatternOf, videoFxIdentity } from './catalog.ts';
+import { generatorDefaults } from '../generators.ts';
 import { audioFxKind, fromRecord, mapAudioFx, mapVideoFx, type MapNote } from './nativeFx.ts';
 import { mapNativeMask } from './nativeMask.ts';
 import { maskList } from './read.ts';
@@ -45,6 +46,16 @@ export interface RecoveryResult {
    * user's work is never replaced).
    */
   masks: { applied: number; partial: number; own: number };
+  /**
+   * Custom compositor classes whose mode SandBox now knows (0.2.4): applied to tracks still at
+   * Source Alpha (what the import left), and left alone where the user chose another mode.
+   */
+  compositing: { applied: number; own: number };
+  /**
+   * Generated media SandBox now generates (0.2.4: Test Pattern): applied to events still showing
+   * the import's empty stand-in, left alone where the event's media was changed since.
+   */
+  generators: { applied: number; own: number };
 }
 
 /**
@@ -117,6 +128,8 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
   let appended = 0;
   const count = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
   const masks = { applied: 0, partial: 0, own: 0 };
+  const compositing = { applied: 0, own: 0 };
+  const generators = { applied: 0, own: 0 };
 
   /** Carries a record list into a chain (no Pan/Crop): video or audio, track or output. */
   const carry = <F extends { id: string }>(chain: readonly F[] | undefined, records: readonly NativeRecord[] | undefined, kind: 'video-fx' | 'audio-fx', map: (r: NativeRecord) => F | null, allowed: (r: NativeRecord) => boolean): { chain: F[]; records: NativeRecord[] } | null => {
@@ -160,8 +173,9 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
     if (t.type === 'video') {
       const r = carry(t.videoEffects, t.native?.records, 'video-fx', mapVideo, videoKnown);
       if (r) track = { ...track, videoEffects: r.chain, native: { ...track.native, records: r.records } };
+      track = carryCompositor(track);
     } else {
-      const r = carry(t.audioEffects, t.native?.records, 'audio-fx', mapAudio, (x) => { const k = audioFxKind(x.plugin); return !!k && k !== 'pitch-shift-fx'; });
+      const r = carry(t.audioEffects, t.native?.records, 'audio-fx', mapAudio, (x) => { const k = audioFxKind(x.plugin); return !!k && !EVENT_ONLY_AUDIO_FX.includes(k); });
       if (r) track = { ...track, audioEffects: r.chain, native: { ...track.native, records: r.records } };
     }
     const events = track.events.map((e): TimelineEvent => {
@@ -171,11 +185,46 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
         return r ? { ...e, effects: r.chain, native: { ...e.native, records: r.records } } : e;
       }
       // A masked event may have no effect records at all: masks are recovered on their own.
-      const v = e.native?.records?.length ? carryEvent(e as VideoEvent) : (e as VideoEvent);
+      const v = e.native?.records?.length ? carryEvent(carryGenerator(e as VideoEvent)) : (e as VideoEvent);
       return carryMask(v);
     });
     return events.some((e, i) => e !== track.events[i]) ? { ...track, events } : track;
   });
+
+  /**
+   * A kept custom compositor class whose mode is now established (0.2.4): the track composites
+   * by it when it is still at Source Alpha, as the import left it; a mode the user chose is kept.
+   * The level, the hierarchy and the parent mode are not touched.
+   */
+  function carryCompositor(t: Track): Track {
+    const records = t.native?.records;
+    const at = records?.findIndex((r) => r.kind === 'compositor' && !r.mapped && compositorIdentity(r.plugin)?.mode) ?? -1;
+    if (at < 0) return t;
+    if ((t.compositeMode ?? 'source-alpha') !== 'source-alpha') { compositing.own++; return t; }
+    const mode = compositorIdentity(records![at].plugin)!.mode!;
+    compositing.applied++;
+    const next = records!.map((r, i) => (i === at ? { ...r, mapped: mode, recovered: true } : r));
+    return { ...t, compositeMode: mode, native: { ...t.native, records: next } };
+  }
+
+  /**
+   * A kept generator SandBox now generates (0.2.4: Test Pattern with an established pattern
+   * number): the event's source becomes it while the event still shows the import's stand-in
+   * (transparent Solid Color). Only the source changes: timing, Pan/Crop, effects and ids stay.
+   */
+  function carryGenerator(e: VideoEvent): VideoEvent {
+    const records = e.native!.records!;
+    const at = records.findIndex((r) => r.kind === 'generator' && !r.mapped && recoverableGenerator(r));
+    if (at < 0) return e;
+    if (!isStandIn(e)) { generators.own++; return e; }
+    const tp = testPatternOf(fromRecord(records[at]).data)!;
+    generators.applied++;
+    const next = records.map((r, i) => (i === at ? { ...r, mapped: 'test-pattern', recovered: true } : r));
+    const notes = (e.native!.notes ?? []).filter((n) => n !== 'generator-unsupported');
+    const native = { ...e.native!, records: next };
+    if (notes.length) native.notes = notes; else delete native.notes;
+    return { ...e, source: { kind: 'generated', generator: 'test-pattern', params: { ...generatorDefaults('test-pattern'), pattern: tp.pattern } }, native };
+  }
 
   /** A video event's chain, before and after Pan/Crop. */
   function carryEvent(e: VideoEvent): VideoEvent {
@@ -239,7 +288,7 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
   let project: Project = { ...p, tracks };
   const out = carry(p.outputEffects, p.native?.records, 'video-fx', mapVideo, videoKnown);
   if (out) project = { ...project, outputEffects: out.chain, native: { ...project.native!, records: out.records } };
-  return { project, added, appended, skipped, unreadable, notes, masks };
+  return { project, added, appended, skipped, unreadable, notes, masks, compositing, generators };
 }
 
 /** A kept native mask read again from its raw bytes when it has them (lossless); as kept otherwise or when they do not read. */
@@ -258,20 +307,34 @@ function reread(kept: NativeMask): NativeMask {
 
 
 /** How many kept native records and masks SandBox could carry now (what Re-evaluate would add at most). */
+/** A kept generator record SandBox can now generate (0.2.4: Test Pattern with a known pattern number). */
+function recoverableGenerator(r: NativeRecord): boolean {
+  return generatorIdentity(r.plugin, r.name).sandbox === 'test-pattern' && !!testPatternOf(fromRecord(r).data);
+}
+
+/** The import's stand-in for generated media it could not generate: a transparent Solid Color. */
+function isStandIn(e: VideoEvent): boolean {
+  if (e.source.kind !== 'generated' || e.source.generator !== 'solid-color') return false;
+  const c = e.source.params.color as number[] | undefined;
+  return !!c && c[3] === 0 && c[0] === 0 && c[1] === 0 && c[2] === 0;
+}
+
 export function recoverableCount(p: Project): number {
   let n = 0;
   const check = (records: readonly NativeRecord[] | undefined, audioTrack = false) => {
     for (const r of records ?? []) {
       if (r.mapped) continue;
       if (r.kind === 'video-fx' && videoFxIdentity(r.layout ?? '', r.plugin).sandbox) n++;
-      else if (r.kind === 'audio-fx') { const k = audioFxKind(r.plugin); if (k && !(audioTrack && k === 'pitch-shift-fx')) n++; }
+      else if (r.kind === 'audio-fx') { const k = audioFxKind(r.plugin); if (k && !(audioTrack && EVENT_ONLY_AUDIO_FX.includes(k))) n++; }
     }
   };
   check(p.native?.records);
   for (const t of p.tracks) {
     check(t.native?.records, t.type === 'audio');
+    if (t.type === 'video' && (t.compositeMode ?? 'source-alpha') === 'source-alpha' && t.native?.records?.some((r) => r.kind === 'compositor' && !r.mapped && compositorIdentity(r.plugin)?.mode)) n++;
     for (const e of t.events) {
       check(e.native?.records);
+      if (e.type === 'video' && isStandIn(e) && e.native?.records?.some((r) => r.kind === 'generator' && !r.mapped && recoverableGenerator(r))) n++;
       const m = e.native?.mask;
       if (e.type === 'video' && m && !m.mapped && !e.panCrop.mask && m.keys.some((k) => k.paths.length)) n++;
     }

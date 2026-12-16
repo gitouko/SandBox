@@ -111,7 +111,7 @@ with sync_playwright() as p:
         page.evaluate("() => window.sandbox.app.setPref('previewQuality', 'half')")
         ids = page.evaluate(IMPORT_JS, ['clipA.mp4', 'tone.wav', 'still.png'])
         page.wait_for_timeout(300)
-        for btn in page.get_by_role('button', name='Keep').all():
+        for btn in page.get_by_role('button', name='Keep', exact=True).all():
             try: btn.click(timeout=500)
             except Exception: pass
         clip_track = page.evaluate(BUILD, [ids, TPS])
@@ -153,7 +153,7 @@ with sync_playwright() as p:
         app = lambda js: page.evaluate(f"() => {{ const app = window.sandbox.app, ws = window.sandbox.workspace; return ({js}); }}")
         ids = page.evaluate(IMPORT_JS, ['clipA.mp4', 'tone.wav', 'still.png'])
         page.wait_for_timeout(300)
-        for btn in page.get_by_role('button', name='Keep').all():
+        for btn in page.get_by_role('button', name='Keep', exact=True).all():
             try: btn.click(timeout=500)
             except Exception: pass
         clip_track = page.evaluate(BUILD, [ids, TPS])
