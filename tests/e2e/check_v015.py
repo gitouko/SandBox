@@ -233,8 +233,8 @@ with sync_playwright() as p:
         page.wait_for_selector('.chain-window:not([hidden])')
         page.locator('.chain-window .chain-add').click()
         kinds = page.locator('.menu .menu-item').all_inner_texts()
-        check('B4. the audio track\'s FX window offers the Parametric EQ', any('Parametric EQ' in k for k in kinds), str(kinds))
-        page.locator('.menu .menu-item', has_text='Parametric EQ').click()
+        check('B4. the audio track\'s FX window offers the 4-Band EQ (Parametric EQ before 0.2.5)', any('4-Band EQ' in k for k in kinds), str(kinds))
+        page.locator('.menu .menu-item', has_text='4-Band EQ').click()
         for label, value in (('Low-mid frequency', str(round(freq))), ('Low-mid width', '0.5'), ('Low-mid gain', '12')):
             f = page.locator(f'.chain-window .effect-body input[aria-label="{label}"]:not([type="range"])')
             f.fill(value); f.press('Enter')

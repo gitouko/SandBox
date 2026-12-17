@@ -10,10 +10,13 @@ import assert from 'node:assert/strict';
 import * as E from '../src/core/edit.ts';
 import { normalizeCompositing, makeCompositingChild, makeCompositingParent, COMPOSITE_MODES } from '../src/core/compositing.ts';
 import { parseProject, serializeProject } from '../src/core/projectFile.ts';
-import { createEffect } from '../src/core/effects.ts';
+import { createEffect, effectInfo, upgradeEffect } from '../src/core/effects.ts';
+import { KINDS_025, RETIRED } from '../src/core/effects025Info.ts';
+import { writeParamsAt, type Channels, type Params } from '../src/core/params.ts';
+import { NOTES } from '../src/core/tempo.ts';
 import { createAudioEffect } from '../src/core/audioEffects.ts';
 import { createTransition, TRANSITION_KINDS } from '../src/core/transitions.ts';
-import type { FadeCurve, Project, TimelineEvent } from '../src/core/model.ts';
+import { DEFAULT_RULER, type FadeCurve, type Project, type TimelineEvent } from '../src/core/model.ts';
 const FADE_CURVES: FadeCurve[] = ['linear', 'fast', 'slow', 'smooth', 'sharp'];
 import { videoLayers, audioParts, audioFadeGain } from '../src/core/timeline.ts';
 import type { AudioEvent } from '../src/core/model.ts';
@@ -24,6 +27,8 @@ import { COMPOSITOR_KINDS, createCompositor } from '../src/core/compositors.ts';
 
 const FX024 = ['swirl', 'glow', 'border', 'lens-flare', 'unsharp-mask', 'tv-simulator', 'color-corrector-secondary'] as const;
 const AFX024 = ['reverb', 'chorus', 'express-delay', 'express-flange', 'smooth-enhance'] as const;
+
+const AFX025 = ['amplitude-modulation', 'simple-delay', 'parametric-eq'] as const;
 
 const F = S / 30;
 
@@ -36,6 +41,18 @@ function rng(seed: number) {
     pick: <T,>(a: readonly T[]): T => a[Math.floor(next() * a.length)],
     chance: (p: number) => next() < p,
   };
+}
+
+/** An effect of a kind with some numbers set anywhere in their ranges, two of them keyed (0.2.5). */
+function randomEffect(r: ReturnType<typeof rng>, kind: string): VideoEvent['effects'][number] {
+  const numbers = effectInfo(kind).params.filter((d) => d.type === 'number') as unknown as { id: string; min: number; max: number }[];
+  const some = (): Params => (numbers.length ? Object.fromEntries([0, 1].map(() => r.pick(numbers)).map((d) => [d.id, d.min + r.next() * (d.max - d.min)])) : {});
+  const fx = createEffect(kind as never, some() as never);
+  if (!numbers.length || r.chance(0.4)) return fx;
+  const keyed = some();
+  const anim: Channels = Object.fromEntries(Object.entries(keyed).map(([id, value]) => [id, [{ time: r.int(60) * F, value, interp: 'linear' }]]));
+  const { params, anim: keys } = writeParamsAt(fx.params as Params, anim, r.int(90) * F, some());
+  return { ...fx, params, anim: keys } as typeof fx;
 }
 
 const allEvents = (p: Project): TimelineEvent[] => p.tracks.flatMap((t) => t.events);
@@ -77,8 +94,18 @@ function step(p: Project, r: ReturnType<typeof rng>, clip: { c: E.Clipboard | nu
       // 0.2.4: the new video effects go through splits, pastes and reopening like the others.
       ['effect 0.2.4', () => E.addEffect(p, ids(), r.pick(FX024)).project],
     );
+    // 0.2.5: an event-only stage, with the tempo-synced ones beside it.
+    const sounds = evs.filter((e): e is AudioEvent => e.type === 'audio');
+    if (sounds.length) ops.push(['event fx 0.2.5', () => E.setEventAudioEffects(p, r.pick(sounds).id, r.chance(0.2) ? [] : [createAudioEffect('gapper-snipper', { frequency: 0.5 + r.next() * 8, effect: r.pick(['gapper', 'snipper']) }), createAudioEffect(r.pick(AFX025))])]);
     const visual = evs.filter((e): e is VideoEvent => e.type === 'video');
     if (visual.length) {
+      // 0.2.5: the new kinds with keyframes; retired ones, and their replacement on request; generators with a size of their own.
+      ops.push(
+        ['effect 0.2.5', () => E.updateEvent<VideoEvent>(p, r.pick(visual).id, (v) => ({ ...v, effects: [...v.effects.slice(-2), randomEffect(r, r.pick(KINDS_025))] }))],
+        ['retired effect', () => E.updateEvent<VideoEvent>(p, r.pick(visual).id, (v) => ({ ...v, effects: [...v.effects.slice(-2), randomEffect(r, r.pick([...RETIRED]))] }))],
+        ['use the current version', () => E.updateEvent<VideoEvent>(p, r.pick(visual).id, (v) => ({ ...v, effects: v.effects.map((f) => upgradeEffect(f, r.int(60) * F)) }))],
+        ['generator size', () => E.updateEvent<VideoEvent>(p, r.pick(visual).id, (v) => (v.source.kind === 'generated' ? { ...v, source: { ...v.source, size: [16 + r.int(4000), 16 + r.int(2000)] } } : v))],
+      );
       // 0.2.3: Pan/Crop masks (a new mask, or a key written at a random animation time) go through
       // every other edit too (split, trim, paste, rate…); every state must still save and reopen exactly.
       ops.push(
@@ -124,7 +151,11 @@ function step(p: Project, r: ReturnType<typeof rng>, clip: { c: E.Clipboard | nu
   const audio = p.tracks.filter((x) => x.type === 'audio');
   if (audio.length) ops.push(['audio fx', () => E.setTrack(p, r.pick(audio).id, { audioEffects: r.chance(0.3) ? [] : [createAudioEffect('gain', { gain: -6 }), createAudioEffect('pan', { pan: r.next() * 2 - 1 })] })]);
   if (audio.length) ops.push(['audio fx 0.2.4', () => E.setTrack(p, r.pick(audio).id, { audioEffects: r.chance(0.3) ? [] : [createAudioEffect(r.pick(AFX024))] })]);
+  // 0.2.5: effects that follow the project's tempo, and the tempo itself.
+  const synced = () => createAudioEffect(r.pick(['chorus', 'amplitude-modulation', 'simple-delay'] as const), { sync: true, note: r.pick(NOTES).id, multiplier: 0.25 + r.int(8) / 4 } as never);
+  if (audio.length) ops.push(['audio fx 0.2.5', () => E.setTrack(p, r.pick(audio).id, { audioEffects: [createAudioEffect(r.pick(AFX025)), synced()] })]);
   ops.push(
+    ['tempo', () => ({ ...p, settings: { ...p.settings, ruler: { ...DEFAULT_RULER, ...p.settings.ruler, bpm: 40 + r.int(200) } } })],
     ['add marker', () => E.addMarker(p, t(), r.chance(0.5) ? 'm' : '').project],
     ['output fx', () => E.setOutputEffects(p, r.chance(0.3) ? [] : [createEffect('vignette')])],
     // 0.2.4: the Master Bus (neutral values are not stored, so reopening must give the same project).

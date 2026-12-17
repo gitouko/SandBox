@@ -22,8 +22,10 @@ import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
 import type { Placement } from '../core/pancrop.ts';
 import type { TransitionStep } from '../core/timeline.ts';
 import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
-import { BLUR, COMPOSITE, COPY, CUSTOM_COMPOSITE, EFFECT, FX24, GENERATE, HALO, HEIGHTS, MASK, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX } from './shaders.ts';
+import { BLUR, COMPOSITE, COPY, CUSTOM_COMPOSITE, EFFECT, FX24, GENERATE, HALO, HEIGHTS, MASK, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX, WIDE, wideFactor, wideSigma } from './shaders.ts';
 import { isKind024, pack } from '../core/effects024.ts';
+import { isKind025, neutral025, pack025, starRays, streakDecay, streakGain, streakPasses, streakSum, type Packed025 } from '../core/effects025.ts';
+import { FX25 } from './shaders025.ts';
 import { compositorNumbers, heightTaps, type CompositorKind } from '../core/compositors.ts';
 import type { Params } from '../core/params.ts';
 import { maskCoverage, maskSignature, type MaskState } from '../core/mask.ts';
@@ -141,6 +143,8 @@ export const MAX_CACHED_TEXTURES = 64;
 export const MAX_CACHED_BYTES = 384 * 1024 * 1024;
 /** Source-sized processing targets kept for effects before Pan/Crop (by size). */
 const MAX_SOURCE_TARGETS = 2;
+/** Sizes of spare targets kept (the sources' and the wide blurs' small ones). */
+const MAX_SPARE_SIZES = 6;
 
 /**
  * Scale (a power of two up to 1) at which effects before Pan/Crop process the
@@ -211,8 +215,10 @@ export class Compositor {
   private haloProg!: Program;
   private maskProg!: Program;
   private fx24!: Program;
+  private fx25!: Program;
   private customProg!: Program;
   private heightsProg!: Program;
+  private wideProg!: Program;
   /** Height Map's two height planes at the render size (RGBA32F with float targets, else packed RGBA8). */
   private heightTargets: { size: string; t: [Target, Target] } | null = null;
   /** Free frame-sized targets; acquired for groups, mode composites and effect chains, returned after the frame. */
@@ -247,10 +253,11 @@ export class Compositor {
     canvas.addEventListener('webglcontextrestored', () => {
       this.textures.clear();
       this.sourceTargets.clear();
-      this.scratchTargets.clear();
       this.targets = [];
       this.pool = [];
       this.inUse.clear();
+      this.sized.clear();
+      this.borrowed.clear();
       this.targetSize = [0, 0];
       this.lutTex = null;
       this.lutFor = null;
@@ -276,7 +283,9 @@ export class Compositor {
     this.haloProg = this.program(HALO, ['u_tex', 'u_color', 'u_amount']);
     this.maskProg = this.program(MASK, ['u_tex', 'u_plain', 'u_mask', 'u_scale', 'u_m', 'u_mo', 'u_src', 'u_fx']);
     this.fx24 = this.program(FX24, ['u_tex', 'u_aux', 'u_scale', 'u_frame', 'u_kind', 'u_time', 'u_p', 'u_c', 'u_el']);
+    this.fx25 = this.program(FX25, ['u_tex', 'u_aux', 'u_scale', 'u_frame', 'u_kind', 'u_time', 'u_p', 'u_c']);
     this.customProg = this.program(CUSTOM_COMPOSITE, ['u_below', 'u_src', 'u_map', 'u_heights', 'u_scale', 'u_frame', 'u_rs', 'u_kind', 'u_level', 'u_a', 'u_b', 'u_c', 'u_d', 'u_packed']);
+    this.wideProg = this.program(WIDE, ['u_tex', 'u_orig', 'u_kind', 'u_f', 'u_m', 'u_big', 'u_edge', 'u_pick', 'u_usePick']);
     this.heightsProg = this.program(HEIGHTS, ['u_tex', 'u_kind', 'u_b', 'u_dir', 'u_n', 'u_step', 'u_sigma', 'u_packed']);
     this.heightTargets = null;
     this.vao = gl.createVertexArray()!;
@@ -365,8 +374,42 @@ export class Compositor {
     else this.deleteTarget(t);
   }
 
+  /** Spare targets of other sizes than the frame's, for effects before Pan/Crop that need one (0.2.5). */
+  private sized = new Map<string, Target[]>();
+  private borrowed = new Map<Target, string>();
+
+  /**
+   * A spare target of the current viewport's size. Effects before Pan/Crop work at the source's
+   * size, not the frame's: taking a frame-sized target there cut their picture off (fixed in 0.2.5).
+   */
+  private borrow(): Target {
+    const vp = this.gl.getParameter(this.gl.VIEWPORT) as Int32Array;
+    if (vp[2] === this.targetSize[0] && vp[3] === this.targetSize[1]) return this.acquire();
+    const key = `${vp[2]}x${vp[3]}`;
+    const t = this.sized.get(key)?.pop() ?? this.makeTarget(vp[2], vp[3]);
+    this.borrowed.set(t, key);
+    return t;
+  }
+
+  private giveBack(t: Target): void {
+    const key = this.borrowed.get(t);
+    if (key === undefined) { this.releaseTarget(t); return; }
+    this.borrowed.delete(t);
+    const list = this.sized.get(key) ?? [];
+    this.sized.delete(key);
+    this.sized.set(key, list);
+    if (list.length < MAX_POOLED_TARGETS) list.push(t);
+    else this.deleteTarget(t);
+    for (const [k, old] of this.sized) {
+      if (this.sized.size <= MAX_SPARE_SIZES) break;
+      for (const x of old) this.deleteTarget(x);
+      this.sized.delete(k);
+    }
+  }
+
   /** Targets still held after a frame go back to the pool (a frame that threw midway leaks none). */
   private releaseAll(): void {
+    for (const t of [...this.borrowed.keys()]) this.giveBack(t);
     for (const t of [...this.inUse]) this.releaseTarget(t);
   }
 
@@ -400,14 +443,14 @@ export class Compositor {
 
   private mipmaps = false;
 
-  private texture(layer: LayerInput, frame: [number, number], scale: number): WebGLTexture | null {
+  private texture(layer: LayerInput, scale: number): WebGLTexture | null {
     const gl = this.gl;
     let t = this.textures.get(layer.key);
     if (t && t.version === layer.version && (!!t.mip === this.mipmaps || !!layer.generate)) {
       t.lastUsed = this.frameCounter;
       return t.tex;
     }
-    if (layer.generate) return this.generate(layer, t, frame, scale);
+    if (layer.generate) return this.generate(layer, t, layer.srcSize, scale);
     const src = layer.source();
     if (!src) return t?.tex ?? null;
     if (!t) {
@@ -435,7 +478,7 @@ export class Compositor {
   }
 
   /**
-   * Draws a generator into its cached texture at the frame's size times the
+   * Draws a generator into its cached texture at its own size (the frame's, unless it has one) times the
    * render scale (the texture's resolution does not change the geometry:
    * placement samples it in frame units).
    */
@@ -650,15 +693,14 @@ export class Compositor {
       // The halo is the source picture moved by the box and then by the halo's own map.
       moveInto(mask, src, compose(haloMatrix(mo.box, look, frame), box));
       const sigma = haloSigma(look.blur, frame[0]) * scale;
-      this.drawBlur(tmp, mask, [1, 0], sigma, false);
-      this.drawBlur(mask, tmp, [0, 1], sigma, false);
+      this.blur2(tmp, mask, sigma, sigma, false);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       const p = this.haloProg;
       gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
       gl.useProgram(p.prog);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, mask.tex);
+      gl.bindTexture(gl.TEXTURE_2D, tmp.tex);
       gl.uniform1i(p.u.u_tex, 0);
       const [r, g, b, a] = look.color;
       gl.uniform4f(p.u.u_color, r * a, g * a, b * a, a);
@@ -707,26 +749,74 @@ export class Compositor {
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  /** Scratch targets of a given size (Gaussian Blur's middle pass), the two most recent sizes kept. */
-  private scratchTargets = new Map<string, Target>();
-  private scratch(w: number, h: number): Target {
-    const key = `${w}x${h}`;
-    let t = this.scratchTargets.get(key);
-    if (t) this.scratchTargets.delete(key);
-    else t = this.makeTarget(w, h);
-    this.scratchTargets.set(key, t);
-    for (const [k, old] of this.scratchTargets) {
-      if (this.scratchTargets.size <= 2) break;
-      this.deleteTarget(old);
-      this.scratchTargets.delete(k);
+  /**
+   * Both passes of the shared blur (σ per axis in render pixels) in the current viewport's size.
+   * Wide ones run at a fraction of the size (0.2.5, `WIDE`), within a tenth of an 8-bit level of the
+   * exact kernel; the rendering quality Best keeps the full-size blur. `pick` as in `drawBlur`.
+   */
+  private blur2(dest: Target, src: Target, sx: number, sy: number, clampEdges: boolean, pick?: { orig: Target; mask: [number, number, number, number] }): void {
+    const gl = this.gl;
+    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
+    // (Past 512 pixels of reach the full-size blur thins its samples: there the reduced one is the closer.)
+    const factor = (sigma: number) => (this.fullBlurs && 3 * sigma <= 512 ? 1 : wideFactor(sigma));
+    const [fx, fy] = [factor(sx), factor(sy)];
+    if (fx === 1 && fy === 1) {
+      const mid = this.borrow();
+      this.drawBlur(mid, src, [1, 0], sx, clampEdges);
+      this.drawBlur(dest, mid, [0, 1], sy, clampEdges, pick);
+      this.giveBack(mid);
+      return;
     }
-    return t;
+    const [ax, ay] = [wideSigma(sx, fx), wideSigma(sy, fy)];
+    // The margin holds what the kernel reaches outside the picture; an axis left at full size needs it only for a transparent outside.
+    const margin = (f: number, s: number) => (f > 1 ? Math.ceil(3 * s) + 3 : clampEdges ? 0 : Math.ceil(3 * s) + 1);
+    const m: [number, number] = [margin(fx, ax), margin(fy, ay)];
+    const w = Math.ceil(vp[2] / fx) + 2 * m[0];
+    const h = Math.ceil(vp[3] / fy) + 2 * m[1];
+    gl.viewport(0, 0, w, h);
+    const a = this.borrow();
+    const b = this.borrow();
+    this.drawWide(a, src, 0, [fx, fy], m, [vp[2], vp[3]], clampEdges);
+    this.drawBlur(b, a, [1, 0], ax, true);
+    this.drawBlur(a, b, [0, 1], ay, true);
+    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    this.drawWide(dest, a, 1, [fx, fy], m, [vp[2], vp[3]], clampEdges, pick);
+    this.giveBack(a);
+    this.giveBack(b);
+  }
+
+  /** Best rendering quality, or the tests' comparison: every blur at full size. */
+  fullBlursForTest = false;
+  private get fullBlurs(): boolean { return this.mipmaps || this.fullBlursForTest; }
+
+  /** One pass of `WIDE`: shrink (0) or enlarge (1), at the current viewport. */
+  private drawWide(dest: Target, src: Target, kind: 0 | 1, f: [number, number], m: [number, number], big: [number, number], clampEdges: boolean, pick?: { orig: Target; mask: [number, number, number, number] }): void {
+    const gl = this.gl;
+    const p = this.wideProg;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, pick?.orig.tex ?? null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, src.tex);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform1i(p.u.u_orig, 1);
+    gl.uniform1i(p.u.u_kind, kind);
+    gl.uniform2i(p.u.u_f, f[0], f[1]);
+    gl.uniform2i(p.u.u_m, m[0], m[1]);
+    gl.uniform2i(p.u.u_big, big[0], big[1]);
+    gl.uniform1i(p.u.u_edge, clampEdges ? 1 : 0);
+    gl.uniform4fv(p.u.u_pick, pick?.mask ?? [1, 1, 1, 1]);
+    gl.uniform1i(p.u.u_usePick, pick ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
   }
 
   /** Gaussian Blur and Linear Blur (0.2.2): passes of the shared blur, sized by the picture's longer side in render pixels. */
   private drawBlurEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
-    const gl = this.gl;
-    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
     const [w, h] = [frame[0] * scale, frame[1] * scale];
     if (fx.kind === 'linear-blur') {
       const line = linearBlurLine(fx.params, w, h);
@@ -737,12 +827,9 @@ export class Compositor {
     if (fx.kind !== 'gaussian-blur') return;
     const s = gaussianSigmas(fx.params, w, h);
     if (!s) { this.drawCopyOpaque(dest, src); return; }
-    const mid = this.scratch(vp[2], vp[3]);
     const q = fx.params;
     const all = q.red && q.green && q.blue && q.alpha;
-    this.drawBlur(mid, src, [1, 0], s[0], true);
-    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
-    this.drawBlur(dest, mid, [0, 1], s[1], true, all ? undefined : { orig: src, mask: [q.red ? 1 : 0, q.green ? 1 : 0, q.blue ? 1 : 0, q.alpha ? 1 : 0] });
+    this.blur2(dest, src, s[0], s[1], true, all ? undefined : { orig: src, mask: [q.red ? 1 : 0, q.green ? 1 : 0, q.blue ? 1 : 0, q.alpha ? 1 : 0] });
   }
 
   private drawCopyOpaque(dest: Target, src: Target): void {
@@ -764,8 +851,8 @@ export class Compositor {
     if (!direct) this.clear(trackT, 0);
     const dest = () => direct ?? trackT;
     for (const layer of track.layers) {
-      let tex = this.texture(layer, frame, scale);
-      const next = layer.next && layer.next.weight > 0 ? this.texture({ ...layer, key: layer.next.key, version: layer.next.version, source: layer.next.source, generate: undefined }, frame, scale) : null;
+      let tex = this.texture(layer, scale);
+      const next = layer.next && layer.next.weight > 0 ? this.texture({ ...layer, key: layer.next.key, version: layer.next.version, source: layer.next.source, generate: undefined }, scale) : null;
       gl.viewport(0, 0, w, h);
       if (!tex) continue;
       let blendTex = next ? { tex: next, weight: layer.next!.weight } : null;
@@ -914,6 +1001,22 @@ export class Compositor {
     return out;
   }
 
+  /** A target for heights: one 32-bit float each (0.2.5; four before, for the same values), or two bytes where floats cannot be drawn to. */
+  private heightTarget(w: number, h: number, packed: boolean): Target {
+    const gl = this.gl;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, packed ? gl.RGBA8 : gl.R32F, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fb = gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return { tex, fb };
+  }
+
   /** Height Map's smoothed heights of `map` (`heightPlane` in compositors.ts), Gaussian `sigma` render pixels. */
   private heightPlane(map: Target, b: [number, number, number, number], sigma: number): Target {
     const gl = this.gl;
@@ -922,20 +1025,7 @@ export class Compositor {
     const key = `${w}x${h}`;
     if (this.heightTargets?.size !== key) {
       if (this.heightTargets) for (const t of this.heightTargets.t) this.deleteTarget(t);
-      const make = (): Target => {
-        const tex = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texStorage2D(gl.TEXTURE_2D, 1, packed ? gl.RGBA8 : gl.RGBA32F, w, h);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        const fb = gl.createFramebuffer()!;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-        return { tex, fb };
-      };
-      this.heightTargets = { size: key, t: [make(), make()] };
+      this.heightTargets = { size: key, t: [this.heightTarget(w, h, packed), this.heightTarget(w, h, packed)] };
     }
     const [a, c] = this.heightTargets.t;
     const p = this.heightsProg;
@@ -958,6 +1048,8 @@ export class Compositor {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
     pass(a, map.tex, 0, [0, 0]);
+    // At full size whatever the quality: each unit of slope moves the picture by thousands of pixels, so a
+    // reduced-size surface (`WIDE`) would put pixels up to a few pixels elsewhere (measured, 0.2.5).
     pass(c, a.tex, 1, [1, 0]);
     pass(a, c.tex, 1, [0, 1]);
     gl.bindTexture(gl.TEXTURE_2D, null);
@@ -1264,7 +1356,6 @@ export class Compositor {
 
   /** 0.2.4's effects: one pass, or for Glow and Unsharp Mask the shared blur and a combining pass. */
   private drawFx24(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
-    const gl = this.gl;
     const kind = fx.kind as Parameters<typeof pack>[0];
     if (kind !== 'glow' && kind !== 'unsharp-mask') {
       this.drawFx24Pass(dest, src, pack(kind, fx.params as Params, frame[0], frame[1]), pack(kind, {}, 1, 1).kind, frame, scale);
@@ -1272,27 +1363,125 @@ export class Compositor {
     }
     // Blur sizes are in render pixels (the preview's lower resolution scales them).
     const u = pack(kind, fx.params as Params, frame[0] * scale, frame[1] * scale);
-    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
     let base = src;
     let extracted: Target | null = null;
     if (kind === 'glow') {
-      extracted = this.acquire();
+      extracted = this.borrow();
       this.drawFx24Pass(extracted, src, u, 100, frame, scale);
       base = extracted;
     }
-    const mid = this.scratch(vp[2], vp[3]);
-    const blurred = this.acquire();
-    this.drawBlur(mid, base, [1, 0], u.p[1], true);
-    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
-    this.drawBlur(blurred, mid, [0, 1], u.p[1], true);
-    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    const blurred = this.borrow();
+    this.blur2(blurred, base, u.p[1], u.p[1], true);
     this.drawFx24Pass(dest, src, u, kind === 'glow' ? 102 : 101, frame, scale, blurred);
-    this.releaseTarget(blurred);
-    if (extracted) this.releaseTarget(extracted);
+    this.giveBack(blurred);
+    if (extracted) this.giveBack(extracted);
+  }
+
+  /** One FX25 pass (0.2.5's effects); `aux` is a second picture. */
+  private drawFx25Pass(dest: Target, src: Target, u: Packed025, kind: number, frame: [number, number], scale: number, aux: Target | null = null): void {
+    const gl = this.gl;
+    const p = this.fx25;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, aux?.tex ?? null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, src.tex);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform1i(p.u.u_aux, 1);
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
+    gl.uniform1i(p.u.u_kind, kind);
+    gl.uniform1f(p.u.u_time, u.time);
+    gl.uniform1fv(p.u.u_p, u.p);
+    gl.uniform4fv(p.u.u_c, u.c);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  /** Both passes of the shared blur (σ in render pixels), edges held, in the current viewport's size. */
+  private blurInto(dest: Target, src: Target, sx: number, sy: number): void {
+    this.blur2(dest, src, sx, sy, true);
+  }
+
+  /** 0.2.5's effects (`effects025.ts`): one pass, or the passes their reference (`apply025`) makes. */
+  private drawFx25(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    const gl = this.gl;
+    const kind = fx.kind as Parameters<typeof pack025>[0];
+    const q = fx.params as Params;
+    if (neutral025(kind, q)) { this.drawCopyOpaque(dest, src); return; }
+    const u = pack025(kind, q, frame[0], frame[1]);
+    if (kind === 'starburst-2') {
+      const lights = this.borrow();
+      this.drawFx25Pass(lights, src, u, 101, frame, scale);
+      const sum = this.borrow();
+      this.clear(sum, 0);
+      for (const r of u.p[2] > 0 ? starRays(q, frame[0], frame[1]) : []) {
+        const reach = r.reach * scale;
+        let cur = lights;
+        for (const step of streakPasses(reach)) {
+          const next = this.borrow();
+          const pass: Packed025 = { ...u, p: u.p.slice() };
+          pass.p.splice(0, 5, r.dx, r.dy, step, streakDecay(reach), streakSum(reach, step));
+          this.drawFx25Pass(next, cur, pass, 102, frame, scale);
+          if (cur !== lights) this.giveBack(cur);
+          cur = next;
+        }
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE);
+        this.drawCopy(sum, cur, streakGain(reach, r.weight, u.p[1]));
+        gl.disable(gl.BLEND);
+        if (cur !== lights) this.giveBack(cur);
+      }
+      this.drawFx25Pass(dest, src, u, 103, frame, scale, sum);
+      this.giveBack(sum);
+      this.giveBack(lights);
+      return;
+    }
+    if (kind === 'soft-contrast-2') {
+      const p = u.p;
+      const glow = p[5] > 0;
+      const vignette = p[7] > 0.5 && p[8] > 0;
+      let cur = glow || vignette ? this.borrow() : dest;
+      this.drawFx25Pass(cur, src, u, u.kind, frame, scale);
+      if (glow) {
+        const aux = this.borrow();
+        this.blurInto(aux, cur, p[6] * scale, p[6] * scale);
+        const next = vignette ? this.borrow() : dest;
+        this.drawFx25Pass(next, cur, u, 104, frame, scale, aux);
+        this.giveBack(aux);
+        this.giveBack(cur);
+        cur = next;
+      }
+      if (vignette) {
+        let aux: Target | null = null;
+        if (p[7] < 1.5) { aux = this.borrow(); this.blurInto(aux, cur, p[16] * scale, p[17] * scale); }
+        this.drawFx25Pass(dest, cur, u, 105, frame, scale, aux);
+        if (aux) this.giveBack(aux);
+        this.giveBack(cur);
+      }
+      return;
+    }
+    let aux: Target | null = null;
+    if (kind === 'newsprint') { aux = this.borrow(); this.blurInto(aux, src, u.p[3] * scale, u.p[3] * scale); }
+    else if (kind === 'chroma-blur') { aux = this.borrow(); this.blurInto(aux, src, u.p[0] * scale, u.p[1] * scale); }
+    else if (kind === 'chroma-keyer' && u.p[7] > 0) {
+      const mask = this.borrow();
+      this.drawFx25Pass(mask, src, u, 100, frame, scale);
+      aux = this.borrow();
+      this.blurInto(aux, mask, u.p[7] * scale, u.p[7] * scale);
+      this.giveBack(mask);
+    }
+    this.drawFx25Pass(dest, src, u, u.kind, frame, scale, aux);
+    if (aux) this.giveBack(aux);
   }
 
   private drawEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
     if (isKind024(fx.kind)) { this.drawFx24(dest, src, fx, frame, scale); return; }
+    if (isKind025(fx.kind)) { this.drawFx25(dest, src, fx, frame, scale); return; }
     if (fx.kind === 'gaussian-blur' || fx.kind === 'linear-blur') { this.drawBlurEffect(dest, src, fx, frame, scale); return; }
     if (fx.kind !== 'hsl' && fx.kind !== 'invert' && fx.kind !== 'vignette') { this.drawSampleEffect(dest, src, fx, frame, scale); return; }
     const gl = this.gl;
@@ -1364,8 +1553,9 @@ export class Compositor {
     for (const t of this.targets) this.deleteTarget(t);
     for (const t of [...this.pool, ...this.inUse]) this.deleteTarget(t);
     for (const pair of this.sourceTargets.values()) for (const t of pair) this.deleteTarget(t);
-    for (const t of this.scratchTargets.values()) this.deleteTarget(t);
-    this.scratchTargets.clear();
+    for (const list of this.sized.values()) for (const t of list) this.deleteTarget(t);
+    this.sized.clear();
+    for (const t of this.heightTargets?.t ?? []) this.deleteTarget(t);
     this.textures.clear();
     this.sourceTargets.clear();
     this.targets = [];

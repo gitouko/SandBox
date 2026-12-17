@@ -22,6 +22,7 @@ import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, isTransitionKind }
 import { TICKS_PER_SECOND, nominalFrameTicks, parseTimecode, snapToFrame, type Ticks } from '../core/time.ts';
 import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMakeParent, compositingFamily, isCompositingParent, parentMode, trackDepth, trackMode, type CompositeMode } from '../core/compositing.ts';
 import { dbField, fmt, h, icon, iconButton, numberControl, parseNumber, type NumberControl } from './dom.ts';
+import { TrackMeters } from './trackMeters.ts';
 import { PAN_MODES, PAN_MODE_LABELS } from '../core/audioEffects.ts';
 import { showMenu, type MenuItem } from './menu.ts';
 import { ENVELOPE_COLORS, activeCompositor, envelopeFromUnit, envelopePointDialog, envelopeUnit, envelopeValueAt, formatEnvelopeValue, trackMenuItems } from './trackUi.ts';
@@ -196,6 +197,7 @@ export class TimelineView {
   readonly zoomBar: HTMLElement;
   readonly el: HTMLElement;
   private headers: HTMLElement;
+  private meters: TrackMeters;
   private canvas: HTMLCanvasElement;
   private g: CanvasRenderingContext2D;
   private pxPerSecond = 80;
@@ -225,6 +227,7 @@ export class TimelineView {
   constructor(app: App) {
     this.app = app;
     this.headers = h('div', { class: 'track-headers' });
+    this.meters = new TrackMeters(app, this.headers);
     this.canvas = h('canvas', { class: 'timeline-canvas', tabindex: '0', 'aria-label': 'Timeline' });
     this.g = this.canvas.getContext('2d')!;
     const corner = h('div', { class: 'timeline-corner' },
@@ -1476,11 +1479,12 @@ export class TimelineView {
   render(): void {
     // Headers rebuild only when what they show changes, and never during an edit: that
     // would replace the slider, field or header being dragged. The end of the edit renders again.
-    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${(t.videoEffects ?? t.audioEffects ?? []).map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
+    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${(t.videoEffects ?? t.audioEffects ?? []).map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.prefs.audioTrackMeters ? 'm' : ''}|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
     if (sig !== this.headerSig && !this.app.history.inTransaction && !this.trackDrag) {
       this.headerSig = sig;
       this.renderHeaders();
     }
+    if (this.app.player.playing) this.meters.wake();
     this.followPlayhead();
     this.draw();
   }
@@ -1753,7 +1757,9 @@ export class TimelineView {
       const collapsed = !!group?.collapsed;
       const envs = track.envelopes ?? [];
       if (envs.length) name.title = `Double-click to rename. Envelopes: ${envs.map((e) => `${ENVELOPE_INFO[e.kind].label}${e.hidden ? ' (hidden)' : ''}`).join(', ')}`;
-      const el = h('div', { class: `track-header ${track.type}${app.activeTrack === track.id ? ' active' : ''}${depth ? ' child' : ''}${collapsed ? ' collapsed' : ''}${group ? ' grouped' : ''}`, 'data-track': track.id, style: `height:${this.rowH(track)}px;padding-left:${depth * INDENT}px${track.color ? `;border-left-color:${track.color}` : ''}` }, ...rows);
+      const meter = !video && app.prefs.audioTrackMeters ? this.meters.element(track.id) : null;
+      if (meter) rows.push(meter);
+      const el = h('div', { class: `track-header ${track.type}${meter ? ' metered' : ''}${app.activeTrack === track.id ? ' active' : ''}${depth ? ' child' : ''}${collapsed ? ' collapsed' : ''}${group ? ' grouped' : ''}`, 'data-track': track.id, style: `height:${this.rowH(track)}px;padding-left:${depth * INDENT}px${track.color ? `;border-left-color:${track.color}` : ''}` }, ...rows);
       el.addEventListener('pointerdown', (ev) => {
         app.activeTrack = track.id;
         this.headers.querySelectorAll('.track-header').forEach((x) => x.classList.toggle('active', x === el));

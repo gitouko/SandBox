@@ -546,7 +546,7 @@ def part_r(page):
         page.locator('.report-dialog button', has_text='Export JSON').click()
         page.locator('.dialog button', has_text='Save JSON').click()
     doc = json.loads(open(dl.value.path(), encoding='utf-8').read())
-    check('R the JSON export has both reports, the fingerprint and no folders', doc['schema'] == 3 and doc['original']['source'] == 'kept with the project' and doc['native']['fingerprint'] and doc['current']['effects']['recovered'] == 5 and 'Users' not in json.dumps(doc), json.dumps(doc['current']['effects']))
+    check('R the JSON export has both reports, the fingerprint and no folders', doc['schema'] == 4 and doc['original']['source'] == 'kept with the project' and doc['native']['fingerprint'] and doc['current']['effects']['recovered'] == 5 and 'Users' not in json.dumps(doc), json.dumps(doc['current']['effects']))
     close_dialogs(page)
     # File › New Project: the report belonged to the imported project, so its menu item is off.
     page.once('dialog', lambda d: d.accept())  # "Unsaved changes will be lost": yes

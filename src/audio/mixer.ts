@@ -36,7 +36,8 @@
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
 import { isRetimed, sourceTime } from '../core/model.ts';
 import { audibleTracks, audioFadeGain, audioFadeWindows, audioParts, eventFades, eventsInRange, type Fades } from '../core/timeline.ts';
-import { activeChain, applyAudioChain, chainHistory, panCenterIsIdentity, panInto, statefulChain, type AudioEffect } from '../core/audioEffects.ts';
+import { withTempo } from '../core/tempo.ts';
+import { activeChain, applyAudioChain, chainAhead, chainHistory, panCenterIsIdentity, panInto, statefulChain, type AudioEffect } from '../core/audioEffects.ts';
 import { activeEnvelope, envelopeRun } from '../core/envelopes.ts';
 import { masterActive, masterChain, masterGain } from '../core/master.ts';
 import { TICKS_PER_SECOND, sampleTicks, type Ticks } from '../core/time.ts';
@@ -120,21 +121,27 @@ export function prepareRange(p: Project, t0: Ticks, t1: Ticks): [Ticks, Ticks] {
   return [Math.max(0, a), b];
 }
 
-/** Segment lengths, pre-roll and crossfade (project samples) of a chain with `history` seconds of memory. */
-export function chainLengths(sr: number, history: number): { seg: number; pre: number; xf: number } {
+/** How a chain with memory is mixed (project samples): its segments' length, pre-roll, crossfade and what it needs after them. */
+interface Lengths { seg: number; pre: number; xf: number; post: number }
+/** The lengths for a chain with `history` seconds of memory that reads `ahead` samples forward. */
+export function chainLengths(sr: number, history: number, ahead = 0): Lengths {
   const blocks = Math.min(4, Math.max(1, Math.ceil(history / EQ_SEGMENT)));
-  return { seg: EQ_SEGMENT * blocks * sr, pre: Math.round(Math.max(EQ_PREROLL, history) * sr), xf: Math.round(EQ_CROSSFADE * sr) };
+  return { seg: EQ_SEGMENT * blocks * sr, pre: Math.round(Math.max(EQ_PREROLL, history) * sr), xf: Math.round(EQ_CROSSFADE * sr), post: ahead };
 }
+const lengthsOf = (sr: number, chain: readonly AudioEffect[] | undefined): Lengths => chainLengths(sr, chainHistory(chain), chainAhead(chain));
 
-/** A range widened to whole segments of `len` and their pre-roll. */
-function widen(len: { seg: number; pre: number }, t0: Ticks, t1: Ticks, tps: number): [Ticks, Ticks] {
-  return [(Math.floor(Math.floor(t0 / tps) / len.seg) * len.seg - len.pre) * tps, Math.ceil(Math.ceil(t1 / tps) / len.seg) * len.seg * tps];
+/** A track's chain with its tempo-synced settings at the project's tempo (0.2.5). */
+const chainOfTrack = (p: Project, track: Track): AudioEffect[] | undefined => withTempo(track.audioEffects, p.settings);
+
+/** A range widened to whole segments of `len`, their pre-roll and what they read forward (a range that reaches a segment's last moments needs the next one, which it fades into). */
+function widen(len: Lengths, t0: Ticks, t1: Ticks, tps: number): [Ticks, Ticks] {
+  return [(Math.floor(Math.floor(t0 / tps) / len.seg) * len.seg - len.pre) * tps, (Math.ceil((Math.ceil(t1 / tps) + len.xf) / len.seg) * len.seg + len.post) * tps];
 }
 
 /** The master's segments, when its chain has memory. */
-function masterLengths(p: Project): { seg: number; pre: number; xf: number } | null {
-  const chain = masterChain(p.master);
-  return chain && statefulChain(chain) ? chainLengths(p.settings.sampleRate, chainHistory(chain)) : null;
+function masterLengths(p: Project): Lengths | null {
+  const chain = withTempo(masterChain(p.master) ?? undefined, p.settings);
+  return chain && statefulChain(chain) ? lengthsOf(p.settings.sampleRate, chain) : null;
 }
 
 /**
@@ -149,7 +156,7 @@ function reaches(p: Project, t0: Ticks, t1: Ticks): Map<Track, [Ticks, Ticks]> {
   const [a, b] = ml ? widen(ml, t0, t1, tps) : [t0, t1];
   const out = new Map<Track, [Ticks, Ticks]>();
   for (const track of audibleTracks(p, 'audio')) {
-    const r: [Ticks, Ticks] = statefulChain(track.audioEffects) ? widen(chainLengths(sr, chainHistory(track.audioEffects)), a, b, tps) : [a, b];
+    const r: [Ticks, Ticks] = statefulChain(track.audioEffects) ? widen(lengthsOf(sr, chainOfTrack(p, track)), a, b, tps) : [a, b];
     if (r[0] === t0 && r[1] === t1) continue;
     if (eventsInRange(track, r[0], r[1]).length) out.set(track, r);
   }
@@ -385,17 +392,25 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: Event
   return missing;
 }
 
+/** Effects that silence leaves exactly as they start (no oscillator, no level detector), while their settings stand still. */
+const QUIET = new Set<AudioEffect['kind']>(['gain', 'pan', 'eq', 'track-eq', 'distortion', 'express-distortion', 'reverb', 'smooth-enhance', 'express-delay', 'simple-delay']);
+
 /** Segment-mixed tracks: segment length, pre-roll and crossfade in seconds (the shortest; longer histories lengthen them: `chainLengths`). */
 export const EQ_SEGMENT = 4;
 export const EQ_PREROLL = 1;
 export const EQ_CROSSFADE = 0.02;
 
-interface Segment { l: Float32Array; r: Float32Array; missing: boolean; at: number }
+/**
+ * One segment of a chain with memory: its samples, and the end of its pre-roll (`leadL`, `leadR`),
+ * which the segment before fades into. `joined`: its own end is already faded into the next one.
+ */
+interface Segment { l: Float32Array; r: Float32Array; leadL: Float32Array; leadR: Float32Array; joined: boolean; missing: boolean; at: number; /** Master segments: the tracks' levels, when they were metered. */ tape?: TrackTape }
 /**
  * Processed segments per track version (tracks are immutable: an edit makes a new one) and media
- * table (looping, replaced or relinked media changes it).
+ * table (looping, replaced or relinked media changes it) and the chain as processed (the
+ * project's tempo changes it where a setting is synced).
  */
-const segments = new WeakMap<Track, { assets: Project['assets']; map: Map<string, Segment> }>();
+const segments = new WeakMap<Track, { assets: Project['assets']; chain: readonly AudioEffect[]; map: Map<string, Segment> }>();
 /** Seconds of processed segments kept per track (at least two segments). */
 const KEEP_SECONDS = 24;
 
@@ -408,59 +423,73 @@ function mixTrack(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: Event
   return missing;
 }
 
-/** Segment `k` of a segment-mixed track (after its chain, before its volume). */
-function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: EventFxCache | null, track: Track, k: number): Segment {
+/** Segment `k` of a segment-mixed track (after its chain, before its volume), good up to sample `upTo` of it. */
+function trackSegment(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: EventFxCache | null, track: Track, k: number, upTo: number): Segment {
   const sr = p.settings.sampleRate;
   const key = `${sr}:${k}`;
+  const chain = chainOfTrack(p, track)!;
   let entry = segments.get(track);
-  if (entry && entry.assets !== p.assets) entry = undefined;
+  if (entry && (entry.assets !== p.assets || entry.chain !== chain)) entry = undefined;
   let cache = entry?.map;
-  const hit = cache?.get(key);
+  const len = lengthsOf(sr, chain);
+  let sg = cache?.get(key);
   // A segment that lacked audio is reused only briefly (the audio is probably on its way).
-  if (hit && (!hit.missing || performance.now() - hit.at < 250)) { cache!.delete(key); cache!.set(key, hit); return hit; }
-  const len = chainLengths(sr, chainHistory(track.audioEffects));
-  const tps = sampleTicks(sr);
-  const out = segmentRun(len, k, track.audioEffects!, tps, (a, n, inL, inR) => {
-    const missing = mixTrack(p, pcm, pitch, fx, track, a, n, inL, inR);
-    // Polarity comes before the Track FX.
-    if (track.invertPhase) for (let i = 0; i < n; i++) { inL[i] = -inL[i]; inR[i] = -inR[i]; }
-    return missing;
-  });
-  if (!cache) { cache = new Map(); segments.set(track, { assets: p.assets, map: cache }); }
-  cache.set(key, out);
-  while (cache.size > Math.max(2, Math.floor((KEEP_SECONDS * sr) / len.seg))) cache.delete(cache.keys().next().value!);
-  return out;
+  if (sg && sg.missing && performance.now() - sg.at >= 250) sg = undefined;
+  if (!sg) {
+    const tps = sampleTicks(sr);
+    sg = segmentRun(len, k, chain, tps, (a, n, inL, inR) => {
+      const missing = mixTrack(p, pcm, pitch, fx, track, a, n, inL, inR);
+      // Polarity comes before the Track FX.
+      if (track.invertPhase) for (let i = 0; i < n; i++) { inL[i] = -inL[i]; inR[i] = -inR[i]; }
+      return missing;
+    });
+    if (!cache) { cache = new Map(); segments.set(track, { assets: p.assets, chain, map: cache }); }
+  }
+  cache!.delete(key);
+  cache!.set(key, sg);
+  while (cache!.size > Math.max(2, Math.floor((KEEP_SECONDS * sr) / len.seg))) cache!.delete(cache!.keys().next().value!);
+  if (!sg.joined && upTo > len.seg - len.xf) join(sg, trackSegment(p, pcm, pitch, fx, track, k + 1, 0), len);
+  return sg;
 }
 
 /**
- * Segment `k` of a chain with memory: its input over the segment and its pre-roll (`input`
- * fills it and says whether audio was missing), the chain run from silence at the pre-roll's
- * start, and its last `xf` samples crossfaded into the next segment's own run over the same
- * samples, so every sample is a fixed function of project time.
+ * Segment `k` of a chain with memory: its input over the segment, its pre-roll and what it reads
+ * forward (`input` fills it and says whether audio was missing), the chain run from silence at the
+ * pre-roll's start. Its last `xf` samples are still to be faded into the next segment (`join`).
  */
-function segmentRun(len: { seg: number; pre: number; xf: number }, k: number, chain: readonly AudioEffect[], tps: number, input: (a: number, n: number, l: Float32Array, r: Float32Array) => boolean): Segment {
-  const { seg, pre, xf } = len;
-  const a = k * seg - pre;
-  const n = seg + pre;
-  const inL = new Float32Array(n);
-  const inR = new Float32Array(n);
-  const missing = input(a, n, inL, inR);
-  // This segment's run (from silence at a), and the next segment's run over the samples they share.
-  const runL = inL.slice();
-  const runR = inR.slice();
-  applyAudioChain(chain, a, n, tps, runL, runR);
-  const b = (k + 1) * seg - pre;
-  const headL = inL.slice(n - pre);
-  const headR = inR.slice(n - pre);
-  applyAudioChain(chain, b, pre, tps, headL, headR);
-  const out: Segment = { l: runL.subarray(pre), r: runR.subarray(pre), missing, at: performance.now() };
-  for (let i = seg - xf; i < seg; i++) {
-    const w = (i - (seg - xf) + 0.5) / xf;
-    const j = i - seg + pre;
-    out.l[i] = out.l[i] * (1 - w) + headL[j] * w;
-    out.r[i] = out.r[i] * (1 - w) + headR[j] * w;
+function segmentRun(len: Lengths, k: number, chain: readonly AudioEffect[], tps: number, input: (a: number, n: number, l: Float32Array, r: Float32Array) => boolean): Segment {
+  const { seg, pre, xf, post } = len;
+  const n = pre + seg + post;
+  const l = new Float32Array(n);
+  const r = new Float32Array(n);
+  const missing = input(k * seg - pre, n, l, r);
+  // Silence before the first sound leaves these effects as they start (0.2.5): the run begins there (on the automation grid).
+  let from = 0;
+  if (chain.every((fx) => fx.bypass || (!fx.anim && QUIET.has(fx.kind)))) {
+    let i = 0;
+    while (i < n && l[i] === 0 && r[i] === 0) i++;
+    const a = k * seg - pre;
+    from = Math.max(0, Math.floor((a + i) / 4096) * 4096 - a);
+    if (i === n) from = n;
   }
-  return out;
+  if (from < n) applyAudioChain(chain, k * seg - pre + from, n - from, tps, l.subarray(from), r.subarray(from));
+  return { l: l.slice(pre, pre + seg), r: r.slice(pre, pre + seg), leadL: l.slice(pre - xf, pre), leadR: r.slice(pre - xf, pre), joined: false, missing, at: performance.now() };
+}
+
+/**
+ * Fades a segment's end into the next segment's own run over the same samples, so every sample is
+ * a fixed function of project time. Done when the end is first read (0.2.5): a seek waits for one
+ * run instead of one and the next one's pre-roll, and the next segment is then already there.
+ */
+function join(sg: Segment, next: Segment, len: Lengths): void {
+  const { seg, xf } = len;
+  for (let j = 0, i = seg - xf; j < xf; i++, j++) {
+    const w = (j + 0.5) / xf;
+    sg.l[i] = sg.l[i] * (1 - w) + next.leadL[j] * w;
+    sg.r[i] = sg.r[i] * (1 - w) + next.leadR[j] * w;
+  }
+  sg.joined = true;
+  sg.missing ||= next.missing;
 }
 
 /**
@@ -486,7 +515,59 @@ const panM = new Float64Array(4);
  * the track's pan type — every sample evaluated, so automation never steps
  * (`envelopes.ts` for how trims and envelopes combine).
  */
-function addTrackOut(track: Track, start: number, frames: number, tps: number, inL: Float32Array, inR: Float32Array, inOffset: number, l: Float32Array, r: Float32Array, at: number): void {
+function addTrackOut(track: Track, start: number, frames: number, tps: number, inL: Float32Array, inR: Float32Array, inOffset: number, l: Float32Array, r: Float32Array, at: number, tape: TrackTape | null = null): void {
+  if (!tape) { sendTrack(track, start, frames, tps, inL, inR, inOffset, l, r, at); return; }
+  // Metered (0.2.5): the same run in the tape's windows, each with its peaks.
+  for (let i = 0; i < frames;) {
+    const s = start + i;
+    const n = Math.min(frames - i, tape.next(s) - s);
+    sent[0] = sent[1] = 0;
+    sendTrack(track, s, n, tps, inL, inR, inOffset + i, l, r, at + i);
+    tape.put(track.id, s, sent[0], sent[1]);
+    i += n;
+  }
+}
+
+/** The highest |sample| `sendTrack` added to each channel since it was last cleared. */
+const sent = new Float64Array(2);
+
+/**
+ * What each audio track sends to the Master Bus, as peaks over windows of project time (0.2.5):
+ * measured where the mix adds it, after its Track FX, volume, mute envelope and pan, so metering
+ * mixes nothing twice. Mixes made ahead (the Master FX's segments) keep theirs with them, so a
+ * meter shows what is heard, not what was mixed last.
+ */
+export class TrackTape {
+  static readonly WINDOW = 2048;
+  readonly start: number;
+  readonly frames: number;
+  readonly tracks = new Map<Id, Float32Array>();
+  constructor(start: number, frames: number) { this.start = start; this.frames = frames; }
+  /** The sample after `s` where its window ends (or the tape's start, before it). */
+  next(s: number): number { return s < this.start ? this.start : s >= this.start + this.frames ? Infinity : Math.min(this.start + this.frames, this.start + (Math.floor((s - this.start) / TrackTape.WINDOW) + 1) * TrackTape.WINDOW); }
+  put(id: Id, s: number, l: number, r: number): void {
+    if (s < this.start || s >= this.start + this.frames) return;
+    let a = this.tracks.get(id);
+    if (!a) { a = new Float32Array(2 * Math.ceil(this.frames / TrackTape.WINDOW)); this.tracks.set(id, a); }
+    const k = 2 * Math.floor((s - this.start) / TrackTape.WINDOW);
+    if (l > a[k]) a[k] = l;
+    if (r > a[k + 1]) a[k + 1] = r;
+  }
+  /** Adds the peaks of the windows touching [from, to) to `out` (the highest wins). */
+  read(from: number, to: number, out: Map<Id, [number, number]>): void {
+    const k0 = Math.max(0, Math.floor((from - this.start) / TrackTape.WINDOW));
+    const k1 = Math.min(Math.ceil(this.frames / TrackTape.WINDOW), Math.ceil((to - this.start) / TrackTape.WINDOW));
+    for (const [id, a] of this.tracks) {
+      let [l, r] = out.get(id) ?? [0, 0];
+      for (let k = k0; k < k1; k++) { if (a[2 * k] > l) l = a[2 * k]; if (a[2 * k + 1] > r) r = a[2 * k + 1]; }
+      out.set(id, [l, r]);
+    }
+  }
+}
+
+function sendTrack(track: Track, start: number, frames: number, tps: number, inL: Float32Array, inR: Float32Array, inOffset: number, l: Float32Array, r: Float32Array, at: number): void {
+  let pl = sent[0];
+  let pr = sent[1];
   const t0 = start * tps;
   const env = track.envelopes;
   const vol = activeEnvelope(env, 'volume');
@@ -509,11 +590,22 @@ function addTrackOut(track: Track, start: number, frames: number, tps: number, i
     if (mute) g *= M[i];
     const a = inL[inOffset + i] * g;
     const b = inR[inOffset + i] * g;
-    if (!panning) { l[at + i] += a; r[at + i] += b; continue; }
-    if (pan) panInto(panTrim + P[i], mode, panM);
-    l[at + i] += panM[0] * a + panM[1] * b;
-    r[at + i] += panM[2] * a + panM[3] * b;
+    let x = a;
+    let y = b;
+    if (panning) {
+      if (pan) panInto(panTrim + P[i], mode, panM);
+      x = panM[0] * a + panM[1] * b;
+      y = panM[2] * a + panM[3] * b;
+    }
+    l[at + i] += x;
+    r[at + i] += y;
+    const ax = x < 0 ? -x : x;
+    const ay = y < 0 ? -y : y;
+    if (ax > pl) pl = ax;
+    if (ay > pr) pr = ay;
   }
+  sent[0] = pl;
+  sent[1] = pr;
 }
 
 /** What a mix measured before the safety stage (0.2.4): for meters and overload indication, never applied. */
@@ -524,9 +616,11 @@ export interface MixMeter {
   over: number;
   /** Samples the safety stage changed (above its knee, −1 dBFS). */
   limited: number;
+  /** The highest |sample| each audio track sent to the Master Bus (0.2.5); absent when tracks are not metered. */
+  tracks?: Map<Id, [number, number]>;
 }
 
-export const newMeter = (): MixMeter => ({ peak: [0, 0], over: 0, limited: 0 });
+export const newMeter = (tracks = false): MixMeter => ({ peak: [0, 0], over: 0, limited: 0, ...(tracks ? { tracks: new Map<Id, [number, number]>() } : {}) });
 
 /**
  * Mixes `frames` project samples starting at project sample `start` into
@@ -536,7 +630,9 @@ export const newMeter = (): MixMeter => ({ peak: [0, 0], over: 0, limited: 0 });
  * before the safety stage.
  */
 export function mixInto(p: Project, pcm: PcmCache, start: number, frames: number, l: Float32Array, r: Float32Array, pitch: PitchCache | null = null, fx: EventFxCache | null = null, meter: MixMeter | null = null): boolean {
-  const missing = p.master && masterActive(p) ? mixMaster(p, pcm, start, frames, l, r, pitch, fx) : mixTracks(p, pcm, start, frames, l, r, pitch, fx);
+  const tape = meter?.tracks ? new TrackTape(start, frames) : null;
+  const missing = p.master && masterActive(p) ? mixMaster(p, pcm, start, frames, l, r, pitch, fx, tape) : mixTracks(p, pcm, start, frames, l, r, pitch, fx, tape);
+  if (tape) tape.read(start, start + frames, meter!.tracks!);
   if (meter) {
     let pl = meter.peak[0];
     let pr = meter.peak[1];
@@ -587,11 +683,11 @@ const idOf = (o: object | undefined): number => { if (!o) return 0; let n = ids.
  * when they have memory, from the tracks' unclipped sum over each segment and its pre-roll),
  * Post-FX faders, then mute. The result is still unclipped.
  */
-function mixMaster(p: Project, pcm: PcmCache, start: number, frames: number, l: Float32Array, r: Float32Array, pitch: PitchCache | null, fx: EventFxCache | null): boolean {
+function mixMaster(p: Project, pcm: PcmCache, start: number, frames: number, l: Float32Array, r: Float32Array, pitch: PitchCache | null, fx: EventFxCache | null, tape: TrackTape | null): boolean {
   const m = p.master!;
   const sr = p.settings.sampleRate;
   const tps = sampleTicks(sr);
-  const chain = masterChain(m);
+  const chain = withTempo(masterChain(m) ?? undefined, p.settings);
   const pre = m.fader === 'pre';
   let missing = false;
   const len = masterLengths(p);
@@ -600,25 +696,36 @@ function mixMaster(p: Project, pcm: PcmCache, start: number, frames: number, l: 
     const key = `${sr}|${idOf(chain)}|${pre ? `${masterGain(m).join()}|${idOf(m.volume)}` : ''}`;
     let entry = masterSegments.get(p.tracks);
     if (!entry || entry.key !== key || entry.assets !== p.assets) { entry = { key, assets: p.assets, map: new Map() }; masterSegments.set(p.tracks, entry); }
-    for (let k = Math.floor(start / len.seg); k * len.seg < start + frames; k++) {
-      let sg = entry.map.get(k);
-      if (!sg || (sg.missing && performance.now() - sg.at >= 250)) {
+    const segs = entry.map;
+    const segment = (k: number): Segment => {
+      let sg = segs.get(k);
+      // Metering asks for the tracks' levels of a segment mixed without them: it is mixed again, once.
+      if (!sg || (sg.missing && performance.now() - sg.at >= 250) || (tape && !sg.tape)) {
+        const own = tape ? new TrackTape(k * len.seg, len.seg) : null;
         sg = segmentRun(len, k, chain, tps, (a, n, inL, inR) => {
-          const miss = mixTracks(p, pcm, a, n, inL, inR, pitch, fx);
+          const miss = mixTracks(p, pcm, a, n, inL, inR, pitch, fx, own);
           if (pre) faders(p, a, n, tps, inL, inR);
           return miss;
         });
-        entry.map.set(k, sg);
-        while (entry.map.size > Math.max(2, Math.floor((KEEP_SECONDS * sr) / len.seg))) entry.map.delete(entry.map.keys().next().value!);
+        if (own) sg.tape = own;
       }
-      missing = sg.missing || missing;
+      segs.delete(k);
+      segs.set(k, sg);
+      while (segs.size > Math.max(2, Math.floor((KEEP_SECONDS * sr) / len.seg))) segs.delete(segs.keys().next().value!);
+      return sg;
+    };
+    for (let k = Math.floor(start / len.seg); k * len.seg < start + frames; k++) {
+      const sg = segment(k);
       const from = Math.max(start, k * len.seg);
       const to = Math.min(start + frames, (k + 1) * len.seg);
+      if (!sg.joined && to - k * len.seg > len.seg - len.xf) join(sg, segment(k + 1), len);
+      missing = sg.missing || missing;
+      if (tape && sg.tape) { const got = new Map<Id, [number, number]>(); sg.tape.read(from, to, got); for (const [id, [a, b]] of got) tape.put(id, from, a, b); }
       l.set(sg.l.subarray(from - k * len.seg, to - k * len.seg), from - start);
       r.set(sg.r.subarray(from - k * len.seg, to - k * len.seg), from - start);
     }
   } else {
-    missing = mixTracks(p, pcm, start, frames, l, r, pitch, fx);
+    missing = mixTracks(p, pcm, start, frames, l, r, pitch, fx, tape);
     if (pre) faders(p, start, frames, tps, l, r);
     if (chain) applyAudioChain(chain, start, frames, tps, l, r);
   }
@@ -631,7 +738,7 @@ function mixMaster(p: Project, pcm: PcmCache, start: number, frames: number, l: 
  * The tracks' sum over `frames` project samples from `start`, overwriting `l`/`r`: unclipped
  * floating point (before the Master Bus and the safety stage).
  */
-export function mixTracks(p: Project, pcm: PcmCache, start: number, frames: number, l: Float32Array, r: Float32Array, pitch: PitchCache | null = null, fx: EventFxCache | null = null): boolean {
+export function mixTracks(p: Project, pcm: PcmCache, start: number, frames: number, l: Float32Array, r: Float32Array, pitch: PitchCache | null = null, fx: EventFxCache | null = null, tape: TrackTape | null = null): boolean {
   l.fill(0, 0, frames);
   r.fill(0, 0, frames);
   const sr = p.settings.sampleRate;
@@ -643,7 +750,8 @@ export function mixTracks(p: Project, pcm: PcmCache, start: number, frames: numb
   const buses = new Map<string, { l: Float32Array; r: Float32Array }>();
   for (const { event: e, track, fades } of audioParts(p, t0, t1)) {
     if (statefulChain(track.audioEffects)) continue;
-    const chain = activeChain(track.audioEffects) || trackNeedsPost(track);
+    // (A metered track is summed on its own first, like one with Track FX: the same samples, added in another order.)
+    const chain = !!tape || activeChain(track.audioEffects) || trackNeedsPost(track);
     let L = l;
     let R = r;
     if (chain) {
@@ -658,21 +766,21 @@ export function mixTracks(p: Project, pcm: PcmCache, start: number, frames: numb
     const track = p.tracks.find((x) => x.id === id)!;
     if (track.invertPhase) for (let i = 0; i < frames; i++) { bus.l[i] = -bus.l[i]; bus.r[i] = -bus.r[i]; }
     if (activeChain(track.audioEffects)) applyAudioChain(track.audioEffects, start, frames, tps, bus.l, bus.r);
-    addTrackOut(track, start, frames, tps, bus.l, bus.r, 0, l, r, 0);
+    addTrackOut(track, start, frames, tps, bus.l, bus.r, 0, l, r, 0, tape);
   }
   // Segment-mixed tracks: silent exactly when nothing plays from the first segment's pre-roll on
   // (so a tail continues after the last event for as long as the chain's history).
   for (const track of audibleTracks(p, 'audio')) {
     if (track.volume <= 0 || !statefulChain(track.audioEffects)) continue;
-    const { seg, pre } = chainLengths(sr, chainHistory(track.audioEffects));
+    const { seg, pre, post } = lengthsOf(sr, chainOfTrack(p, track));
     const k0 = Math.floor(start / seg);
-    if (!eventsInRange(track, (k0 * seg - pre) * tps, t1).length) continue;
+    if (!eventsInRange(track, (k0 * seg - pre) * tps, t1 + post * tps).length) continue;
     for (let k = k0; k * seg < start + frames; k++) {
-      const sg = trackSegment(p, pcm, pitch, fx, track, k);
-      missing = sg.missing || missing;
       const from = Math.max(start, k * seg);
       const to = Math.min(start + frames, (k + 1) * seg);
-      if (to > from) addTrackOut(track, from, to - from, tps, sg.l, sg.r, from - k * seg, l, r, from - start);
+      const sg = trackSegment(p, pcm, pitch, fx, track, k, to - k * seg);
+      missing = sg.missing || missing;
+      if (to > from) addTrackOut(track, from, to - from, tps, sg.l, sg.r, from - k * seg, l, r, from - start, tape);
     }
   }
   return missing;

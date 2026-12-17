@@ -100,12 +100,12 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       const gen = e.source;
       if (gen.generator === 'text') {
         const style = gen.params as unknown as TextStyle;
-        return { ...base, key: textKey(style, frame[0], frame[1]), version: 'static', orientation: 0, source: () => rasterizeText(style, frame[0], frame[1]) };
+        return { ...base, key: textKey(style, src[0], src[1]), version: 'static', orientation: 0, source: () => rasterizeText(style, src[0], src[1]) };
       }
       const q = generatorParamsAt(gen.params, gen.anim, local);
       const sig = JSON.stringify(q);
-      // Static generators with equal parameters share one texture; animated ones redraw theirs.
-      return { ...base, key: gen.anim ? `gen:${e.id}` : `gen:${gen.generator}:${sig}`, version: sig, orientation: 0, source: () => null, generate: generatedUniforms(gen.generator, q, frame) };
+      // Static generators with equal parameters (and size) share one texture; animated ones redraw theirs.
+      return { ...base, key: gen.anim ? `gen:${e.id}` : `gen:${gen.generator}:${sig}${gen.size ? `@${gen.size.join('x')}` : ''}`, version: sig, orientation: 0, source: () => null, generate: generatedUniforms(gen.generator, q, src) };
     }
     const asset = p.assets[e.source.assetId];
     // Media FX (0.2.1): the entry's own chain, at the media time this event reads, before the event's chain and Pan/Crop.

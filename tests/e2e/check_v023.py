@@ -511,6 +511,11 @@ def part_e(page):
             if r.get('mapped') in gone:
                 r.pop('mapped')
         return [f for f in chain or [] if f['id'] not in gone]
+    # (0.2.5 carries the output's Deform too.)
+    if old['project'].get('outputEffects') is not None:
+        old['project']['outputEffects'] = strip(old['project']['outputEffects'], OLDV, (old['project'].get('native') or {}).get('records'))
+        if not old['project']['outputEffects']:
+            old['project'].pop('outputEffects')
     for t in old['project']['tracks']:
         recs = (t.get('native') or {}).get('records')
         if t.get('compositeMode') == 'difference' and any(r['kind'] == 'compositor' for r in recs or []):

@@ -19,7 +19,7 @@
  * "Constant power (mono)" is SandBox's own definition: the input summed to
  * mono and panned with cos/sin gains (−3 dB each at the center).
  *
- * Parametric EQ (0.1.5) is four bands like VEGAS's Track EQ (a low shelf, two
+ * The 4-Band EQ (0.1.5; called Parametric EQ until 0.2.5, its stored kind is `eq`) is four bands like VEGAS's Track EQ (a low shelf, two
  * peaks, a high shelf), each a second-order IIR filter with the coefficients
  * of R. Bristow-Johnson's Audio EQ Cookbook (the published formulas; the code
  * is SandBox's own). Filters remember past samples, so the chain is no longer
@@ -43,6 +43,8 @@
 import { newId } from './model.ts';
 import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeParams, sanitizeValue } from './params.ts';
 import { TICKS_PER_SECOND, type Ticks } from './time.ts';
+import { AUDIO_INFO_025, applyAmplitudeModulation, applyParametricEq, applySimpleDelay, peqAhead, simpleDelayHistory, type AmplitudeModulationParams, type GapperParams, type ParametricEqParams, type SimpleDelayParams } from './audioFx025.ts';
+import { syncDefaults, syncDefs } from './tempo.ts';
 import { REVERB_MODES, REVERB_STYLES, applyChorus, applyExpressDelay, applyExpressFlange, applyReverb, applySmoothEnhance, chorusHistory, dbShare, expressDelayHistory, reverbHistory, type ChorusSettings, type Stepper } from './delayFx.ts';
 
 export type GainParams = { gain: number };
@@ -69,7 +71,7 @@ export type TrackEqParams = Record<`b${1 | 2 | 3 | 4}${'on' | 'mode' | 'freq' | 
 /** 0.2.4: VEGAS's Reverb, Smooth/Enhance, Chorus, Vibrato and the ExpressFX Delay, Chorus and Flange/Wah-Wah (`delayFx.ts`). */
 export type ReverbParams = { mode: string; dry: number; wet: number; early: number; style: string; decay: number; predelay: number; bassCut: boolean; bassFreq: number; highCut: boolean; highFreq: number };
 export type SmoothEnhanceParams = { operation: number };
-export type ChorusParams = { input: number; dry: number; wet: number; invert: boolean; invertFeedback: boolean; size: number; rate: number; depth: number; feedback: number; delay: number; attenuate: boolean; cutoff: number };
+export type ChorusParams = { input: number; dry: number; wet: number; invert: boolean; invertFeedback: boolean; size: number; rate: number; depth: number; feedback: number; delay: number; attenuate: boolean; cutoff: number; sync: boolean; note: string; multiplier: number };
 export type VibratoParams = { semitones: number; frequency: number; output: number; graph: number[]; blend: boolean };
 export type ExpressDelayParams = { delay: number; decay: number; mix: number };
 export type ExpressChorusParams = { size: number; rate: number; depth: number; mix: number };
@@ -78,13 +80,14 @@ export type ExpressFlangeParams = { effect: string; rate: number; depth: number;
 export type AudioEffect = Instance<'gain', GainParams> | Instance<'pan', PanParams> | Instance<'eq', EqParams>
   | Instance<'reverb', ReverbParams> | Instance<'smooth-enhance', SmoothEnhanceParams> | Instance<'chorus', ChorusParams> | Instance<'vibrato', VibratoParams>
   | Instance<'express-delay', ExpressDelayParams> | Instance<'express-chorus', ExpressChorusParams> | Instance<'express-flange', ExpressFlangeParams>
+  | Instance<'amplitude-modulation', AmplitudeModulationParams> | Instance<'simple-delay', SimpleDelayParams> | Instance<'parametric-eq', ParametricEqParams> | Instance<'gapper-snipper', GapperParams>
   | Instance<'distortion', DistortionParams> | Instance<'express-distortion', ExpressDistortionParams> | Instance<'pitch-shift-fx', PitchShiftParams>
   | Instance<'track-gate', GateParams> | Instance<'track-compressor', CompressorParams> | Instance<'track-eq', TrackEqParams>;
 export type AudioEffectKind = AudioEffect['kind'];
 
 export interface AudioEffectInfo { name: string; params: ParamDef[]; defaults: Params }
 
-/** The Parametric EQ's bands (VEGAS's Track EQ layout). */
+/** The 4-Band EQ's bands (VEGAS's Track EQ layout). Named Parametric EQ before 0.2.5, which added VEGAS's plug-in of that name. */
 export const EQ_BANDS: readonly { label: string; kind: 'low' | 'peak' | 'high'; freq: number }[] = [
   { label: 'Low shelf', kind: 'low', freq: 100 },
   { label: 'Low-mid', kind: 'peak', freq: 400 },
@@ -132,7 +135,7 @@ export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
     defaults: { pan: 0, mode: 'balance-0' },
   },
   eq: {
-    name: 'Parametric EQ',
+    name: '4-Band EQ',
     params: EQ_BANDS.flatMap((b, i): ParamDef[] => {
       const n = i + 1;
       return [
@@ -255,8 +258,9 @@ export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
       { id: 'delay', label: 'Chorus out delay', type: 'number', min: 0.1, max: 100, step: 0.1, digits: 1, unit: 'ms', help: 'The voices\' delay around which they swing' },
       { id: 'attenuate', label: 'Attenuate high frequencies', type: 'bool' },
       { id: 'cutoff', label: 'Attenuation frequency', type: 'number', min: 100, max: 10000, step: 1, digits: 0, unit: 'Hz', help: 'The voices are softened above this' },
+      ...syncDefs('', 'rate'),
     ],
-    defaults: { input: 0, dry: -6, wet: -4.4, invert: false, invertFeedback: false, size: 3, rate: 0.8, depth: 0.03, feedback: 0, delay: 40, attenuate: false, cutoff: 5000 },
+    defaults: { input: 0, dry: -6, wet: -4.4, invert: false, invertFeedback: false, size: 3, rate: 0.8, depth: 0.03, feedback: 0, delay: 40, attenuate: false, cutoff: 5000, ...syncDefaults('') },
   },
   vibrato: {
     name: 'Vibrato',
@@ -298,13 +302,12 @@ export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
     ],
     defaults: { effect: 'flange', rate: 1, depth: 0.5, mix: 0.5 },
   },
+  ...AUDIO_INFO_025,
 };
-
-
 
 export const AUDIO_EFFECT_KINDS = Object.keys(AUDIO_EFFECT_INFO) as AudioEffectKind[];
 /** Effects that change the sound's length: Audio Event FX only (processed by the event renderer). */
-export const EVENT_ONLY_AUDIO_FX: readonly AudioEffectKind[] = ['pitch-shift-fx', 'vibrato'];
+export const EVENT_ONLY_AUDIO_FX: readonly AudioEffectKind[] = ['pitch-shift-fx', 'vibrato', 'gapper-snipper'];
 /** Master Audio FX kinds (0.2.4): the track kinds (the master is one continuous stream, so effects that change the sound's length cannot run there). */
 export const MASTER_AUDIO_FX = AUDIO_EFFECT_KINDS.filter((k) => !EVENT_ONLY_AUDIO_FX.includes(k));
 /** Audio Track FX kinds. */
@@ -434,6 +437,9 @@ export function neutralEffect(fx: AudioEffect): boolean {
   // 0.2.4: Smooth/Enhance at 0; the ExpressFX mixes at 0 % of the effect; a Reverb with only the dry sound at 0 dB.
   if (fx.kind === 'smooth-enhance') return Math.round(fx.params.operation) === 0 && !animated(['operation']);
   if (fx.kind === 'express-delay' || fx.kind === 'express-chorus' || fx.kind === 'express-flange') return fx.params.mix === 0 && !animated(['mix']);
+  // 0.2.5: an equalizer that changes nothing, a delay or a modulation whose own sound is off.
+  if (fx.kind === 'parametric-eq') return fx.params.amount === 0 && fx.params.output === 0 && !animated(['amount', 'output']);
+  if (fx.kind === 'simple-delay' || fx.kind === 'amplitude-modulation') return fx.params.dry === 0 && fx.params.wet <= -80 && !animated(['dry', 'wet']);
   if (fx.kind === 'reverb') return fx.params.dry === 0 && fx.params.wet <= -80 && fx.params.early <= -80 && !animated(['dry', 'wet', 'early']);
   return false;
 }
@@ -443,7 +449,7 @@ const hasMemory = (fx: AudioEffect): boolean => LEGACY_MEMORY.has(fx.kind) || LO
 /** The effects with memory before 0.2.4: a fixed pre-roll of `LEGACY_HISTORY` seconds settles them (as it always did). */
 const LEGACY_MEMORY = new Set<AudioEffectKind>(['eq', 'distortion', 'track-gate', 'track-compressor', 'track-eq']);
 /** 0.2.4's effects with memory: each states how long its memory lasts (`effectHistory`). */
-const LONG_MEMORY = new Set<AudioEffectKind>(['reverb', 'smooth-enhance', 'chorus', 'express-delay', 'express-chorus', 'express-flange']);
+const LONG_MEMORY = new Set<AudioEffectKind>(['reverb', 'smooth-enhance', 'chorus', 'express-delay', 'express-chorus', 'express-flange', 'amplitude-modulation', 'simple-delay', 'parametric-eq']);
 export const LEGACY_HISTORY = 1;
 /** The longest history a chain is given (seconds): memory older than this is treated as gone. */
 export const MAX_HISTORY = 60;
@@ -457,19 +463,48 @@ function historyOf(fx: AudioEffect, q: Params): number {
     case 'express-chorus': return chorusHistory({ delayMs: EXPRESS_CHORUS_MS, depth: Number(q.depth), feedback: 0 });
     case 'express-delay': return expressDelayHistory(q);
     case 'express-flange': return q.effect === 'wah' ? 0.05 : chorusHistory({ delayMs: 1, depth: 1, feedback: 0.5 });
+    case 'amplitude-modulation': return 0.05;
+    case 'simple-delay': return simpleDelayHistory(q);
+    // Half of its filter, at the lowest sample rate a project has (8 kHz).
+    case 'parametric-eq': return peqAhead(q.accuracy) / 8000;
     default: return 0;
   }
 }
 
+const histories = new WeakMap<AudioEffect, number>();
+/** Points looked at between two keyframe times, at most. */
+const HISTORY_POINTS = 16;
+
 /**
  * How many seconds of earlier input an effect's output depends on, to −96 dB (0: none): the
- * longest over its static settings and every keyframe, so automation never cuts a tail short.
+ * longest over its static settings, every keyframe and (0.2.5) the times between them, so
+ * automation never cuts a tail short. Between keyframes it can be longer than at any of them:
+ * a delay that shortens while its feedback rises lasts longest halfway.
  */
 export function effectHistory(fx: AudioEffect): number {
   if (fx.bypass || neutralEffect(fx) || !LONG_MEMORY.has(fx.kind)) return 0;
+  const known = histories.get(fx);
+  if (known !== undefined) return known;
   let h = historyOf(fx, fx.params as Params);
-  for (const keys of Object.values(fx.anim ?? {})) for (const k of keys) h = Math.max(h, historyOf(fx, paramsAt(fx.params as Params, fx.anim, k.time)));
-  return Math.min(MAX_HISTORY, h);
+  const times = [...new Set(Object.values(fx.anim ?? {}).flatMap((keys) => keys.map((k) => k.time)))].sort((a, b) => a - b);
+  const at = (t: number) => historyOf(fx, paramsAt(fx.params as Params, fx.anim, t));
+  for (const t of times) h = Math.max(h, at(t));
+  const points = Math.max(3, Math.min(HISTORY_POINTS, Math.floor(4096 / Math.max(1, times.length))));
+  for (let i = 0; i + 1 < times.length; i++) {
+    for (let k = 1; k < points; k++) {
+      // Slightly more than what was found: the longest may lie between two of the points.
+      const x = at(times[i] + ((times[i + 1] - times[i]) * k) / points);
+      if (x > h) h = x * 1.03;
+    }
+  }
+  h = Math.min(MAX_HISTORY, h);
+  histories.set(fx, h);
+  return h;
+}
+
+/** Samples after a moment that a chain needs for it (0.2.5: Parametric EQ's filters reach forward; effects in a row add up). */
+export function chainAhead(chain: readonly AudioEffect[] | undefined): number {
+  return (chain ?? []).reduce((n, fx) => n + (fx.kind === 'parametric-eq' && !fx.bypass && !neutralEffect(fx) ? peqAhead(fx.params.accuracy) : 0), 0);
 }
 
 /**
@@ -551,6 +586,9 @@ function applyLong(fx: AudioEffect, start: number, frames: number, tps: number, 
     case 'express-chorus': applyChorus(step, sr, l, r, expressChorusSettings, lfoPhase(fx, 'rate', start, tps), true); return;
     case 'express-delay': applyExpressDelay(step, sr, l, r); return;
     case 'express-flange': applyExpressFlange(step, sr, l, r, lfoPhase(fx, 'rate', start, tps)); return;
+    case 'amplitude-modulation': applyAmplitudeModulation(step, sr, l, r, lfoPhase(fx, 'frequency', start, tps)); return;
+    case 'simple-delay': applySimpleDelay(step, sr, l, r); return;
+    case 'parametric-eq': applyParametricEq((s) => (fx.anim ? paramsAt(fx.params as Params, fx.anim, s * tps) : (fx.params as Params)), !!fx.anim, start, sr, l, r); return;
     default:
   }
 }

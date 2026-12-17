@@ -125,7 +125,9 @@ export function onUserPresetsChange(f: () => void): () => void {
 
 /** The user presets of one component, by name. */
 export function userPresetsOf(type: PresetType, component: string): UserPreset[] {
-  return presets.filter((p) => p.type === type && p.component === component).sort((a, b) => a.name.localeCompare(b.name));
+  // Deform's settings are the same before and after 0.2.5, so presets saved for the old one serve the new one.
+  const same = type === 'video-fx' && component === 'deform-2' ? ['deform-2', 'deform'] : [component];
+  return presets.filter((p) => p.type === type && same.includes(p.component)).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export const userPresetById = (id: string): UserPreset | undefined => presets.find((p) => p.id === id);

@@ -96,7 +96,7 @@
  */
 
 import type { Asset, AudioEvent, MasterBus, Crop, MaskAnchor, MaskKey, MaskPath, PanMask, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
-import { MAX_OFX_KEYS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
+import { GENERATED_SIZE, MAX_OFX_KEYS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
 import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
 import type { TrackDefaults } from './edit.ts';
@@ -115,7 +115,7 @@ import { MASTER_MAX_GAIN } from './master.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 10;
+export const FORMAT_VERSION = 11;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -430,6 +430,11 @@ function validateSource(v: unknown, path: string, assets: Record<string, Asset>,
     const anim = sanitizeGeneratorChannels(generator, validateChannels(s.anim, `${path}.anim`, version));
     if (anim) out.anim = anim;
   }
+  if (version >= 11 && s.size !== undefined) {
+    const z = arr(s.size, `${path}.size`);
+    if (z.length !== 2) fail(`${path}.size`, 'expected a width and a height');
+    out.size = [int(z[0], `${path}.size[0]`, GENERATED_SIZE[0], GENERATED_SIZE[1]), int(z[1], `${path}.size[1]`, GENERATED_SIZE[0], GENERATED_SIZE[1])];
+  }
   return out;
 }
 
@@ -506,7 +511,7 @@ function validateCompositor(v: unknown, path: string, version: number): TrackCom
 }
 
 /** The format version that introduced each audio effect. */
-const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7, reverb: 10, 'smooth-enhance': 10, chorus: 10, vibrato: 10, 'express-delay': 10, 'express-chorus': 10, 'express-flange': 10 };
+const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7, reverb: 10, 'smooth-enhance': 10, chorus: 10, vibrato: 10, 'express-delay': 10, 'express-chorus': 10, 'express-flange': 10, 'amplitude-modulation': 11, 'simple-delay': 11, 'parametric-eq': 11, 'gapper-snipper': 11 };
 
 function validateAudioEffect(v: unknown, path: string, version: number, scope: 'track' | 'event' | 'master' = 'track'): AudioEffect {
   const f = obj(v, path);
@@ -700,6 +705,8 @@ function validateNativeRecord(v: unknown, path: string): NativeRecord {
   if (o.instance !== undefined) r.instance = int(o.instance, `${path}.instance`, -0x80000000, 0xffffffff);
   if (o.mapped !== undefined) r.mapped = id(o.mapped, `${path}.mapped`);
   if (o.recovered !== undefined && bool(o.recovered, `${path}.recovered`)) r.recovered = true;
+  if (o.read !== undefined) r.read = oneOf(o.read, `${path}.read`, ['inferred', 'partial', 'unread'] as const);
+  if (o.cut !== undefined && bool(o.cut, `${path}.cut`)) r.cut = true;
   return r;
 }
 
@@ -722,6 +729,11 @@ function validateOriginal(v: unknown, path: string): OriginalImport {
     const hash = str(f.fnv1a, `${path}.fingerprint.fnv1a`, 8);
     if (!/^[0-9a-f]{8}$/.test(hash)) fail(`${path}.fingerprint.fnv1a`, 'expected 8 hex digits');
     out.fingerprint = { size: int(f.size, `${path}.fingerprint.size`, 0), fnv1a: hash };
+  }
+  if (o.summary !== undefined) {
+    const m = obj(o.summary, `${path}.summary`);
+    const n = (k: string) => int(m[k], `${path}.summary.${k}`, 0);
+    out.summary = { processed: n('processed'), inferred: n('inferred'), partial: n('partial'), kept: n('kept'), unreadable: n('unreadable') };
   }
   const list = arr(o.findings, `${path}.findings`);
   if (list.length > MAX_FINDINGS) fail(`${path}.findings`, 'too many findings');

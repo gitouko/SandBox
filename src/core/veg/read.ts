@@ -12,7 +12,7 @@
  */
 
 import { Block, VegFormatError, VegRangeError, kid, kids, listOf, lists, readChunks, type VegChunk } from './riff.ts';
-import type { VegAudioFx, VegDocument, VegEffect, VegEnvelope, VegEvent, VegGenerator, VegIssue, VegMedia, VegMotion, VegMotionKey, VegPanCrop, VegParamKey, VegSettings, VegSubclip, VegTake, VegTrack, VegValue } from './document.ts';
+import type { VegAudioFx, VegDocument, VegEffect, VegEnvelope, VegEvent, VegGenerator, VegIssue, VegMaster, VegMedia, VegMotion, VegMotionKey, VegPanCrop, VegParamKey, VegSettings, VegSubclip, VegTake, VegTrack, VegValue } from './document.ts';
 import type { NativeMask, NativeMaskAnchor, NativeMaskKey, NativeMaskPath } from '../model.ts';
 
 export const PROJECT_TYPE = '46C429EF-904A-11D2-8722-00C04F8EDB8A';
@@ -53,6 +53,8 @@ const G = {
   motion: 'CD6915D8-117A-45D6-8CCD-BE37A6C3BC9D',
   markers: '90020EF4-392D-11D2-86C7-00C04F8EDB8A',
   marker: 'ABF76256-392D-11D2-86C7-00C04F8EDB8A',
+  buses: '220D2BE4-7FD3-11D2-8718-00C04F8EDB8A',
+  bus: '72B8749D-14AB-4588-94A9-39343AEEF7CC',
   ofxHost: 'A2FC1A41-01F6-460E-AE5A-2BE4AF57B92E',
 } as const;
 
@@ -148,9 +150,6 @@ function generatorOf(r: Reader, b: Block, at: number): VegGenerator | undefined 
   }
   return g;
 }
-
-/** The interpolation curves of native keyframes, Pan/Crop and Track Motion keys, as the file numbers them. */
-export const NATIVE_CURVES = ['linear', 'hold', 'slow', 'fast', 'smooth', 'sharp'] as const;
 
 /**
  * An effect record at `at`: the OFX host layout (0x30 and up), the native
@@ -617,6 +616,20 @@ function markerOf(b: Block): { time: bigint; length: bigint; flags: number; labe
   return { time: b.i64(0x08), length: b.i64(0x10), flags: b.u32(0x1c), label: b.utf16(cb, b.u32(0x20)) };
 }
 
+/**
+ * The Master Bus (0.2.5): among the bus records the one numbered 2 and named "Master" (the
+ * Preview bus is 7). Two 64-bit gains at 0x18 and 0x20 are its faders: 1 in five of the owner's
+ * projects and 10^(−2/20), exactly −2 dB, twice in New MAD VEG 3 Remake. The mute word (0x5C,
+ * BananaV's reading) is 0 in all of them. Its effects and automation follow in a layout that no
+ * project here exercises; the whole record is kept.
+ */
+function masterOf(b: Block): VegMaster | null {
+  if (b.u32(0x0c) !== 2) return null;
+  const [left, right] = [b.f64(0x18), b.f64(0x20)];
+  if (![left, right].every((g) => Number.isFinite(g) && g >= 0 && g <= 1000)) return null;
+  return { left, right, muted: b.u32(0x5c) !== 0, data: b.bytes(0, b.length) };
+}
+
 /** Reads a `.veg` file. Throws `VegFormatError` when the file is not a VEGAS project at all. */
 export function readVeg(file: Uint8Array): VegDocument {
   const tree = readChunks(file);
@@ -652,5 +665,9 @@ export function readVeg(file: Uint8Array): VegDocument {
     outputFx: effectsOf(r, listOf(tree.root, G.outputFx), 'Video Output FX'),
     issues: r.issues, chunks: tree.count,
   };
+  for (const c of kids(listOf(tree.root, G.buses), G.bus)) {
+    const m = r.guard('Master Bus', null, () => masterOf(r.block(c)));
+    if (m) { doc.master = m; break; }
+  }
   return doc;
 }

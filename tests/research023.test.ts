@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { videoFxIdentity } from '../src/core/veg/catalog.ts';
 import { readVeg } from '../src/core/veg/read.ts';
 
-test('VegTips names: legacy VEGAS and NewBlue classes are named from the list, with no SandBox mapping', () => {
+test('VegTips names: legacy VEGAS and NewBlue classes are named from the list; a name alone never maps one', () => {
   const cases: [string, string][] = [
     ['C3062BE8-E69D-11D1-9AA9-00A0C99B12C5', 'Threshold (legacy)'],
     ['ec1a2314-0c38-11d2-9aac-00a0c99b12c5', 'Wave (legacy)'],
@@ -23,18 +23,20 @@ test('VegTips names: legacy VEGAS and NewBlue classes are named from the list, w
     assert.equal(id.name, name);
     // 0.2.4: classes VEGAS Pro 18 lists under their own GUID (the owner's inventory) are 'host'.
     assert.ok(id.source === 'list' || id.source === 'host', name);
-    assert.equal(id.sandbox, undefined, `${name} must not be mapped from a name alone`);
+    // 0.2.5: Threshold and Wave are mapped by their record layouts, which the identity states; nothing is mapped by its name.
+    if (id.sandbox) assert.ok(id.evidence && !/NewBlue|Displacement/.test(name), `${name} must not be mapped from a name alone`);
+    else assert.match(name, /NewBlue|Displacement/);
   }
 });
 
 test('identities the list does not establish stay as they were', () => {
   assert.equal(videoFxIdentity('legacy', '8DBE8301-D9A5-4FD5-8901-1D8BF4D3A6C0').source, 'inferred');
   assert.equal(videoFxIdentity('legacy', 'C3062BE7-E69D-11D1-9AA9-00A0C99B12C5').source, 'inferred');
-  // 0.2.4: F32240A5 is Newsprint by VEGAS Pro 18's conversion (inferred; not rendered).
+  // 0.2.4: F32240A5 is Newsprint by VEGAS Pro 18's conversion; 0.2.5 reads its record.
   const news = videoFxIdentity('legacy', 'F32240A5-0996-475C-973A-BFCCF166E472');
   assert.equal(news.name, 'Newsprint (legacy)');
-  assert.equal(news.source, 'inferred');
-  assert.equal(news.sandbox, undefined);
+  assert.equal(news.source, 'host');
+  assert.equal(news.sandbox, 'newsprint');
   for (const guid of ['2246E033-7543-42B7-AE6C-AF60237216FA', '4F0EAA90-82B6-11D8-9DB5-000000000000', '8EFD2490-1362-4EE2-90F1-158ED2EA24AC']) {
     const id = videoFxIdentity('legacy', guid);
     assert.equal(id.source, 'unknown');
@@ -42,7 +44,7 @@ test('identities the list does not establish stay as they were', () => {
   }
   const deform = videoFxIdentity('legacy', 'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538');
   assert.equal(deform.name, 'Deform (legacy)');
-  assert.equal(deform.sandbox, undefined);
+  assert.equal(deform.sandbox, 'deform-2');
 });
 
 const DIR = new URL('./e2e/media/veg/', import.meta.url);

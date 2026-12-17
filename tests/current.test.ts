@@ -37,7 +37,7 @@ function imported(): { p: Project; report: ImportReport; ids: string[] } {
     ], mask } }
     : e)) })) };
   p = { ...p, native: { format: 'veg', file: 'x.veg', version: 0x0b0100, label: 'Vegas Pro 11.1' } };
-  const report: ImportReport = { file: 'x.veg', version: 0x0b0100, label: 'Vegas Pro 11.1', tracks: 2, events: 2, skipped: 0, media: [], items: [
+  const report: ImportReport = { file: 'x.veg', version: 0x0b0100, label: 'Vegas Pro 11.1', tracks: 2, events: 2, skipped: 0, media: [], summary: { processed: 1, inferred: 0, partial: 0, kept: 2, unreadable: 0 }, items: [
     { code: 'undersample', status: 'unsupported', area: 'processing', title: 'Undersample rates are not supported', native: '0.5', count: 1, where: [{ track: 0, event: b.id, time: b.start }] },
     { code: 'pan-no-fill', status: 'unsupported', area: 'processing', title: 'Pan/Crop with "Stretch to fill frame" off is shown filling the frame', count: 2, where: [{ track: 0, event: a.id }, { track: 0, event: b.id }] },
     { code: 'fx-unsupported', status: 'preserved', area: 'processing', title: 'Deform (legacy): kept, not rendered', count: 1, where: [{ track: 0, event: a.id }] },

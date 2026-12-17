@@ -162,7 +162,7 @@ export class EventWindow {
       this.renderChain(e);
       const fx = this.tab === PAN_CROP || this.tab === 'gen' ? null : this.tab;
       const keep = this.editor && (this.editor as { eventId: Id }).eventId === e.id && (
-        fx ? this.editor instanceof EffectEditor && this.editor.fxId === fx
+        fx ? this.editor instanceof EffectEditor && this.editor.fxId === fx && this.editor.kind === e.effects.find((f) => f.id === fx)?.kind
           : this.tab === PAN_CROP ? this.editor instanceof PanCropEditor
             : this.editor instanceof GeneratorEditor);
       if (!keep) {

@@ -56,19 +56,21 @@ export const INFO_024: Record<Kind024, Info024> = {
   'gradient-map': {
     name: 'Gradient Map',
     params: [
-      N('count', 'Colors', 2, 5, 0, 'How many of the gradient\'s colors are used'),
-      ...[1, 2, 3, 4, 5].flatMap((i): ParamDef[] => [N(`p${i}`, `Position ${i}`, 0, 1, 3, `Where color ${i} sits on the brightness scale (0 black, 1 white)`), COLOR(`c${i}`, `Color ${i}`)]),
+      N('count', 'Colors', 2, 9, 0, 'How many of the gradient\'s colors are used'),
+      ...[1, 2, 3, 4, 5, 6, 7, 8, 9].flatMap((i): ParamDef[] => [N(`p${i}`, `Position ${i}`, 0, 1, 3, `Where color ${i} sits on the brightness scale (0 black, 1 white)`), COLOR(`c${i}`, `Color ${i}`)]),
       PCT('blend', 'Blend', 'How much of the mapped color replaces the picture\'s'),
     ],
-    defaults: { count: 2, p1: 0, c1: [0, 0, 0, 1], p2: 1, c2: [1, 1, 1, 1], p3: 0.5, c3: [0.5, 0.5, 0.5, 1], p4: 0.75, c4: [0.75, 0.75, 0.75, 1], p5: 0.25, c5: [0.25, 0.25, 0.25, 1], blend: 1 },
+    defaults: { count: 2, p1: 0, c1: [0, 0, 0, 1], p2: 1, c2: [1, 1, 1, 1], p3: 0.5, c3: [0.5, 0.5, 0.5, 1], p4: 0.75, c4: [0.75, 0.75, 0.75, 1], p5: 0.25, c5: [0.25, 0.25, 0.25, 1],
+      // Colors 6–9 since 0.2.5 (VEGAS's gradients go that far).
+      p6: 0.125, c6: [0.125, 0.125, 0.125, 1], p7: 0.375, c7: [0.375, 0.375, 0.375, 1], p8: 0.625, c8: [0.625, 0.625, 0.625, 1], p9: 0.875, c9: [0.875, 0.875, 0.875, 1], blend: 1 },
   },
   'light-rays': {
-    name: 'Light Rays',
+    name: 'Light Rays (0.2.4)',
     params: [CENTER('origin', 'Light position', 'Where the rays come from, as fractions of the picture'), N('intensity', 'Intensity', 0, 2, 3), PCT('length', 'Length', 'How far the rays reach toward the light'), PCT('threshold', 'Sensitivity threshold', 'Only parts brighter than this shine'), COLOR('color', 'Light color')],
     defaults: { origin: [0.5, 0.3], intensity: 0.8, length: 0.5, threshold: 0.6, color: [1, 1, 1, 1] },
   },
   'soft-contrast': {
-    name: 'Soft Contrast',
+    name: 'Soft Contrast (0.2.4)',
     params: [N('contrast', 'Contrast', -1, 1, 3, 'An S-curve: above 0 deepens shadows and brightens highlights softly, below 0 flattens'), N('saturation', 'Saturation', 0, 2, 3), PCT('vignette', 'Vignette', 'How much the corners darken'), PCT('vignetteSize', 'Vignette size', 'Where the darkening begins, from the centre')],
     defaults: { contrast: 0.4, saturation: 1, vignette: 0, vignetteSize: 0.5 },
   },
@@ -96,7 +98,7 @@ export const INFO_024: Record<Kind024, Info024> = {
     defaults: { center: [0.5, 0.5], type: 'radial', strength: 0.3 },
   },
   'tv-simulator': {
-    name: 'TV Simulator',
+    name: 'TV Simulator (0.2.4)',
     params: [PCT('stripes', 'Scan lines', 'How dark the lines between scan lines are'), N('lineSize', 'Line size', 1, 16, 1, 'Scan line spacing in pixels of the project frame'), PCT('noise', 'Static', 'Snow on the picture, new every frame'),
       N('roll', 'Vertical roll', -2, 2, 3, 'Rolls of the picture per second (0: still)'), PCT('jitter', 'Line jitter', 'Bad horizontal sync: lines shift sideways'), PCT('bleed', 'Color bleed', 'Colors smear sideways'), PCT('glow', 'Glow', 'Bright parts bloom')],
     defaults: { stripes: 0.4, lineSize: 3, noise: 0.15, roll: 0, jitter: 0.1, bleed: 0.3, glow: 0.2 },
@@ -124,8 +126,8 @@ export const INFO_024: Record<Kind024, Info024> = {
   'film-effects': {
     name: 'Film Effects',
     params: [PCT('grain', 'Grain'), PCT('jitter', 'Frame jitter', 'The picture jumps up and down'), PCT('flicker', 'Flicker', 'The brightness changes from frame to frame'), PCT('specks', 'Dust specks'), PCT('lines', 'Scratches', 'How likely a vertical scratch is each frame'),
-      COLOR('tint', 'Color'), PCT('tintAmount', 'Color amount', 'How much the picture takes the color (a toned black and white)')],
-    defaults: { grain: 0.2, jitter: 0.1, flicker: 0.2, specks: 0.2, lines: 0.2, tint: [0.75, 0.62, 0.45, 1], tintAmount: 0.6 },
+      COLOR('tint', 'Color'), PCT('tintAmount', 'Color amount', 'How much the picture takes the color (a toned black and white)'), BOOL('grayscale', 'Convert to grayscale', 'Black and white film: each pixel the average of its colors, before the color')],
+    defaults: { grain: 0.2, jitter: 0.1, flicker: 0.2, specks: 0.2, lines: 0.2, tint: [0.75, 0.62, 0.45, 1], tintAmount: 0.6, grayscale: false },
   },
   'color-corrector-secondary': {
     name: 'Color Corrector (Secondary)',
@@ -141,7 +143,7 @@ export const INFO_024: Record<Kind024, Info024> = {
     defaults: { amount: 1, color: [0.66, 0.5, 0.31, 1] },
   },
   starburst: {
-    name: 'Starburst',
+    name: 'Starburst (0.2.4)',
     params: [PCT('threshold', 'Threshold', 'Only parts brighter than this shine'), N('rays', 'Rays', 2, 16, 0), PCT('length', 'Length', 'A fifth of the picture\'s longer side at 100 %'), N('rotation', 'Rotation', 0, 360, 1, 'Degrees', { unit: '°', cyclic: true } as Partial<ParamDef>), N('intensity', 'Intensity', 0, 2, 3), COLOR('color', 'Color')],
     defaults: { threshold: 0.75, rays: 4, length: 0.3, rotation: 45, intensity: 0.8, color: [1, 1, 1, 1] },
   },

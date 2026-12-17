@@ -18,8 +18,9 @@
  */
 
 import type { Interp } from './anim.ts';
-import { EFFECT_INFO, type EffectKind } from './effects.ts';
+import { EFFECT_INFO, isRetired, type EffectKind } from './effects.ts';
 import { AUDIO_EFFECT_INFO, type AudioEffectKind } from './audioEffects.ts';
+import { AUDIO_PRESETS_025 } from './audioFx025.ts';
 import { GENERATOR_INFO, TEST_PATTERNS, type GeneratorKind } from './generators.ts';
 import { COMPOSITOR_INFO, compositorComponentId, type CompositorKind } from './compositors.ts';
 import type { ParamDef, Params } from './params.ts';
@@ -43,6 +44,8 @@ export interface Component {
   description: string;
   params: ParamDef[];
   presets: Preset[];
+  /** Replaced by a newer effect (0.2.5): kept for projects that have it, not offered for new work. */
+  retired?: boolean;
 }
 
 export const TYPE_LABELS: Record<ComponentType, string> = {
@@ -54,7 +57,7 @@ export const TYPE_LABELS: Record<ComponentType, string> = {
 };
 
 const fx = (id: EffectKind, category: string, description: string, presets: Preset[]): Component =>
-  ({ id, type: 'video-fx', name: EFFECT_INFO[id].name, category, description, params: EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets] });
+  ({ id, type: 'video-fx', name: EFFECT_INFO[id].name, category, description, params: EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets], ...(isRetired(id) ? { retired: true } : {}) });
 
 const afx = (id: AudioEffectKind, category: string, description: string, presets: Preset[]): Component =>
   ({ id, type: 'audio-fx', name: AUDIO_EFFECT_INFO[id].name, category, description, params: AUDIO_EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets] });
@@ -165,6 +168,144 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Compress Vertically', params: { amount: 0.5, centerImage: true, squeezeLeft: 1, squeezeRight: 1 } },
   ]),
   // 0.2.4. Presets are SandBox's own settings (VEGAS's preset values for these effects are not established; names say what they do).
+  // 0.2.5. Preset names are VEGAS's factory ones (the host's lists); Deform's values are the controlled project's,
+  // the others' values BananaV's record of VEGAS's where it has them, else SandBox's own (noted in docs/veg-format.md).
+  fx('deform-2', 'Distort', 'Squeezes, slants or bends the picture\'s edges. Geometry, pixel positions and smoothing measured against a VEGAS Pro 18 render.', [
+    { name: 'Reset to None', params: {} },
+    { name: 'Shear Horizontally', params: { amount: 1, shearHorizontal: 1 } },
+    { name: 'Shear Vertically', params: { amount: 1, shearVertical: 1 } },
+    { name: 'Squeeze Top', params: { amount: 1, squeezeTop: 1 } },
+    { name: 'Squeeze Bottom', params: { amount: 1, squeezeBottom: 1 } },
+    { name: 'Squeeze Left', params: { amount: 1, squeezeLeft: 1 } },
+    { name: 'Squeeze Right', params: { amount: 1, squeezeRight: 1 } },
+    { name: 'Curve Top', params: { amount: 1, centerImage: false, curveTop: 1 } },
+    { name: 'Curve Bottom', params: { amount: 1, centerImage: false, curveBottom: 1 } },
+    { name: 'Curve Left', params: { amount: 1, centerImage: false, curveLeft: 1 } },
+    { name: 'Curve Right', params: { amount: 1, centerImage: false, curveRight: 1 } },
+    { name: 'Bend Horizontally', params: { amount: 1, curveLeft: 1, curveRight: 1 } },
+    { name: 'Bend Vertically', params: { amount: 1, curveTop: 1, curveBottom: 1 } },
+    { name: 'Compress Horizontally', params: { amount: 0.5, squeezeTop: 1, squeezeBottom: 1 } },
+    { name: 'Compress Vertically', params: { amount: 0.5, squeezeLeft: 1, squeezeRight: 1 } },
+  ]),
+  fx('picture-in-picture', 'Composite', 'Moves, turns, scales or slants the whole picture over a transparent frame at its place in the chain, or pins it by its four corners. Drag it in the Video Preview while its settings are open.', [
+    { name: 'Whole Frame', params: { scaleX: 1, scaleY: 1 } },
+    { name: 'Upper Left, Scaled, No Angle, Opaque', params: { location: [0.25, 0.25], scaleX: 0.333 } },
+    { name: 'Upper Right, Scaled, No Angle, Opaque', params: { location: [0.75, 0.25], scaleX: 0.333 } },
+    { name: 'Lower Left, Scaled, No Angle, Opaque', params: { location: [0.25, 0.75], scaleX: 0.333 } },
+    { name: 'Lower Right, Scaled, No Angle, Opaque', params: { location: [0.75, 0.75], scaleX: 0.333 } },
+    { name: 'Middle Left, Scaled, Angled, Translucent', params: { location: [0.25, 0.4], scaleX: 0.433, angle: -35, opacity: 0.75 } },
+    { name: 'Tilted board (Free Form)', params: { mode: 'free-form', topLeft: [0.2, 0.15], topRight: [0.8, 0.25], bottomLeft: [0.2, 0.85], bottomRight: [0.8, 0.75] } },
+  ]),
+  fx('crop', 'Composite', 'Keeps a window of the picture where it is; the rest becomes transparent. The window can be moved, turned and faded.', [
+    { name: 'Crop Left Half, No Angle, Opaque', params: { anchor: 'right', xCrop: 0.5, location: [0.75, 0.5] } },
+    { name: 'Crop Right Half, No Angle, Opaque', params: { anchor: 'left', xCrop: 0.5, location: [0.25, 0.5] } },
+    { name: 'Crop Top Half, No Angle, Opaque', params: { anchor: 'bottom', yCrop: 0.5, location: [0.5, 0.75] } },
+    { name: 'Crop Bottom Half, No Angle, Opaque', params: { anchor: 'top', yCrop: 0.5, location: [0.5, 0.25] } },
+  ]),
+  fx('newsprint', 'Stylize', 'Prints the picture with dots on white paper: in its own colors, in black, or in three inks on grids of their own.', [
+    { name: 'Newspaper', params: { dotSize: 0.25, type: 'monochrome' } },
+    { name: 'Color Print', params: { dotSize: 0.25, type: 'color' } },
+    { name: 'Offset Print', params: { dotSize: 0.25, type: 'offset' } },
+    { name: 'Newspaper Zoomed', params: { dotSize: 0.75, type: 'monochrome' } },
+    { name: 'Color Print Zoomed', params: { dotSize: 0.75, type: 'color' } },
+    { name: 'Offset Print Zoomed', params: { dotSize: 0.75, type: 'offset' } },
+  ]),
+  fx('levels', 'Color', 'Remaps the colors\' range, or one channel\'s: input and output ends and a gamma for the middle tones.', [
+    { name: 'Brighten', params: { inputEnd: 0.7 } },
+    { name: 'Darken', params: { inputStart: 0.3 } },
+    { name: 'Increase Gamma', params: { gamma: 2 } },
+    { name: 'Decrease Gamma', params: { gamma: 0.7 } },
+    { name: 'Studio RGB to Computer RGB', params: { inputStart: 0.063, inputEnd: 0.92 } },
+    { name: 'Computer RGB to Studio RGB', params: { outputStart: 0.06, outputEnd: 0.92 } },
+  ]),
+  fx('brightness-contrast', 'Color', 'Lightens or darkens every channel and spreads them from (or draws them toward) a center level.', [
+    { name: 'Brighter', params: { brightness: 0.1 } },
+    { name: 'Very Bright', params: { brightness: 0.25 } },
+    { name: 'Darker', params: { brightness: -0.1 } },
+    { name: 'Very Dark', params: { brightness: -0.25 } },
+    { name: 'Brighter, More Contrast', params: { brightness: 0.15, contrast: 0.15 } },
+    { name: 'Brighter, Less Contrast', params: { brightness: 0.15, contrast: -0.15 } },
+    { name: 'Darker, More Contrast', params: { brightness: -0.15, contrast: 0.15 } },
+    { name: 'Darker, Less Contrast', params: { brightness: -0.15, contrast: -0.15 } },
+    { name: 'Flat', params: { contrast: -0.5 } },
+  ]),
+  fx('color-corrector', 'Color', 'Adds a color to the dark, the middle and the light tones (three vectorscope wheels), scales saturation, and shapes the luminance with gamma, gain and offset.', [
+    { name: 'Red Midtones', params: { midAngle: 103.5, midMagnitude: 0.5 } },
+    { name: 'Green Midtones', params: { midAngle: 240.7, midMagnitude: 0.5 } },
+    { name: 'Blue Midtones', params: { midAngle: 347.1, midMagnitude: 0.5 } },
+    { name: 'Red Highlight', params: { highAngle: 103.5, highMagnitude: 0.5 } },
+    { name: 'Green Highlight', params: { highAngle: 240.7, highMagnitude: 0.5 } },
+    { name: 'Blue Highlight', params: { highAngle: 347.1, highMagnitude: 0.5 } },
+    { name: 'Remove Yellow Cast', params: { lowAngle: 347.1, lowMagnitude: 0.1, midAngle: 347.1, midMagnitude: 0.2, highAngle: 347.1, highMagnitude: 0.1 } },
+  ]),
+  fx('chroma-keyer', 'Composite', 'Makes a color transparent: a mask from each pixel\'s distance to it, between two thresholds, optionally blurred, with the key\'s spill held down.', [
+    { name: 'Blue Screen', params: {} },
+    { name: 'Green Screen', params: { color: [0.160784, 0.956863, 0.094118, 1] } },
+    { name: 'Pure Red Screen', params: { color: [1, 0, 0, 1] } },
+    { name: 'Pure Green Screen', params: { color: [0, 1, 0, 1] } },
+    { name: 'Pure Blue Screen', params: { color: [0, 0, 1, 1] } },
+    { name: 'Green Screen, firm edges', params: { color: [0, 1, 0, 1], low: 0.2, high: 0.4 } },
+  ]),
+  fx('channel-blend', 'Color', 'Makes each of red, green, blue and alpha from a weighted mix of all four, plus an offset.', [
+    { name: 'Grayscale', params: { rr: 0.299, rg: 0.587, rb: 0.114, gr: 0.299, gg: 0.587, gb: 0.114, br: 0.299, bg: 0.587, bb: 0.114 } },
+    { name: 'Red channel only', params: { gg: 0, bb: 0 } },
+    { name: 'Green channel only', params: { rr: 0, bb: 0 } },
+    { name: 'Blue channel only', params: { rr: 0, gg: 0 } },
+    { name: 'Distribute Red', params: { gr: 1, gg: 0, br: 1, bb: 0 } },
+    { name: 'Distribute Green', params: { rr: 0, rg: 1, bg: 1, bb: 0 } },
+    { name: 'Distribute Blue', params: { rr: 0, rb: 1, gg: 0, gb: 1 } },
+    { name: 'RGBA -> BGRA', params: { rr: 0, rb: 1, bb: 0, br: 1 } },
+  ]),
+  fx('black-white', 'Color', 'Takes each color toward its gray, the plain average of red, green and blue.', [
+    { name: '25% Black and White', params: { amount: 0.25 } },
+    { name: '50% Black and White', params: { amount: 0.5 } },
+    { name: '75% Black and White', params: { amount: 0.75 } },
+    { name: '100% Black and White', params: { amount: 1 } },
+  ]),
+  fx('chroma-blur', 'Blur', 'Blurs the colors only; the luminance keeps its detail. Hides the blocky edges of compressed color.', [
+    { name: 'Light Blur', params: { horizontal: 2, vertical: 2 } },
+    { name: 'Medium Blur', params: { horizontal: 6, vertical: 6 } },
+    { name: 'Maximum Blur', params: { horizontal: 100, vertical: 100 } },
+  ]),
+  fx('sharpen', 'Sharpen', 'Makes edges and fine detail crisper: each pixel moves away from its neighbours\' average.', [
+    { name: 'Light', params: { amount: 0.25 } },
+    { name: 'Medium', params: { amount: 0.5 } },
+    { name: 'Heavy', params: { amount: 0.75 } },
+    { name: 'Very Heavy', params: { amount: 1 } },
+  ]),
+  fx('radial-blur', 'Blur', 'Blurs the picture toward a center, as when zooming: more the farther out (Proportional), or equally far everywhere.', [
+    { name: 'Weak Fixed Radius', params: { type: 'fixed', strength: 0.15 } },
+    { name: 'Moderate Fixed Radius', params: { type: 'fixed', strength: 0.4 } },
+    { name: 'Intense Fixed Radius', params: { type: 'fixed', strength: 1 } },
+    { name: 'Weak Proportional', params: { type: 'proportional', strength: 0.15 } },
+    { name: 'Moderate Proportional', params: { type: 'proportional', strength: 0.4 } },
+    { name: 'Strong Proportional', params: { type: 'proportional', strength: 1 } },
+  ]),
+  fx('starburst-2', 'Light', 'Star-shaped rays from the picture\'s bright parts, with VEGAS\'s controls.', [
+    { name: 'Simple 4 Point', params: { points: 4, orientation: 45, centerBurst: 0 } },
+    { name: 'Bright Center', params: { threshold: 72.51, brilliance: 1796.1, strength: 100, radius: 16.63, points: 4, centerBurst: 87.29, orientation: 45 } },
+    { name: 'Six points, wide', params: { points: 6, orientation: 30, radius: 25, aspect: 1.5 } },
+  ]),
+  fx('light-rays-2', 'Light', 'Rays running out from a light through the picture, optionally held inside an ellipse, tinted and sparkling. VEGAS\'s controls.', [
+    { name: 'Weak Light Rays', params: { strength: 0.1 } },
+    { name: 'Moderate Light Rays', params: { strength: 0.4 } },
+    { name: 'Intense Light Rays', params: { strength: 0.8 } },
+    { name: 'High Sensitivity', params: { sensitivity: 1, strength: 0.4 } },
+    { name: 'Low Sensitivity', params: { sensitivity: 0, strength: 0.4 } },
+    { name: 'Spotlight with Feather', params: { bound: true, radiusX: 0.4, radiusY: 0.6, feather: 0.7 } },
+    { name: 'Sparkling Light Rays', params: { sensitivity: 0.8, strength: 0.2, feather: 0, noise: 0.2 } },
+  ]),
+  fx('tv-simulator-2', 'Stylize', 'An old television with VEGAS\'s controls: the screen\'s stripes and lines, lost line and vertical sync, a rolling band, glowing phosphors and snow. Moves by itself.', [
+    { name: 'TV Look', params: {} },
+    { name: 'Bad Sync', params: { detailZoom: 1, apertureGrill: 0.316, interlacing: 0.78, lineSync: 0.32, verticalSync: 0.254, scanPhasing: 0.2, phosphorescence: 0.5 } },
+    { name: 'Reset to None', params: { detailZoom: 1, apertureGrill: 0, interlacing: 0, lineSync: 1, verticalSync: 1, scanPhasing: 0, phosphorescence: 0, static: 0 } },
+    { name: 'Snow', params: { static: 0.6, lineSync: 0.9 } },
+  ]),
+  fx('soft-contrast-2', 'Color', 'Softer, finer contrast with a highlight glow, trims, a tint and a vignette. VEGAS\'s controls.', [
+    { name: 'Soft Moderate Contrast', params: {} },
+    { name: 'Heavy Contrast', params: { contrast: 100, stretchRange: 40 } },
+    { name: 'Warm Vignette', params: { tint: 32.6, hue: 42.7, exterior: 'black', softness: 50, width: 84, height: 80, cornerRadius: 15 } },
+  ]),
   fx('swirl', 'Distort', 'Twists the picture around a centre, most at the middle, nothing at the edge of its area.', [
     { name: 'Full swirl, clockwise', params: { amount: 1 } },
     { name: 'Medium swirl, clockwise', params: { amount: 0.5 } },
@@ -213,7 +354,7 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Very old film', params: { grain: 0.5, jitter: 0.4, flicker: 0.5, specks: 0.6, lines: 0.5, tintAmount: 1 } },
     { name: 'Worn color film', params: { grain: 0.3, jitter: 0.1, flicker: 0.2, specks: 0.3, lines: 0.2, tintAmount: 0.2 } },
   ]),
-  fx('gradient-map', 'Color', 'Colors the picture by its brightness through a gradient of up to five colors.', [
+  fx('gradient-map', 'Color', 'Colors the picture by its brightness through a gradient of up to nine colors.', [
     { name: 'Night vision', params: { count: 3, p1: 0, c1: [0, 0.05, 0, 1], p2: 0.6, c2: [0.1, 0.8, 0.1, 1], p3: 1, c3: [0.8, 1, 0.8, 1] } },
     { name: 'Thermal', params: { count: 5, p1: 0, c1: [0, 0, 0.3, 1], p2: 0.3, c2: [0.5, 0, 0.7, 1], p3: 0.55, c3: [1, 0.2, 0, 1], p4: 0.8, c4: [1, 0.8, 0, 1], p5: 1, c5: [1, 1, 1, 1] } },
     { name: 'Warm duotone', params: { count: 2, c1: [0.2, 0.05, 0, 1], c2: [1, 0.85, 0.6, 1] } },
@@ -339,7 +480,7 @@ export const COMPONENTS: readonly Component[] = [
   afx('smooth-enhance', 'EQ', 'Softens the highs (Smooth, below 0) or brings them out (Enhance, above 0), with one first-order filter per channel. VEGAS\'s Smooth/Enhance setting; SandBox\'s own filters (not compared with VEGAS).', [
     { name: 'Boost high frequencies', params: { operation: 3 } },
   ]),
-  afx('chorus', 'Modulation', 'One to three voices of the sound, each delayed by a time that swings around the chorus delay, with feedback, high attenuation and phase inversion; dry and chorus levels. VEGAS\'s Chorus settings and factory presets (tempo sync is not offered); SandBox\'s own processing (not compared with VEGAS).', [
+  afx('chorus', 'Modulation', 'One to three voices of the sound, each delayed by a time that swings around the chorus delay, with feedback, high attenuation and phase inversion; dry and chorus levels. VEGAS\'s Chorus settings and factory presets (its rate can follow the project\'s tempo); SandBox\'s own processing (not compared with VEGAS).', [
     cho('Fast flange 1', [0, -3.4, -3.4, 0, 0, 1, 0.7, 1, 0.32, 1.2, 0, 5000]),
     cho('Fast flange 2', [0, -5.7, -5.7, 0, 0, 1, 2.3, 0.16, 0.7, 5, 0, 5000]),
     cho('Slow flange 1', [0, -4.9, -5.7, 0, 0, 1, 0.5, 0.75, 0.5, 0.8, 0, 5000]),
@@ -403,6 +544,10 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Mad wah', params: { effect: 'wah', rate: 20, depth: 1, mix: 1 } },
     { name: 'Tremolo wah', params: { effect: 'wah', rate: 15, depth: 0.25, mix: 0.5 } },
   ]),
+  afx('amplitude-modulation', 'Modulation', 'The level follows a wave drawn on a graph, at a frequency or a note of the project\'s tempo; the right channel can run behind the left, and the modulated sound can be softened. VEGAS\'s Amplitude Modulation settings and factory presets; SandBox\'s own processing (not compared with VEGAS).', AUDIO_PRESETS_025['amplitude-modulation']),
+  afx('simple-delay', 'Ambience', 'One echo, or many that fall 30 dB in the decay time; the times can follow the project\'s tempo. VEGAS\'s Simple Delay settings and factory presets; SandBox\'s own processing (not compared with VEGAS).', AUDIO_PRESETS_025['simple-delay']),
+  afx('parametric-eq', 'EQ', 'One shelf, band-pass or notch/boost, drawn as its response, with a linear-phase filter. VEGAS\'s Parametric EQ settings and factory presets; SandBox\'s own filter (not compared with VEGAS).', AUDIO_PRESETS_025['parametric-eq']),
+  afx('gapper-snipper', 'Special', 'Chops the sound: silence put in after every piece (Gapper) or sound cut out after it (Snipper). It moves what follows, so it is an Audio Event FX only; the event keeps its length. VEGAS\'s Gapper/Snipper settings and factory presets; SandBox\'s own processing (not compared with VEGAS).', AUDIO_PRESETS_025['gapper-snipper']),
   afx('gain', 'Level', 'Raises or lowers the event\'s sound in its chain.', [
     { name: '−6 dB', params: { gain: -6 } },
     { name: '+6 dB', params: { gain: 6 } },
@@ -411,7 +556,7 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Left', params: { pan: -1 } },
     { name: 'Right', params: { pan: 1 } },
   ]),
-  afx('eq', 'EQ', 'A four-band parametric equalizer in the event\'s chain.', [
+  afx('eq', 'EQ', 'Two shelves and two peaks with light, immediate filters (SandBox\'s own; named Parametric EQ before 0.2.5). For VEGAS\'s plug-in of that name see Parametric EQ; Track EQ is VEGAS\'s track equalizer.', [
     { name: 'Bass boost', params: { b1gain: 6 } },
     { name: 'Telephone', params: { b1gain: -24, b2gain: -6, b3gain: 6, b4gain: -24 } },
   ]),
@@ -512,4 +657,4 @@ export const COMPONENTS: readonly Component[] = [
 export const componentById = (id: string, type?: ComponentType): Component | undefined =>
   COMPONENTS.find((c) => c.id === id && (!type || c.type === type));
 
-export const componentsOf = (type: ComponentType): Component[] => COMPONENTS.filter((c) => c.type === type);
+export const componentsOf = (type: ComponentType): Component[] => COMPONENTS.filter((c) => c.type === type && !c.retired);

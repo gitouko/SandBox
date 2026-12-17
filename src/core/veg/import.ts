@@ -16,7 +16,7 @@
  *   events. Nothing is opened from the paths the project names.
  */
 
-import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
+import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, PanKey, ProcessingCounts, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
 import { DEFAULT_SETTINGS, newId, sortEvents } from '../model.ts';
 import { frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
 import { EFFECT_INFO, type Effect } from '../effects.ts';
@@ -28,14 +28,17 @@ import type { VegAudioFx, VegDocument, VegEffect, VegEvent, VegMedia, VegMotion,
 import { DEFAULT_GLOW, DEFAULT_SHADOW, IDENTITY_BOX, createHalo, isIdentityBox, type Halo, type HaloKey, type HaloLook, type MotionKey, type TrackMotion } from '../motion.ts';
 import { ENVELOPE_INFO, type EnvelopeKind, type EnvelopePoint, type TrackEnvelope } from '../envelopes.ts';
 import { versionLabel } from './document.ts';
-import { NATIVE_CURVES } from './read.ts';
+import { curveInterp } from './curves.ts';
 import { unitsToTicks } from './units.ts';
 import { mapNativeMask, maskFindings, maskShape } from './nativeMask.ts';
-import { DEFAULT_TRACK_AUDIO_FX, audioFxName, compositorIdentity, generatorIdentity, testPatternOf, videoFxIdentity } from './catalog.ts';
-import { TEST_PATTERNS, generatorDefaults } from '../generators.ts';
+import { MASTER_MAX_GAIN } from '../master.ts';
+import { DEFAULT_TRACK_AUDIO_FX, audioClassesIn, audioFxName, compositorIdentity, generatorIdentity, videoFxIdentity } from './catalog.ts';
+import { mapGenerator, ownSize } from './generated.ts';
+import { legacyKind } from './legacyFx.ts';
+import { processingCounts, readingOf } from './summary.ts';
 import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
 import { MAX_OFX_KEYS } from '../model.ts';
-import { audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx, type NativeParamKey, type NativeValue, type SandboxVideoKind } from './nativeFx.ts';
+import { audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx, type NativeParamKey, type NativeValue } from './nativeFx.ts';
 
 export type CompatStatus = 'verified' | 'implemented' | 'partial' | 'inferred' | 'preserved' | 'unsupported' | 'unreadable';
 export type CompatArea = 'binary' | 'structure' | 'timing' | 'processing' | 'media';
@@ -80,6 +83,8 @@ export interface ImportReport {
   skipped: number;
   media: { assetId: Id; name: string; path: string; uses: number; generated: boolean }[];
   items: CompatItem[];
+  /** What became of every effect, generator and custom compositor, each counted once (0.2.5). */
+  summary: ProcessingCounts;
 }
 
 const WHERE_LIMIT = 200;
@@ -137,7 +142,7 @@ function fadeOutAudio(n: number): FadeCurve { return n === 2 ? 'slow' : n === -2
 /** A video exit's progress curve: a Fast fade-out progresses fast at first. */
 function fadeOutVideo(n: number): Interp { return n === 2 ? 'fast' : n === -2 ? 'slow' : n === 4 ? 'smooth' : n === -4 ? 'sharp' : 'linear'; }
 
-const nativeInterp = (n: number): Interp => (NATIVE_CURVES[n] ?? 'linear') as Interp;
+const nativeInterp = (n: number): Interp => curveInterp(n).interp;
 
 const COMPOSITE: Record<number, { mode: CompositeMode; inferred: boolean }> = {
   4: { mode: 'source-alpha', inferred: false },
@@ -226,6 +231,7 @@ function record(ctx: Context, fx: VegEffect, kind: string, name: string, positio
     }
     if (Object.keys(out).length) { r.ofxKeys = out; r.rate = [ctx.rate.num, ctx.rate.den]; }
   }
+  if (cut) r.cut = true;
   if (cut) ctx.report.add('native-record-bounded', 'partial', 'binary', 'Part of a kept native effect was too large to keep (its settings, keyframes or parameters were shortened)', where, { native: fx.plugin });
   return r;
 }
@@ -244,20 +250,68 @@ function noteAll(ctx: Context, notes: MapNote[], where: CompatLocation): void {
   for (const n of notes) ctx.report.add(n.code, n.status, 'processing', n.title, where, n.native ? { native: n.native } : undefined);
 }
 
-/** A native video effect SandBox has, as its component (null: not readable). */
-function mapEffect(ctx: Context, fx: VegEffect, sandbox: SandboxVideoKind, base: Ticks, where: CompatLocation): Effect | null {
+/** A native video effect SandBox has, as its component (null: not readable), and what its record says of it: the effect it became and how far it was understood. */
+function mapEffect(ctx: Context, fx: VegEffect, ident: ReturnType<typeof videoFxIdentity>, base: Ticks, where: CompatLocation): { e: Effect | null; mark: Partial<NativeRecord> } {
   const notes: MapNote[] = [];
-  const e = mapVideoFx(nativeOf(ctx, fx, base), sandbox, notes);
+  const e = mapVideoFx(nativeOf(ctx, fx, base), ident.sandbox!, notes);
   noteAll(ctx, notes, where);
-  return e;
+  // An effect whose parameters have names SandBox cannot place is kept like any other; a record that does not fit its layout is unreadable.
+  if (!e) return { e, mark: notes.some((n) => n.code === 'fx-names-unknown') ? {} : { read: 'unread' } };
+  const inferred = ident.source === 'inferred' || (e.kind === 'deform-2' ? deformCase(e) === 'combined' || !!e.anim : fx.layout !== 'ofx' && !!legacyKind(fx.plugin));
+  const read = readingOf(notes, inferred);
+  return { e, mark: { mapped: e.id, ...(read ? { read } : {}) } };
+}
+const mappedRecord = (ctx: Context, fx: VegEffect, name: string, position: number, base: Ticks, where: CompatLocation, mark: Partial<NativeRecord>): NativeRecord => record(ctx, fx, 'video-fx', name, position, base, where, mark);
+
+/**
+ * A carried video effect in the report: what its reading rests on (0.2.5). Deform's controls and
+ * drawing were checked against a VEGAS render of controlled settings, so an instance is reported
+ * by whether that render covers its kind of setting (`deformCase`), its keyframes and background
+ * apart; the other legacy records are read by their layout (inferred).
+ */
+function reportMapped(ctx: Context, ident: ReturnType<typeof videoFxIdentity>, fx: VegEffect, e: Effect, where: CompatLocation | undefined, scope: 'event' | 'track' | 'output'): void {
+  const prefix = scope === 'track' ? 'Video Track FX ' : scope === 'output' ? 'Video Output FX ' : '';
+  const code = scope === 'track' ? 'track-fx-mapped' : scope === 'output' ? 'output-fx-mapped' : 'fx-mapped';
+  const name = EFFECT_INFO[ident.sandbox!].name;
+  const native = { native: fx.plugin };
+  if (e.kind === 'deform-2') {
+    const kind = deformCase(e);
+    const [status, what] = DEFORM_CASES[kind];
+    ctx.report.add(`deform-${kind}${scope === 'event' ? '' : `-${scope}`}`, status, 'processing', `${prefix}${ident.name}, ${what}`, where, native);
+    if (e.anim) ctx.report.add('deform-animated', 'inferred', 'processing', 'Deform keyframes: times, curves and every setting read and followed (a VEGAS render of a moving shape was not available to compare)', where, native);
+  } else if (ident.source === 'inferred') ctx.report.add(scope === 'event' ? 'fx-inferred' : code, 'inferred', 'processing', `${prefix}${ident.name} applied as SandBox's ${name} (identity inferred: ${ident.evidence})`, where, native);
+  else if (fx.layout !== 'ofx' && legacyKind(fx.plugin)) ctx.report.add(scope === 'event' ? 'fx-legacy-read' : code, 'inferred', 'processing', `${prefix}${ident.name} applied as SandBox's ${name}, its settings read from the record: ${ident.evidence}; not compared with VEGAS renders`, where, native);
+  else ctx.report.add(code, 'implemented', 'processing', `${prefix}${ident.name} (SandBox's own version; VEGAS parity not yet compared)`, where, native);
 }
 
-function audioRecord(a: VegAudioFx, position: number, mapped?: string): NativeRecord {
+/** Which kind of settings a Deform has: none that show, kinds the owner's reference render has, or others. */
+export function deformCase(e: Effect): 'none' | 'compared' | 'combined' {
+  const sets = [e.params as unknown as Record<string, number>, ...Object.entries(e.anim ?? {}).flatMap(([id, keys]) => keys.map((k) => ({ ...(e.params as unknown as Record<string, number>), [id]: k.value as number })))];
+  const shape = (q: Record<string, number>) => ['shearHorizontal', 'shearVertical', 'squeezeTop', 'squeezeBottom', 'squeezeLeft', 'squeezeRight', 'curveTop', 'curveBottom', 'curveLeft', 'curveRight'].filter((k) => q[k] !== 0);
+  const seen = sets.map((q) => {
+    const on = shape(q);
+    if (!on.length || q.amount === 0) return 'none';
+    if (q.amount < 0 || on.some((k) => q[k] < 0)) return 'combined';
+    if (on.length === 1) return 'compared';
+    const pair = on.length === 2 && q[on[0]] === q[on[1]] && (on.join() === 'squeezeLeft,squeezeRight' || on.join() === 'squeezeTop,squeezeBottom' || on.join() === 'squeezeRight,squeezeLeft');
+    return pair ? 'compared' : 'combined';
+  });
+  return seen.includes('combined') ? 'combined' : seen.includes('compared') ? 'compared' : 'none';
+}
+const DEFORM_CASES: Record<ReturnType<typeof deformCase>, [CompatStatus, string]> = {
+  none: ['implemented', 'set to change nothing (no amount or no shape): read and carried over'],
+  compared: ['implemented', 'one shape setting or a pair of equal squeezes: read, and drawn like the controlled settings of that kind compared with a VEGAS Pro 18 render (this project\'s own frames not compared)'],
+  combined: ['inferred', 'several shape settings together, or a negative one: read, and drawn by the same rules; no VEGAS render of such a combination was available to compare'],
+};
+
+function audioRecord(a: VegAudioFx, position: number, mapped?: string, read?: NativeRecord['read']): NativeRecord {
   const r: NativeRecord = { kind: 'audio-fx', plugin: a.plugin, name: audioFxName(a.plugin, a.name), layout: 'chain', position };
   if (mapped) r.mapped = mapped;
+  if (read) r.read = read;
   if (a.bypass) r.bypass = true;
   const d = toBase64(a.settings);
   if (d.length <= MAX_NATIVE_DATA) r.data = d;
+  else r.cut = true;
   return r;
 }
 
@@ -392,7 +446,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       const name = audioFxName(a.plugin, a.name);
       const notes: MapNote[] = [];
       const fx = audioFxKind(a.plugin) ? mapAudioFx(a.plugin, a.settings, a.bypass, notes) : null;
-      records.push(audioRecord(a, i, fx?.id));
+      records.push(audioRecord(a, i, fx?.id, fx ? readingOf(notes) : audioFxKind(a.plugin) ? 'unread' : undefined));
       if (fx) {
         chainFx.push(fx);
         noteAll(ctx, notes, where);
@@ -417,23 +471,20 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
     const g = media.generator;
     const fx = g?.effect;
     const ident = fx ? generatorIdentity(fx.plugin, g!.name) : { name: 'Unreadable generator' };
-    src = [ctx.frame[0], ctx.frame[1]];
-    if (fx && ident.sandbox === 'solid-color' && fx.data && fx.data.length >= 16) {
-      const dv = new DataView(fx.data.buffer, fx.data.byteOffset, fx.data.byteLength);
-      // Four floats, blue, green, red, alpha (the channel order of VEGAS's color records; gray in the corpus).
-      const c = [dv.getFloat32(8, true), dv.getFloat32(4, true), dv.getFloat32(0, true), dv.getFloat32(12, true)].map((x) => (Number.isFinite(x) ? Math.max(0, Math.min(1, x)) : 1));
-      source = { kind: 'generated', generator: 'solid-color', params: { color: c } };
-      if (fx.nativeKeys.length > 1) ctx.report.add('gen-animated', 'partial', 'processing', 'Animated generator settings were taken from their first keyframe', where, { native: ident.name });
-      ctx.report.add('gen-solid', 'implemented', 'media', 'Solid Color generated media', where);
-    } else if (fx && ident.sandbox === 'test-pattern' && testPatternOf(fx.data)) {
-      // 0.2.4: Test Pattern by its stored pattern number (catalog.ts); the record is kept, marked mapped.
-      const tp = testPatternOf(fx.data)!;
-      source = { kind: 'generated', generator: 'test-pattern', params: { ...generatorDefaults('test-pattern'), pattern: tp.pattern } };
-      records.push(record(ctx, fx, 'generator', ident.name, undefined, offset, where, { mapped: 'test-pattern' }));
-      ctx.report.add('gen-test-pattern', 'inferred', 'media', `Test Pattern generated media: pattern number ${tp.value} read as ${TEST_PATTERNS.find(([v]) => v === tp.pattern)![1]} (the number VEGAS stores with its preset of that name in this corpus); SandBox draws the pattern its own way, not compared with VEGAS renders`, where, { native: ident.name });
-      if (fx.nativeKeys.length > 1) ctx.report.add('gen-animated', 'partial', 'processing', 'Animated generator settings were taken from their first keyframe', where, { native: ident.name });
+    // Generated media keep their own size (0.2.5): their Pan/Crop, masks and effects before it are in its pixels.
+    const size = ownSize(g?.width, g?.height, ctx.frame);
+    src = size ?? [ctx.frame[0], ctx.frame[1]];
+    if (size) ctx.report.add('gen-size', 'implemented', 'media', 'Generated media keep their own size where it is not the project\'s', where, { native: `${size[0]}×${size[1]}` });
+    const genNotes: MapNote[] = [];
+    const generated = fx ? mapGenerator(nativeOf(ctx, fx, offset), g!.name, genNotes) : null;
+    if (fx && generated) {
+      source = generated;
+      const read = readingOf(genNotes);
+      records.push(record(ctx, fx, 'generator', ident.name, undefined, offset, where, { mapped: generated.generator, ...(read ? { read } : {}) }));
+      for (const n of genNotes) ctx.report.add(n.code, n.status, 'media', n.title, where, n.native ? { native: n.native } : undefined);
     } else if (fx && ident.sandbox === 'text' && fx.data) {
-      source = { kind: 'generated', generator: 'text', params: textOf(fx.data, ctx.frame) };
+      source = { kind: 'generated', generator: 'text', params: textOf(fx.data, src) };
+      records.push(record(ctx, fx, 'generator', ident.name, undefined, offset, where, { mapped: 'text', read: 'partial' }));
       ctx.report.add('gen-text', 'partial', 'media', 'Text generated media: text, font, size, bold, italic and alignment carried over; position, color, effects and layout approximated', where, { native: ident.name });
     } else {
       source = { kind: 'generated', generator: 'solid-color', params: { color: [0, 0, 0, 0] } };
@@ -442,6 +493,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       else ctx.report.add('gen-unsupported', 'unsupported', 'media', 'Generated media SandBox does not have shows nothing (its settings are kept)', where, { native: ident.name });
       noteOn(base as TimelineEvent, 'generator-unsupported');
     }
+    if (size) source = { ...source, size };
   } else {
     asset = assetFor(ctx, path, 'video');
     ctx.uses.set(asset.id, (ctx.uses.get(asset.id) ?? 0) + 1);
@@ -468,19 +520,20 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
     for (const fx of list) {
       const ident = videoFxIdentity(fx.layout, fx.plugin);
       const pos = position++;
+      let mark: Partial<NativeRecord> = {};
       if (ident.sandbox) {
-        const mapped = mapEffect(ctx, fx, ident.sandbox, offset, where);
+        const { e: mapped, mark: m } = mapEffect(ctx, fx, ident, offset, where);
+        mark = m;
         if (mapped) {
           effects.push(mapped);
           if (isBefore) panCropIndex++;
           // The native effect stays on the event too (its full settings), marked as carried.
-          records.push(record(ctx, fx, 'video-fx', ident.name, pos, offset, where, { mapped: mapped.id }));
-          if (ident.source === 'inferred') ctx.report.add('fx-inferred', 'inferred', 'processing', `${ident.name} applied as SandBox's ${EFFECT_INFO[ident.sandbox].name} (identity inferred: ${ident.evidence})`, where, { native: fx.plugin });
-          else ctx.report.add('fx-mapped', 'implemented', 'processing', `${ident.name} (SandBox's own version; VEGAS parity not yet compared)`, where, { native: fx.plugin });
+          records.push(mappedRecord(ctx, fx, ident.name, pos, offset, where, m));
+          reportMapped(ctx, ident, fx, mapped, where, 'event');
           continue;
         }
       }
-      records.push(record(ctx, fx, 'video-fx', ident.name, pos, offset, where));
+      records.push(record(ctx, fx, 'video-fx', ident.name, pos, offset, where, mark));
       const hint = ident.source === 'unknown' && fx.preset ? ` — preset "${fx.preset}"` : '';
       ctx.report.add('fx-unsupported', 'preserved', 'processing', `${ident.name}${ident.source === 'list' ? ' (named by a VEGAS plug-in list; its settings are not read yet)' : ''}: kept, not rendered`, where, { native: `${fx.plugin}${hint}` });
     }
@@ -710,16 +763,18 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
     if (t.compositeDepth) track.compositeDepth = t.compositeDepth;
     t.effects.forEach((fx, i) => {
       const ident = videoFxIdentity(fx.layout, fx.plugin);
+      let mark: Partial<NativeRecord> = {};
       if (ident.sandbox) {
-        const e = mapEffect(ctx, fx, ident.sandbox, 0, { track: index });
+        const { e, mark: m } = mapEffect(ctx, fx, ident, 0, { track: index });
+        mark = m;
         if (e) {
           (track.videoEffects ??= []).push(e);
-          records.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: index }, { mapped: e.id }));
-          ctx.report.add('track-fx-mapped', ident.source === 'inferred' ? 'inferred' : 'implemented', 'processing', `Video Track FX: ${ident.name}`, { track: index }, { native: fx.plugin });
+          records.push(mappedRecord(ctx, fx, ident.name, i, 0, { track: index }, m));
+          reportMapped(ctx, ident, fx, e, { track: index }, 'track');
           return;
         }
       }
-      records.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: index }));
+      records.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: index }, mark));
       // 0.2.4: a compositor plug-in class in a Track FX chain stays where it is (never moved into compositing).
       const asCompositor = compositorIdentity(fx.plugin);
       ctx.report.add('track-fx-unsupported', 'preserved', 'processing', asCompositor?.compositor
@@ -762,7 +817,7 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
         const fx = mapAudioFx(a.plugin, a.settings, a.bypass, notes);
         if (fx) {
           mappedFx.push(fx);
-          records.push(audioRecord(a, i, fx.id));
+          records.push(audioRecord(a, i, fx.id, readingOf(notes)));
           noteAll(ctx, notes, { track: index });
           if (neutralEffect(fx)) ctx.report.add('track-audio-fx-neutral', 'implemented', 'processing', `Audio Track FX ${name} at settings that change nothing (VEGAS's defaults): carried over and skipped while neutral`, { track: index }, { native: name });
           else ctx.report.add('track-audio-fx-mapped', 'implemented', 'processing', `Audio Track FX ${name} (SandBox's own processing; VEGAS parity not yet compared)`, { track: index }, { native: name });
@@ -847,39 +902,68 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
       return { ...e, panCrop: pc };
     });
   }
-  for (const m of doc.markers) {
-    if (m.region) report.add('region', 'partial', 'structure', 'Regions became markers at their start (SandBox has no regions yet)');
-  }
   const markers = doc.markers.slice(0, 10_000).map((m) => ({ id: newId(), time: Math.max(0, frameAligned(m.time, settings.rate)), name: m.label.slice(0, 500) })).sort((a, b) => a.time - b.time);
   const project: Project = { settings, assets, tracks: normalizeCompositing(tracks) };
   if (markers.length) project.markers = markers;
   const outputRecords: NativeRecord[] = [];
+  for (const m of doc.markers) {
+    if (!m.region) continue;
+    report.add('region', 'partial', 'structure', 'Regions became markers at their start (SandBox has no regions yet); their lengths are kept with the project');
+    if (outputRecords.length < MAX_NATIVE_RECORDS / 2) outputRecords.push({ kind: 'region', plugin: 'region', name: m.label.slice(0, 256) || 'Region', layout: 'marker', params: { start: Number(unitsToTicks(m.time)), length: Number(unitsToTicks(m.length)) } });
+  }
   doc.outputFx.forEach((fx, i) => {
     const ident = videoFxIdentity(fx.layout, fx.plugin);
+    let mark: Partial<NativeRecord> = {};
     if (ident.sandbox) {
-      const e = mapEffect(ctx, fx, ident.sandbox, 0, { track: -1 });
+      const { e, mark: m } = mapEffect(ctx, fx, ident, 0, { track: -1 });
+      mark = m;
       if (e) {
         (project.outputEffects ??= []).push(e);
-        outputRecords.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: -1 }, { mapped: e.id }));
+        outputRecords.push(mappedRecord(ctx, fx, ident.name, i, 0, { track: -1 }, m));
+        reportMapped(ctx, ident, fx, e, undefined, 'output');
         return;
       }
     }
-    outputRecords.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: -1 }));
+    outputRecords.push(record(ctx, fx, 'video-fx', ident.name, i, 0, { track: -1 }, mark));
     report.add('output-fx', 'preserved', 'processing', `Video Output FX ${ident.name}: kept, not rendered`, undefined, { native: fx.plugin });
   });
+  // Media the project lists and no event uses (0.2.5): generated ones keep their settings, so nothing is lost quietly.
+  const inUse = new Set(doc.tracks.flatMap((t) => t.events.flatMap((e) => e.takes.map((x) => x.mediaId))));
+  for (const m of doc.media) {
+    if (inUse.has(m.id)) continue;
+    const g = m.generated && !m.subclip ? m.generator : undefined;
+    const name = g?.effect ? generatorIdentity(g.effect.plugin, g.name).name : '';
+    if (g?.effect && outputRecords.length < MAX_NATIVE_RECORDS) outputRecords.push(record(ctx, g.effect, 'media', name, undefined, 0));
+    report.add('media-unused', 'preserved', 'media', g ? 'Generated media in the project\'s media list that no event uses: not shown anywhere, their settings are kept' : 'Media in the project\'s media list that no event uses were left out of Project Media', undefined, { native: g ? `${name}${g.width && g.height ? `, ${g.width}×${g.height}` : ''}` : 'unused media files' });
+  }
+  // The Master Bus's faders (0.2.5); at their defaults there is nothing to carry over.
+  const m = doc.master;
+  if (m && (m.left !== 1 || m.right !== 1 || m.muted)) {
+    const gain: [number, number] = [Math.min(MASTER_MAX_GAIN, m.left), Math.min(MASTER_MAX_GAIN, m.right)];
+    project.master = { ...(gain[0] !== 1 || gain[1] !== 1 ? { gain } : {}), ...(m.muted ? { mute: true } : {}) };
+    const data = toBase64(m.data);
+    outputRecords.push({ kind: 'master-bus', plugin: 'master-bus', name: 'Master Bus', layout: 'bus', ...(data.length <= MAX_NATIVE_DATA ? { data } : { cut: true }), mapped: 'master', read: 'inferred' });
+    const db = (g: number) => (g > 0 ? `${(20 * Math.log10(g)).toFixed(1).replace('-', '−')} dB` : '−∞');
+    report.add('master-bus', 'inferred', 'processing', `Master Bus carried over: left ${db(gain[0])}, right ${db(gain[1])}${m.muted ? ', muted' : ''} (read from the bus record; left before right${m.muted ? ' and the mute switch' : ''} inferred)`, undefined, { native: 'Master' });
+  }
+  if (m) {
+    const found = audioClassesIn(m.data);
+    if (found.length) report.add('master-audio-fx', 'preserved', 'processing', `Master Audio FX found in the bus record are not read yet (${found.join(', ')}): the project's whole sound plays without them`, undefined, { native: 'Master' });
+  }
   project.native = { format: 'veg', file: file.slice(0, 1024), version: doc.version, label: versionLabel(doc.version), ...(outputRecords.length ? { records: outputRecords } : {}) };
   report.add('structure', 'implemented', 'structure', 'Tracks, events, timing, takes, groups and media references');
 
   const events = tracks.reduce((s, t) => s + t.events.length, 0);
   const vegEvents = doc.tracks.reduce((s, t) => s + t.events.length, 0);
   const order: CompatStatus[] = ['unreadable', 'unsupported', 'partial', 'inferred', 'preserved', 'implemented', 'verified'];
+  const { removed: _r, ...summary } = processingCounts(project);
   const items = [...report.items.values()].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.count - a.count);
   return {
     project,
     report: {
       file, version: doc.version, label: versionLabel(doc.version), tracks: tracks.length, events, skipped: vegEvents - events,
       media: Object.values(assets).map((a) => ({ assetId: a.id, name: a.name, path: a.origin ?? a.name, uses: ctx.uses.get(a.id) ?? 0, generated: false })),
-      items,
+      items, summary,
     },
   };
 }

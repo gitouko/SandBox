@@ -32,6 +32,9 @@
 
 import type { CompositeMode } from '../compositing.ts';
 import type { CompositorKind } from '../compositors.ts';
+import { guidAt } from './riff.ts';
+import type { SandboxVideoKind } from './nativeFx.ts';
+import { LEGACY_FX, legacyKind } from './legacyFx.ts';
 
 export type IdentitySource = 'file' | 'host' | 'bananav' | 'list' | 'inferred' | 'unknown';
 
@@ -39,11 +42,13 @@ export interface VideoFxIdentity {
   name: string;
   source: IdentitySource;
   /** SandBox's component and how the native parameters map to it (`nativeFx.ts`). */
-  sandbox?: 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map' | 'gaussian-blur' | 'linear-blur'
-    | 'cookie-cutter' | 'radial-pixelate' | 'unsharp-mask' | 'pixelate' | 'glow' | 'color-corrector-secondary' | 'sepia' | 'lens-flare' | 'border';
+  sandbox?: SandboxVideoKind;
   /** Why an inferred identity is believed, for the report. */
   evidence?: string;
 }
+
+/** An id of VEGAS's own OFX plug-ins: Sony's or VEGAS Creative Software's prefix, or a bare name; captures the short name. */
+const VEGAS_OFX = /^(?:svfx:)?(?:com\.(?:sonycreativesoftware|vegascreativesoftware):)?([a-z0-9_]+)$/i;
 
 /** OFX plug-ins seen in VEGAS projects (ids as the file writes them, without the vendor prefix of older/newer releases). */
 const OFX: Record<string, VideoFxIdentity> = {
@@ -62,17 +67,30 @@ const OFX: Record<string, VideoFxIdentity> = {
   radialpixelate: { name: 'Radial Pixelate', source: 'file', sandbox: 'radial-pixelate' },
   linearblur: { name: 'Linear Blur', source: 'file', sandbox: 'linear-blur' },
   unsharpmask: { name: 'Unsharp Mask', source: 'host', sandbox: 'unsharp-mask' },
-  // Starburst's controls (Brilliance, Strength, Radius, Center Burst, Aspect, Soften Edges…) do not
-  // correspond to SandBox's Starburst closely enough: identified, kept, not rendered.
-  starburstvelvetmatter: { name: 'Starburst', source: 'file' },
+  // 0.2.5: SandBox's Starburst has VEGAS's controls (0.2.4's did not, and its record was only kept).
+  starburstvelvetmatter: { name: 'Starburst', source: 'host', sandbox: 'starburst-2' },
   lensflare: { name: 'Lens Flare', source: 'host', sandbox: 'lens-flare' },
   pixelate: { name: 'Pixelate', source: 'file', sandbox: 'pixelate' },
   glow: { name: 'Glow', source: 'file', sandbox: 'glow' },
   colorcorrectorsecondary: { name: 'Secondary Color Corrector', source: 'file', sandbox: 'color-corrector-secondary' },
   sepia: { name: 'Sepia', source: 'file', sandbox: 'sepia' },
   border: { name: 'Border', source: 'host', sandbox: 'border' },
-  // Newsprint (0.2.4 research): identified, kept; SandBox has no Newsprint yet (a 0.2.5 candidate).
-  newsprint: { name: 'Newsprint', source: 'host' },
+  newsprint: { name: 'Newsprint', source: 'host', sandbox: 'newsprint' },
+  // 0.2.5: ids as VEGAS Pro 18 lists them. Picture in Picture's parameters are the file's (New MAD VEG 3
+  // Remake, VEGAS Pro 15); the others' have not been seen in a project: they are read by the names the file
+  // gives them, and only when those are this effect's controls (nativeFx.ts, `NAMED`).
+  pictureinpicture: { name: 'Picture in Picture', source: 'file', sandbox: 'picture-in-picture' },
+  crop: { name: 'Crop', source: 'host', sandbox: 'crop' },
+  levels: { name: 'Levels', source: 'host', sandbox: 'levels' },
+  brightnessandcontrast: { name: 'Brightness and Contrast', source: 'host', sandbox: 'brightness-contrast' },
+  chromakeyer: { name: 'Chroma Keyer', source: 'host', sandbox: 'chroma-keyer' },
+  channelblend: { name: 'Channel Blend', source: 'host', sandbox: 'channel-blend' },
+  blackandwhite: { name: 'Black and White', source: 'host', sandbox: 'black-white' },
+  chromablur: { name: 'Chroma Blur', source: 'host', sandbox: 'chroma-blur' },
+  sharpen: { name: 'Sharpen', source: 'host', sandbox: 'sharpen' },
+  radialblur: { name: 'Radial Blur', source: 'host', sandbox: 'radial-blur' },
+  // Its wheels are stored in a way no project here shows: identified, kept.
+  colorcorrector: { name: 'Color Corrector', source: 'host', sandbox: 'color-corrector' },
   vignette: { name: 'Vignette', source: 'file' },
 };
 
@@ -87,8 +105,9 @@ const NATIVE_VIDEO: Record<string, VideoFxIdentity> = {
     evidence: 'its settings are two 64-bit numbers, read as Angle (degrees) and Amount (0–1) in the order of the OFX Linear Blur; the values seen (0, and 0.05–0.1 animated to 0) fit them',
   },
   // Names from the public VEGAS plug-in list (vegascreativesoftware.info forum, "Plugin Missing - Common Numbering System?").
-  // 0.2.4: 'host' where VEGAS Pro 18 (the owner's inventory) lists the class under its own GUID; their
-  // settings layouts are still not established, so they are kept, not rendered.
+  // 0.2.4: 'host' where VEGAS Pro 18 (the owner's inventory) lists the class under its own GUID.
+  // 0.2.5: the layouts of Deform, Swirl, Pinch/Punch, Film Effects, Light Rays, TV Simulator, Gradient Map,
+  // Soft Contrast, Threshold, Wave and Newsprint are read (legacyFx.ts); the other classes here are kept.
   'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538': { name: 'Deform (legacy)', source: 'host' },
   'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E': { name: 'Swirl (legacy)', source: 'host' },
   'C8E20570-4059-4EDF-9CAE-EEF966DF3B19': { name: 'Pinch/Punch (legacy)', source: 'list' },
@@ -110,15 +129,10 @@ const NATIVE_VIDEO: Record<string, VideoFxIdentity> = {
     name: 'Border (legacy)', source: 'host', sandbox: 'border',
     evidence: 'VEGAS Pro 18 reports the instance as its OFX Border with Type Beveled, Size 1, Angle 240; the record stores 1, 1.0 and 240.0 in that order, then four color floats',
   },
-  // 0.2.4 research: VEGAS Pro 18 reports 21 Newsprint (OFX) instances in the Flippy project, which has 21
-  // records of this class (all on events, preset "Newspaper"), and its representative Dot size 0.254 is
-  // exactly the first record's leading 64-bit number (the 21 hold 0.186–0.318). VEGAS converts other legacy
-  // classes the same way (Invert: 87 and 87, Border: 1 and 1). Strong evidence, not a diagnostic of the class
-  // itself; its Type is not decoded (the record's next field is 0 while VEGAS reports Monochrome).
-  'F32240A5-0996-475C-973A-BFCCF166E472': {
-    name: 'Newsprint (legacy)', source: 'inferred',
-    evidence: 'VEGAS Pro 18 reports the 21 instances as Newsprint (OFX), Dot size 0.254 = the first record\'s leading number',
-  },
+  // VEGAS Pro 18 reports the Flippy project's 21 records of this class as 21 Newsprint (OFX) instances, and its
+  // representative's Dot size 0.254 is exactly the first record's leading 64-bit number; every record stores
+  // type 0, which VEGAS reports as Monochrome (0.2.4 research, read since 0.2.5).
+  'F32240A5-0996-475C-973A-BFCCF166E472': { name: 'Newsprint (legacy)', source: 'host' },
   'BA0529A7-3E80-4383-89D0-608A403E19DA': { name: 'Chroma Blur (legacy)', source: 'list' },
   // Listed as a custom compositing plug-in (Composite Mode FX), not a Video FX.
   'A0EA25A6-851F-481D-ABE4-9359422497C2': { name: 'Displacement Map (legacy compositor)', source: 'list' },
@@ -142,10 +156,14 @@ export function videoFxIdentity(layout: string, plugin: string): VideoFxIdentity
   if (layout === 'ofx') {
     // VEGAS's own OFX plug-ins: Sony's prefix (the corpus) and VEGAS Creative Software's (VEGAS Pro 18),
     // optionally after "Svfx:", or a bare name. Other vendors' plug-ins of the same short name are not VEGAS's.
-    const m = /^(?:svfx:)?(?:com\.(?:sonycreativesoftware|vegascreativesoftware):)?([a-z0-9_]+)$/i.exec(plugin.replace(/^\{|\}$/g, ''));
+    const m = VEGAS_OFX.exec(plugin.replace(/^\{|\}$/g, ''));
     return (m && OFX[m[1].toLowerCase()]) || { name: plugin, source: 'unknown' };
   }
-  return NATIVE_VIDEO[plugin.toUpperCase()] ?? { name: `Unidentified video plug-in {${plugin}}`, source: 'unknown' };
+  const g = plugin.toUpperCase();
+  const ident = NATIVE_VIDEO[g] ?? { name: `Unidentified video plug-in {${plugin}}`, source: 'unknown' };
+  // 0.2.5: legacy classes whose records are read (legacyFx.ts), with what the reading rests on.
+  const kind = legacyKind(g);
+  return kind ? { ...ident, sandbox: kind, evidence: LEGACY_FX[g].basis } : ident;
 }
 
 /**
@@ -232,6 +250,13 @@ const AUDIO: Record<string, string> = {
 /** VEGAS adds these three to every audio track; at their defaults they are meant to leave the sound as it is. */
 export const DEFAULT_TRACK_AUDIO_FX = new Set(['23C9F225-40EC-11D2-9D36-00C04F8EDC1E', '8CB69A0A-10E8-11D2-9B89-00104B8D13C2', '869419DD-501F-11D3-8CDC-00C04F6B8E4C']);
 
+/** Audio plug-ins whose class ids appear in a record SandBox does not read whole (0.2.5: the Master Bus's). */
+export function audioClassesIn(b: Uint8Array): string[] {
+  const out: string[] = [];
+  for (let at = 0; at + 16 <= b.length; at += 2) { const name = AUDIO[guidAt(b, at)]; if (name && !out.includes(name)) { out.push(name); at += 14; } }
+  return out;
+}
+
 export function audioFxName(plugin: string, fileName: string): string {
   const known = AUDIO[plugin.toUpperCase()];
   const name = fileName.trim();
@@ -266,7 +291,14 @@ export function testPatternOf(data: Uint8Array | undefined): { pattern: string; 
   return pattern ? { pattern, value } : null;
 }
 
+/** VEGAS's OFX generators (0.2.5), by short name and only from VEGAS's own vendors. */
+const OFX_GENERATORS: Record<string, GeneratorIdentity> = {
+  solidcolor: { name: 'Solid Color', sandbox: 'solid-color' },
+  testpattern: { name: 'Test Pattern', sandbox: 'test-pattern' },
+};
+
 export function generatorIdentity(plugin: string, fileName: string): GeneratorIdentity {
-  const g = GENERATORS[plugin.toUpperCase()];
+  const m = VEGAS_OFX.exec(plugin.replace(/^\{|\}$/g, ''));
+  const g = GENERATORS[plugin.toUpperCase()] ?? (m && OFX_GENERATORS[m[1].toLowerCase()]);
   return g ? { ...g, name: fileName.trim() || g.name } : { name: fileName.trim() || `Unidentified generator {${plugin}}` };
 }

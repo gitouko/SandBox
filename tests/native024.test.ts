@@ -24,18 +24,18 @@ test('OFX identities: VEGAS\'s own vendors (old and new prefixes, with or withou
   assert.equal(other.sandbox, undefined);
   assert.equal(videoFxIdentity('ofx', 'com.vegascreativesoftware:border').sandbox, 'border');
   assert.equal(videoFxIdentity('ofx', 'com.vegascreativesoftware:newsprint').name, 'Newsprint');
-  // Starburst's controls do not correspond: identified only.
-  assert.equal(videoFxIdentity('ofx', 'com.sonycreativesoftware:starburstvelvetmatter').sandbox, undefined);
+  // 0.2.5: the corrected Starburst has VEGAS's controls (0.2.4's had others, so it was identified only).
+  assert.equal(videoFxIdentity('ofx', 'com.sonycreativesoftware:starburstvelvetmatter').sandbox, 'starburst-2');
 });
 
-test('Legacy identities: Newsprint inferred from VEGAS Pro 18; listed classes host-confirmed; Border mapped', () => {
+test('Legacy identities: Newsprint from VEGAS Pro 18; listed classes host-confirmed; Border, and since 0.2.5 Newsprint and Deform, mapped', () => {
   const n = videoFxIdentity('legacy', 'F32240A5-0996-475C-973A-BFCCF166E472');
   assert.equal(n.name, 'Newsprint (legacy)');
-  assert.equal(n.source, 'inferred');
-  assert.equal(n.sandbox, undefined);
-  assert.match(n.evidence ?? '', /0\.254/);
+  assert.equal(n.source, 'host');
+  assert.equal(n.sandbox, 'newsprint');
+  assert.match(n.evidence ?? '', /Dot size VEGAS Pro 18 reports/);
   assert.equal(videoFxIdentity('legacy', 'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E').source, 'host');
-  assert.equal(videoFxIdentity('legacy', 'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538').sandbox, undefined, 'Deform: identity, no parameter mapping');
+  assert.equal(videoFxIdentity('legacy', 'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538').sandbox, 'deform-2', 'Deform: its layout read since the controlled project (0.2.5), as the corrected effect');
   assert.equal(videoFxIdentity('legacy', '7F6B9FB2-61D8-4D24-999B-405396B27769').sandbox, 'border');
 });
 
@@ -115,8 +115,10 @@ test('DirectX audio layouts (BananaV\'s tables, checked against the corpus\'s de
   const ch = ma(CHORUS, dx([0, -60, -44, 3, 7, 1, 400, 20000, 8, 0, 5000, 1, 0, 18, 1000, 0, -1]), []);
   assert.deepEqual([ch.params.dry, ch.params.wet, ch.params.size, ch.params.delay, ch.params.rate, ch.params.depth, ch.params.feedback, ch.params.invert, ch.params.invertFeedback], [-6, -4.4, 3, 40, 20, 0.08, 0.07, true, true]);
   const synced: MapNote[] = [];
-  ma(CHORUS, dx([0, -60, -44, 3, 7, 1, 400, 20000, 8, 0, 5000, 1, 0, 18, 1000, 1, -1]), synced);
-  assert.ok(synced.some((n) => n.code === 'chorus-sync'));
+  const follows = ma(CHORUS, dx([0, -60, -44, 3, 7, 1, 400, 20000, 8, 0, 5000, 1, 0, 18, 1000, 1, -1]), synced);
+  // 0.2.5: the sync is carried over (a measure here), no longer only reported.
+  assert.deepEqual([follows.params.sync, follows.params.note, follows.params.multiplier], [true, 'n18', 1]);
+  assert.ok(synced.some((n) => n.code === 'tempo-sync'));
   const vb = ma(VIBRATO, dx([0, 1200, 5000, 0, 4, 0, 0, 250, 100, 750, -100, 1000, 0]), []);
   assert.deepEqual([vb.params.semitones, vb.params.frequency, vb.params.output, vb.params.graph], [12, 5, 0, [0, 0, 250, 100, 750, -100, 1000, 0]]);
   assert.deepEqual(ma(EXPRESS_DELAY, dx([500, 234, 900, -1]), []).params, { delay: 23.4, decay: 0.9, mix: 0.5 });

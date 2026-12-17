@@ -22,10 +22,13 @@
 import type { AudioEvent, NativeMask, NativeRecord, Project, TimelineEvent, Track, VideoEvent } from '../model.ts';
 import type { Effect } from '../effects.ts';
 import { EVENT_ONLY_AUDIO_FX, type AudioEffect } from '../audioEffects.ts';
-import { compositorIdentity, generatorIdentity, testPatternOf, videoFxIdentity } from './catalog.ts';
-import { generatorDefaults } from '../generators.ts';
+import { compositorIdentity, videoFxIdentity } from './catalog.ts';
+import { GENERATED_SIZE } from '../model.ts';
+import { mapGenerator } from './generated.ts';
 import { audioFxKind, fromRecord, mapAudioFx, mapVideoFx, type MapNote } from './nativeFx.ts';
 import { mapNativeMask } from './nativeMask.ts';
+import { legacyKind } from './legacyFx.ts';
+import { readingOf } from './summary.ts';
 import { maskList } from './read.ts';
 import { Block } from './riff.ts';
 
@@ -52,7 +55,7 @@ export interface RecoveryResult {
    */
   compositing: { applied: number; own: number };
   /**
-   * Generated media SandBox now generates (0.2.4: Test Pattern): applied to events still showing
+   * Generated media SandBox now generates (0.2.4: Test Pattern; 0.2.5: OFX Solid Color): applied to events still showing
    * the import's empty stand-in, left alone where the event's media was changed since.
    */
   generators: { applied: number; own: number };
@@ -145,16 +148,25 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
     const next = records.map((r) => ({ ...r }));
     let changed = false;
     for (const r of [...todo].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))) {
+      const at = notes.length;
       const fx = map(r);
       if (!fx) { count(unreadable, r.name); continue; }
       if (!appendUnmatched && !placeable(out, known)) { count(skipped, r.name); continue; }
       if (!insertAt(out, known, fx, r.position ?? Number.MAX_SAFE_INTEGER)) appended++;
-      next[records.indexOf(r)].mapped = fx.id;
-      next[records.indexOf(r)].recovered = true;
+      carried(next[records.indexOf(r)], fx.id, at);
       count(added, r.name);
       changed = true;
     }
     return changed ? { chain: out, records: next } : null;
+  };
+
+  /** Marks a record as carried by effect `id`, with how far it was understood (the notes from `at` on are its own). */
+  const carried = (r: NativeRecord, id: string, at: number): void => {
+    r.mapped = id;
+    r.recovered = true;
+    const ident = r.kind === 'video-fx' ? videoFxIdentity(r.layout ?? '', r.plugin) : null;
+    const read = readingOf(notes.slice(at), !!ident && (ident.source === 'inferred' || (r.layout !== 'ofx' && !!legacyKind(r.plugin) && ident.sandbox !== 'deform-2')));
+    if (read) r.read = read; else delete r.read;
   };
 
   const mapVideo = (r: NativeRecord): Effect | null => {
@@ -209,21 +221,25 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
 
   /**
    * A kept generator SandBox now generates (0.2.4: Test Pattern with an established pattern
-   * number): the event's source becomes it while the event still shows the import's stand-in
-   * (transparent Solid Color). Only the source changes: timing, Pan/Crop, effects and ids stay.
+   * number; 0.2.5: VEGAS's OFX Solid Color): the event's source becomes it while the event still
+   * shows the import's stand-in (transparent Solid Color). Only the source changes: timing,
+   * Pan/Crop, effects and ids stay. The picture gets its native size where Pan/Crop recorded one.
    */
   function carryGenerator(e: VideoEvent): VideoEvent {
     const records = e.native!.records!;
     const at = records.findIndex((r) => r.kind === 'generator' && !r.mapped && recoverableGenerator(r));
     if (at < 0) return e;
     if (!isStandIn(e)) { generators.own++; return e; }
-    const tp = testPatternOf(fromRecord(records[at]).data)!;
+    const made = mapGenerator(fromRecord(records[at]), records[at].name, notes)!;
     generators.applied++;
-    const next = records.map((r, i) => (i === at ? { ...r, mapped: 'test-pattern', recovered: true } : r));
-    const notes = (e.native!.notes ?? []).filter((n) => n !== 'generator-unsupported');
+    const next = records.map((r, i) => (i === at ? { ...r, mapped: made.generator, recovered: true } : r));
+    const left = (e.native!.notes ?? []).filter((n) => n !== 'generator-unsupported');
     const native = { ...e.native!, records: next };
-    if (notes.length) native.notes = notes; else delete native.notes;
-    return { ...e, source: { kind: 'generated', generator: 'test-pattern', params: { ...generatorDefaults('test-pattern'), pattern: tp.pattern } }, native };
+    if (left.length) native.notes = left; else delete native.notes;
+    const size = e.source.kind === 'generated' && e.source.size ? e.source.size : e.panCrop.ref;
+    const keeps = size && size.every((v) => Number.isInteger(v) && v >= GENERATED_SIZE[0] && v <= GENERATED_SIZE[1]);
+    const { ref: _ref, ...pan } = e.panCrop;
+    return { ...e, source: { ...made, ...(keeps ? { size: [size[0], size[1]] as [number, number] } : {}) }, ...(keeps && e.panCrop.ref ? { panCrop: pan } : {}), native };
   }
 
   /** A video event's chain, before and after Pan/Crop. */
@@ -244,14 +260,14 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
     const knownPost = knownPositions(post, records, freeAbove);
     const next = records.map((r) => ({ ...r }));
     for (const r of [...todo].sort((x, y) => (x.position ?? 0) - (y.position ?? 0))) {
+      const at = notes.length;
       const fx = mapVideo(r);
       if (!fx) { count(unreadable, r.name); continue; }
       const pos = r.position ?? Number.MAX_SAFE_INTEGER;
       const before = r.beforePanCrop ?? pos < b;
       if (!appendUnmatched && !placeable(before ? pre : post, before ? knownPre : knownPost)) { count(skipped, r.name); continue; }
       if (!insertAt(before ? pre : post, before ? knownPre : knownPost, fx, pos)) appended++;
-      next[records.indexOf(r)].mapped = fx.id;
-      next[records.indexOf(r)].recovered = true;
+      carried(next[records.indexOf(r)], fx.id, at);
       count(added, r.name);
     }
     // What was found out about the native chain is kept on the records.
@@ -306,10 +322,9 @@ function reread(kept: NativeMask): NativeMask {
 }
 
 
-/** How many kept native records and masks SandBox could carry now (what Re-evaluate would add at most). */
-/** A kept generator record SandBox can now generate (0.2.4: Test Pattern with a known pattern number). */
+/** A kept generator record SandBox can now generate. */
 function recoverableGenerator(r: NativeRecord): boolean {
-  return generatorIdentity(r.plugin, r.name).sandbox === 'test-pattern' && !!testPatternOf(fromRecord(r).data);
+  return !!mapGenerator(fromRecord(r), r.name, []);
 }
 
 /** The import's stand-in for generated media it could not generate: a transparent Solid Color. */
@@ -319,6 +334,7 @@ function isStandIn(e: VideoEvent): boolean {
   return !!c && c[3] === 0 && c[0] === 0 && c[1] === 0 && c[2] === 0;
 }
 
+/** How many kept native records and masks SandBox could carry now (what Re-evaluate would add at most). */
 export function recoverableCount(p: Project): number {
   let n = 0;
   const check = (records: readonly NativeRecord[] | undefined, audioTrack = false) => {

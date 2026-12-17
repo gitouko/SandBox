@@ -166,6 +166,7 @@ export class Workspace {
         { label: 'External Video Preview', checked: this.external.isOpen, run: () => this.external.toggle() },
         { label: 'Master Bus', checked: app.prefs.masterPanel, run: () => app.setPref('masterPanel', !app.prefs.masterPanel), title: 'The Master Bus panel: master faders, meters, Master FX and monitoring (hiding it never turns the bus off)' },
         { label: 'Master Audio FX', run: () => this.chainWindow.open({ kind: 'master' }) },
+        { label: 'Audio Track Meters', checked: app.prefs.audioTrackMeters, run: () => app.setPref('audioTrackMeters', !app.prefs.audioTrackMeters), title: 'Peak meters in the audio tracks\' headers: what each track sends to the Master Bus' },
         null,
         { label: 'Zoom In', key: '= (no audio selected)', run: () => this.timeline.zoom(1.5) },
         { label: 'Zoom Out', key: '- (no audio selected)', run: () => this.timeline.zoom(1 / 1.5) },

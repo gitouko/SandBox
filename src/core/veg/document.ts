@@ -247,6 +247,9 @@ export interface VegIssue {
   message: string;
 }
 
+/** The Master Bus record (0.2.5): its two fader gains (linear), its mute word and the whole record. */
+export interface VegMaster { left: number; right: number; muted: boolean; data: Uint8Array }
+
 export interface VegDocument {
   /** The project format version (0x080000 VEGAS 8, 0x0B0100 Pro 11, 0x0C0000 Pro 12…). */
   version: number;
@@ -256,6 +259,7 @@ export interface VegDocument {
   groups: bigint[][];
   markers: VegMarker[];
   outputFx: VegEffect[];
+  master?: VegMaster;
   /** Records that could not be read; the rest of the project is still interpreted. */
   issues: VegIssue[];
   chunks: number;

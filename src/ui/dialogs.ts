@@ -79,7 +79,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
   // 0.2.2: from the Current Compatibility Report, so what the import found unsupported is listed even
   // when it left nothing to keep (and a project imported before 0.2.2 says its history is missing).
   const current = currentCompatibility(p);
-  const kept = (current?.items ?? []).filter((i) => i.area === 'processing' && (i.status === 'unsupported' || i.status === 'preserved' || i.status === 'unreadable')).map((i) => ({ name: i.title, count: i.count }));
+  const kept = (current?.items ?? []).filter((i) => i.area === 'processing' && (i.status === 'unsupported' || i.status === 'preserved' || i.status === 'unreadable' || i.code === 'legacy-particles')).map((i) => ({ name: i.title, count: i.count }));
   const legacy = !!current && !current.original;
   if (legacy && !kept.length) kept.push(...nativeSummary(p));
   const ackBox = h('input', { type: 'checkbox' });

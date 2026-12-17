@@ -17,6 +17,8 @@ import { formatTimecode } from '../core/time.ts';
 import { h } from './dom.ts';
 import { modal, relinkDialog } from './dialogs.ts';
 import { previewToggle } from './toolWindow.ts';
+import { NO_VEGAS_COMPARISON, PROCESSING_LABELS, processingLines } from '../core/veg/summary.ts';
+import type { ProcessingCounts } from '../core/model.ts';
 
 const STATUS_HELP: Record<CompatStatus, string> = {
   verified: 'Compared with VEGAS output.',
@@ -32,7 +34,7 @@ const ORDER: CompatStatus[] = ['unreadable', 'unsupported', 'partial', 'inferred
 
 /** Plain-text version of the report, for copying into a bug report. */
 export function reportText(r: ImportReport): string {
-  const lines = [`${r.file}: ${r.label}`, `${r.tracks} tracks, ${r.events} events${r.skipped ? ` (${r.skipped} skipped)` : ''}, ${r.media.length} media files`, ''];
+  const lines = [`${r.file}: ${r.label}`, `${r.tracks} tracks, ${r.events} events${r.skipped ? ` (${r.skipped} skipped)` : ''}, ${r.media.length} media files`, '', ...processingLines(r.summary), ''];
   for (const s of ORDER) {
     const items = r.items.filter((i) => i.status === s);
     if (!items.length) continue;
@@ -41,6 +43,15 @@ export function reportText(r: ImportReport): string {
   }
   lines.push('', 'Media:', ...r.media.map((m) => `  ${m.name} (${m.uses} events) — ${m.path}`));
   return lines.join('\n');
+}
+
+/** The processing summary (0.2.5): each effect, generator and custom compositor counted once. */
+function summaryTable(c: ProcessingCounts & { removed?: number }): HTMLElement {
+  return h('div', { class: 'processing-summary', role: 'table', 'aria-label': 'Processing summary' },
+    h('div', { class: 'hint' }, 'Processing: every effect, generator and custom compositor counted once (the findings below count occurrences; one effect can be in several)'),
+    ...PROCESSING_LABELS.map(([k, label, what]) => h('div', { role: 'row', title: `${label}: ${what}` }, h('b', { role: 'cell', 'data-kind': k }, c[k].toLocaleString()), h('span', { role: 'cell' }, label))),
+    ...(c.removed ? [h('div', { role: 'row' }, h('b', { role: 'cell' }, c.removed.toLocaleString()), h('span', { role: 'cell' }, 'Carried over, since removed or changed here'))] : []),
+    h('div', { class: 'hint' }, NO_VEGAS_COMPARISON));
 }
 
 /** The kept Original Import Report as report items (places resolved to the current tracks where they still exist). */
@@ -93,6 +104,7 @@ export function importReportDialog(app: App, report: ImportReport | null, view: 
           ? h('div', {}, `${report.tracks} tracks, ${report.events} events${report.skipped ? `, ${report.skipped} not represented` : ''}; ${report.media.length} media file${report.media.length === 1 ? '' : 's'}${missing.length ? `, ${missing.length} still to locate` : ''}.`)
           : orig ? h('div', {}, `Imported by ${orig.app}: ${orig.counts.tracks} tracks, ${orig.counts.events} events${orig.counts.skipped ? `, ${orig.counts.skipped} not represented` : ''}, ${orig.counts.media} media files.${orig.fingerprint ? ` Native file: ${orig.fingerprint.size.toLocaleString()} bytes, FNV-1a ${orig.fingerprint.fnv1a}.` : ''}`)
             : h('div', { class: 'warn-text' }, 'The original import findings were not kept: this project was imported by a SandBox version before 0.2.2. The Current Compatibility view still lists what the project holds.'),
+        report?.summary ?? orig?.summary ? summaryTable((report?.summary ?? orig?.summary)!) : '',
         h('div', { class: 'hint' }, 'What the import found, as it was: later edits and recovery do not change this view. The VEGAS file was only read, never changed.'),
       );
     } else {
@@ -101,6 +113,7 @@ export function importReportDialog(app: App, report: ImportReport | null, view: 
       summary.replaceChildren(
         h('div', {}, h('b', {}, cur?.file ?? ''), ` — ${cur?.label ?? ''} — as the project is now`),
         cur ? h('div', {}, `${cur.counts.tracks} tracks, ${cur.counts.events} events, ${cur.counts.media} media entries. Native effects: ${cur.effects.carried} carried at import, ${cur.effects.recovered} recovered later, ${cur.effects.removed} carried and since removed, ${cur.effects.kept} kept without rendering.`) : '',
+        cur ? summaryTable(cur.processing) : '',
         cur && !cur.original ? h('div', { class: 'warn-text' }, 'This project was imported before 0.2.2: findings that left nothing in the project (unsupported properties) were not kept and cannot be listed. What the project still holds is listed below.') : '',
         cur?.gone.length ? h('details', {}, h('summary', {}, `${cur.gone.length} original finding${cur.gone.length === 1 ? '' : 's'} no longer apply (their tracks or events were removed)`), h('ul', {}, ...cur.gone.map((g) => h('li', {}, `${g.count}× ${g.title}`)))) : '',
         h('div', { class: 'hint' }, 'Computed from the project itself, so it follows your edits, recovery and relinking, and is the same after saving and reopening.'),
@@ -258,14 +271,14 @@ export function diagnosticJson(report: ImportReport | null, project: Project, in
   const orig = project.native?.original;
   const finding = (i: CompatItem) => ({ code: i.code, status: i.status, area: i.area, title: clean(i.title), native: clean(i.native), count: i.count, countBasis: i.basis ?? 'exact', ...(i.basis === 'at-most' ? { atLeast: i.known ?? 0 } : {}), where: i.where.map((w) => ({ track: w.track, ...(w.time !== undefined ? { time: w.time } : {}) })) });
   return JSON.stringify({
-    kind: 'sandbox-native-compatibility', schema: 3, app: `SandBox ${APP_VERSION}`, created: new Date().toISOString(), paths: includePaths ? 'included' : 'left out',
+    kind: 'sandbox-native-compatibility', schema: 4, app: `SandBox ${APP_VERSION}`, created: new Date().toISOString(), paths: includePaths ? 'included' : 'left out',
     file: clean(report?.file ?? project.native?.file), native: { label: report?.label ?? project.native?.label, version: report?.version ?? project.native?.version, fingerprint: orig?.fingerprint ?? null },
     original: report
-      ? { source: 'this session', importedBy: `SandBox ${APP_VERSION}`, counts: { tracks: report.tracks, events: report.events, skipped: report.skipped, media: report.media.length }, findings: report.items.map(finding) }
-      : orig ? { source: 'kept with the project', importedBy: orig.app, counts: orig.counts, findings: originalItems(project).map(finding) } : { source: 'not kept (imported before SandBox 0.2.2)' },
+      ? { source: 'this session', importedBy: `SandBox ${APP_VERSION}`, counts: { tracks: report.tracks, events: report.events, skipped: report.skipped, media: report.media.length }, processing: report.summary, findings: report.items.map(finding) }
+      : orig ? { source: 'kept with the project', importedBy: orig.app, counts: orig.counts, processing: orig.summary ?? null, findings: originalItems(project).map(finding) } : { source: 'not kept (imported before SandBox 0.2.2)' },
     media: report ? report.media.map((m) => ({ name: m.name, uses: m.uses, ...(includePaths ? { path: m.path } : {}) })) : undefined,
     current: cur ? {
-      counts: cur.counts, effects: cur.effects, recoverable: recoverableCount(project), stillKept: nativeSummary(project),
+      counts: cur.counts, processing: cur.processing, effects: cur.effects, recoverable: recoverableCount(project), stillKept: nativeSummary(project),
       findings: cur.items.map(finding), noLongerApplies: cur.gone.map((g) => ({ title: clean(g.title), count: g.count })),
     } : null,
   }, null, 2);

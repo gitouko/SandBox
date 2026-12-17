@@ -272,6 +272,72 @@ rows.push(...v024.map(([name, effects]) => row(name, checkImage(effects))));
 // The selection's soft edges are steep in hue and saturation (ill-conditioned between float32 and float64): a few levels more.
 rows.push(row('Color Corrector (Secondary): show the selection of greens', checkImage([fx('color-corrector-secondary', { select: [0, 1, 0, 1], showMask: true, hueRange: 40 })]), 10));
 
+// 0.2.5 effects (FX25 against `effects025.ts`). Rows at a tolerance of their own say why.
+const q025: [string, Effect[], number?][] = [
+  ['Deform: compress vertically (one reading a pixel)', [fx('deform-2', { amount: 0.5, squeezeLeft: 1, squeezeRight: 1 })]],
+  ['Deform: compress by an uneven amount', [fx('deform-2', { amount: 0.18419165, squeezeLeft: 1, squeezeRight: 1, background: [0, 0.5, 1, 1] })]],
+  ['Deform: shear and squeeze', [fx('deform-2', { amount: 1, shearHorizontal: 0.3, squeezeTop: 0.4, background: [0, 0.5, 1, 1] })]],
+  ['Deform: curved edges, centred, negative amount', [fx('deform-2', { amount: -0.5, curveLeft: 0.5, curveTop: -0.4, shearVertical: 0.2 })]],
+  ['Deform: squeeze left to a point', [fx('deform-2', { amount: 1, squeezeLeft: 1 })], 12],
+  ['Picture in Picture: a third, upper left', [fx('picture-in-picture', { location: [0.25, 0.25], scaleX: 0.333 })]],
+  ['Picture in Picture: turned, translucent, enlarged', [fx('picture-in-picture', { location: [0.6, 0.4], scaleX: 1.3, angle: 35, opacity: 0.6 })]],
+  ['Picture in Picture: parallelogram', [fx('picture-in-picture', { mode: 'parallelogram', scaleX: 0.7, scaleY: 0.4, shear: 0.5, angle: -20 })]],
+  ['Picture in Picture: free form', [fx('picture-in-picture', { mode: 'free-form', topLeft: [0.1, 0.2], topRight: [0.9, 0.05], bottomLeft: [0.25, 0.9], bottomRight: [0.7, 0.7] })]],
+  ['Picture in Picture: whole frame changes nothing', [fx('picture-in-picture', { scaleX: 1 })]],
+  ['Newsprint: color', [fx('newsprint', { dotSize: 0.5 })]],
+  ['Newsprint: monochrome, small', [fx('newsprint', { dotSize: 0.1, type: 'monochrome' })]],
+  // Three inks' dot edges, each a pixel wide, from a mean the GPU keeps in 8 bits: one step of it moves an edge a few hundredths.
+  ['Newsprint: offset', [fx('newsprint', { dotSize: 1, type: 'offset' })], 8],
+  ['Crop: a window, turned, faded', [fx('crop', { xCrop: 0.5, yCrop: 0.6, location: [0.4, 0.55], angle: 12, opacity: 0.8 })]],
+  ['Levels: input, output and gamma', [fx('levels', { inputStart: 0.1, inputEnd: 0.8, outputStart: 0.05, outputEnd: 0.9, gamma: 2.2 })]],
+  ['Levels: green only, gamma below 1', [fx('levels', { channel: 'green', gamma: 0.6 })]],
+  ['Levels: alpha', [fx('levels', { channel: 'alpha', outputStart: 0.3 })]],
+  ['Brightness and Contrast: both up', [fx('brightness-contrast', { brightness: 0.15, contrast: 0.4 })]],
+  ['Brightness and Contrast: flat, low center', [fx('brightness-contrast', { contrast: -0.5, center: 0.2 })]],
+  ['Color Corrector: three wheels, gamma, gain', [fx('color-corrector', { lowAngle: 347.1, lowMagnitude: 0.6, midAngle: 103.5, midMagnitude: 0.5, highAngle: 240, highMagnitude: 0.7, saturation: 1.4, gamma: 1.5, gain: 0.9, offset: 8 })]],
+  ['Color Corrector: gamma below 1, gray', [fx('color-corrector', { gamma: 0.5, saturation: 0 })]],
+  ['Chroma Keyer: blue', [fx('chroma-keyer', { color: [0, 0, 1, 1], low: 0.2, high: 0.6 })]],
+  ['Chroma Keyer: green mask, blurred', [fx('chroma-keyer', { color: [0, 1, 0, 1], low: 0.2, high: 0.5, blur: 0.2, showMask: true })]],
+  ['Channel Blend: grayscale with an offset', [fx('channel-blend', { rr: 0.3, rg: 0.6, rb: 0.1, gr: 0.3, gg: 0.6, gb: 0.1, br: 0.3, bg: 0.6, bb: 0.1, bo: 0.1 })]],
+  ['Channel Blend: normalized, alpha from green', [fx('channel-blend', { normalize: true, rb: 2, ag: 1, aa: 0 })]],
+  ['Black and White: 60 %', [fx('black-white', { amount: 0.6 })]],
+  ['Chroma Blur: 8 × 3 pixels', [fx('chroma-blur', { horizontal: 8, vertical: 3 })]],
+  ['Sharpen: medium', [fx('sharpen', {})]],
+  ['Sharpen: light', [fx('sharpen', { amount: 0.1 })]],
+  ['Radial Blur: proportional', [fx('radial-blur', { strength: 0.6, center: [0.3, 0.6] })]],
+  ['Radial Blur: Gaussian', [fx('radial-blur', { type: 'gaussian', strength: 0.8 })]],
+  ['Starburst: defaults', [fx('starburst-2', { threshold: 55 })], 8],
+  ['Starburst: all controls', [fx('starburst-2', { threshold: 70, brilliance: 1796, strength: 80, radius: 20, points: 6, centerBurst: 87, aspect: 1.5, orientation: 20, softenEdges: 50, reduceFlicker: true, effectOnly: true })], 8],
+  ['Light Rays: strong, off centre', [timed(fx('light-rays-2', { strength: 0.8, sensitivity: 0.9, lightSource: [0.8, 0.2], tint: [1, 0.6, 0.2, 1] }), 1)]],
+  ['Light Rays: bounded, sparkling, blended', [timed(fx('light-rays-2', { bound: true, radiusX: 0.4, radiusY: 0.5, feather: 0.6, noise: 0.4, blend: 0.2 }), 1.3)], 8],
+  ['TV Simulator: defaults, at 1.25 s', [timed(fx('tv-simulator-2', {}), 1.25)]],
+  ['TV Simulator: bad sync and snow, at 0.4 s', [timed(fx('tv-simulator-2', { lineSync: 0.32, verticalSync: 0.254, static: 0.3, detailZoom: 1, scanPhasing: 0.4 }), 0.4)], 10],
+  ['Soft Contrast: defaults', [fx('soft-contrast-2', {})]],
+  ['Soft Contrast: tint, trims, black rectangle', [fx('soft-contrast-2', { tint: 40, hue: 43, lowTrim: 30, highTrim: 20, exterior: 'black', softness: 50, width: 70, height: 60, cornerRadius: 40 })]],
+  ['Soft Contrast: blurred outside an ellipse', [fx('soft-contrast-2', { exterior: 'blur', shape: 'ellipse', horizontalBlur: 60, verticalBlur: 30, width: 60, height: 60 })]],
+  ['Gradient Map: seven colors', [fx('gradient-map', { count: 7, p1: 0, c1: [0.2, 0, 0.5, 1], p2: 0.18, c2: [0, 0, 1, 1], p3: 0.35, c3: [0, 1, 1, 1], p4: 0.51, c4: [0, 1, 0, 1], p5: 0.66, c5: [1, 1, 0, 1], p6: 0.81, c6: [1, 0, 0, 1], p7: 1, c7: [1, 1, 1, 1] })]],
+  ['Film Effects: grayscale, at 2 s', [timed(fx('film-effects', { grayscale: true, tintAmount: 0.35 }), 2)]],
+  ['Chain: Picture in Picture after Levels, Sharpen after both', [fx('levels', { gamma: 1.5 }), fx('picture-in-picture', { scaleX: 0.6, angle: 10 }), fx('sharpen', {})]],
+];
+rows.push(...q025.map(([name, effects, tol]) => row(name, checkImage(effects), tol)));
+{
+  // Effects that need spare targets, before Pan/Crop on a source larger than the frame (0.2.4 took frame-sized ones there).
+  const big: [number, number] = [W * 2, H * 2];
+  const bigSrc = new Uint8ClampedArray(big[0] * big[1] * 4);
+  for (let y = 0; y < big[1]; y++) for (let x = 0; x < big[0]; x++) bigSrc.set([(x * 255) / (big[0] - 1), (y * 255) / (big[1] - 1), x > 60 && x < 110 && y > 30 && y < 70 ? 255 : 40, 255], (y * big[0] + x) * 4);
+  const bigBitmap = await createImageBitmap(new ImageData(bigSrc, big[0], big[1]), { premultiplyAlpha: 'premultiply' });
+  const bigImg: Img = { w: big[0], h: big[1], px: Float64Array.from(bigSrc, (v) => v / 255) };
+  const place = placement({ ...defaultPanState(big, [W, H]), w: W, h: H }, big, [W, H], true);
+  for (const [name, effects] of [['Glow before Pan/Crop, source larger than the frame', [fx('glow', { threshold: 0.3 })]], ['Unsharp Mask before Pan/Crop, source larger than the frame', [fx('unsharp-mask', { amount: 2, radius: 0.05 })]],
+    ['Soft Contrast before Pan/Crop, source larger than the frame', [fx('soft-contrast-2', { diffusion: 60 })]], ['Starburst before Pan/Crop, source larger than the frame', [fx('starburst-2', { threshold: 79.5 })]]] as [string, Effect[]][]) {
+    const layer: LayerInput = { key: 'big', version: '1', source: () => bigBitmap, srcSize: big, orientation: 0, placement: place, pre: effects, effects: [], opacity: 1, mode: 'over', weight: 1 };
+    compositor.render([{ opacity: 1, layers: [layer] }], [W, H], 1);
+    let img = bigImg;
+    for (const e of effects) img = applyImage(img, e);
+    rows.push(row(name, compare((x, y) => bilinear(img, ...mapToSource(place, x, y)), W, H), 8));
+  }
+}
+
 // 0.2.3 Pan/Crop masks: the coverage raster (`maskCoverage`, the CPU code the compositor uploads)
 // sampled bilinearly through the placement; cut = picture × coverage, Apply to FX = the picture
 // before its effects after Pan/Crop mixed toward the processed one by the coverage.
@@ -580,6 +646,45 @@ rows.push(...compCases.map(([name, kind, q, level]) => row(`Custom compositor: $
   rows.push(row('Generator cache: correct at full size after a half-size render', checkGenerator('checkerboard', states[1])));
   const stats = gcompRef.c.cacheStats();
   rows.push(`<tr><td>Generator cache bounded: ${stats.count} textures, ${(stats.bytes / 1048576).toFixed(1)} MiB</td><td></td><td></td><td class="${stats.count <= 64 ? 'pass' : 'fail'}">${stats.count <= 64 ? 'pass' : 'FAIL'}</td></tr>`);
+}
+// Wide blurs at a fraction of the size (0.2.5) against the same blurs at full size (which the
+// rows above check against the reference): a hard picture — noise, hard edges, a bright edge
+// column, transparency — at a size where the fraction is used. Both are 8-bit read-backs, so a
+// difference of one level is rounding.
+{
+  const [BW, BH] = [960, 540];
+  const hard = new Uint8ClampedArray(BW * BH * 4);
+  let seed = 1;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) {
+    const i = (y * BW + x) * 4;
+    const block = (Math.floor(x / 120) + Math.floor(y / 90)) % 2;
+    for (let c = 0; c < 3; c++) hard[i + c] = x > BW - 3 ? 255 : block ? 255 * rnd() : c === 1 ? 250 : 10;
+    hard[i + 3] = x > 400 && x < 520 && y > 200 && y < 330 ? 0 : 255;
+  }
+  const pic = await createImageBitmap(new ImageData(hard, BW, BH), { premultiplyAlpha: 'premultiply' });
+  const big = new Compositor(new OffscreenCanvas(BW, BH));
+  const bpl = placement(defaultPanState([BW, BH], [BW, BH]), [BW, BH], [BW, BH], true);
+  const layer = (effects: Effect[]): LayerInput => ({ key: 'hard', version: '1', source: () => pic, srcSize: [BW, BH], orientation: 0, placement: bpl, pre: [], effects, opacity: 1, mode: 'over', weight: 1 });
+  const both = (tracks: TrackInput[]): { max: number; mean: number } => {
+    const at = (full: boolean) => { big.fullBlursForTest = full; big.render(tracks, [BW, BH], 1); return big.readPixels().slice(); };
+    const a = at(true);
+    const b = at(false);
+    let max = 0; let sum = 0;
+    for (let k = 0; k < a.length; k++) { const d = Math.abs(a[k] - b[k]); sum += d; if (d > max) max = d; }
+    return { max, mean: sum / a.length };
+  };
+  const one = (...effects: Effect[]) => both([{ opacity: 1, layers: [layer(effects)] }]);
+  // (At 100 % both are the reduced one: the full-size shader thins its samples there and is up to 2.9 levels from the exact kernel, the reduced one 0.09.)
+  for (const r of [0.03, 0.05, 0.1, 0.3, 1]) rows.push(row(`Wide blur, reduced against full size: Gaussian Blur ${r * 100} %`, one(fx('gaussian-blur', { horizontal: r, vertical: r })), 1));
+  rows.push(row('Wide blur, reduced against full size: Gaussian Blur, across only, red kept', one(fx('gaussian-blur', { horizontal: 0.2, vertical: 0, red: false })), 1));
+  rows.push(row('Wide blur, reduced against full size: Gaussian Blur, a narrow axis and a wide one', one(fx('gaussian-blur', { horizontal: 0.01, vertical: 0.4 })), 1));
+  rows.push(row('Wide blur, reduced against full size: Glow', one(fx('glow', { radius: 1, threshold: 0.2 })), 1));
+  rows.push(row('Wide blur, reduced against full size: Unsharp Mask', one(fx('unsharp-mask', { radius: 0.5, amount: 1 })), 2));
+  rows.push(row('Wide blur, reduced against full size: Soft Contrast, diffusion', one(fx('soft-contrast-2', { diffusion: 100 })), 1));
+  const shadow: HaloLook = { ...DEFAULT_SHADOW, blur: 0.8, intensity: 1 };
+  rows.push(row('Wide blur, reduced against full size: 2D Shadow', both([{ opacity: 1, layers: [layer([])], motion: { box: { ...IDENTITY_BOX, w: 0.5, h: 0.5 }, shadow } }]), 1));
+  big.dispose();
 }
 const gl = (new OffscreenCanvas(1, 1).getContext('webgl2') as WebGL2RenderingContext);
 const info = gl.getExtension('WEBGL_debug_renderer_info');

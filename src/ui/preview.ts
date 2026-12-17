@@ -3,6 +3,11 @@
  * selected video event under the playhead shows its transform box. Moving,
  * scaling and rotating it edits the same Pan/Crop state as the Pan/Crop
  * window, keyframed by the same rules.
+ *
+ * 0.2.5: while an effect window shows a Picture in Picture (`app.pipTarget`),
+ * its handles take the box's place and edit that effect's own settings. All
+ * of this is drawn on a canvas above the picture, so no snapshot or render
+ * ever has it.
  */
 
 import type { App, PreviewQuality } from '../app.ts';
@@ -11,11 +16,22 @@ import { animTime, eventEnd, findEvent, projectEnd, sourceSize } from '../core/m
 import { updateEvent } from '../core/edit.ts';
 import { fromObject, mapToFrame, mapToSource, panAt, placement, toObject, writePanAt, type ObjectTransform } from '../core/pancrop.ts';
 import { videoLayers } from '../core/timeline.ts';
+import { applyAffine, dragPip, invertAffine, pipHandles, pipOutline, type Affine, type PipHandle } from '../core/pipEdit.ts';
+import type { Params } from '../core/params.ts';
 import { frameAt, rateLabel } from '../core/time.ts';
 import { formatRuler } from '../core/timing.ts';
 import { h, icon, iconButton } from './dom.ts';
 
 const HANDLE = 5;
+
+function insideOf(c: readonly [number, number][], [x, y]: [number, number]): boolean {
+  let inside = false;
+  for (let i = 0, j = c.length - 1; i < c.length; j = i++) {
+    if ((c[i][1] > y) !== (c[j][1] > y) && x < ((c[j][0] - c[i][0]) * (y - c[i][1])) / (c[j][1] - c[i][1]) + c[i][0]) inside = !inside;
+  }
+  return inside;
+}
+const PIP_LABEL = (h: PipHandle): string => `Picture in Picture: ${h === 'move' ? 'move' : h === 'rotate' ? 'turn' : 'shape'} on the preview`;
 
 type Handle = 'move' | 'rotate' | 'nw' | 'ne' | 'se' | 'sw' | 'n' | 'e' | 's' | 'w';
 
@@ -27,6 +43,31 @@ interface Geometry {
   obj: ObjectTransform;
   /** Display pixels per frame pixel. */
   k: number;
+}
+
+/** A Picture in Picture on the preview: its outline, handles and middle in display pixels, and the way back to its own pixels. */
+interface PipGeometry {
+  params: Params;
+  size: [number, number];
+  corners: [number, number][];
+  handles: { handle: PipHandle; at: [number, number] }[];
+  center: [number, number];
+  back: Affine;
+}
+interface PipDrag {
+  handle: PipHandle;
+  /** The settings the drag began with; the latest patch (kept back while Live Preview is off). */
+  params: Params;
+  patch: Params;
+  size: [number, number];
+  back: Affine;
+  p0: [number, number];
+  center: [number, number];
+  lastAngle: number;
+  turned: number;
+  /** Clockwise on screen is counterclockwise for the effect (a flipped picture). */
+  mirrored: boolean;
+  started: boolean;
 }
 
 export class PreviewView {
@@ -41,6 +82,7 @@ export class PreviewView {
   private quality: HTMLSelectElement;
   private display: [number, number] = [0, 0];
   private drag: { handle: Handle; base: Project; geo: Geometry; p0: [number, number] } | null = null;
+  private pipDrag: PipDrag | null = null;
   private readonly app: App;
   /** Opens the Video Output FX. */
   onOutputFx: (() => void) | null = null;
@@ -119,7 +161,9 @@ export class PreviewView {
     this.overlay.addEventListener('pointerdown', (e) => this.pointerDown(e));
     this.overlay.addEventListener('pointermove', (e) => this.pointerMove(e));
     this.overlay.addEventListener('pointerup', () => this.pointerUp());
-    this.overlay.addEventListener('pointercancel', () => { if (this.drag) { this.drag = null; app.cancel(); } });
+    this.overlay.addEventListener('pointercancel', () => { if (this.pipDrag) this.cancelPip(); else if (this.drag) { this.drag = null; app.cancel(); } });
+    // Esc gives up a drag of a Picture in Picture handle.
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && this.pipDrag) { e.preventDefault(); e.stopPropagation(); this.cancelPip(); } }, true);
   }
 
   private layout(): void {
@@ -240,6 +284,76 @@ export class PreviewView {
     return { event: e, corners, center, rotateAt, obj: toObject(state, src, frame, e.panCrop.keepAspect), k };
   }
 
+  /** The open effect window's Picture in Picture as the preview shows it now; null when there is none to handle. */
+  private pip(): PipGeometry | null {
+    const app = this.app;
+    const target = app.pipTarget;
+    if (!target || app.player.playing) return null;
+    const now = target.read();
+    if (!now) return null;
+    // With Live Preview off the picture waits for the drag's end; the handles show where it will be.
+    const params = this.pipDrag ? { ...now.params, ...this.pipDrag.patch } : now.params;
+    const [w, hh] = now.size;
+    const k = this.display[0] / app.project.settings.width;
+    const m = now.toFrame.map((v) => v * k) as unknown as Affine;
+    const back = invertAffine(m);
+    if (!back) return null;
+    const put = (p: [number, number]) => applyAffine(m, p[0], p[1]);
+    const corners = pipOutline(params, w, hh).map(put);
+    const handles = pipHandles(params, w, hh).map((x) => ({ handle: x.handle, at: put(x.at) }));
+    const center: [number, number] = [corners.reduce((a, c) => a + c[0], 0) / 4, corners.reduce((a, c) => a + c[1], 0) / 4];
+    if (params.mode !== 'free-form') {
+      const top: [number, number] = [(corners[0][0] + corners[1][0]) / 2, (corners[0][1] + corners[1][1]) / 2];
+      const len = Math.hypot(top[0] - center[0], top[1] - center[1]);
+      const dir: [number, number] = len > 0.5 ? [(top[0] - center[0]) / len, (top[1] - center[1]) / len] : [0, -1];
+      handles.unshift({ handle: 'rotate', at: [top[0] + dir[0] * 22, top[1] + dir[1] * 22] });
+    }
+    return { params, size: now.size, corners, handles, center, back };
+  }
+
+  private pipHandleAt(g: PipGeometry, p: [number, number]): PipHandle | null {
+    let best: { handle: PipHandle; d: number } | null = null;
+    for (const { handle, at } of g.handles) { const d = Math.hypot(p[0] - at[0], p[1] - at[1]); if (d <= HANDLE + 4 && (!best || d < best.d)) best = { handle, d }; }
+    return best?.handle ?? (insideOf(g.corners, p) ? 'move' : null);
+  }
+
+  private startPip(g: PipGeometry, handle: PipHandle, p: [number, number], pointerId: number): void {
+    this.overlay.setPointerCapture(pointerId);
+    this.pipDrag = {
+      handle, params: g.params, patch: {}, size: g.size, back: g.back, p0: p, center: g.center, lastAngle: Math.atan2(p[1] - g.center[1], p[0] - g.center[0]), turned: 0,
+      mirrored: g.back[0] * g.back[3] - g.back[1] * g.back[2] < 0, started: false,
+    };
+  }
+
+  private movePip(p: [number, number], snap: boolean): void {
+    const d = this.pipDrag!;
+    if (!d.started && Math.hypot(p[0] - d.p0[0], p[1] - d.p0[1]) < 2) return;
+    d.started = true;
+    const a = Math.atan2(p[1] - d.center[1], p[0] - d.center[0]);
+    let step = a - d.lastAngle;
+    if (step > Math.PI) step -= 2 * Math.PI;
+    if (step < -Math.PI) step += 2 * Math.PI;
+    d.turned += (d.mirrored ? -step : step) * (180 / Math.PI);
+    d.lastAngle = a;
+    d.patch = dragPip(d.handle, d.params, d.size[0], d.size[1], applyAffine(d.back, d.p0[0], d.p0[1]), applyAffine(d.back, p[0], p[1]), d.turned, snap);
+    if (this.app.prefs.livePreview) this.app.pipTarget?.edit(PIP_LABEL(d.handle), d.patch, false);
+    else this.drawOverlay();
+  }
+
+  private endPip(): void {
+    const d = this.pipDrag!;
+    this.pipDrag = null;
+    if (d.started && Object.keys(d.patch).length) this.app.pipTarget?.edit(PIP_LABEL(d.handle), d.patch, true);
+    this.drawOverlay();
+  }
+
+  private cancelPip(): void {
+    const d = this.pipDrag;
+    this.pipDrag = null;
+    if (d?.started && this.app.prefs.livePreview) this.app.pipTarget?.cancel();
+    this.drawOverlay();
+  }
+
   private handles(g: Geometry): { handle: Handle; at: [number, number] }[] {
     const [a, b, c, d] = g.corners;
     const mid = (p: [number, number], q: [number, number]): [number, number] => [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
@@ -293,6 +407,8 @@ export class PreviewView {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, this.overlay.width, this.overlay.height);
     this.drawGuides(g);
+    const pip = this.pip();
+    if (pip) { this.drawPip(g, pip); return; }
     const geo = this.geometry();
     if (!geo) return;
     g.strokeStyle = '#769ddc';
@@ -322,18 +438,44 @@ export class PreviewView {
     }
   }
 
+  private drawPip(g: CanvasRenderingContext2D, pip: PipGeometry): void {
+    g.save();
+    g.lineWidth = 1.5;
+    g.strokeStyle = '#e0b84c';
+    g.beginPath();
+    pip.corners.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+    g.closePath();
+    g.stroke();
+    const turn = pip.handles.find((x) => x.handle === 'rotate');
+    if (turn) {
+      g.beginPath();
+      g.moveTo((pip.corners[0][0] + pip.corners[1][0]) / 2, (pip.corners[0][1] + pip.corners[1][1]) / 2);
+      g.lineTo(...turn.at);
+      g.stroke();
+    }
+    const [cx, cy] = pip.center;
+    g.beginPath();
+    g.moveTo(cx - 6, cy); g.lineTo(cx + 6, cy);
+    g.moveTo(cx, cy - 6); g.lineTo(cx, cy + 6);
+    g.stroke();
+    for (const { handle, at } of pip.handles) {
+      g.fillStyle = '#e5e7ea';
+      g.beginPath();
+      if (handle === 'rotate') g.arc(at[0], at[1], HANDLE, 0, Math.PI * 2);
+      else g.rect(at[0] - HANDLE, at[1] - HANDLE, HANDLE * 2, HANDLE * 2);
+      g.fill();
+      g.stroke();
+    }
+    g.restore();
+  }
+
   private local(e: PointerEvent): [number, number] {
     const r = this.overlay.getBoundingClientRect();
     return [e.clientX - r.left, e.clientY - r.top];
   }
 
-  private inside(geo: Geometry, [x, y]: [number, number]): boolean {
-    let inside = false;
-    const c = geo.corners;
-    for (let i = 0, j = 3; i < 4; j = i++) {
-      if ((c[i][1] > y) !== (c[j][1] > y) && x < ((c[j][0] - c[i][0]) * (y - c[i][1])) / (c[j][1] - c[i][1]) + c[i][0]) inside = !inside;
-    }
-    return inside;
+  private inside(geo: Geometry, p: [number, number]): boolean {
+    return insideOf(geo.corners, p);
   }
 
   private handleAt(geo: Geometry, p: [number, number]): Handle | null {
@@ -365,6 +507,15 @@ export class PreviewView {
   private pointerDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     const p = this.local(e);
+    const pip = this.pip();
+    if (pip) {
+      const handle = this.pipHandleAt(pip, p);
+      if (handle) { this.startPip(pip, handle, p, e.pointerId); return; }
+      // Beside it: a click selects another event, as ever, but never starts moving a picture.
+      const id = this.eventAt(p);
+      if (id && !this.app.selection.has(id)) this.app.select([id]);
+      return;
+    }
     let geo = this.geometry();
     let handle = geo ? this.handleAt(geo, p) : null;
     if (!handle) {
@@ -382,7 +533,14 @@ export class PreviewView {
 
   private pointerMove(e: PointerEvent): void {
     const p = this.local(e);
+    if (this.pipDrag) { this.movePip(p, e.shiftKey); return; }
     const d = this.drag;
+    const pip = d ? null : this.pip();
+    if (pip) {
+      const handle = this.pipHandleAt(pip, p);
+      this.overlay.style.cursor = handle === 'move' ? 'move' : handle === 'rotate' ? 'grab' : handle ? 'nwse-resize' : 'default';
+      return;
+    }
     if (!d) {
       const geo = this.geometry();
       const handle = geo ? this.handleAt(geo, p) : null;
@@ -434,6 +592,7 @@ export class PreviewView {
   }
 
   private pointerUp(): void {
+    if (this.pipDrag) { this.endPip(); return; }
     if (!this.drag) return;
     const label = this.drag.handle === 'move' ? 'Move picture' : this.drag.handle === 'rotate' ? 'Rotate picture' : 'Scale picture';
     this.drag = null;

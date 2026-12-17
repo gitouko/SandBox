@@ -27,6 +27,15 @@ import { animatable, animateParam, isAnimatedIn, paramsAt, writeParamsAt, type P
 import { checkControl, h, icon, iconButton } from './dom.ts';
 import type { KeyframeView } from './keyframes.ts';
 import { paramControl, type ParamControl } from './params.ts';
+import { previewToggle } from './toolWindow.ts';
+import { currentKind, isRetired, upgradeEffect } from '../core/effects.ts';
+import { linkedParams } from '../core/effects025Info.ts';
+import { effectSpace } from '../core/pipEdit.ts';
+import type { Affine } from '../core/motion.ts';
+import type { PipTarget } from '../app.ts';
+import { SYNCS, syncedValue } from '../core/tempo.ts';
+import { peqResponse } from '../core/audioFx025.ts';
+import type { AudioEffect } from '../core/audioEffects.ts';
 
 type Edit = (label: string, fn: (e: VideoEvent) => VideoEvent, final: boolean) => void;
 
@@ -36,6 +45,8 @@ export interface ChainHost {
   remove: (fxId: Id) => void;
   /** Describes where the chain runs, for the hint. */
   where: string;
+  /** The picture the chain works on at the cursor and where it is in the frame, for handles on the preview; null when it shows nothing there. */
+  space?: () => { size: [number, number]; toFrame: Affine } | null;
 }
 
 export class EffectEditor {
@@ -56,6 +67,13 @@ export class EffectEditor {
   private readonly host: ChainHost | null;
   private readonly presets: { el: HTMLElement; destroy(): void };
   private curves: ReturnType<typeof colorCurvesControl> | null = null;
+  /** The kind it was built for: an effect replaced by its current version gets a new editor. */
+  readonly kind: string;
+  private pip: PipTarget | null = null;
+  private live: { el: HTMLElement; set(v: boolean): void } | null = null;
+  private graph: HTMLCanvasElement | null = null;
+  private graphKey = '';
+  private tempo: HTMLElement | null = null;
 
   constructor(app: App, keys: KeyframeView, eventId: Id, fxId: Id, edit: Edit, cancel: () => void, move: (dir: -1 | 1) => void, host: ChainHost | null = null) {
     this.host = host;
@@ -66,6 +84,7 @@ export class EffectEditor {
     this.editEvent = edit;
     this.cancel = cancel;
     const fx0 = this.fx()!;
+    this.kind = fx0.kind;
     const info = effectInfo(fx0.kind);
     // Color Curves (0.2.2): its four curves in one compact editor with a channel choice.
     const curveDefs = fx0.kind === 'color-curves' ? info.params.filter((d): d is CurveDef => d.type === 'curve') : [];
@@ -78,6 +97,20 @@ export class EffectEditor {
       return c.el;
     });
     if (this.curves) rows.unshift(this.curves.el);
+    // 0.2.5: Parametric EQ draws the response it has; synced settings say what the project's tempo makes of them.
+    if (this.kind === 'parametric-eq') { this.graph = h('canvas', { class: 'response-graph', role: 'img', 'aria-label': 'Frequency response' }); rows.unshift(this.graph); }
+    if (SYNCS[this.kind as AudioEffect['kind']]) { this.tempo = h('p', { class: 'hint tempo-hint' }); rows.push(this.tempo); }
+    if (this.kind === 'picture-in-picture') {
+      this.pip = {
+        read: () => this.pipState(),
+        edit: (label, patch, final) => this.edit(label, (fx, at) => setEffectParamsAt(fx, at, patch as Partial<EffectParams>), final),
+        cancel: () => this.cancel(),
+      };
+      app.pipTarget = this.pip;
+      app.changed();
+      this.live = previewToggle(app);
+      rows.unshift(h('p', { class: 'hint pip-hint' }, 'Drag it on the Video Preview: inside to move it, a corner to size it, the round handle to turn it (Shift: 15° steps, or along one axis; Esc gives up). Free Form moves each corner.'));
+    }
     this.bypass = checkControl('Bypass', fx0.bypass, (v) => this.edit(v ? 'Bypass effect' : 'Enable effect', (fx) => ({ ...fx, bypass: v }), true), 'Skip this effect without removing it; its keyframes and place in the chain stay');
     this.animate = checkControl('Animate', isAnimated(fx0), (v) => this.setAnimated(v), 'Animate every parameter with keyframes (or check single parameters in the keyframe view)');
     this.hint = h('p', { class: 'hint' });
@@ -93,10 +126,14 @@ export class EffectEditor {
     });
     this.el = h('div', { class: 'effect-editor' },
       h('div', { class: 'effect-panel' },
+        ...(isRetired(this.kind) ? [h('div', { class: 'retired-note' },
+          h('p', { class: 'hint' }, `An earlier version of this effect, kept so that this project looks as it did. The current ${effectInfo(currentKind(this.kind)).name} follows VEGAS's controls more closely and can look different.`),
+          h('button', { type: 'button', title: 'Replaces this one by the current version with the nearest settings, in its place (one undo step)', onclick: () => this.edit(`Update to the current ${effectInfo(currentKind(this.kind)).name}`, (fx, at) => upgradeEffect(fx, at), true) }, 'Use the current version'))] : []),
         this.presets.el,
         h('div', { class: 'button-row wrap' },
           this.bypass.el,
           this.animate.el,
+          ...(this.live ? [this.live.el] : []),
           h('span', { class: 'spacer' }),
           iconButton('up', 'Move earlier in the chain (Alt+Left on its tab)', () => move(-1)),
           iconButton('down', 'Move later in the chain (Alt+Right on its tab)', () => move(1)),
@@ -130,7 +167,59 @@ export class EffectEditor {
   }
 
   private setParam(label: string, id: string, v: ParamValue, final: boolean): void {
-    this.edit(label, (fx, at) => setEffectParamsAt(fx, at, { [id]: v } as Partial<EffectParams>), final);
+    const [w, hh] = this.space()?.size ?? [this.app.project.settings.width, this.app.project.settings.height];
+    // Settings another follows (0.2.5): Crop's anchor, Picture in Picture's modes.
+    this.edit(label, (fx, at) => setEffectParamsAt(fx, at, linkedParams(fx.kind, effectParams(fx, at) as unknown as Params, { [id]: v }, w, hh) as Partial<EffectParams>), final);
+  }
+
+  /** The picture this effect works on at the cursor, and where its pixels are in the project's frame. */
+  private space(): { size: [number, number]; toFrame: Affine } | null {
+    if (this.host) return this.host.space?.() ?? null;
+    const ref = findEvent(this.app.project, this.eventId);
+    if (ref?.event.type !== 'video') return null;
+    const e = ref.event;
+    return effectSpace(this.app.project, e, ref.track.id, (e.panCropIndex ?? 0) > e.effects.findIndex((f) => f.id === this.fxId), this.app.time);
+  }
+
+  private pipState(): ReturnType<PipTarget['read']> {
+    const e = this.event();
+    const fx = this.fx();
+    const s = fx && !fx.bypass ? this.space() : null;
+    return e && fx && s ? { params: effectParams(fx, this.keys.at(e)) as unknown as Params, ...s } : null;
+  }
+
+  /** Parametric EQ's response as it is processed, 20 Hz to 20 kHz. */
+  private drawResponse(q: Params): void {
+    const c = this.graph!;
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(120, c.clientWidth || 320);
+    const hh = 120;
+    const key = `${w}|${dpr}|${JSON.stringify(q)}|${this.app.project.settings.sampleRate}`;
+    if (key === this.graphKey) return;
+    this.graphKey = key;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(hh * dpr);
+    const g = c.getContext('2d')!;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, hh);
+    const [top, bottom] = [24, -60];
+    const x = (hz: number) => (Math.log10(hz / 20) / 3) * w;
+    const y = (db: number) => ((top - Math.max(bottom, Math.min(top, db))) / (top - bottom)) * hh;
+    g.font = '10px sans-serif';
+    g.fillStyle = g.strokeStyle = 'rgba(160, 168, 178, 0.35)';
+    g.lineWidth = 1;
+    for (const hz of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) { const px = Math.round(x(hz)) + 0.5; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, hh); g.stroke(); }
+    for (const db of [12, 0, -12, -24, -36, -48]) { const py = Math.round(y(db)) + 0.5; g.beginPath(); g.moveTo(0, py); g.lineTo(w, py); g.stroke(); }
+    g.fillStyle = 'rgba(200, 206, 214, 0.75)';
+    for (const [hz, t] of [[100, '100'], [1000, '1 k'], [10000, '10 k']] as const) g.fillText(t, x(hz) + 3, hh - 3);
+    for (const db of [0, -24, -48]) g.fillText(`${db}`, 2, y(db) - 2);
+    g.strokeStyle = '#769ddc';
+    g.lineWidth = 1.5;
+    g.beginPath();
+    const sr = this.app.project.settings.sampleRate;
+    for (let i = 0; i <= w; i++) { const hz = 20 * 1000 ** (i / w); if (hz > sr / 2) break; const py = y(peqResponse(q, sr, hz)); if (i) g.lineTo(i, py); else g.moveTo(i, py); }
+    g.stroke();
+    c.setAttribute('aria-label', `Frequency response: ${[100, 1000, 10000].map((hz) => `${peqResponse(q, sr, hz).toFixed(1)} dB at ${hz} Hz`).join(', ')}`);
   }
 
   private reset(): void {
@@ -165,6 +254,16 @@ export class EffectEditor {
     const params = effectParams(fx, at) as unknown as Params;
     for (const [id, c] of this.controls) c.update(params[id]);
     this.curves?.update(params as Record<string, ParamValue>);
+    if (this.graph) this.drawResponse(params);
+    if (this.tempo) {
+      const s = this.app.project.settings;
+      const synced = (SYNCS[this.kind as AudioEffect['kind']] ?? []).flatMap((t) => { const v = syncedValue(fx as unknown as AudioEffect, t, s); return v === null ? [] : [`${effectInfo(this.kind).params.find((d) => d.id === t.param)?.label} ${+v.toFixed(3)} ${t.unit}`]; });
+      const tempo = `${s.ruler?.bpm ?? 120} BPM, ${s.ruler?.beatsPerMeasure ?? 4}/${s.ruler?.beatNote ?? 4}`;
+      this.tempo.textContent = synced.length ? `Synced to the project's ${tempo}: ${synced.join(', ')}.` : `Not synced: the typed values are used. The project's tempo is ${tempo}.`;
+    }
+    // The one Picture in Picture whose handles the preview shows is the one shown last.
+    if (this.pip) this.app.pipTarget = this.pip;
+    this.live?.set(this.app.prefs.livePreview);
     this.bypass.set(fx.bypass);
     this.animate.set(isAnimated(fx));
     const animated = Object.keys(fx.anim ?? {});
@@ -179,6 +278,7 @@ export class EffectEditor {
   }
 
   destroy(): void {
+    if (this.pip && this.app.pipTarget === this.pip) { this.app.pipTarget = null; this.app.changed(); }
     this.presets.destroy();
   }
 }
@@ -218,7 +318,7 @@ export class GeneratorEditor {
           h('button', { type: 'button', title: 'Default values (at the cursor when animated)', onclick: () => this.edit(`Reset ${info.name}`, (s, at) => { const r = writeParamsAt(s.params, s.anim, at, generatorDefaults(s.generator)); return { ...s, params: r.params, ...(r.anim ? { anim: r.anim } : {}) }; }, true) }, icon('reset', 14), 'Reset'),
         ),
         ...rows,
-        h('p', { class: 'hint' }, `${info.name} is drawn at the project's frame size; place it with Pan/Crop and process it with effects like any picture.`),
+        h('p', { class: 'hint' }, `${info.name} is drawn at ${src.size ? `its own size, ${src.size[0]}×${src.size[1]} (kept from the project it came from)` : 'the project\'s frame size'}; place it with Pan/Crop and process it with effects like any picture.`),
       ),
     );
     this.update();

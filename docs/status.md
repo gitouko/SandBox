@@ -1,5 +1,177 @@
 # Status and continuation
 
+Updated: 2026-12-17, at the end of the Prototype 0.2.5 session ("Legacy FX Compatibility Recovery & Modern VEGAS Editing Expansion").
+
+## Where things stand
+
+- **Version:** 0.2.5 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.5`).
+- **Base:** 0.2.4 (`530d8ed`), continued in place (same architecture). The work is one commit after `530d8ed` in the agent's clone (history in `sandbox-history-0.2.5.bundle`); the stage commits were combined so that arithmetic replaced before delivery (see "For the owner") is not in the history. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects, research video, picture and VEGAS inventory stay private, in the git-ignored `tests/e2e/media/`; only facts from them are in [veg-format.md](veg-format.md).
+- **Project format 11.** 0.2.5 opens formats 1–10 with their meaning and saves format 11, which 0.2.4 refuses with its "newer SandBox" message. Opening an older project changes nothing; Re-evaluate offers what 0.2.5 can now apply. Native `.veg` files are only read; no native script or plug-in binary is ever run.
+- **Dependencies:** unchanged. **No third-party code copied or translated.** BananaV (`b90f413…`) was consulted for *facts* only; the new uses are listed in `THIRD_PARTY_NOTICES.md` and **await the owner's confirmation**.
+
+## What 0.2.5 changed
+
+| Area | 0.2.4 | 0.2.5 |
+|---|---|---|
+| Legacy Deform | Kept, not drawn (value order unknown) | **Layout established** by the owner's controlled project; 687 corpus records drawn and animated from their keyframes; drawn as VEGAS Pro 18 drew the settings the reference has (see below) |
+| Other legacy effects | Kept, not drawn | Swirl, Gradient Map, Light Rays, Soft Contrast, Threshold, Wave, TV Simulator (animated), Pinch/Punch, Film Effects (partial: particles not drawn) and Newsprint read (**inferred**) |
+| OFX | — | **Picture in Picture**, Starburst (all its controls), Solid Color with the generator's own picture size; ten further effects mapped only when every stored parameter is a known control |
+| Native keyframes | The legacy reader had its own, wrong, order of curve numbers | One enumeration for Pan/Crop, masks, Track Motion and effects; a single OFX key wins over the ordinary value |
+| Master Bus from `.veg` | Not read | **Faders read** (New MAD VEG 3 Remake: −2.0 dB both, missed by every earlier version); mute read (inferred) |
+| Video FX | 30 | **+12**: Picture in Picture, Newsprint, Crop, Levels, Brightness and Contrast, Color Corrector, Chroma Keyer, Channel Blend, Black and White, Chroma Blur, Sharpen, Radial Blur. **5 corrected** as new kinds (Deform, Starburst, Light Rays, TV Simulator, Soft Contrast); older projects keep the old drawing until **Use the current version** is chosen |
+| Picture in Picture | — | Dragged, sized, turned and bent **on the preview**, in every mode; one undo step, Esc restores; never in a snapshot or render |
+| Audio FX | 16 | **+4**: Amplitude Modulation, Simple Delay, Parametric EQ (linear phase, with its response drawn), Gapper/Snipper. The four-band EQ is now called 4-Band EQ |
+| Tempo sync | — | Chorus, Amplitude Modulation and Simple Delay follow the project's tempo (note × multiplier) |
+| Meters | Master only | **Peak meters on every audio track** (View › Audio Track Meters), with hold and overload |
+| Compatibility report | Findings | **Processing summary**: each effect, generator and compositor counted once as mapped and processed, inferred, partial, kept or unreadable; unused media with native data listed |
+| Cost | — | Wide blurs at a reduced size, Reverb in blocks, deep seeks with long Master FX about five times faster to the first block |
+| Format | 10 | 11 |
+
+**Defects of earlier versions found and fixed** (each has a check): Glow and Unsharp Mask before Pan/Crop cut the picture off when the source's size differs from the project's (0.2.4); an effect's history was taken at keyframes only, so two settings moving against each other between them could be cut short (0.2.4); the legacy effects' curve table (no corpus import was affected).
+
+**Found by the checks while building 0.2.5:** the render dialog no longer said that Film Effects' particles are missing once the effect itself was carried (it does again); with 42 effects the Add menu ran off the top of a normal window (menus now stay inside, scroll, and lie above notices); the side handles of Picture in Picture's Fixed Parallelogram never appeared, because the handles used another name for the mode; a unit test now holds the two together.
+
+## Deform: what is established and what is not
+
+- **Layout and precedence:** [veg-format.md](veg-format.md), "Research notes (0.2.5)". The 112-byte record, its conversion, the keyframe-over-settings rule and the meaning of the four uninitialised bytes are measured.
+- **Drawing.** SandBox's own frames (through the GPU, `check_v025.py` part A) against the owner's VEGAS Pro 18 render of the same project and picture, luma PSNR in dB. The render is H.264, so its own noise is the ceiling:
+
+| Event | What the reference has | 0.2.5 | 0.2.2's Deform |
+|---|---|---|---|
+| 1–6 | No shape (the picture unchanged) | 48.8, 54.0, 41.3, 52.4, 53.0, 49.1 | same |
+| 7–19 | One shear, squeeze or curve control each, or a pair | 51.2, 52.3, 51.4, 50.1, 48.3, 49.5, 50.2, 49.3, 45.0, 50.3, 56.6, 57.3, 49.8 | 28.9–41.1 |
+| 20 | Amount animated −1 → +1 with no shape | 52–53 (unchanged throughout) | same |
+
+- **Not shown by the reference, so not claimed:** a visible background colour, a negative Amount with a shape, several kinds of control at once, Center image off with a squeeze or shear or on with a curve, and a shape that moves. The colour order blue, green, red, alpha is inferred for blue. The app's animated Deform is checked only against itself (typed values, reopening, render equals preview).
+- **In the corpus:** THE EPICNESS OF FLIPPY has 672 events and the Video Output of a kind the reference has, and 13 events that combine controls or go negative (reported inferred); X Goes Crazy one, on a track.
+
+## Verified here (Linux VM, headless Chrome with software WebGL)
+
+Every result below was produced in this session. The WebGL renderer Chrome reports is **ANGLE on Mesa's llvmpipe**: software, no GPU.
+
+| Check | Result |
+|---|---|
+| `npm run check`, `npm run build` | clean |
+| `npm test` | **428 of 428, none skipped** (0.2.4's tests kept; 0.2.5 adds native layouts and mappings, the new Video and Audio FX, track meters; random edits now include every new kind, and 300 random projects pass) |
+| `check_effects.py`: GPU against the CPU reference, every effect and the reduced blurs against full size | all rows pass |
+| `check_v025.py`, workflows A–H through the interface | **93 of 93** |
+| `check_v024`, `check_v023`, `check_v022`, `check_v021`, `check_v020` | 87/87, 51/51, 86/86, 47/47, 62/62 |
+| `check_v013`, `check_v012`, `check_pancrop` | 46/46, 68/68, 47/47 |
+| `check_v014`, `check_owner_project`, `check_lifecycle` | 67/69, 15/17, 15/16: the misses need the real `fredcrazy.mp4` (next paragraph) |
+| `check_v015` with the 0.2.4 build as the older one | a project made by 0.2.4 gives the same preview frames in 0.2.5 (40 of 40); 0.2.4 refuses format 11. One line expects a 0.1.4 file and does not apply |
+| `check_export`, `check_integrity`, `check_features`, `check_rotation`, `check_sync_scale`, `check_timeline`, `monkey.py 3` | pass |
+
+**A stand-in clip.** `fredcrazy.mp4` was not available here. The suites that use it ran with the owner's real `.sbx` projects and a **synthetic clip of the same size, rate and nearly the same length**, put into local copies. So opening, editing, relinking, saving and rendering those projects are checked, but **not** that their renders match the owner's older ones; that needs the real clip. `check_format1` and `check_legacy` were not run: they compare with the 0.1.x builds.
+
+### The owner's `.veg` projects, compared with the 0.2.4 reports
+
+Findings counted per status (occurrences), 0.2.4 → 0.2.5. No event was skipped in any project. The full reports are delivered next to the older ones (`… REPORT 0.2.5.txt` and `.json`).
+
+| Project | Tracks, events | Implemented | Inferred | Partial | Preserved | Unsupported |
+|---|---|---|---|---|---|---|
+| THE EPICNESS OF FLIPPY (VEGAS 11.1) | 7, 1,455 | 2,936 → **3,609** | 151 → 260 | 264 → 264 | 858 → **78** | — |
+| X Goes Crazy (11.1) | 2, 628 | 631 → **632** | 78 → 98 | 0 → 1 | 23 → **2** | — |
+| CoolVEGReplace (12) | 7, 774 | 528 → **529** | 3 → 7 | 3 → 3 | 10 → **8** | — |
+| scan (VEGAS 8) | 24, 7,943 | 14,232 → 14,232 | 500 → 500 | 1 → 1 | 3 → 15 | — |
+| **New MAD VEG 3 Remake** (Pro 15; its own baseline) | 4, 198 | 228 → **292** | 6 → 10 | — | 71 → **6** | 1 → 1 |
+
+scan's preserved count grows because 0.2.5 says that twelve media entries no event uses were left out; nothing it carried before is lost.
+
+Processing summary, each effect, generator and custom compositor once:
+
+| Project | All | Mapped and processed | Inferred | Partial | Kept | Unreadable |
+|---|---|---|---|---|---|---|
+| THE EPICNESS OF FLIPPY | 3,198 | 2,601 | 258 | 264 | 75 | 0 |
+| X Goes Crazy | 437 | 340 | 96 | 1 | 0 | 0 |
+| CoolVEGReplace | 31 | 19 | 6 | 3 | 3 | 0 |
+| scan | 253 | 28 | 224 | 1 | 0 | 0 |
+| New MAD VEG 3 Remake | 234 | 230 | 4 | 0 | 0 | 0 |
+
+"Mapped and processed" means that SandBox reads the settings from established fields and processes them. It does not mean that the result was compared with VEGAS: only Deform's was.
+
+- **THE EPICNESS OF FLIPPY, newly mapped:** 686 Deform, 21 Newsprint, 18 Swirl, 14 Light Rays, 13 Soft Contrast, 12 Gradient Map, 12 Threshold, 3 Wave, 1 TV Simulator. **Partial:** 264 Pitch Shifts with Preserve duration. **Kept:** 66 NewBlue effects and 9 of two unidentified classes.
+- **X Goes Crazy:** every video effect is carried; Film Effects is the partial one.
+- **CoolVEGReplace:** Starburst, Swirl and the two Waves newly drawn. Kept: the legacy Displacement Map in a Track FX chain, a NewBlue Wiggle and the unidentified `4F0EAA90`.
+- **New MAD VEG 3 Remake:** 64 Picture in Pictures (32 at the left, 32 at the right), 3 animated TV Simulators (7 keys), 99 groups, the Master Bus at −2.0 dB. Its Solid Color (4096 × 2304) and Text are only in the media list; no event shows them. Unsupported: one event envelope (kind 202).
+
+### Research outcomes
+
+- **Pitch Shift with Preserve duration (267):** not replaced. Flippy's 264 all use VEGAS's mode "Drums (tiny echo)" on events of one frame in the median (33 ms), −11 to +12 semitones; such a sound is shorter than any stretch window, so what is heard there is the onset's handling, which only a VEGAS render can show. SandBox keeps the stored mode and uses its existing stretch (Signalsmith). Reported partial.
+- **Master Bus:** faders and mute located (above). No project has Master FX or master automation; known plug-in classes in the bus record would be reported.
+- **Regions:** no project has one. They import as markers at their start; the length is kept and reported.
+- **Displacement Map in a Track FX chain:** stays where it is, kept. Moving it into compositing would change what the project says.
+- **Unidentified `2246E033` (8), `8EFD2490` (1), `4F0EAA90` (1):** still unidentified. The first two begin with the number 100; no NewBlue record here does.
+- **NewBlue (66 in Flippy, 1 in CoolVEGReplace):** kept with their records, named, never approximated.
+- **Newsprint Type:** 0 is read as Monochrome because VEGAS Pro 18 reports the same project so (inferred); other numbers are drawn as Monochrome and reported partial.
+
+### Performance
+
+Measured with `tests/e2e/measure_v025.py --old=<0.2.4 build>` on this VM, two rounds with nothing else running (two cores, **software WebGL**: ANGLE on Mesa llvmpipe; **no GPU, so these are not RTX 4070 figures**). A paused redraw is the wall clock from the request to the end of a read-back (median of 10; a 1280 × 720 clip in a 1920 × 1080 project). Both rounds are given.
+
+| Redraw, ms | Auto, 0.2.4 | Auto, 0.2.5 | Full, 0.2.4 | Full, 0.2.5 |
+|---|---|---|---|---|
+| No effect | 18, 16 | 17, 19 | 94, 97 | 92, 97 |
+| Gaussian Blur, range 0.12 | 714, 677 | **72, 78** | 9,993, 9,766 | **297, 344** |
+| Glow | 189, 180 | 172, 183 | 1,988, 2,139 | **644, 685** |
+| Unsharp Mask | 95, 108 | 99, 116 | 751, 761 | 750, 732 |
+| Height Map (compositor) | 581, 572 | 516, 578 | 4,268, 4,538 | **3,623, 3,599** |
+
+- **New effects, Auto / Full:** Crop, Levels, Brightness and Contrast, Color Corrector, Channel Blend, Black and White, TV Simulator, Picture in Picture, Deform and Sharpen 26–59 / 166–273 ms; Chroma Blur about 90 / 550, Newsprint 135 / 1,130, Soft Contrast 132 / 507, Chroma Keyer (with its mask blurred) 136 / 504, Radial Blur 153 / 805, Light Rays 191 / 1,076, **Starburst 347 / 2,450**: dearer than the old Starburst (228 / 1,337).
+- **First sound after a seek** 15 s into a project whose Master FX remember 34 s (ExpressFX Delay and a 5 s Reverb): 3.5–3.7 s → **0.61–0.66 s**; to 90 s: 2.1–2.2 s → 1.3–1.5 s. (Single runs vary; others here gave 1.5–3.6 s before and 0.55–0.66 s after.) Playing the same place again takes 0.12–0.22 s in both. In Node the mixer alone needs 1,189 → 222 ms for the first block, with samples bit-identical to 0.2.4's.
+- **Reverb** 11–14 → 9 ms for a second of sound (identical samples). **Track meters** on 24 tracks: 1.82 → 2.12 ms per 42.7 ms block. Per second of sound: Simple Delay 1.2, Amplitude Modulation 5.0, Parametric EQ at High 5.4 ms.
+- **Accuracy of the cheaper blurs:** within 0.1 of an 8-bit level of the exact kernel; the full-size shader was up to 2.9 levels off at the widest reach.
+
+**Owner-side check (Dell G16 / RTX 4070).** In the project folder, with Node, Python with Playwright, and Chrome installed:
+
+1. `npm run build`, then put `tests/e2e/make_media.sh`'s clips in `tests/e2e/media/` (Git Bash runs the script; it needs ffmpeg).
+2. In PowerShell: `$env:CHROME = "C:\Program Files\Google\Chrome\Application\chrome.exe"; $env:SANDBOX_GPU = "1"; python tests/e2e/measure_v025.py`. A Chrome window opens; leave it in front.
+3. Check that `renderer` in `tests/e2e/out/measure_v025.json` names the RTX 4070 (if it names the Intel graphics, set Chrome to *High performance* in Windows' Graphics settings and repeat), and send that file.
+4. By hand, at Full on a 1080p clip, played: Starburst, Glow, Newsprint and a Height Map (the preview's status bar shows the update rate); then THE EPICNESS OF FLIPPY from its start.
+
+## Decisions made without the owner's guidance
+
+1. **Corrected effects are new kinds.** Deform, Starburst, Light Rays, TV Simulator and Soft Contrast draw differently now; saved projects keep the old drawing, and **Use the current version** converts one effect when the user asks. Nothing converts on opening or in Re-evaluate.
+2. **"Parametric EQ" is now VEGAS's one-band filter**; the four-band EQ of 0.1.5 is shown as **4-Band EQ** (stored id and sound unchanged).
+3. **Deform's background** of 0, 0, 0, 0 is transparent: what is below shows through. All 686 records of Flippy store it.
+4. **OFX effects that no project here shows** are mapped only if every stored parameter name is one of their controls; otherwise the record is kept.
+5. **Tempo sync uses SandBox's project tempo**: where VEGAS stores its own is not established (reported inferred).
+6. **Parametric EQ is linear phase** and reads ahead; a region render is unchanged by it.
+7. **Wide blurs are drawn at a reduced size from a sigma of 8 pixels**; the rendering quality Best keeps the full size up to the reach where the full-size shader itself becomes less exact.
+8. **Height Map keeps its exact, expensive smoothing**: the cheaper method moved pixels by up to several pixels.
+9. **Track meters are on by default** and can be hidden in the View menu.
+10. **Levels, Color Corrector, Sharpen, Chroma Keyer and TV Simulator use SandBox's own arithmetic**, not the VEGAS curves BananaV measured (see "For the owner").
+11. **Solid Color keeps its own size** from the file (4096 × 2304 in a 1280 × 720 project), so its Pan/Crop numbers mean what they mean in VEGAS.
+
+## For the owner
+
+- **To confirm:** 0.2.5's new uses of BananaV's *facts* (no code). Audio: the settings layouts, ranges, defaults and presets of Amplitude Modulation, Simple Delay, Parametric EQ and Gapper/Snipper; the notes of tempo sync and where the records hold them; the Master Bus's mute word. Video: the names, ranges, defaults and presets of the new and corrected Video FX and a few units (Newsprint's cell, Offset in 8-bit steps, Crop without smoothing). All are listed in `THIRD_PARTY_NOTICES.md`; each can be taken out on its own.
+- **To decide: may SandBox use the VEGAS curves BananaV measured?** It has fitted VEGAS's exact gamma in Levels and Color Corrector, its tone wheels, Sharpen's weights, Chroma Keyer's distance and TV Simulator's tearing. An early version of these five effects here followed them, some too closely to BananaV's source; that was found in the final review and **replaced by SandBox's own arithmetic before anything was delivered**. With your approval they could be used (both projects are GPL-3.0-or-later) and these five would come closer to VEGAS. Without it they stay as they are: the same controls, another response.
+- **Please look at** Flippy's deformed events next to VEGAS's render, above all the 13 that combine controls, and New MAD VEG 3 Remake's level (it now plays 2 dB lower, as the file says).
+- **What would settle most next:** the samples in `tools/vegas/README.md`, first a Deform with a visible blue background and negative Amount, then one still of Flippy per legacy effect.
+- **Owner-side performance check (Dell G16 / RTX 4070):** see "Performance" above.
+
+## Not verified / open
+
+- **Nothing but Deform was compared with VEGAS's output**, and Deform only on the settings listed above.
+- **No figure from real graphics hardware.**
+- **Not tested here for want of media:** that the owner's older `.sbx` projects still render like their renders (needs the real `fredcrazy.mp4`; they were run with a stand-in).
+- The inventory script's version 2 has still not run inside VEGAS.
+- Kept, not processed: event envelopes, NewBlue's effects, the unidentified classes, the legacy compositors, Film Effects' particles, native Master FX and automation.
+
+## Inventory for 0.2.6 (prioritized)
+
+1. **Compare with VEGAS renders** the inferred legacy effects, by use: Swirl 24, Newsprint 21, Gradient Map 18, Light Rays 14, Soft Contrast 13, Threshold 13, Wave 8, TV Simulator 6; then Picture in Picture, the audio effects and Flippy's Difference tracks.
+2. **The rest of Deform:** visible background, negative Amount, combined controls, moving shapes (13 events of Flippy depend on it).
+3. **Pitch Shift with Preserve duration** (267), from a VEGAS WAV of a few of Flippy's drum events.
+4. **Event envelopes** (one in New MAD VEG 3 Remake, kind 202), then regions as regions.
+5. **The RTX 4070 figures**, then Height Map and the other items they point at.
+6. **Master FX, master automation and the project tempo** from `.veg` files, once a sample has them.
+7. Carried forward unchanged: full 3D Track Motion, busses and a mixing console, window layouts, MP3/AVI/WMV renders, NewBlue's effects, writing `.veg`, scripting, the final design, the public launch.
+
+---
+
+# Record of 0.2.4 (kept for reference)
+
 Updated: 2026-12-08, at the end of the Prototype 0.2.4 session ("Broad VEGAS Compatibility Expansion & Master Audio Processing").
 
 ## Where things stand

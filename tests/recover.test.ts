@@ -119,7 +119,7 @@ function legacyProject(): Project {
   const records: NativeRecord[] = [
     { kind: 'video-fx', plugin: 'com.sonycreativesoftware:mirror', name: 'Mirror', layout: 'ofx', position: 0, params: { Angle: 0, Center: [0.5, 0.5], Background: [0, 0, 0, 0] } },
     { kind: 'video-fx', plugin: 'com.sonycreativesoftware:spherize', name: 'Spherize', layout: 'ofx', position: 3, params: { Center: [0.5, 0.5], Amount: -0.5, ScalingHorizontal: 1, ScalingVertical: 1, ScalingProportional: 1 } },
-    { kind: 'video-fx', plugin: 'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538', name: 'Unidentified', layout: 'legacy', position: 4 },
+    { kind: 'video-fx', plugin: '2246E033-7543-42B7-AE6C-AF60237216FA', name: 'Unidentified', layout: 'legacy', position: 4 },
   ];
   return { ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.type === 'video' ? { ...e, effects: [createEffect('hsl', { saturation: 0 })], native: { id: '1', records } } : e)) })) };
 }
@@ -224,6 +224,9 @@ for (const name of ['THE EPICNESS OF FLIPPY VEG FILE.veg', 'X Goes Crazy.veg', '
     assert.equal(recoverableCount(project), 0);
     if (name.startsWith('THE EPICNESS')) {
       for (const k of ['color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'distortion', 'pitch-shift-fx']) assert.ok(kinds.get(k), `${k} carried`);
+      // 0.2.5: the legacy families, every instance.
+      for (const [k, n] of Object.entries({ 'deform-2': 685, newsprint: 21, swirl: 18, 'light-rays-2': 14, 'soft-contrast-2': 13, 'gradient-map': 12, threshold: 12, wave: 3, 'tv-simulator-2': 1 })) assert.equal(kinds.get(k), n, k);
+      assert.deepEqual(project.outputEffects?.map((f) => f.kind), ['deform-2']);
     }
   });
 }

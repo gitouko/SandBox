@@ -172,6 +172,8 @@ progress::-webkit-progress-value { background: var(--accent); }
 .track-level-field .unit { font-size: 10px; }
 .track-header { user-select: none; border-bottom: 1px solid var(--line); padding: 5px 6px 4px 0; display: flex; flex-direction: column; justify-content: space-between; border-left: 3px solid #46699e; }
 .track-header.audio { border-left-color: #3e7668; }
+.track-header.metered { position: relative; padding-right: 20px; }
+.track-meter { position: absolute; right: 4px; top: 4px; bottom: 4px; width: 11px; height: calc(100% - 8px); cursor: pointer; }
 .track-header.active { background: #2a2f35; }
 .track-top, .track-bottom, .track-tools { display: flex; align-items: center; gap: 4px; padding-left: 5px; }
 .track-header.child { box-shadow: inset 2px 0 0 #2f3a4a; }
@@ -182,7 +184,7 @@ progress::-webkit-progress-value { background: var(--accent); }
 .track-group-count { margin-left: auto; padding-right: 4px; }
 .track-header.grouped { background-image: linear-gradient(90deg, rgba(118,157,220,0.06), transparent 60%); }
 .track-header.collapsed { justify-content: flex-start; padding-top: 2px; overflow: hidden; }
-.track-header.collapsed > :not(.track-top):not(.track-group-bar) { display: none; }
+.track-header.collapsed > :not(.track-top):not(.track-group-bar):not(.track-meter) { display: none; }
 .track-header.collapsed .track-group-bar + .track-top { display: none; }
 .track-pan input[type='range'] { flex: 1; min-width: 0; }
 .composite-btn { height: 18px; padding: 0 5px; font-size: 10px; background: var(--input); color: var(--dim); max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -203,7 +205,7 @@ progress::-webkit-progress-value { background: var(--accent); }
 .timeline-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
 
 /* Menus */
-.menu { position: fixed; z-index: 100; min-width: 220px; background: var(--panel); border: 1px solid var(--line); padding: 4px 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
+.menu { position: fixed; z-index: 160; min-width: 220px; max-height: calc(100vh - 8px); overflow-y: auto; background: var(--panel); border: 1px solid var(--line); padding: 4px 0; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); }
 .menu-item { display: grid; grid-template-columns: 16px 1fr auto; gap: 6px; width: 100%; border: none; background: none; height: 26px; padding: 0 12px 0 8px; text-align: left; }
 .menu-item:hover:not(:disabled), .menu-item:focus { background: rgba(118, 157, 220, 0.18); outline: none; }
 .menu-key { color: var(--dim); font-size: 11px; }
@@ -298,6 +300,9 @@ progress::-webkit-progress-value { background: var(--accent); }
 .field-label.disabled { cursor: default; opacity: 0.5; }
 .param-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: center; }
 .effect-panel { display: flex; flex-direction: column; gap: 8px; }
+.response-graph { width: 100%; height: 120px; display: block; background: var(--input); border: 1px solid var(--line); }
+.retired-note { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 8px; border: 1px solid var(--line); }
+.retired-note button { flex: none; }
 .window-body.effect-body { padding: 0; overflow: hidden; }
 .effect-editor { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .effect-editor .effect-panel { overflow: auto; padding: 10px; flex: 1; min-height: 0; }
@@ -425,6 +430,9 @@ kbd { font: 11px var(--mono); background: var(--input); border: 1px solid var(--
 .color-curves .curve-editor.locked { pointer-events: none; opacity: 0.6; }
 .color-curves .button-row { gap: 10px; align-items: center; }
 /* 0.2.2: the two views of the Native Compatibility Report. */
+.processing-summary { display: flex; flex-wrap: wrap; gap: 2px 14px; padding: 6px 8px; border: 1px solid var(--line); margin: 4px 0; }
+.processing-summary .hint { flex-basis: 100%; }
+.processing-summary b { font-family: var(--mono); margin-right: 5px; }
 .report-tabs { display: flex; gap: 4px; margin-bottom: 6px; }
 
 /* Mask mode of the Pan/Crop workspace (0.2.3) */

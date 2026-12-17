@@ -98,7 +98,7 @@ export class Organizer {
   }
 
   private components(): Component[] {
-    return COMPONENTS.filter((c) => c.type === this.type);
+    return COMPONENTS.filter((c) => c.type === this.type && !c.retired);
   }
 
   /** The user presets of a component (Video FX and Audio FX only; 0.2.2). */

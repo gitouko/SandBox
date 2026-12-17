@@ -25,6 +25,11 @@ import { createAudioEffect, type AudioEffect } from '../audioEffects.ts';
 import type { Channels, ParamKey, ParamValue, Params } from '../params.ts';
 import { decodeColorCurves, fromBase64 } from './colorCurves.ts';
 import { componentById } from '../components.ts';
+import { PEQ_ACCURACY, PEQ_STYLES } from '../audioFx025.ts';
+import { noteOf } from '../tempo.ts';
+import { curveInterp } from './curves.ts';
+import { legacyKind, mapLegacyFx, type LegacyKind } from './legacyFx.ts';
+import { CHANNEL_NAMES, CROP_ANCHORS, LEVEL_CHANNELS, NEWSPRINT_TYPES, PIP_MODES, RADIAL_TYPES } from '../effects025Info.ts';
 import { COOKIE_SHAPES, LENS_TYPES } from '../effects024Info.ts';
 
 export type NativeValue = number | string | number[];
@@ -53,7 +58,9 @@ export interface MapNote {
 }
 
 export type SandboxVideoKind = Extract<EffectKind, 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize' | 'bump-map' | 'gaussian-blur' | 'linear-blur'
-  | 'cookie-cutter' | 'radial-pixelate' | 'unsharp-mask' | 'pixelate' | 'glow' | 'color-corrector-secondary' | 'sepia' | 'lens-flare' | 'border'>;
+  | 'cookie-cutter' | 'radial-pixelate' | 'unsharp-mask' | 'pixelate' | 'glow' | 'color-corrector-secondary' | 'sepia' | 'lens-flare' | 'border'
+  | 'picture-in-picture' | 'starburst-2' | 'newsprint' | 'crop' | 'levels' | 'brightness-contrast' | 'chroma-keyer' | 'channel-blend' | 'black-white' | 'chroma-blur' | 'sharpen' | 'radial-blur' | 'color-corrector'
+  | LegacyKind>;
 
 /** OFX keyframe interpolation numbers as SandBox curves (Bézier keys become linear, reported). */
 export function ofxInterp(n: number): { interp: Interp; bezier: boolean } {
@@ -119,9 +126,11 @@ const UNIT_NOTES: Partial<Record<SandboxVideoKind, string>> = {
   sepia: 'Sepia: Color and Blending strength read directly',
   'lens-flare': 'Lens Flare: lens types are VEGAS\'s; the light position read in OFX coordinates like VEGAS\'s other OFX effects (inferred); sizes on SandBox\'s scales',
   border: 'Border: type, size, angle and color read directly; Size on SandBox\'s scale (VEGAS\'s units are not established)',
+  'starburst-2': 'Starburst: every control read directly (VEGAS\'s names and units); the rays are SandBox\'s own, not compared with VEGAS renders',
+  newsprint: 'Newsprint: Dot size and Type read directly; the printing grid is SandBox\'s own, not compared with VEGAS renders',
 };
 
-const RULES: Record<SandboxVideoKind, Record<string, Rule>> = {
+const RULES: Partial<Record<SandboxVideoKind, Record<string, Rule>>> = {
   hsl: { AddToHue: scalar('hue'), Saturation: scalar('saturation'), Luminance: scalar('lightness') },
   invert: { BlendAmount: scalar('amount') },
   mirror: { Angle: scalar('angle'), Center: point('center'), Background: vector('background', 4) },
@@ -165,7 +174,41 @@ const RULES: Record<SandboxVideoKind, Record<string, Rule>> = {
     Tint: scalar('tint'), Intensity: scalar('intensity'), Blend: scalar('blend'), Size: scalar('size'), Perspective: scalar('perspective'),
   },
   border: { Type: choice('type', ['blurred', 'beveled', 'solid']), Size: scalar('size'), Angle: scalar('angle'), color: vector('color', 4) },
+  // 0.2.5. New MAD VEG 3 Remake (VEGAS Pro 15) stores Location, Scale, Angle and Opacity; later releases add the
+  // modes, whose parameters no project here shows: theirs are read by name (`NAMED`).
+  'picture-in-picture': { Location: point('location'), Scale: scalar('scaleX'), Angle: scalar('angle'), Opacity: scalar('opacity') },
+  'starburst-2': {
+    Threshold: scalar('threshold'), Brilliance: scalar('brilliance'), Strength: scalar('strength'), Radius: scalar('radius'), Points: scalar('points'), CenterBurst: scalar('centerBurst'),
+    Aspect: scalar('aspect'), Orientation: scalar('orientation'), SoftenEdges: scalar('softenEdges'), ReduceFlicker: flag('reduceFlicker'), EffectOnly: flag('effectOnly'),
+  },
+  newsprint: { DotSize: scalar('dotSize'), Type: choice('type', NEWSPRINT_TYPES.map(([v]) => v)) },
 };
+
+/** A parameter's name without spaces, signs and case: "Input start" and `InputStart` are one. */
+const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/**
+ * VEGAS's own effects whose parameters no project here shows yet (0.2.5). OFX files name every
+ * parameter, so each is read by the name it has, matched against the labels VEGAS shows for that
+ * control. An effect is carried only when every stored parameter that is not a neutral extra has
+ * such a name; otherwise it stays kept, and the report names what it could not place.
+ */
+const NAMED: Partial<Record<SandboxVideoKind, Record<string, Rule>>> = {
+  'picture-in-picture': { scale: scalar('scaleX'), scaleinx: scalar('scaleX'), scalex: scalar('scaleX'), scaleiny: scalar('scaleY'), scaley: scalar('scaleY'), mode: choice('mode', PIP_MODES.map(([v]) => v)), shear: scalar('shear'),
+    location: point('location'), angle: scalar('angle'), opacity: scalar('opacity'),
+    topleft: point('topLeft'), topright: point('topRight'), bottomleft: point('bottomLeft'), bottomright: point('bottomRight') },
+  crop: { xcrop: scalar('xCrop'), ycrop: scalar('yCrop'), anchorpoint: choice('anchor', CROP_ANCHORS.map(([v]) => v)), location: point('location'), angle: scalar('angle'), opacity: scalar('opacity') },
+  levels: { channel: choice('channel', LEVEL_CHANNELS.map(([v]) => v)), inputstart: scalar('inputStart'), inputend: scalar('inputEnd'), outputstart: scalar('outputStart'), outputend: scalar('outputEnd'), gamma: scalar('gamma') },
+  'brightness-contrast': { brightness: scalar('brightness'), contrast: scalar('contrast'), contrastcenter: scalar('center') },
+  'chroma-keyer': { color: rgb('color'), lowthreshold: scalar('low'), highthreshold: scalar('high'), bluramount: scalar('blur'), showmaskonly: flag('showMask'), showmask: flag('showMask') },
+  'channel-blend': { normalize: flag('normalize'), ...Object.fromEntries(CHANNEL_NAMES.flatMap((o) => [...CHANNEL_NAMES.map((i): [string, Rule] => [`${o}${i}`, scalar(`${o}${i}`)]), [`${o}offset`, scalar(`${o}o`)] as [string, Rule]])) },
+  'black-white': { blendamount: scalar('amount') },
+  'chroma-blur': { horizontalpixels: scalar('horizontal'), verticalpixels: scalar('vertical') },
+  sharpen: { amount: scalar('amount') },
+  'radial-blur': { center: point('center'), type: choice('type', RADIAL_TYPES.map(([v]) => v)), strength: scalar('strength') },
+  'color-corrector': { saturation: scalar('saturation'), gamma: scalar('gamma'), gain: scalar('gain'), offset: scalar('offset') },
+};
+const NAMED_LABEL = (kind: SandboxVideoKind) => EFFECT_INFO[kind].name;
 
 /** The short plug-in name (`com.sonycreativesoftware:mirror` → `mirror`). */
 export const shortName = (plugin: string): string => plugin.replace(/^.*:/, '').toLowerCase();
@@ -175,8 +218,20 @@ export const shortName = (plugin: string): string => plugin.replace(/^.*:/, '').
  * Notes describe what was not carried over exactly.
  */
 export function mapVideoFx(fx: NativeFx, kind: SandboxVideoKind, notes: MapNote[]): Effect | null {
-  if (fx.layout !== 'ofx') return kind === 'invert' ? legacyInvert(fx) : kind === 'linear-blur' ? legacyLinearBlur(fx) : kind === 'border' ? legacyBorder(fx, notes) : null;
-  const rules = RULES[kind];
+  if (fx.layout !== 'ofx') return kind === 'invert' ? legacyInvert(fx) : kind === 'linear-blur' ? legacyLinearBlur(fx) : kind === 'border' ? legacyBorder(fx, notes) : legacyKind(fx.plugin) === kind ? mapLegacyFx(fx, notes) : null;
+  // By the names seen in projects, else (0.2.5) by the names VEGAS shows; a parameter in neither keeps the effect unmapped.
+  const named = NAMED[kind];
+  const exact = RULES[kind];
+  const rules: Record<string, Rule> = {};
+  for (const name of new Set([...Object.keys(fx.params), ...Object.keys(fx.keys)])) { const r = exact?.[name] ?? named?.[plain(name)]; if (r) rules[name] = r; }
+  if (!exact || (named && Object.keys(fx.params).some((n) => !exact[n]))) {
+    const strange = Object.keys(fx.params).filter((n) => !rules[n]);
+    if (!exact && (strange.length || !Object.keys(fx.params).length)) {
+      if (Object.keys(fx.params).length) notes.push({ code: 'fx-names-unknown', status: 'partial', title: `${NAMED_LABEL(kind)} stores parameters SandBox cannot place by name: kept, not rendered`, native: `${fx.plugin}: ${strange.slice(0, 6).join(', ')}` });
+      return null;
+    }
+    if (Object.keys(rules).some((n) => !exact?.[n])) notes.push({ code: 'fx-named', status: 'inferred', title: `${NAMED_LABEL(kind)}: parameters read by the names the file gives them (not seen in a project with known settings)`, native: fx.plugin });
+  }
   const params: Params = {};
   const anim: Channels = {};
   const native = fx.plugin;
@@ -192,6 +247,15 @@ export function mapVideoFx(fx: NativeFx, kind: SandboxVideoKind, notes: MapNote[
     const v = rule.read(value);
     if (v !== undefined) params[rule.id] = v;
     const keys = fx.keys[name];
+    if (keys?.length === 1 && rule.key) {
+      // One keyframe (0.2.5): the parameter is animated and has that value at every time, whatever its ordinary
+      // value says (OFX evaluates an animated parameter from its keys; VEGAS's legacy records do the same).
+      const only = rule.key(keys[0].value);
+      if (only !== undefined) {
+        if (v !== undefined && JSON.stringify(only) !== JSON.stringify(v)) notes.push({ code: 'fx-single-key', status: 'inferred', title: 'A parameter with one keyframe uses the keyframe\'s value, not the different ordinary one stored beside it', native: `${native}: ${name}` });
+        params[rule.id] = only;
+      }
+    }
     if (keys && keys.length > 1) {
       if (!rule.key) { notes.push({ code: 'fx-keys-static', status: 'partial', title: 'Keyframes of a parameter SandBox reads as part of another were not carried over (its first value is used)', native: `${native}: ${name}` }); continue; }
       const out: ParamKey[] = [];
@@ -207,6 +271,11 @@ export function mapVideoFx(fx: NativeFx, kind: SandboxVideoKind, notes: MapNote[
   }
   if (kind === 'spherize' && params.width !== undefined && params.height === undefined) params.height = params.width;
   if (kind === 'pixelate') params.proportional = false;
+  // Picture in Picture's one Scale keeps the proportions (Fixed Shape), which is also its mode when none is stored.
+  if (kind === 'picture-in-picture' && params.scaleX !== undefined && params.scaleY === undefined) {
+    params.scaleY = params.scaleX;
+    if (anim.scaleX) anim.scaleY = structuredClone(anim.scaleX);
+  }
   if (kind === 'color-corrector-secondary') secondarySelection(fx, params, notes);
   const unit = UNIT_NOTES[kind];
   if (unit) notes.push({ code: 'fx-units', status: 'inferred', title: unit, native });
@@ -250,8 +319,7 @@ function legacyLinearBlur(fx: NativeFx): Effect | null {
     const b = v.getFloat64(8, true);
     return Number.isFinite(a) && Number.isFinite(b) ? [((a % 360) + 360) % 360, Math.max(0, Math.min(1, b))] : undefined;
   };
-  const curves: Interp[] = ['linear', 'fast', 'slow', 'smooth', 'hold', 'sharp'];
-  const keys = fx.nativeKeys.map((k) => ({ time: k.time, interp: curves[k.curve] ?? 'linear', value: pair(k.data) }))
+  const keys = fx.nativeKeys.map((k) => ({ time: k.time, interp: curveInterp(k.curve).interp, value: pair(k.data) }))
     .filter((x): x is { time: number; interp: Interp; value: [number, number] } => !!x.value)
     .sort((a, b) => a.time - b.time).filter((x, i, a) => i === 0 || x.time !== a[i - 1].time);
   const first = keys[0]?.value ?? pair(fx.data);
@@ -304,8 +372,7 @@ function legacyBorder(fx: NativeFx, notes: MapNote[]): Effect | null {
     if (!type || !f.every(Number.isFinite)) return undefined;
     return { type, size: f[0], angle: ((f[1] % 360) + 360) % 360, color: [f[2], f[3], f[4], f[5]] };
   };
-  const curves: Interp[] = ['linear', 'fast', 'slow', 'smooth', 'hold', 'sharp'];
-  const keys = fx.nativeKeys.map((k) => ({ time: k.time, interp: curves[k.curve] ?? 'linear', value: read(k.data) }))
+  const keys = fx.nativeKeys.map((k) => ({ time: k.time, interp: curveInterp(k.curve).interp, value: read(k.data) }))
     .filter((x): x is { time: number; interp: Interp; value: NonNullable<ReturnType<typeof read>> } => !!x.value)
     .sort((a, b) => a.time - b.time).filter((x, i, a) => i === 0 || x.time !== a[i - 1].time);
   const first = keys[0]?.value ?? read(fx.data);
@@ -327,8 +394,7 @@ function legacyBorder(fx: NativeFx, notes: MapNote[]): Effect | null {
 /** The legacy Invert: one 64-bit amount per keyframe. */
 function legacyInvert(fx: NativeFx): Effect {
   const amount = (d: Uint8Array | undefined) => (d && d.length >= 8 ? new DataView(d.buffer, d.byteOffset, d.byteLength).getFloat64(0, true) : undefined);
-  const curves: Interp[] = ['linear', 'fast', 'slow', 'smooth', 'hold', 'sharp'];
-  const keys = fx.nativeKeys.map((key) => ({ time: key.time, interp: curves[key.curve] ?? 'linear', value: amount(key.data) })).filter((x): x is { time: number; interp: Interp; value: number } => x.value !== undefined && Number.isFinite(x.value));
+  const keys = fx.nativeKeys.map((key) => ({ time: key.time, interp: curveInterp(key.curve).interp, value: amount(key.data) })).filter((x): x is { time: number; interp: Interp; value: number } => x.value !== undefined && Number.isFinite(x.value));
   const value = keys[0]?.value ?? amount(fx.data) ?? 1;
   const e = createEffect('invert', { amount: Math.max(0, Math.min(1, value)) } as never);
   e.bypass = fx.bypass;
@@ -354,6 +420,12 @@ export const EXPRESS_DELAY = '00000001-0F56-11D2-9887-00A0C969725B';
 export const EXPRESS_CHORUS = '00000000-0F56-11D2-9887-00A0C969725B';
 export const EXPRESS_FLANGE = '00000004-0F56-11D2-9887-00A0C969725B';
 
+/** 0.2.5. */
+export const AMPLITUDE_MODULATION = 'FDB0D300-6F82-11D0-AEBC-00A0C9053912';
+export const SIMPLE_DELAY = '54F29260-79B1-11D0-AEBC-00A0C9053912';
+export const PARAMETRIC_EQ = 'A8448720-96FD-11D0-AEBC-00A0C9053912';
+export const GAPPER_SNIPPER = '3F901A20-79BE-11D0-AEBC-00A0C9053912';
+
 export const TRACK_NOISE_GATE = '869419DD-501F-11D3-8CDC-00C04F6B8E4C';
 export const TRACK_EQ = '8CB69A0A-10E8-11D2-9B89-00104B8D13C2';
 export const TRACK_COMPRESSOR = '23C9F225-40EC-11D2-9D36-00C04F8EDC1E';
@@ -364,7 +436,8 @@ export function audioFxKind(plugin: string): AudioEffect['kind'] | null {
   return g === DISTORTION ? 'distortion' : g === EXPRESS_DISTORTION ? 'express-distortion' : g === PITCH_SHIFT ? 'pitch-shift-fx'
     : g === TRACK_NOISE_GATE ? 'track-gate' : g === TRACK_EQ ? 'track-eq' : g === TRACK_COMPRESSOR ? 'track-compressor'
     : g === REVERB ? 'reverb' : g === SMOOTH_ENHANCE ? 'smooth-enhance' : g === CHORUS ? 'chorus' : g === VIBRATO ? 'vibrato'
-    : g === EXPRESS_DELAY ? 'express-delay' : g === EXPRESS_CHORUS ? 'express-chorus' : g === EXPRESS_FLANGE ? 'express-flange' : null;
+    : g === EXPRESS_DELAY ? 'express-delay' : g === EXPRESS_CHORUS ? 'express-chorus' : g === EXPRESS_FLANGE ? 'express-flange'
+    : g === AMPLITUDE_MODULATION ? 'amplitude-modulation' : g === SIMPLE_DELAY ? 'simple-delay' : g === PARAMETRIC_EQ ? 'parametric-eq' : g === GAPPER_SNIPPER ? 'gapper-snipper' : null;
 }
 
 /** A DirectX plug-in's settings record (format GUID first) as SandBox's effect; null when it cannot be read. */
@@ -376,6 +449,17 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
   const words = Math.floor(rec.length / 4);
   const r = (i: number): number | undefined => (i < words ? dv.getInt32(i * 4, true) : undefined);
   let fx: AudioEffect;
+  // Tempo sync (0.2.5): a note of VEGAS's list, its multiplier in thousandths, the switch.
+  const sync = (e: AudioEffect, prefix: string, noteAt: number, multiplierAt: number, onAt: number, name: string): void => {
+    const note = noteOf(r(noteAt) ?? -1);
+    const multiplier = (r(multiplierAt) ?? 0) / 1000;
+    const q = e.params as Params;
+    if (note && multiplier >= 0.001 && multiplier <= 100) { q[`${prefix}note`] = note; q[`${prefix}multiplier`] = multiplier; }
+    if ((r(onAt) ?? 0) <= 0) return;
+    if (!note || !(multiplier >= 0.001 && multiplier <= 100)) { notes.push({ code: 'tempo-sync', status: 'partial', title: `${name} synced to the tempo by a note SandBox does not know: its free setting is used`, native: name }); return; }
+    q[`${prefix}sync`] = true;
+    notes.push({ code: 'tempo-sync', status: 'inferred', title: `${name} synced to the tempo: the note and multiplier are carried over and follow this project's tempo (VEGAS's project tempo is not read from the file yet)`, native: name });
+  };
   const f32 = (i: number): number | undefined => (i < words ? dv.getFloat32(i * 4, true) : undefined);
   if (kind === 'track-gate') {
     // Attack (ms), release (ms), threshold (tenths of dB), the plug-in's own bypass word (BananaV's layout; the corpus holds VEGAS's defaults).
@@ -431,7 +515,36 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
       rate: r(7)! / 1000, depth: r(8)! / 100, attenuate: r(9) !== 0, cutoff: r(10)!, invertFeedback: r(11) !== 0,
     });
     if ((r(12) ?? 0) > 0) fx.bypass = true;
-    if ((r(15) ?? 0) > 0) notes.push({ code: 'chorus-sync', status: 'partial', title: 'Chorus synchronized to the tempo: its free rate is used (SandBox\'s Chorus has no tempo sync)', native: 'Chorus' });
+    sync(fx, '', 13, 14, 15, 'Chorus');
+  } else if (kind === 'amplitude-modulation') {
+    // Low-pass frequency and switch, stereo pan (%), blend, amplitude (tenths of dB), frequency (mHz), wet and dry
+    // (tenths of dB), the graph's point count and points (0–1000, 0…−100); bypass at byte 292, then tempo sync.
+    if (words < 9) return null;
+    const n = Math.min(32, Math.max(0, r(8)!));
+    const graph: number[] = [];
+    for (let k = 0; k < n; k++) { const x = r(9 + 2 * k); const y = r(10 + 2 * k); if (x === undefined || y === undefined) break; graph.push(x, y); }
+    fx = createAudioEffect(kind, {
+      lowFreq: r(0)!, lowPass: r(1) !== 0, pan: r(2)! / 100, blend: r(3) !== 0, amplitude: r(4)! / 10, frequency: r(5)! / 1000, wet: r(6)! / 10, dry: r(7)! / 10, ...(graph.length >= 4 ? { graph } : {}),
+    });
+    if ((r(73) ?? 0) > 0) fx.bypass = true;
+    sync(fx, '', 74, 75, 76, 'Amplitude Modulation');
+  } else if (kind === 'simple-delay') {
+    // Multiple, time (ms), decay (tenths of s), delay out, dry out (tenths of dB), bypass, then the time's and the decay's tempo sync.
+    if (words < 5) return null;
+    fx = createAudioEffect(kind, { multiple: r(0) !== 0, time: r(1)! / 1000, decay: r(2)! / 10, wet: r(3)! / 10, dry: r(4)! / 10 });
+    if ((r(5) ?? 0) > 0) fx.bypass = true;
+    sync(fx, '', 6, 7, 8, 'Simple Delay');
+    sync(fx, 'decay', 9, 10, 11, 'Simple Delay');
+  } else if (kind === 'parametric-eq') {
+    // Style, frequency (Hz), width (tenths of octaves), amount and output (tenths of dB), accuracy.
+    if (words < 5) return null;
+    fx = createAudioEffect(kind, {
+      style: PEQ_STYLES[r(0)!]?.[0] ?? 'band', frequency: r(1)!, width: r(2)! / 10, amount: r(3)! / 10, output: r(4)! / 10, accuracy: PEQ_ACCURACY[r(5) ?? 1]?.[0] ?? 'medium',
+    });
+  } else if (kind === 'gapper-snipper') {
+    // Frequency and length (ten-thousandths of Hz and s), fade (%), effect (0 inserts, 1 cuts).
+    if (words < 4) return null;
+    fx = createAudioEffect(kind, { frequency: r(0)! / 10000, length: r(1)! / 10000, fade: r(2)!, effect: r(3) === 1 ? 'snipper' : 'gapper' });
   } else if (kind === 'vibrato') {
     // Blend edges, semitones (hundredths), frequency (mHz), output (tenths of dB), the wave's point
     // count and its points (position 0–1000, speed −100–100); the bypass word at byte 276.

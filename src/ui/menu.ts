@@ -79,7 +79,9 @@ export function showMenu(x: number, y: number, items: (MenuItem | null)[], owner
   document.body.append(main.el);
   const r = main.el.getBoundingClientRect();
   main.el.style.left = `${Math.min(x, window.innerWidth - r.width - 4)}px`;
-  main.el.style.top = `${Math.min(y, window.innerHeight - r.height - 4)}px`;
+  // A menu taller than the window fills it and scrolls (styles.css).
+  main.el.style.top = `${Math.max(4, Math.min(y, window.innerHeight - r.height - 4))}px`;
+  main.el.addEventListener('scroll', closeSub);
   const onKey = (e: KeyboardEvent) => {
     const active = document.activeElement as HTMLButtonElement;
     const level: Level = sub && sub.el.contains(active) ? sub : main;

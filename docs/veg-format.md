@@ -144,6 +144,79 @@ The video track settings item holds the compositing mode at `0x64` and the level
 
 **0.2.2 research outcome:** the four track blocks are `0xB4` bytes each: mode −1, level 1.0, the class at `0x6C`, nothing else non-zero; no other chunk of the file names the class or holds compositor parameters. BananaV `b90f413` reads compositing modes 1, 2, 3 and 12 and treats every other number, −1 included, as Source Alpha; its compositor implementations (Displacement Map, Height Map, Bump Map) carry OFX-style identities, not this class. A web search for the GUID found nothing. The compositor stays unidentified: preserved and disclosed, never guessed.
 
+## Research notes (0.2.5)
+
+Evidence: the owner's controlled project `Deform Research.veg` (VEGAS Pro 18: twenty events of one picture, one control moved at a time) with VEGAS's own render of it and the original picture; the corpus, now with `New MAD VEG 3 Remake.veg` (VEGAS Pro 15); BananaV's tables for four more audio plug-ins (facts only).
+
+### Legacy Deform `{F4205AB4-E8C1-468F-9AD2-4FEB8DF04538}`: layout established
+
+112 bytes, little-endian. Every field below was isolated by the controlled project unless marked.
+
+| Offset | Type | Field |
+|---|---|---|
+| `0x00` | f64 | Amount, −1 … 1 |
+| `0x08` | u32 | Center image (0 or 1) |
+| `0x0C` | 4 × f32 | Background color as **blue, green, red, alpha**. A red one stores 0, 0, 1, 1 and a green one 0, 1, 0, 0.54; a blue one was not available, so the order as a whole is **inferred** (it is VEGAS's order in every other color record) |
+| `0x1C` | 4 bytes | Padding before the 8-byte numbers: whatever was in memory. These are the "anomalous background values" of TEOX; all 686 of its background colors are 0, 0, 0, 0 |
+| `0x20`, `0x28` | f64 | Shear horizontal, vertical |
+| `0x30` … `0x48` | f64 | Squeeze top, bottom, left, right |
+| `0x50` … `0x68` | f64 | Curve top, bottom, left, right |
+
+- **Precedence.** A record with keyframes plays its keyframes, each a whole 112-byte record; the ordinary settings beside them are the last edit. Event 20 of the controlled project has +1 there, −1 in the key at 0 and +1 in the key at 0.968 s (curve 0, linear); 475 of TEOX's 686 records differ from their key at 0. A key that cannot be read is never replaced by the ordinary settings.
+- **Reading.** Numbers outside −1 … 1 or a Center image other than 0 or 1 refuse the record (it stays kept). A background that is not a color gives transparent, reported, with the shape still carried; nothing is clamped into a visible color.
+- **Drawing (measured on the render).** The geometry of 0.2.2's Deform was right. What differed: VEGAS counts whole pixels (a pixel's centre is a whole number), fades to the background within a pixel of the picture's edges, and, except for a pair of equal squeezes, averages the source along the pixel's horizontal and vertical line (a step of one source pixel each). Luma PSNR against the render, event by event, 0.2.2's Deform → 0.2.5's (the app's own frames, `check_v025.py` part A): see [status.md](status.md). The undeformed events give 41–54 dB, the codec's own noise.
+- **What the render does not show:** a background color (no event has both a shape and a color), a negative Amount with a shape, several controls at once, Center image off with a squeeze or on with a curve, and a moving shape (event 20 animates Amount with no shape set). Which condition makes VEGAS read one point per pixel instead of averaging is inferred from two kinds of events.
+- **Corpus:** TEOX 685 events and the Video Output (673 of the kinds the render has, 13 combined or negative), X Goes Crazy one on a **track** ("Compress Vertically" at 0.24999).
+
+### Other legacy records read since 0.2.5 (all **inferred**, none compared with a render)
+
+| Class | Bytes | Fields |
+|---|---|---|
+| Swirl `B3A8C4CF`, Pinch/Punch `C8E20570` | 48 | f64 amount, f64 centre x, y (0 in all but two records; read as parts of the frame from its middle, y up), f64 scale horizontal, vertical, u32 proportional |
+| Threshold `C3062BE8` | 4 | f32 level (0.4, 0.5, 0.6 in the "40 %", "50 %", "60 %" presets) |
+| Wave `EC1A2314` | 48 | f64 vertical waves, horizontal waves, vertical amplitude, horizontal amplitude, vertical phase, horizontal phase (radians) |
+| TV Simulator `B892D510` | 64 | f64 detail zoom, aperture grill, interlacing, line sync, vertical sync, scan phasing, phosphorescence, static |
+| Light Rays `1EF9E213` | 104 | f64 source x, y, sensitivity, strength; u32 bound at `0x20`; f64 radius x, y, feather, tint red, green, blue, blend, noise |
+| Gradient Map `300F2F5F` | 304 | f64 blend, u32, u32 color count, then 32 bytes per color: 4 × f32 blue, green, red, alpha; f64 place; f64 (1.0, unknown). Stored in the order they were made, not by place |
+| Soft Contrast `0065ED0E` | varies | u32 length, then XML `<Softlight>`: Stretch, Strength (Contrast), Diffusion (half the control), LowTrim, HighTrim, Saturation and Hue (the tint), and `VignetteEffect` |
+| Film Effects `D9A65BA3` | 280 | f64 grain, u32 grayscale, f64 tint amount, f64 tint blue, green, red; then 32-byte particle entries (three f64 and a switch) whose order and units are not established: **partial** |
+| Newsprint `F32240A5` | 16 | f64 dot size, u32 type (0 in all 21 records, which VEGAS Pro 18 reports as Monochrome; other numbers are unknown), 4 bytes of padding |
+
+TV Simulator in New MAD VEG 3 Remake is animated (three records, seven keys); its preset name "Reset to None" says nothing about its settings.
+
+### OFX
+
+- **Picture in Picture** (`com.sonycreativesoftware:pictureinpicture`, New MAD VEG 3 Remake): Location (2D, y up), Scale, Angle, Opacity. 64 instances: 32 at (0.16, 0.843) and 32 at (0.84, 0.843), all Scale 0.333, Angle 0, Opacity 1; after Pan/Crop; no keys. Later releases add modes whose parameters no project here shows.
+- **Solid Color** (`…:solidcolor`): `Color` RGBA. The generator's own width and height (4096 × 2304 in a 1280 × 720 project) are now kept as the picture's size: its Pan/Crop, masks and effects before Pan/Crop are in its pixels. In New MAD VEG 3 Remake no event uses it (nor its legacy Text): both are only in the media list, and the report says so.
+- **Starburst** (`…:starburstvelvetmatter`): all eleven controls map to SandBox's corrected Starburst.
+- **Ids VEGAS Pro 18 lists** for the other new effects: `crop`, `levels`, `brightnessandcontrast`, `colorcorrector`, `chromakeyer`, `channelblend`, `blackandwhite`, `chromablur`, `sharpen`, `radialblur`, `testpattern`. No project here contains them, so their parameter names are unknown: a record is mapped only when every parameter it names is one of that effect's controls (reported inferred), otherwise it is kept.
+- **One keyframe:** a parameter with a single key has that key's value at every time; used where it differs from the ordinary value, reported inferred (no corpus record has one).
+
+### Native curve numbers
+
+One enumeration serves Pan/Crop, masks, Track Motion and the legacy effects' keyframes: 0 linear, 1 hold, 2 slow, 3 fast, 4 smooth, 5 sharp (`veg/curves.ts`). Until 0.2.4 the legacy effects' reader had another order; the corpus's legacy keys use only 0 and 2, which both read alike, so no import changes.
+
+### Master Bus (`72B8749D-14AB-4588-94A9-39343AEEF7CC`)
+
+In the list `220D2BE4…`. `0x0C` u32: 2 is the Master, 7 the Preview bus. `0x18` and `0x20` f64: the two faders (linear). New MAD VEG 3 Remake has 0.7943282127… in both, −2.0 dB; the other five projects 1.0. `0x5C` u32: mute (BananaV's reading; 0 everywhere). Read and applied since 0.2.5 (**inferred**: left before right, and the mute). The plug-in chain and automation that follow are not read: every project has none; known plug-in classes found there would be reported.
+
+### Audio (BananaV's tables, b90f413, facts only; no corpus record)
+
+32-bit little-endian words after the 16-byte format GUID.
+
+- **Amplitude Modulation** `FDB0D300-6F82-11D0-AEBC-00A0C9053912`: low-pass frequency, low-pass on, stereo pan (%), blend, amplitude (tenths of dB), frequency (mHz), wet, dry (tenths of dB), point count, points (0–1000, 0 … −100); word 73 bypass; 74 note, 75 multiplier (thousandths), 76 sync.
+- **Simple Delay** `54F29260-79B1-11D0-AEBC-00A0C9053912`: multiple, time (ms), decay (tenths of s), delay out, dry out (tenths of dB), bypass, then note, multiplier, sync for the time and again for the decay.
+- **Parametric EQ** `A8448720-96FD-11D0-AEBC-00A0C9053912`: style (low shelf, high shelf, band-pass, notch/boost), frequency (Hz), width (tenths of octaves), amount, output (tenths of dB), accuracy.
+- **Gapper/Snipper** `3F901A20-79BE-11D0-AEBC-00A0C9053912`: frequency and length (ten-thousandths of Hz and s), fade (%), effect (0 gapper, 1 snipper).
+- **Tempo sync** (Chorus words 13–15 and above): notes 0–17 from a 1/64 triplet to a dotted half, 18 measures. The note is applied at SandBox's project tempo; where VEGAS stores its project tempo is not established.
+
+### Still open
+
+- **Displacement Map** `A0EA25A6` in a Track FX chain (CoolVEGReplace; 48 bytes, four keys): a compositor class in an effect chain. Kept in its place, never moved into compositing.
+- **`2246E033`** (8, 88 bytes) and **`8EFD2490`** (1, 160 bytes) begin with the number 100. No NewBlue record of the corpus does, so nothing ties them to NewBlue. **`4F0EAA90`** (1) holds 32,770 bytes, preset "Psychadela 2". All kept.
+- **Pitch Shift with Preserve duration** (267): THE EPICNESS OF FLIPPY uses mode 19 ("Drums (tiny echo)") in all 264, −11 to +12 semitones, on events of one frame (33 ms) in the median, shorter than any stretch window; CoolVEGReplace uses mode 1 in three. SandBox keeps the mode and uses its own stretch. A VEGAS render of a few of them is what a closer match needs.
+- **Regions:** the marker record holds their length and number; no project here has one. They import as markers at their start, with the length kept.
+
 ## Research notes (0.2.4)
 
 Host evidence came from the owner's VEGAS Pro 18 inventory (`tools/vegas/SandBoxInventory.cs` version 1; the file stays private): plug-in names and UniqueIDs, the OFX parameter names, types and choice lists of the effects used in THE EPICNESS OF FLIPPY, the compositing mode VEGAS reports for each track, and occurrence counts per plug-in.
@@ -158,7 +231,7 @@ Host evidence came from the owner's VEGAS Pro 18 inventory (`tools/vegas/SandBox
 - **Test Pattern `{C55DDAF9…}`:** the generator's settings are one int32. CoolVEGReplace's three Test Pattern media store **5** with VEGAS's preset "Gradient" (it is the ninth preset, so the number is not the preset index). Only 5 → Gradient is mapped (inferred); other numbers stay unsupported.
 - **Legacy compositors** Displacement Map `{A0EA25A6…}` and Height Map `{784AC605…}`: names from the list; settings layouts not established. CoolVEGReplace has one Displacement Map record in a **Track FX** chain (48 bytes: two float64 1.0, then int32 0, 2, 1, 0, 1, 1, 1, 0; preset "Red Shifts Horizontally, Green Shifts Vertically"); it stays where it is, kept, not moved into compositing.
 - **DirectX audio layouts** (BananaV's tables, b90f413; 32-bit little-endian words after the 16-byte format GUID): Reverb `{607682E0…}` dry, reverb, early (tenths of dB), mode, style, decay (tenths of s), pre-delay (ms), bass cut, bass frequency, high cut, high frequency, bypass; Smooth/Enhance `{9E3E4540…}` operation, bypass; Chorus `{28D9F1E0…}` input, dry, chorus out (tenths of dB), size, feedback (%), invert, delay (tenths of ms), rate (mHz), depth (%), attenuate, frequency, invert feedback, bypass, period, multiplier (thousandths), tempo sync; Vibrato `{D6802BA0…}` blend, semitones (hundredths), frequency (mHz), output (tenths of dB), point count, points (0–1000, −100–100), bypass at byte 276; ExpressFX Delay `{00000001-0F56…}` mix (thousandths), delay (tenths of ms), decay (thousandths); ExpressFX Chorus `{00000000-0F56…}` size, rate (mHz), depth (%), mix (thousandths); ExpressFX Flange/Wah-Wah `{00000004-0F56…}` effect (0 flange, 2 wah-wah), rate (mHz, word 3), depth (%, word 4), mix (thousandths, word 7). Confirmed where the corpus holds VEGAS's defaults (Reverb −35/−20 dB, 2.5 s, 30 ms; Chorus −6/−4.4 dB, size 3, 40 ms). Every audio plug-in record of the four projects now maps.
-- **Busses:** each project has a list `220D2BE4-7FD3-11D2-8718-00C04F8EDB8A` holding an output-device chunk (`F1FF1C46…`, "Microsoft Sound Mapper") and two bus chunks (`72B8749D…`) named "Preview" and "Master", each with eight float64 1.0 (gains), the device name and a few floats 1.0. All four projects have the Master Bus at its defaults and no Master FX, so which field is the volume, mute or an FX chain cannot be told from the corpus; nothing is read (collection request in `tools/vegas/README.md`).
+- **Busses:** each project has a list `220D2BE4-7FD3-11D2-8718-00C04F8EDB8A` holding an output-device chunk (`F1FF1C46…`, "Microsoft Sound Mapper") and two bus chunks (`72B8749D…`) named "Preview" and "Master", each with eight float64 1.0 (gains), the device name and a few floats 1.0. All four projects have the Master Bus at its defaults and no Master FX, so which field is the volume, mute or an FX chain cannot be told from the corpus; nothing is read (collection request in `tools/vegas/README.md`). (Settled in 0.2.5, see above.)
 
 ## Research notes (0.2.3)
 

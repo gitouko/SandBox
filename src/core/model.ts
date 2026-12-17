@@ -288,6 +288,11 @@ export interface GeneratedSource {
   generator: GeneratorKind;
   params: Params;
   anim?: Channels;
+  /**
+   * The generated picture's own size in pixels where it is not the project's (0.2.5: imported
+   * generated media keep theirs). Pan/Crop, masks and effects before Pan/Crop work in it.
+   */
+  size?: [number, number];
 }
 
 export type VideoSource = { kind: 'media'; assetId: Id } | GeneratedSource;
@@ -383,6 +388,14 @@ export interface NativeRecord {
   mapped?: string;
   /** Carried by Re-evaluate Native Compatibility after the import (0.2.2), not by the import itself. */
   recovered?: boolean;
+  /**
+   * How far its settings were understood (0.2.5): 'inferred' (the meaning of something in it is not
+   * confirmed), 'partial' (part of it is not processed), 'unread' (an effect SandBox has, whose
+   * record could not be read). Absent: read directly, or a record from before 0.2.5.
+   */
+  read?: 'inferred' | 'partial' | 'unread';
+  /** Part of its settings was too large to keep (0.2.5): a later version cannot read it whole from here. */
+  cut?: boolean;
 }
 
 /** At most this many OFX keyframes are kept per native record. */
@@ -680,7 +693,16 @@ export interface OriginalImport {
   fingerprint?: { size: number; fnv1a: string };
   counts: { tracks: number; events: number; skipped: number; media: number };
   findings: OriginalFinding[];
+  /** The processing summary at the import (0.2.5; imports by earlier versions have none). */
+  summary?: ProcessingCounts;
 }
+
+/**
+ * Native processing instances (each effect on each event, track or output, each generator and
+ * custom compositor, once), by what became of them (0.2.5). `exact` would be the ones compared
+ * with a VEGAS render of the project itself.
+ */
+export interface ProcessingCounts { processed: number; inferred: number; partial: number; kept: number; unreadable: number }
 
 export interface OriginalFinding {
   code: string;
@@ -796,12 +818,15 @@ export function mediaTime(asset: Asset | undefined, s: Ticks): Ticks {
   return r < 0 ? r + asset.duration : r;
 }
 
-/** Displayed source size in pixels for Pan/Crop; generated media uses the frame size. */
+/** The range a generated picture's own size may have. */
+export const GENERATED_SIZE: [number, number] = [16, 8192];
+
+/** Displayed source size in pixels for Pan/Crop; generated media uses its own size or the frame's. */
 export function sourceSize(project: Project, e: VideoEvent): [number, number] {
   if (e.source.kind === 'media') {
     const v = project.assets[e.source.assetId]?.video;
     if (v) return [v.width, v.height];
-  }
+  } else if (e.source.size) return e.source.size;
   return [project.settings.width, project.settings.height];
 }
 

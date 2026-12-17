@@ -58,9 +58,10 @@ export function pack(kind: Kind024, q: Params, w: number, h: number): Packed {
       break;
     }
     case 'gradient-map': {
-      const n = Math.max(2, Math.min(5, Math.round(num(q.count, 2))));
-      const stops = [1, 2, 3, 4, 5].slice(0, n).map((i) => ({ pos: num(q[`p${i}`]), color: col(q[`c${i}`]) })).sort((a, b) => a.pos - b.pos);
-      stops.forEach((s, i) => { p[i] = s.pos; setC(i, s.color); });
+      const n = Math.max(2, Math.min(9, Math.round(num(q.count, 2))));
+      const stops = [1, 2, 3, 4, 5, 6, 7, 8, 9].slice(0, n).map((i) => ({ pos: num(q[`p${i}`]), color: col(q[`c${i}`]) })).sort((a, b) => a.pos - b.pos);
+      // Places in p[8…], colors in the elements (nine fit; before 0.2.5 five, in the colors).
+      stops.forEach((s, i) => { p[8 + i] = s.pos; el.push(...s.color); });
       p[5] = n; p[6] = num(q.blend, 1);
       break;
     }
@@ -84,7 +85,7 @@ export function pack(kind: Kind024, q: Params, w: number, h: number): Packed {
     case 'unsharp-mask': p[0] = num(q.amount); p[1] = blurSigma(num(q.radius) * longer * 0.2); p[2] = num(q.threshold); break;
     case 'pixelate': { const bw = Math.max(1, (num(q.horizontal) * w) / 10); p[0] = bw; p[1] = q.proportional === true ? bw : Math.max(1, (num(q.vertical) * w) / 10); break; }
     case 'glow': p[0] = num(q.threshold); p[1] = blurSigma(num(q.radius) * longer * 0.1); p[2] = num(q.intensity); setC(0, col(q.color)); break;
-    case 'film-effects': p[0] = num(q.grain); p[1] = num(q.jitter) * h * 0.01; p[2] = num(q.flicker); p[3] = num(q.specks); p[4] = num(q.lines); p[5] = num(q.tintAmount); setC(0, col(q.tint)); break;
+    case 'film-effects': p[0] = num(q.grain); p[1] = num(q.jitter) * h * 0.01; p[2] = num(q.flicker); p[3] = num(q.specks); p[4] = num(q.lines); p[5] = num(q.tintAmount); p[6] = q.grayscale === true ? 1 : 0; setC(0, col(q.tint)); break;
     case 'color-corrector-secondary': {
       const s = col(q.select);
       const [sh, ss, sl] = rgbToHsl([s[0], s[1], s[2]]);
@@ -175,13 +176,14 @@ export function pixel024(img: Picture, u: Packed, x: number, y: number, w: numbe
       if (s[3] <= 0) return [0, 0, 0, 0];
       const l = luma(s);
       const n = p[5];
-      let g = C(u, 0);
-      if (l >= p[n - 1]) g = C(u, n - 1);
+      const stop = (i: number) => u.el.slice(i * 4, i * 4 + 4) as RGBA;
+      let g = stop(0);
+      if (l >= p[8 + n - 1]) g = stop(n - 1);
       else for (let i = 0; i + 1 < n; i++) {
-        if (l >= p[i] && l <= p[i + 1]) {
-          const t = p[i + 1] - p[i] > 1e-6 ? (l - p[i]) / (p[i + 1] - p[i]) : 1;
-          const a = C(u, i);
-          const b = C(u, i + 1);
+        if (l >= p[8 + i] && l <= p[9 + i]) {
+          const t = p[9 + i] - p[8 + i] > 1e-6 ? (l - p[8 + i]) / (p[9 + i] - p[8 + i]) : 1;
+          const a = stop(i);
+          const b = stop(i + 1);
           g = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t];
           break;
         }
@@ -288,6 +290,7 @@ export function pixel024(img: Picture, u: Packed, x: number, y: number, w: numbe
       const s = straight(at(x, y + jy));
       if (s[3] <= 0) return [0, 0, 0, 0];
       const t = C(u, 0);
+      if (p[6] > 0.5) { const m = (s[0] + s[1] + s[2]) / 3; s[0] = m; s[1] = m; s[2] = m; }
       const l = luma(s);
       let c = [s[0] + (l * t[0] - s[0]) * p[5], s[1] + (l * t[1] - s[1]) * p[5], s[2] + (l * t[2] - s[2]) * p[5]];
       const fl = 1 + p[2] * 0.3 * (hash3(frame, 2, 11) - 0.5) * 2;

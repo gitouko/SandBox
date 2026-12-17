@@ -84,6 +84,8 @@ export interface PlayerDeps {
   compare?: () => number;
   /** Monitor-only listening adjustments (0.2.4): never part of the project's mix or a render. */
   monitor?: () => { mono: boolean; dim: number };
+  /** Whether the audio tracks are metered (0.2.5). */
+  trackMeters?: () => boolean;
 }
 
 /**
@@ -123,6 +125,7 @@ export class Player {
   audioMissing = false;
   /** Blocks mixed but not yet (all) heard, oldest first. */
   private pendingLevels: BlockLevels[] = [];
+  private pendingTracks: { frame: number; tracks: Map<string, [number, number]> }[] = [];
 
   private output: AudioOutput | null = null;
   private deps: PlayerDeps;
@@ -354,8 +357,22 @@ export class Player {
     };
   }
 
+  /** The same for each audio track (0.2.5): what it sent to the Master Bus in the blocks heard since the last call. Null when none. */
+  trackLevels(): Map<string, [number, number]> | null {
+    const out = this.output;
+    if (!this.playing || !out) { this.pendingTracks = []; return null; }
+    const now = out.audibleFrame();
+    let n = 0;
+    while (n < this.pendingTracks.length && this.pendingTracks[n].frame <= now) n++;
+    if (!n) return null;
+    const got = new Map<string, [number, number]>();
+    for (const b of this.pendingTracks.splice(0, n)) for (const [id, [l, r]] of b.tracks) { const g = got.get(id); got.set(id, g ? [Math.max(g[0], l), Math.max(g[1], r)] : [l, r]); }
+    return got;
+  }
+
   private stopTransport(): void {
     this.pendingLevels = [];
+    this.pendingTracks = [];
     this.playing = false;
     this.generation++;
     this.output?.stop();
@@ -389,7 +406,7 @@ export class Player {
       const r = new Float32Array(BLOCK);
       // A block that crosses the loop's end is mixed in two parts.
       let missing = false;
-      const meter = newMeter();
+      const meter = newMeter(this.deps.trackMeters?.() ?? false);
       const parts: [number, number][] = [];
       for (let i = 0; i < BLOCK;) {
         const s = this.projectSample(this.scheduledTo + i);
@@ -427,6 +444,7 @@ export class Player {
       this.audioMissing = missing;
       this.pendingLevels.push({ frame: this.startFrame + this.scheduledTo, out: outPeak, pre: meter.peak, over: meter.over, limited: meter.limited, monitor: mon });
       if (this.pendingLevels.length > 256) this.pendingLevels.shift();
+      if (meter.tracks) { this.pendingTracks.push({ frame: this.startFrame + this.scheduledTo, tracks: meter.tracks }); if (this.pendingTracks.length > 256) this.pendingTracks.shift(); }
       out.push(this.startFrame + this.scheduledTo, l, r);
       this.scheduledTo += BLOCK;
     }

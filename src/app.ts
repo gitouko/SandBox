@@ -28,6 +28,7 @@ import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.
 import { AUDIO_EFFECT_INFO, createAudioEffect, type AudioEffectKind } from './core/audioEffects.ts';
 import { GENERATOR_INFO, type GeneratorKind } from './core/generators.ts';
 import type { Params } from './core/params.ts';
+import type { Affine } from './core/motion.ts';
 import { FORMAT_VERSION, parseProjectFile, serializeProject, validateProject, validateTrackDefaults, type SessionInfo } from './core/projectFile.ts';
 import { TRANSITION_INFO, type TransitionSpec } from './core/transitions.ts';
 import { TICKS_PER_SECOND, floorToFrame, snapToFrame, stepFrames, type Ticks } from './core/time.ts';
@@ -45,7 +46,7 @@ import { readVeg } from './core/veg/read.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.4';
+export const APP_VERSION = '0.2.5';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -96,8 +97,8 @@ export interface Prefs {
   /** Dim: playback lowered by `dimDb` (never rendered). */
   monitorDim: boolean;
   dimDb: number;
-  /** Audio track headers show their meters. */
-  trackMeters: boolean;
+  /** Audio track headers show their meters (0.2.5). */
+  audioTrackMeters: boolean;
   /** Video Preview: its status bar of project, preview and display sizes and frame statistics. */
   previewStatusBar: boolean;
   /** Video Preview overlays (preview only, never rendered or in snapshots): a grid and safe areas. */
@@ -111,7 +112,7 @@ export const DEFAULT_PREFS: Prefs = {
   livePreview: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
   ignoreGrouping: false, autoRipple: false, rippleScope: 'tracks', bypassAudioFx: false,
   stretchTool: false, mediaView: 'grouped',
-  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, trackMeters: false,
+  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true,
   previewStatusBar: true, previewGrid: false, previewSafeAreas: false,
 };
 
@@ -160,6 +161,17 @@ function withoutAudioFx(p: Project): Project {
     bypassed.set(p, out);
   }
   return out;
+}
+
+/**
+ * Picture in Picture whose handles the preview shows (0.2.5): the one in the open effect window.
+ * Dragging a handle edits the same parameters through the same transaction as typing them.
+ */
+export interface PipTarget {
+  /** The settings at the cursor and the picture they are fractions of; null where it shows nothing (bypassed, the cursor outside). */
+  read: () => { params: Params; size: [number, number]; toFrame: Affine } | null;
+  edit: (label: string, patch: Params, final: boolean) => void;
+  cancel: () => void;
 }
 
 /** A change a window proposes before it is applied: a function of the committed project. */
@@ -222,6 +234,8 @@ export class App {
   private proposal: Proposal | null = null;
   /** The proposal applied to the committed project it was computed from. */
   private proposed: { base: Project; result: Project } | null = null;
+  /** The open effect window's Picture in Picture, for the preview's handles. */
+  pipTarget: PipTarget | null = null;
   private listeners = new Set<() => void>();
   private pending = false;
   private autosaveTimer = 0;
@@ -238,6 +252,7 @@ export class App {
       project: () => this.playProject(this.viewProject),
       metronome: () => (this.prefs.metronome ? { volume: this.prefs.metronomeVolume, accent: this.prefs.metronomeAccent } : null),
       monitor: () => ({ mono: this.prefs.monitorMono, dim: this.prefs.monitorDim ? 10 ** (this.prefs.dimDb / 20) : 1 }),
+      trackMeters: () => this.prefs.audioTrackMeters,
       compare: () => this.compareSplit,
       library: this.library,
       frames: this.frames,

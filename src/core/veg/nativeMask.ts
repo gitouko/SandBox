@@ -21,10 +21,10 @@
  *   (out when not negative), opacity is 1 — reported as inferred.
  */
 
-import type { AnchorKind, Interp, MaskAnchor, MaskFeather, MaskKey, MaskMode, MaskPath, NativeMask, PanMask } from '../model.ts';
+import type { AnchorKind, MaskAnchor, MaskFeather, MaskKey, MaskMode, MaskPath, NativeMask, PanMask } from '../model.ts';
 import type { Ticks } from '../time.ts';
 import { MAX_FEATHER, sameTopology } from '../mask.ts';
-import { NATIVE_CURVES } from './read.ts';
+import { curveInterp } from './curves.ts';
 import { unitsToTicks } from './units.ts';
 import type { CompatStatus } from './import.ts';
 
@@ -61,7 +61,7 @@ export function mapNativeMask(native: NativeMask, base: Ticks): { mask: PanMask;
     let time: Ticks;
     try { time = base + unitsToTicks(t); } catch { notes.add('invalid'); continue; }
     if (keys.length && keys[keys.length - 1].time === time) { notes.add('duplicate-time'); continue; }
-    const interp = (NATIVE_CURVES[k.curve] ?? 'linear') as Interp;
+    const interp = curveInterp(k.curve).interp;
     const paths: MaskPath[] = [];
     const pathIds = new Set<string>();
     for (const np of k.paths) {

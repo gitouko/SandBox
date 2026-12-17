@@ -107,6 +107,9 @@ test('THE EPICNESS OF FLIPPY imported by 0.2.2: Re-evaluate applies its 7 masks 
   // (0.2.4 maps effects 0.2.2 had no kinds for: as 0.2.2 saved, they are not there and their records unmapped.)
   const OLD_KINDS = new Set(['hsl', 'invert', 'vignette', 'color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'gaussian-blur', 'linear-blur', 'deform']);
   const OLD_AUDIO = new Set(['gain', 'pan', 'eq', 'distortion', 'express-distortion', 'pitch-shift-fx', 'track-gate', 'track-compressor', 'track-eq']);
+  const newOut = new Set((doc.project.outputEffects ?? []).filter((f: { kind: string }) => !OLD_KINDS.has(f.kind)).map((f: { id: string }) => f.id));
+  doc.project.outputEffects = (doc.project.outputEffects ?? []).filter((f: { id: string }) => !newOut.has(f.id));
+  for (const r of doc.project.native.records ?? []) if (newOut.has(r.mapped)) delete r.mapped;
   for (const t of doc.project.tracks) {
     if (t.audioEffects) {
       const gone = new Set(t.audioEffects.filter((f: { kind: string }) => !OLD_AUDIO.has(f.kind)).map((f: { id: string }) => f.id));

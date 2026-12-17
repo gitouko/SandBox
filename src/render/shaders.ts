@@ -624,6 +624,67 @@ void main() {
   if (u_usePick == 1) o = mix(texelFetch(u_orig, ivec2(gl_FragCoord.xy), 0), o, u_pick);
 }`;
 
+/**
+ * Wide blurs at a fraction of the size (0.2.5): the picture is averaged over blocks of `u_f`
+ * pixels (kind 0, with a margin so that what lies outside counts as it does at full size), blurred
+ * there by what is left of the sigma, and enlarged with a cubic B-spline (kind 1), whose own
+ * spread, like the blocks', is part of that sigma (`wideSigma`). An axis with factor 1 is left
+ * alone. Against the exact kernel the difference stays below a tenth of an 8-bit level (σ 120–292;
+ * the full-size shader, which thins its samples past 256 pairs, is up to 2.9 levels off at 292).
+ */
+export const WIDE = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D u_tex;
+uniform sampler2D u_orig;
+uniform int u_kind;
+uniform ivec2 u_f;
+uniform ivec2 u_m;       // the margin, in small pixels
+uniform ivec2 u_big;     // the picture's full size
+uniform int u_edge;      // outside the picture: 0 transparent, 1 the nearest edge pixel
+uniform vec4 u_pick;
+uniform int u_usePick;
+out vec4 o;
+vec4 spline(float t) {
+  float s = 1.0 - t;
+  return vec4(s * s * s, 4.0 - 6.0 * t * t + 3.0 * t * t * t, 4.0 - 6.0 * s * s + 3.0 * s * s * s, t * t * t) / 6.0;
+}
+void main() {
+  if (u_kind == 0) {
+    ivec2 a = (ivec2(gl_FragCoord.xy) - u_m) * u_f;
+    vec4 acc = vec4(0.0);
+    for (int y = 0; y < u_f.y; y++) for (int x = 0; x < u_f.x; x++) {
+      ivec2 p = a + ivec2(x, y);
+      if (u_edge == 0 && (p.x < 0 || p.y < 0 || p.x >= u_big.x || p.y >= u_big.y)) continue;
+      acc += texelFetch(u_tex, clamp(p, ivec2(0), u_big - 1), 0);
+    }
+    o = acc / float(u_f.x * u_f.y);
+    return;
+  }
+  vec2 at = gl_FragCoord.xy / vec2(u_f) + vec2(u_m) - 0.5;
+  ivec2 k = ivec2(floor(at));
+  vec2 t = at - vec2(k);
+  vec4 wx = u_f.x > 1 ? spline(t.x) : vec4(0.0, 1.0, 0.0, 0.0);
+  vec4 wy = u_f.y > 1 ? spline(t.y) : vec4(0.0, 1.0, 0.0, 0.0);
+  if (u_f.x == 1) k.x = int(gl_FragCoord.x) + u_m.x;
+  if (u_f.y == 1) k.y = int(gl_FragCoord.y) + u_m.y;
+  ivec2 top = textureSize(u_tex, 0) - 1;
+  vec4 acc = vec4(0.0);
+  for (int y = 0; y < 4; y++) {
+    if (wy[y] == 0.0) continue;
+    for (int x = 0; x < 4; x++) if (wx[x] != 0.0) acc += texelFetch(u_tex, clamp(k + ivec2(x - 1, y - 1), ivec2(0), top), 0) * (wx[x] * wy[y]);
+  }
+  o = acc;
+  if (u_usePick == 1) o = mix(texelFetch(u_orig, ivec2(gl_FragCoord.xy), 0), o, u_pick);
+}`;
+
+/** The share of σ² a Gaussian cut at ±3σ keeps (every blur here is cut there). */
+const CUT = 0.97334;
+/** The factor a wide blur works at: the largest power of two that leaves at least four small pixels of sigma (1: full size). */
+export const wideFactor = (sigma: number): number => (sigma >= 8 ? 2 ** Math.min(6, Math.floor(Math.log2(sigma / 4))) : 1);
+/** The sigma left to blur at factor `f` (small pixels): the blocks and the spline spread the rest. */
+export const wideSigma = (sigma: number, f: number): number => (f <= 1 ? sigma : Math.sqrt(Math.max(0, (sigma * sigma) / (f * f) - ((f * f - 1) / (12 * f * f) + 1 / 3) / CUT)));
+
 /** A halo: the coverage (alpha) of u_tex filled with a premultiplied color at an intensity. */
 export const HALO = `#version 300 es
 precision highp float;
@@ -741,13 +802,13 @@ void main() {
     if (s.a <= 0.0) { o = vec4(0.0); return; }
     float l = luma(s.rgb);
     int n = int(u_p[5]);
-    vec4 g = u_c[0];
-    if (l >= u_p[n - 1]) g = u_c[n - 1];
-    else for (int i = 0; i < 4; i++) {
+    vec4 g = u_el[0];
+    if (l >= u_p[8 + n - 1]) g = u_el[n - 1];
+    else for (int i = 0; i < 8; i++) {
       if (i + 1 >= n) break;
-      if (l >= u_p[i] && l <= u_p[i + 1]) {
-        float t = u_p[i + 1] - u_p[i] > 1e-6 ? (l - u_p[i]) / (u_p[i + 1] - u_p[i]) : 1.0;
-        g = mix(u_c[i], u_c[i + 1], t);
+      if (l >= u_p[8 + i] && l <= u_p[9 + i]) {
+        float t = u_p[9 + i] - u_p[8 + i] > 1e-6 ? (l - u_p[8 + i]) / (u_p[9 + i] - u_p[8 + i]) : 1.0;
+        g = mix(u_el[i], u_el[i + 1], t);
         break;
       }
     }
@@ -846,6 +907,7 @@ void main() {
     float jy = u_p[1] * (hash3(frame, 1, 11) - 0.5) * 2.0;
     vec4 s = straight(at(vec2(x, y + jy)));
     if (s.a <= 0.0) { o = vec4(0.0); return; }
+    if (u_p[6] > 0.5) s.rgb = vec3((s.r + s.g + s.b) / 3.0);
     float l = luma(s.rgb);
     vec3 c = s.rgb + (l * u_c[0].rgb - s.rgb) * u_p[5];
     float fl = 1.0 + u_p[2] * 0.3 * (hash3(frame, 2, 11) - 0.5) * 2.0;

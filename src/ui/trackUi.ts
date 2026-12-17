@@ -214,6 +214,7 @@ export function trackMenuItems(app: App, track: Track, hooks: TrackMenuHooks): (
       { label: 'Audio Track FX…', run: () => hooks.trackFx(id) },
       { label: 'Pan Type', run: () => {}, items: PAN_MODES.map((m) => ({ label: PAN_MODE_LABELS[m], checked: (track.panType ?? 'balance-0') === m, run: () => set(`Pan type: ${PAN_MODE_LABELS[m]}`, { panType: m }), title: 'How the static pan and the pan envelope move the sound' })) },
       { label: 'Reset Pan to Center', disabled: !track.pan, run: () => set('Reset pan', { pan: 0 }) },
+      { label: 'Show Track Meters', checked: app.prefs.audioTrackMeters, run: () => app.setPref('audioTrackMeters', !app.prefs.audioTrackMeters), title: 'Peak meters in every audio track\'s header (remembered on this computer)' },
     );
   }
   items.push(

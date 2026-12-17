@@ -30,6 +30,8 @@ import { curveAt, curvePoints } from './curves.ts';
 import { TICKS_PER_SECOND, type Ticks } from './time.ts';
 import { INFO_024, TIME_KINDS, isKind024, type Kind024 } from './effects024Info.ts';
 import { apply024 } from './effects024.ts';
+import { INFO_025, REVISED, RETIRED, TIME_KINDS_025, isKind025, upgradedParams, type Kind025 } from './effects025Info.ts';
+import { apply025 } from './effects025.ts';
 
 export type HslParams = { hue: number; saturation: number; lightness: number };
 export type InvertParams = { amount: number };
@@ -90,7 +92,7 @@ export type Effect = Instance<'hsl', HslParams> | Instance<'invert', InvertParam
   | Instance<'color-curves', ColorCurvesParams> | Instance<'convolution', ConvolutionParams> | Instance<'mirror', MirrorParams>
   | Instance<'spherize', SpherizeParams> | Instance<'bump-map', BumpMapParams>
   | Instance<'gaussian-blur', GaussianBlurParams> | Instance<'linear-blur', LinearBlurParams> | Instance<'deform', DeformParams>
-  | Instance<Kind024, Params>;
+  | Instance<Kind024, Params> | Instance<Kind025, Params>;
 
 export type EffectKind = Effect['kind'];
 export type EffectParams = Effect['params'];
@@ -105,7 +107,7 @@ export interface EffectInfo {
 export const STRAIGHT_CURVE = [0, 0, -0.2, 0, 0.2, 0.2, 1, 1, -0.2, -0.2, 0.2, 0];
 
 /** The format version that introduced each video effect (0.2.1's five are format 7). */
-export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8, ...Object.fromEntries(Object.keys(INFO_024).map((k) => [k, 10])) };
+export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8, ...Object.fromEntries(Object.keys(INFO_024).map((k) => [k, 10])), ...Object.fromEntries(Object.keys(INFO_025).map((k) => [k, 11])) };
 
 export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   hsl: {
@@ -212,7 +214,7 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
     defaults: { angle: 0, amount: 0.1 },
   },
   deform: {
-    name: 'Deform',
+    name: 'Deform (0.2.2)',
     params: [
       { id: 'amount', label: 'Amount', type: 'number', min: -1, max: 1, step: 0.001, digits: 3, help: 'How much of the deformation, and which way' },
       { id: 'centerImage', label: 'Center image', type: 'bool', help: 'Keep the picture\'s middle in the middle after deforming it' },
@@ -228,7 +230,29 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
     },
   },
   ...INFO_024,
+  ...INFO_025,
 };
+
+/**
+ * Retired effects (0.2.5): kinds whose processing was replaced by one with VEGAS's controls. They
+ * render as they did in the projects that have them, and are not offered for new work.
+ */
+export const isRetired = (kind: string): boolean => RETIRED.has(kind);
+/** The effect that replaced a retired one. */
+export const currentKind = (kind: string): EffectKind => (REVISED[kind] ?? kind) as EffectKind;
+
+/**
+ * A retired effect as its current version, on the user's request: same id, place and bypass.
+ * Deform keeps every setting and keyframe (the same controls); the others get the nearest values
+ * of the new controls at animation time `t`, without keyframes.
+ */
+export function upgradeEffect(fx: Effect, t: Ticks): Effect {
+  const up = upgradedParams(fx.kind, (fx.anim ? paramsAt(fx.params as Params, fx.anim, t) : fx.params) as Params);
+  if (!up) return fx;
+  const next = { ...createEffect(up.kind, up.params), id: fx.id, bypass: fx.bypass } as Effect;
+  if (up.kind === 'deform-2') return { ...next, params: createEffect(up.kind, fx.params).params, ...(fx.anim ? { anim: fx.anim } : {}) } as Effect;
+  return next;
+}
 
 export const isEffectKind = (k: unknown): k is EffectKind => typeof k === 'string' && Object.hasOwn(EFFECT_INFO, k);
 
@@ -337,7 +361,7 @@ export function effectParams<E extends Effect>(fx: E, t: Ticks): E['params'] {
  * jitter) also get the time in seconds (`time`), so each frame is always the same picture.
  */
 export function effectAt(fx: Effect, t: Ticks): Effect {
-  const timed = TIME_KINDS.includes(fx.kind);
+  const timed = TIME_KINDS.includes(fx.kind) || TIME_KINDS_025.includes(fx.kind);
   if (!fx.anim && !timed) return fx;
   const params = fx.anim ? effectParams(fx, t) : fx.params;
   return { id: fx.id, kind: fx.kind, bypass: fx.bypass, params: timed ? { ...params, time: t / TICKS_PER_SECOND } : params } as Effect;
@@ -795,6 +819,7 @@ export function applyImage(img: Picture, fx: Effect): Picture {
     return { w, h, px: out };
   }
   if (!fx.bypass && isKind024(fx.kind)) return apply024(img, fx.kind, fx.params as Params);
+  if (!fx.bypass && isKind025(fx.kind)) return apply025(img, fx.kind, fx.params as Params);
   if (!fx.bypass && fx.kind === 'linear-blur') {
     const line = linearBlurLine(fx.params, w, h);
     return line ? blurPass(img, line.dir, line.sigma) : { w, h, px: img.px.slice() };
