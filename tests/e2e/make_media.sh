@@ -31,4 +31,6 @@ ffmpeg -v error -y -f lavfi -i "aevalsrc='0.4*sin(2*PI*(220*t+0.5*t*t/60))*(0.6+
 # 0.2.4: an impulse (5 ms at 0.8, then silence) for stateful audio effects, and a left-only tone for monitoring.
 ffmpeg -v error -y -f lavfi -i "aevalsrc='if(lt(t,0.005),0.8,0)|if(lt(t,0.005),0.8,0)':s=48000" -t 2 -c:a pcm_s16le impulse.wav
 ffmpeg -v error -y -f lavfi -i "aevalsrc='0.5*sin(2*PI*440*t)|0':s=48000" -t 3 -c:a pcm_s16le left.wav
+# 0.2.6: bursts of a chord and noise at two levels, for dynamics, filters, modulation and restoration.
+ffmpeg -v error -y -f lavfi -i "aevalsrc='(0.03+0.5*lt(mod(t,0.5),0.25)*(0.4+0.6*lt(mod(t,1),0.5)))*(0.5*sin(2*PI*110*t)+0.35*sin(2*PI*660*t)+0.2*sin(2*PI*5200*t)+0.1*(random(0)*2-1))|(0.03+0.5*lt(mod(t,0.5),0.25)*(0.4+0.6*lt(mod(t,1),0.5)))*(0.5*sin(2*PI*110*t)+0.35*sin(2*PI*880*t)+0.2*sin(2*PI*5200*t)+0.1*(random(1)*2-1))':s=48000" -t 3 -c:a pcm_s16le bursts.wav
 echo "Test media written to $(pwd)"

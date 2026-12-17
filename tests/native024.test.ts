@@ -22,7 +22,7 @@ test('OFX identities: VEGAS\'s own vendors (old and new prefixes, with or withou
   const other = videoFxIdentity('ofx', 'com.borisfx:glow');
   assert.equal(other.source, 'unknown');
   assert.equal(other.sandbox, undefined);
-  assert.equal(videoFxIdentity('ofx', 'com.vegascreativesoftware:border').sandbox, 'border');
+  assert.equal(videoFxIdentity('ofx', 'com.vegascreativesoftware:border').sandbox, 'border-2');
   assert.equal(videoFxIdentity('ofx', 'com.vegascreativesoftware:newsprint').name, 'Newsprint');
   // 0.2.5: the corrected Starburst has VEGAS's controls (0.2.4's had others, so it was identified only).
   assert.equal(videoFxIdentity('ofx', 'com.sonycreativesoftware:starburstvelvetmatter').sandbox, 'starburst-2');
@@ -32,11 +32,11 @@ test('Legacy identities: Newsprint from VEGAS Pro 18; listed classes host-confir
   const n = videoFxIdentity('legacy', 'F32240A5-0996-475C-973A-BFCCF166E472');
   assert.equal(n.name, 'Newsprint (legacy)');
   assert.equal(n.source, 'host');
-  assert.equal(n.sandbox, 'newsprint');
+  assert.equal(n.sandbox, 'newsprint-2', 'the corrected effect (0.2.6)');
   assert.match(n.evidence ?? '', /Dot size VEGAS Pro 18 reports/);
   assert.equal(videoFxIdentity('legacy', 'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E').source, 'host');
   assert.equal(videoFxIdentity('legacy', 'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538').sandbox, 'deform-2', 'Deform: its layout read since the controlled project (0.2.5), as the corrected effect');
-  assert.equal(videoFxIdentity('legacy', '7F6B9FB2-61D8-4D24-999B-405396B27769').sandbox, 'border');
+  assert.equal(videoFxIdentity('legacy', '7F6B9FB2-61D8-4D24-999B-405396B27769').sandbox, 'border-2');
 });
 
 type Loose = { params: Record<string, any>; bypass: boolean; anim?: Record<string, unknown[]> };
@@ -46,7 +46,7 @@ const ofx = (plugin: string, params: NativeFx['params'], keys: NativeFx['keys'] 
 
 test('OFX mappings read VEGAS\'s parameter names, choice orders and lower-left positions', () => {
   const notes: MapNote[] = [];
-  const cc = mv(ofx('com.sonycreativesoftware:cookiecutter', { Color: [0, 0.082901, 1], Shape: 0, Method: 1, Feather: 0, Border: 0.168, RepeatX: 3, RepeatY: 3, Size: 0.210526, Center: [0.5, 0.25], StereoscopicDepth: 0 }), 'cookie-cutter', notes);
+  const cc = mv(ofx('com.sonycreativesoftware:cookiecutter', { Color: [0, 0.082901, 1], Shape: 0, Method: 1, Feather: 0, Border: 0.168, RepeatX: 3, RepeatY: 3, Size: 0.210526, Center: [0.5, 0.25], StereoscopicDepth: 0 }), 'cookie-cutter-2', notes);
   assert.deepEqual(cc.params.color, [0, 0.082901, 1, 1]);
   assert.equal(cc.params.shape, 'circle');
   assert.equal(cc.params.method, 'cut');
@@ -55,12 +55,13 @@ test('OFX mappings read VEGAS\'s parameter names, choice orders and lower-left p
   assert.ok(!notes.some((n) => n.code === 'fx-param-unmapped'), 'Stereoscopic depth 0 changes nothing');
   assert.ok(notes.some((n) => n.code === 'fx-units'));
   const depth: MapNote[] = [];
-  mv(ofx('com.sonycreativesoftware:cookiecutter', { StereoscopicDepth: 0.3 }), 'cookie-cutter', depth);
+  mv(ofx('com.sonycreativesoftware:cookiecutter', { StereoscopicDepth: 0.3 }), 'cookie-cutter-2', depth);
   assert.ok(depth.some((n) => n.code === 'fx-param-unmapped'));
-  const lf = mv(ofx('com.sonycreativesoftware:lensflare', { LightColor: [1, 1, 1], LightPosition: [0.5886956521739131, -0.28260869565217395], LensType: 3, Tint: 0, Intensity: 0.97, Blend: 1, Size: 1, Perspective: -0.0105 }), 'lens-flare', []);
+  const lf = mv(ofx('com.sonycreativesoftware:lensflare', { LightColor: [1, 1, 1], LightPosition: [0.5886956521739131, -0.28260869565217395], LensType: 3, Tint: 0, Intensity: 0.97, Blend: 1, Size: 1, Perspective: -0.0105 }), 'lens-flare-2', []);
   assert.equal(lf.params.lensType, 'standard');
-  assert.ok(Math.abs((lf.params.lightPosition as number[])[1] - 1.2826) < 1e-4);
-  const us = mv(ofx('com.sonycreativesoftware:unsharpmask', { Amount: -4, Radius: 0.084211, Threshold: 0 }), 'unsharp-mask', []);
+  // Counted from the frame's middle, its edges at ±1, up positive (0.2.6: where VEGAS's render of this very record has the light).
+  assert.deepEqual((lf.params.lightPosition as number[]).map((v) => Math.round(v * 1e4) / 1e4), [0.7943, 0.6413]);
+  const us = mv(ofx('com.sonycreativesoftware:unsharpmask', { Amount: -4, Radius: 0.084211, Threshold: 0 }), 'unsharp-mask-2', []);
   assert.equal(us.params.amount, -4, 'negative amounts are VEGAS\'s too');
   const px = mv(ofx('com.sonycreativesoftware:pixelate', { HorizontalPixelization: 0.75, VerticalPixelization: 0.5 }), 'pixelate', []);
   assert.deepEqual([px.params.horizontal, px.params.vertical, px.params.proportional], [0.75, 0.5, false]);
@@ -68,7 +69,7 @@ test('OFX mappings read VEGAS\'s parameter names, choice orders and lower-left p
   assert.equal(sp.params.amount, 0.48);
   const rp = mv(ofx('com.sonycreativesoftware:radialpixelate', { Center: [0.5, 0.5], Type: 1, Strength: 0.6 }), 'radial-pixelate', []);
   assert.equal(rp.params.type, 'circular');
-  const bd = mv(ofx('com.vegascreativesoftware:border', { Type: 1, Size: 1, Angle: 240, color: [0.7, 0.1, 0, 1], color_rgb: [0.7, 0.1, 0] }), 'border', []);
+  const bd = mv(ofx('com.vegascreativesoftware:border', { Type: 1, Size: 1, Angle: 240, color: [0.7, 0.1, 0, 1], color_rgb: [0.7, 0.1, 0] }), 'border-2', []);
   assert.deepEqual([bd.params.type, bd.params.size, bd.params.angle], ['beveled', 1, 240]);
 });
 
@@ -95,10 +96,11 @@ test('Legacy Border: type, size, angle and color from the record and its keyfram
     return b;
   };
   const fx: NativeFx = { plugin: '7F6B9FB2-61D8-4D24-999B-405396B27769', layout: 'legacy', bypass: true, params: {}, keys: {}, data: new Uint8Array(28), nativeKeys: [{ time: 0, curve: 0, data: rec(1, 1, 240, [0.73684, 0.14737, 0, 1]) }, { time: 1000, curve: 0, data: rec(1, 0.5, 240, [0.73684, 0.14737, 0, 1]) }] };
-  const e = mv(fx, 'border', []);
+  const e = mv(fx, 'border-2', []);
   assert.equal(e.params.type, 'beveled');
   assert.equal(e.params.angle, 240);
-  assert.ok(Math.abs((e.params.color as number[])[0] - 0.73684) < 1e-5);
+  // Blue first, like the other legacy colors (0.2.6: this record's pyramid is blue in VEGAS's render).
+  assert.deepEqual((e.params.color as number[]).map((v) => Math.round(v * 1e5) / 1e5), [0, 0.14737, 0.73684, 1]);
   assert.equal(e.bypass, true);
   assert.equal(e.anim?.size?.length, 2);
   assert.equal(e.anim?.angle, undefined);

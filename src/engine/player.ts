@@ -254,7 +254,7 @@ export class Player {
     try {
       if (!built.current) return false;
       if (mode === 'exact' && this.playing) return false;
-      this.deps.compositor.render(built.tracks, [p.settings.width, p.settings.height], this.deps.scale(), { output: built.output, quality: p.settings.quality, split: this.deps.compare?.() ?? 0 });
+      this.deps.compositor.render(built.tracks, [p.settings.width, p.settings.height], this.deps.scale(), { output: built.output, quality: p.settings.quality, studio: p.settings.videoLevels === 'studio', split: this.deps.compare?.() ?? 0 });
       this.lastRenderMs = performance.now() - t0;
       return true;
     } finally {

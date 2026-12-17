@@ -106,14 +106,18 @@ test('The other legacy records read their fields', () => {
   assert.deepEqual(Object.keys(wave.anim!), ['verticalPhase']);
   assert.ok(Math.abs(wave.anim!.verticalPhase[1].value - 0.5) < 1e-9, 'radians to turns');
   const tv = map(legacy('B892D510-9487-4022-B261-738123B55E47', f64s(1, 0, 0, 1, 1, 0, 0, 0), [[0, 2, f64s(1, 0.3, 0.8, 0.5, 1, 0, 0, 0.1)], [SECOND, 0, f64s(1, 0.3, 0.8, 1, 1, 0, 0, 0.1)]]))!;
-  assert.equal(tv.kind, 'tv-simulator-2');
+  assert.equal(tv.kind, 'tv-simulator-3');
+  assert.equal(tv.params.detailZoom, 0, 'stored as the size itself: 1 is no zoom (TV Simulator Research, 0.2.6)');
   assert.equal(tv.params.lineSync, 0.5, 'the key at 0, not the neutral ordinary settings beside it');
   assert.deepEqual(tv.anim!.lineSync.map((k) => k.value), [0.5, 1]);
   const swirl = new Uint8Array(48); swirl.set(f64s(-1, 0.1, 0.2, 1, 0.5)); swirl[40] = 1;
   const notes: MapNote[] = [];
   const s = map(legacy('B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E', swirl), notes)!;
-  assert.deepEqual([s.params.amount, s.params.center[0], s.params.center[1], s.params.width, s.params.height, s.params.proportional], [-1, 0.6, 0.3, 1, 0.5, true]);
-  assert.ok(notes.some((n) => n.code === 'legacy-center'));
+  assert.deepEqual([s.params.amount, s.params.center[0], s.params.center[1], s.params.width, s.params.height, s.params.proportional], [-1, 0.6, 0.7, 1, 0.5, true], 'the center counts down from the middle (0.2.6: two events of THE EPICNESS OF FLIPPY against VEGAS\'s render)');
+  assert.equal(s.kind, 'swirl-2');
+  assert.ok(!notes.some((n) => n.code === 'legacy-center'));
+  map(legacy('C8E20570-4059-4EDF-9CAE-EEF966DF3B19', swirl), notes);
+  assert.ok(notes.some((n) => n.code === 'legacy-center'), 'Pinch/Punch is read the same way, unconfirmed');
   // Gradient Map: the colors are stored as made, read by place.
   const g = new Uint8Array(304); const gd = new DataView(g.buffer);
   gd.setFloat64(0, 0.5, true); gd.setUint32(12, 3, true);
@@ -246,7 +250,7 @@ test('corpus: New MAD VEG 3 Remake: 4 tracks, 198 events, 64 Picture in Picture 
   const pip = fx.filter((f) => f.kind === 'picture-in-picture');
   const at = (x: number) => pip.filter((f) => Math.abs(f.params.location[0] - x) < 1e-6 && Math.abs(f.params.location[1] - 0.157) < 1e-6 && f.params.scaleX === f.params.scaleY && Math.abs(f.params.scaleX - 0.333) < 1e-6).length;
   assert.deepEqual([pip.length, at(0.16), at(0.84)], [64, 32, 32]);
-  const tv = fx.filter((f) => f.kind === 'tv-simulator-2');
+  const tv = fx.filter((f) => f.kind === 'tv-simulator-3');
   assert.equal(tv.length, 3);
   assert.equal(tv.reduce((n, f) => n + Math.max(0, ...Object.values(f.anim ?? {}).map((k) => k.length)), 0), 7, 'three records, seven keys');
   // The Solid Color is in the media list only: no event shows it, and the report says so.
@@ -292,6 +296,6 @@ test('corpus: what a partly read effect leaves out is named while the effect is 
   const named = (p: typeof project) => currentCompatibility(p)!.items.filter((i) => i.code === 'legacy-particles').map((i) => [i.status, i.count]);
   assert.deepEqual(named(project), [['partial', 1]]);
   // The render dialog lists it from here: gone with the effect, though the import's finding stays in the record.
-  const without = { ...project, tracks: project.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.type === 'video' ? { ...e, effects: e.effects.filter((f) => f.kind !== 'film-effects') } : e)) })) } as typeof project;
+  const without = { ...project, tracks: project.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.type === 'video' ? { ...e, effects: e.effects.filter((f) => f.kind !== 'film-effects-2') } : e)) })) } as typeof project;
   assert.deepEqual(named(without), []);
 });

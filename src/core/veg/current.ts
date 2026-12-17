@@ -32,7 +32,7 @@
 import type { Id, NativeRecord, OriginalFinding, OriginalImport, Project, TimelineEvent, Track } from '../model.ts';
 import type { CompatItem, CompatLocation, CompatStatus, ImportReport } from './import.ts';
 import { compositorIdentity, videoFxIdentity } from './catalog.ts';
-import { legacyKind } from './legacyFx.ts';
+import { COMPARED, legacyKind } from './legacyFx.ts';
 import { processingCounts, processingLines } from './summary.ts';
 import { COMPOSITE_LABELS } from '../compositing.ts';
 import { COMPOSITOR_INFO } from '../compositors.ts';
@@ -177,10 +177,11 @@ export function currentCompatibility(p: Project): CurrentReport | null {
         const inferred = identity?.source === 'inferred';
         // 0.2.5: legacy records read by their layout (Deform's was checked against a VEGAS render of controlled settings).
         const read = r.kind === 'video-fx' && r.layout !== 'ofx' && !!legacyKind(r.plugin);
-        const basis = inferred ? ' (identity inferred)' : read ? (identity?.sandbox === 'deform-2' ? ' (settings read from its record; its drawing compared with VEGAS on controlled settings)' : ' (settings read from its record, not compared with VEGAS renders)') : '';
+        const seen = COMPARED.has(identity?.sandbox ?? '');
+        const basis = inferred ? ' (identity inferred)' : read ? (seen ? ' (settings read from its record; its drawing compared with VEGAS renders)' : ' (settings read from its record, not compared with VEGAS renders)') : '';
         if (r.recovered) effects.recovered++; else effects.carried++;
-        if (r.read === 'partial' && r.layout !== 'ofx' && legacyKind(r.plugin) === 'film-effects') items.add('legacy-particles', 'partial', 'processing', `${r.name} (${scope}): its particles (dust, hairs, scratches and the like) are kept, not drawn`, loc, r.plugin);
-        items.add(r.recovered ? 'fx-recovered' : 'fx-carried', inferred || (read && identity?.sandbox !== 'deform-2') ? 'inferred' : 'implemented', 'processing', `${r.name} (${scope}): rendered by SandBox${r.recovered ? ' — recovered after the import' : ''}${basis}${r.bypass ? ', bypassed' : ''}`, loc, r.plugin);
+        if (r.read === 'partial' && r.layout !== 'ofx' && legacyKind(r.plugin) === 'film-effects-2') items.add('legacy-particles', 'partial', 'processing', `${r.name} (${scope}): its particles (dust, hairs, scratches and the like) are kept, not drawn`, loc, r.plugin);
+        items.add(r.recovered ? 'fx-recovered' : 'fx-carried', inferred || (read && !seen) ? 'inferred' : 'implemented', 'processing', `${r.name} (${scope}): rendered by SandBox${r.recovered ? ' — recovered after the import' : ''}${basis}${r.bypass ? ', bypassed' : ''}`, loc, r.plugin);
       } else if (r.mapped) {
         effects.removed++;
         items.add('fx-removed', 'preserved', 'processing', `${r.name} (${scope}): carried over, since removed from its chain (the native settings stay kept)`, loc, r.plugin);

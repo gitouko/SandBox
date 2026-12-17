@@ -34,7 +34,7 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
-import { isRetimed, sourceTime } from '../core/model.ts';
+import { isRetimed, loopPeriod, sourceTime } from '../core/model.ts';
 import { audibleTracks, audioFadeGain, audioFadeWindows, audioParts, eventFades, eventsInRange, type Fades } from '../core/timeline.ts';
 import { withTempo } from '../core/tempo.ts';
 import { activeChain, applyAudioChain, chainAhead, chainHistory, panCenterIsIdentity, panInto, statefulChain, type AudioEffect } from '../core/audioEffects.ts';
@@ -43,7 +43,7 @@ import { masterActive, masterChain, masterGain } from '../core/master.ts';
 import { TICKS_PER_SECOND, sampleTicks, type Ticks } from '../core/time.ts';
 import type { PcmCache } from './pcm.ts';
 import { needsRun, runReady, runReadyEnd, type PitchCache } from './pitch.ts';
-import { fallbackFx, type EventFxCache } from './eventFx.ts';
+import { dryPast, fallbackFx, type EventFxCache } from './eventFx.ts';
 
 /** Peaks above this level (−1 dBFS) are softly limited toward full scale. */
 const CLIP_KNEE = 0.891;
@@ -128,7 +128,7 @@ export function chainLengths(sr: number, history: number, ahead = 0): Lengths {
   const blocks = Math.min(4, Math.max(1, Math.ceil(history / EQ_SEGMENT)));
   return { seg: EQ_SEGMENT * blocks * sr, pre: Math.round(Math.max(EQ_PREROLL, history) * sr), xf: Math.round(EQ_CROSSFADE * sr), post: ahead };
 }
-const lengthsOf = (sr: number, chain: readonly AudioEffect[] | undefined): Lengths => chainLengths(sr, chainHistory(chain), chainAhead(chain));
+const lengthsOf = (sr: number, chain: readonly AudioEffect[] | undefined): Lengths => chainLengths(sr, chainHistory(chain), chainAhead(chain, sr));
 
 /** A track's chain with its tempo-synced settings at the project's tempo (0.2.5). */
 const chainOfTrack = (p: Project, track: Track): AudioEffect[] | undefined => withTempo(track.audioEffects, p.settings);
@@ -172,20 +172,22 @@ export function neededAudio(p: Project, pcm: PcmCache, t0: Ticks, t1: Ticks): Ne
   for (const [x, y] of wide.values()) { u0 = Math.min(u0, x); u1 = Math.max(u1, y); }
   for (const { event: e, track } of audioParts(p, u0, u1)) {
     const [r0, r1] = wide.get(track) ?? [t0, t1];
-    if (e.start >= r1 || e.start + e.length <= r0) continue;
     const rate = pcm.rateOf(e.source.assetId);
     if (!rate || needsRun(e)) continue;
+    const past = dryPast(p, track, e);
+    if (e.start >= r1 || e.start + e.length + past <= r0) continue;
     const a = sourceTime(e, Math.max(r0, e.start));
-    const b = sourceTime(e, Math.min(r1, e.start + e.length));
+    const b = sourceTime(e, Math.min(r1 + past, e.start + e.length + past));
     let [s0, s1] = a <= b ? [a, b] : [b, a + 1];
     const asset = p.assets[e.source.assetId];
-    if (asset?.loop && asset.duration > 0) {
-      const d = asset.duration;
+    const d = loopPeriod(asset);
+    if (d > 0) {
       const w0 = ((s0 % d) + d) % d;
       // Within one pass through the file: that part; across a wrap: the whole file.
       [s0, s1] = w0 + (s1 - s0) <= d ? [w0, w0 + (s1 - s0)] : [0, d];
     }
-    out.push({ assetId: e.source.assetId, i0: Math.floor((s0 * rate) / TICKS_PER_SECOND) - HALF_TAPS, i1: Math.ceil((s1 * rate) / TICKS_PER_SECOND) + HALF_TAPS + 1 });
+    const lead = asset?.audio?.lead ?? 0;
+    out.push({ assetId: e.source.assetId, i0: Math.floor((s0 * rate) / TICKS_PER_SECOND) + lead - HALF_TAPS, i1: Math.ceil((s1 * rate) / TICKS_PER_SECOND) + lead + HALF_TAPS + 1 });
   }
   return out;
 }
@@ -324,8 +326,9 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: Event
   const cut = sameRate && speed === 1 ? 0.5 : (CUTOFF * Math.min(1, sr / rate)) / speed;
   const table = kernel(cut);
   const asset = p.assets[assetId];
-  const loop = !run && asset?.loop ? asset.duration : 0;
-  const shift = run ? run.i0 : 0;
+  const loop = run ? 0 : loopPeriod(asset);
+  // A run starts at its own first sample; the file's sound starts after its encoder's silence.
+  const shift = run ? run.i0 : -(asset?.audio?.lead ?? 0);
   let cached: ReturnType<PcmCache['chunkAt']> = null;
   const whole = run ? { chunk: { l: run.l, r: run.r, lastUsed: 0 }, base: 0 } : null;
   const chunkFor = (i: number): ReturnType<PcmCache['chunkAt']> => {

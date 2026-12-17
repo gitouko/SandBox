@@ -7,7 +7,9 @@ Replace Media dialog in both builds and compared, and this build's render of it 
 the owner's 0.1.2 render of it.
 
 Usage: check_legacy.py [path to the 0.1.2 build, default /tmp/baseline/dist012]
-The 0.1.2 build is made from revision 2abc6cb with `npm ci && npm run build`."""
+The 0.1.2 build is made from revision 2abc6cb with `npm ci && npm run build`. Without the owner's
+replacement file clipA.mp4 stands in for it (both builds still have to agree); comparisons with an
+owner's render that is absent are skipped, and said."""
 import urllib.parse, base64, functools, hashlib, http.server, json, os, subprocess, sys, threading, time
 import numpy as np
 from playwright.sync_api import sync_playwright
@@ -19,6 +21,7 @@ ANALYZE_ONLY = '--analyze' in sys.argv
 if ANALYZE_ONLY: sys.argv.remove('--analyze')
 OLD = sys.argv[1] if len(sys.argv) > 1 else '/tmp/baseline/dist012'
 NEW = harness.DIST
+OTHER = next(n for n in ('funny rage 2020 480p.mp4', 'clipA.mp4') if os.path.exists(os.path.join(MEDIA, n)))
 TPS = 141120000
 failures = []
 
@@ -46,8 +49,8 @@ FRAME = """async () => { const px = window.sandbox.app.compositor.readPixels();
   const d = new Uint8Array(await crypto.subtle.digest('SHA-256', px)); let hex = ''; for (const b of d) hex += b.toString(16).padStart(2, '0');
   const s = []; for (let i = 0; i < px.length; i += 4 * 211) s.push(px[i], px[i + 1], px[i + 2], px[i + 3]);
   return { hash: hex, sample: s, n: px.length }; }"""
-REPLACE = """async () => { const { app, workspace } = window.sandbox;
-  const file = new File([await (await fetch('/test-media/funny rage 2020 480p.mp4')).blob()], 'funny rage 2020 480p.mp4', { lastModified: 1700000000000 });
+REPLACE = """async (other) => { const { app, workspace } = window.sandbox;
+  const file = new File([await (await fetch('/test-media/' + other)).blob()], other, { lastModified: 1700000000000 });
   window.showOpenFilePicker = async () => [{ kind: 'file', name: file.name, getFile: async () => file }];
   const asset = Object.values(app.project.assets)[0];
   workspace.media.onReplace(asset); }"""
@@ -115,6 +118,8 @@ def analyze(results):
         a0, a1 = audio(f_old), audio(f_new)
         ad = float(np.abs(a0 - a1).max()) if a0.shape == a1.shape else 999
         check(f'{kind}: 0.1.3 renders the same decoded audio as 0.1.2', a0.shape == a1.shape and ad == 0, f'{a0.shape} / {a1.shape}, largest difference {ad}')
+        if not os.path.exists(os.path.join(MEDIA, baseline)) or (kind == 'replaced-render' and not OTHER.startswith('funny')):
+            print(f'SKIP {kind}: {baseline} is not here'); continue
         vb, v1 = small(os.path.join(MEDIA, baseline)), small(f_new)
         d = [float(np.abs(x.astype(np.int16) - y).mean()) for x, y in zip(vb, v1)]
         check(f"{kind}: matches the owner's 0.1.2 render ({baseline}) frame by frame within encoder differences", len(vb) == len(v1) and max(d) < 6, f'{len(vb)} / {len(v1)} frames, mean abs difference median {np.median(d):.2f}, max {max(d):.2f}')
@@ -149,11 +154,11 @@ else:
             t0 = time.time()
             results[(build, 'render')] = render(page, f'legacy-{build}.mp4')
             print(f'{build} render: {results[(build, "render")][0]} in {time.time() - t0:.0f} s', flush=True)
-            page.evaluate(REPLACE)
+            page.evaluate(REPLACE, OTHER)
             page.wait_for_selector('.dialog button.primary:not([disabled])', timeout=60000)
             page.locator('.dialog button.primary').click()
             page.wait_for_function("() => !document.querySelector('.dialog')")
-            page.wait_for_function("() => Object.values(window.sandbox.app.project.assets).some((a) => a.name.startsWith('funny'))")
+            page.wait_for_function("(n) => Object.values(window.sandbox.app.project.assets).some((a) => a.name === n)", arg=OTHER)
             results[(build, 'replaced')] = all_frames(page, 304)
             results[(build, 'replaced-render')] = render(page, f'legacy-{build}-replaced.mp4')
             errs = [l for l in logs if l.startswith('pageerror') or l.startswith('error')]
@@ -162,7 +167,7 @@ else:
 
     for fx in fixtures:
         compare(fx, results[('0.1.2', fx)], results[('0.1.3', fx)])
-    compare('media replaced by funny rage 2020 480p.mp4', results[('0.1.2', 'replaced')], results[('0.1.3', 'replaced')])
+    compare(f'media replaced by {OTHER}', results[('0.1.2', 'replaced')], results[('0.1.3', 'replaced')])
 
 analyze(results)
 

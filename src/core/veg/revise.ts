@@ -1,0 +1,317 @@
+/**
+ * Re-evaluate Native Compatibility, the second half (0.2.6): corrections of what an earlier
+ * SandBox already made of a VEGAS project. Opening a project never makes them; the person chooses
+ * which, sees them first, and gets them as one undo step.
+ *
+ * Every correction is made only where the project still has exactly what the import put there.
+ * What was edited since, moved to other settings or removed stays as it is and is counted
+ * (`edited`); an event that was split, trimmed or moved is still the import's as long as its
+ * pieces read the media where the import placed it.
+ *
+ * Three sources, from what the project itself keeps to what it does not:
+ * - the project: effects whose processor was corrected (from their native records), and framing
+ *   of replaced media whose aspect is not maintained;
+ * - its located media: how long a looping file repeats, and how far into an AAC file VEGAS starts;
+ * - the original .veg file, chosen again by the person and only read: source positions of events
+ *   with a playback rate, velocity envelopes, resampling, keyframes of Color Curves the earlier
+ *   versions could not read, and the native values behind them. Its events are matched by their native
+ *   numbers; a number that two events share is not used, and a file that is not this project's
+ *   is refused.
+ */
+
+import { VEGAS_AAC_LEAD, sourceTime, type Asset, type AudioEvent, type Id, type NativeRecord, type Project, type TimelineEvent, type Track, type VideoEvent } from '../model.ts';
+import { currentKind, isRetired } from '../effects.ts';
+import { REVISED_AUDIO, isRevisedAudio, type AudioEffect } from '../audioEffects.ts';
+import type { Channels, Params, ParamValue } from '../params.ts';
+import { TICKS_PER_SECOND, snapToFrame, type Ticks } from '../time.ts';
+import { videoFxIdentity } from './catalog.ts';
+import { EDGE_UNITS, unitsToTicks } from './import.ts';
+import { fromRecord, mapAudioFx, mapVideoFx, type MapNote } from './nativeFx.ts';
+import { readingOf } from './summary.ts';
+
+export type RevisionPart = 'effects' | 'levels' | 'framing' | 'edges' | 'sound' | 'timing' | 'velocity' | 'resample' | 'curves';
+export const REVISION_PARTS: readonly { id: RevisionPart; label: string; help: string; file?: boolean }[] = [
+  { id: 'effects', label: 'Corrected effects', help: 'TV Simulator, Newsprint, Film Effects, Pitch Shift and the other effects whose processing was corrected, with the settings the native project gives them' },
+  { id: 'levels', label: 'Video levels', help: 'Effects work on video whose black is 16 and white 235, as in VEGAS\'s legacy 8-bit projects; pictures without effects look the same. A setting in Project Properties', file: true },
+  { id: 'framing', label: 'Framing of replaced media', help: 'Pan/Crop without Maintain aspect ratio follows the shape of the media now in its place, as VEGAS\'s does' },
+  { id: 'edges', label: 'Pictures a few microseconds off their frame', help: 'Events placed one after another add up the rounding of their lengths; VEGAS shows them on the frame they stand for, earlier versions one frame later' },
+  { id: 'sound', label: 'Loops and the start of AAC sound', help: 'Looping media repeats by its picture\'s length, and AAC sound starts as far into its file as VEGAS starts it' },
+  { id: 'timing', label: 'Source positions of events with a playback rate', help: 'The place in the media where VEGAS starts them', file: true },
+  { id: 'velocity', label: 'Velocity envelopes', help: 'Events whose speed follows an envelope', file: true },
+  { id: 'resample', label: 'Smart resample', help: 'Frames mixed as VEGAS mixes them, with each event\'s own switch; events that did not come from the file stay as they are', file: true },
+  { id: 'curves', label: 'Color Curves', help: 'Steep handles, which earlier versions shortened; with the .veg file also their keyframes, which they could not read' },
+];
+
+export interface RevisionOptions {
+  parts: ReadonlySet<RevisionPart>;
+  /** The project's .veg file, imported again by this version. */
+  original?: Project;
+  /** What the located media say of themselves, by asset. */
+  media?: ReadonlyMap<Id, { videoDuration?: Ticks; unstatedLead?: boolean }>;
+}
+
+export interface RevisionResult {
+  project: Project;
+  /** Changes made, by part and then by name. */
+  changed: Map<RevisionPart, Map<string, number>>;
+  /** Left alone because they were edited since the import. */
+  edited: Map<RevisionPart, number>;
+  notes: MapNote[];
+  /** With the original file: how many native events were found in it, could not be, or share their number. */
+  matched?: { events: number; missing: number; ambiguous: number };
+}
+
+/** `EDGE_UNITS` in ticks. */
+const EDGE = unitsToTicks(EDGE_UNITS);
+
+/** Why a chosen .veg file cannot serve a project; null when it can. */
+export function originalProblem(p: Project, original: Project): string | null {
+  const numbers = new Set(original.tracks.flatMap((t) => t.events.map((e) => e.native?.id)).filter(Boolean));
+  const own = p.tracks.flatMap((t) => t.events).filter((e) => e.native?.id);
+  if (!own.length) return 'This project holds no event that came from a VEGAS project.';
+  const found = own.filter((e) => numbers.has(e.native!.id)).length;
+  return found * 2 < own.length ? `This is not the VEGAS project this one came from: it holds ${found} of its ${own.length} events.` : null;
+}
+
+/** Equal within what saving and reading keep. */
+function same(a: unknown, b: unknown): boolean {
+  if (typeof a === 'number' && typeof b === 'number') return Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(a), Math.abs(b));
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => same(v, b[i]));
+  return a === b;
+}
+
+/** What a control of a corrected effect was in the version before it: its name there and its value. The rest are the same. */
+const BEFORE: Record<string, Record<string, (v: ParamValue) => [string, ParamValue]>> = {
+  // The size itself (1 for none) was read as if it were the control's 0 to 100 %.
+  'tv-simulator-2': { detailZoom: (v) => ['detailZoom', Math.min(1, 1 + 3 * Number(v))] },
+  // A moved center was read as up from the middle; it counts down.
+  swirl: { center: (v) => ['center', [(v as number[])[0], 1 - (v as number[])[1]]] },
+  'pinch-punch': { center: (v) => ['center', [(v as number[])[0], 1 - (v as number[])[1]]] },
+  // The center's 0 to 1 reaches half a frame past each edge; a light's place counts from the middle; a legacy border's color is blue first.
+  spherize: { center: (v) => ['center', (v as number[]).map((x) => (x + 0.5) / 2)] },
+  'lens-flare': { lightPosition: (v) => ['lightPosition', [2 * (v as number[])[0] - 1, 2 * (v as number[])[1]]] },
+  border: { color: (v) => ['color', [(v as number[])[2], (v as number[])[1], (v as number[])[0], (v as number[])[3]]] },
+  'film-effects': { tint: (v) => ['tintAmount', v], color: (v) => ['tint', v] },
+};
+type AnyFx = { kind: string; params: object; anim?: Channels };
+type ChainFx = AnyFx & { id: Id; bypass: boolean };
+
+/** Whether an effect of an earlier version still has what its import read from the record that now reads as `now`. */
+function untouched(old: AnyFx, now: AnyFx): boolean {
+  const rename = (id: string, v: ParamValue): [string, ParamValue] => BEFORE[old.kind]?.[id]?.(v) ?? [id, v];
+  const have = old.params as Params;
+  for (const [id, v] of Object.entries(now.params as Params)) {
+    const [was, value] = rename(id, v);
+    if (was in have && !(old.anim?.[was]?.length) && !same(have[was], value)) return false;
+  }
+  const expected = new Map(Object.entries(now.anim ?? {}).filter(([, k]) => k?.length).map(([id, keys]) => [rename(id, keys![0].value)[0], keys!.map((k) => ({ ...k, value: rename(id, k.value)[1] }))]));
+  const own = Object.entries(old.anim ?? {}).filter(([, k]) => k?.length);
+  if (own.length !== [...expected.keys()].filter((id) => id in have).length) return false;
+  return own.every(([id, keys]) => {
+    const want = expected.get(id);
+    return !!want && want.length === keys!.length && keys!.every((k, i) => k.time === want[i].time && k.interp === want[i].interp && same(k.value, want[i].value));
+  });
+}
+
+/** Settings and keyframes alike. */
+const alike = (a: AnyFx, b: AnyFx): boolean => untouched(a, b) && Object.keys(a.anim ?? {}).length === Object.keys(b.anim ?? {}).length;
+/** The effect held at each of its keyframes. */
+function heldKeys(x: AnyFx): AnyFx[] {
+  const times = [...new Set(Object.values(x.anim ?? {}).flatMap((keys) => keys!.map((k) => k.time)))];
+  return times.map((t) => ({ kind: x.kind, params: { ...x.params, ...Object.fromEntries(Object.entries(x.anim!).map(([id, keys]) => [id, (keys!.find((k) => k.time === t) ?? keys![0]).value])) } }));
+}
+/** A curve's handles cut to the graph's height, as every version before 0.2.6 read them. */
+const short = (v: ParamValue): ParamValue => (Array.isArray(v) && v.length % 6 === 0 ? (v as number[]).map((x, i) => (i % 6 > 1 ? Math.max(-1, Math.min(1, x)) : x)) : v);
+const shortHandles = (x: AnyFx): AnyFx => ({
+  ...x, params: Object.fromEntries(Object.entries(x.params).map(([id, v]) => [id, short(v as ParamValue)])),
+  ...(x.anim ? { anim: Object.fromEntries(Object.entries(x.anim).map(([id, keys]) => [id, keys!.map((k) => ({ ...k, value: short(k.value) }))])) } : {}),
+});
+
+export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult {
+  const changed: RevisionResult['changed'] = new Map();
+  const edited: RevisionResult['edited'] = new Map();
+  const notes: MapNote[] = [];
+  const did = (part: RevisionPart, name: string, n = 1) => { const m = changed.get(part) ?? new Map<string, number>(); m.set(name, (m.get(name) ?? 0) + n); changed.set(part, m); };
+  const left = (part: RevisionPart) => edited.set(part, (edited.get(part) ?? 0) + 1);
+  const on = (part: RevisionPart) => opts.parts.has(part);
+
+  // The original's events and tracks by native number; a number used twice is no key.
+  const natives = new Map<string, TimelineEvent | null>();
+  for (const t of opts.original?.tracks ?? []) for (const e of t.events) if (e.native?.id) natives.set(e.native.id, natives.has(e.native.id) ? null : e);
+  const matched = { events: 0, missing: 0, ambiguous: 0 };
+
+  /** The effects of one chain whose processor was corrected, or whose keyframes can be read now. */
+  const reviseChain = <F extends { id: Id }>(effects: readonly F[], records: readonly NativeRecord[], audio: boolean, others: readonly NativeRecord[] | undefined): { chain: F[]; records: NativeRecord[] } | null => {
+    const next = records.map((r) => ({ ...r }));
+    let any = false;
+    const read = (r: NativeRecord, out: MapNote[]): AnyFx | null => {
+      const n = fromRecord(r);
+      if (audio) return n.data ? (mapAudioFx(r.plugin, n.data, !!r.bypass, out) as AnyFx | null) : null;
+      const ident = videoFxIdentity(r.layout ?? '', r.plugin);
+      return ident.sandbox ? (mapVideoFx(n, ident.sandbox, out) as unknown as AnyFx | null) : null;
+    };
+    const out = (effects as unknown as readonly ChainFx[]).map((fx): ChainFx => {
+      const at = next.findIndex((r) => r.mapped === fx.id);
+      if (at < 0) return fx;
+      const record = next[at];
+      const twin = others?.find((r) => r.kind === record.kind && r.position === record.position && r.plugin === record.plugin);
+      const old = audio ? isRevisedAudio(fx.kind) : isRetired(fx.kind);
+      if (old && on('effects')) {
+        const found: MapNote[] = [];
+        const now = read(record, found);
+        if (!now || now.kind !== (audio ? REVISED_AUDIO[fx.kind as AudioEffect['kind']] : currentKind(fx.kind))) return fx;
+        if (!untouched(fx, now)) { left('effects'); return fx; }
+        notes.push(...found);
+        did('effects', record.name);
+        any = true;
+        const reading = readingOf(found, true);
+        if (reading) record.read = reading; else delete record.read;
+        return { ...now, id: fx.id, bypass: fx.bypass };
+      }
+      if (fx.kind === 'color-curves' && on('curves')) {
+        const found: MapNote[] = [];
+        const source = twin ?? record;
+        const now = read(source, found);
+        if (!now || now.kind !== fx.kind || alike(fx, now)) return fx;
+        // What it was: one of its keyframes held throughout (the rest could not be read), and handles no longer than the graph is high.
+        const still = read({ ...source, ofxKeys: undefined }, []);
+        if (![now, ...(still ? [still] : []), ...heldKeys(now)].some((x) => untouched(fx, shortHandles(x)))) { if (now.anim || !fx.anim) left('curves'); return fx; }
+        notes.push(...found);
+        did('curves', record.name);
+        any = true;
+        if (twin) next[at] = { ...twin, mapped: fx.id };
+        return { ...now, id: fx.id, bypass: fx.bypass };
+      }
+      return fx;
+    });
+    return any ? { chain: out as unknown as F[], records: next } : null;
+  };
+
+  const frame = (TICKS_PER_SECOND * p.settings.rate.den) / p.settings.rate.num;
+  /** Where an earlier import made this event's source start: a take's offset was not scaled by its rate. */
+  const firstStart = (q: TimelineEvent): Ticks => {
+    const rate = q.rate ?? 1;
+    if (rate === 1 || !q.native?.take) return q.sourceStart ?? q.offset;
+    if (!q.reverse) return q.offset;
+    return (q.sourceStart ?? q.offset) + Math.round(unitsToTicks(BigInt(q.native.take.offset)) * (rate - 1));
+  };
+
+  const reviseEvent = (e: TimelineEvent): TimelineEvent => {
+    let out = e;
+    const q = e.native?.id ? natives.get(e.native.id) : undefined;
+    if (opts.original && e.native?.id) { if (q) matched.events++; else if (q === null) matched.ambiguous++; else matched.missing++; }
+    if (q && q.type === e.type) out = reviseTiming(out, q);
+    const records = out.native?.records;
+    const chain = out.type === 'video' ? out.effects : (out as AudioEvent).effects;
+    if (records?.length && chain?.length) {
+      const r = reviseChain(chain as readonly { id: Id }[], records, out.type === 'audio', q?.native?.records);
+      if (r) out = { ...out, effects: r.chain, native: { ...out.native!, records: r.records } } as TimelineEvent;
+    }
+    if (out.type === 'video' && out.native?.id && on('edges')) {
+      const near = (t: Ticks) => { const f = snapToFrame(t, p.settings.rate); return Math.abs(f - t) <= EDGE ? f : t; };
+      const [start, end] = [near(out.start), near(out.start + out.length)];
+      // The fade such an overlap was read as goes with it: at the event's first frame it would hide the picture.
+      const tiny = (f: Ticks | undefined) => f !== undefined && f > 0 && f <= EDGE;
+      if ((start !== out.start || end !== out.start + out.length || tiny(out.fadeIn) || tiny(out.fadeOut)) && end > start) {
+        did('edges', 'Events');
+        const { fadeIn, fadeOut, ...rest } = out;
+        out = { ...rest, start, length: end - start, ...(fadeIn === undefined || tiny(fadeIn) ? {} : { fadeIn }), ...(fadeOut === undefined || tiny(fadeOut) ? {} : { fadeOut }) } as VideoEvent;
+      }
+    }
+    if (out.type === 'video' && on('framing')) {
+      const pc = out.panCrop;
+      if (pc.ref && !pc.keepAspect && !pc.fit && out.native?.id) {
+        const v = out.source.kind === 'media' ? p.assets[out.source.assetId]?.video : undefined;
+        if (v && Math.abs(v.width / v.height - pc.ref[0] / pc.ref[1]) > 1e-3) { did('framing', out.source.kind === 'media' ? p.assets[out.source.assetId].name : 'Events'); out = { ...out, panCrop: { ...pc, fit: 'stretch' } }; }
+      }
+    }
+    return out;
+  };
+
+  function reviseTiming(e: TimelineEvent, q: TimelineEvent): TimelineEvent {
+    const curve = q.type === 'video' && on('velocity') ? q.velocity : undefined;
+    const moves = on('timing') && (q.rate ?? 1) !== 1;
+    const has = e.type === 'video' ? e.velocity : undefined;
+    let out = e;
+    if (moves || curve) {
+      const at = e.offset - q.offset;
+      const { velocity: _v, ...flat } = q as VideoEvent;
+      const first = { ...flat, sourceStart: firstStart(q) } as TimelineEvent;
+      const was = sourceTime(first, q.start + at);
+      const want = (curve || has ? q : { ...flat, sourceStart: q.sourceStart }) as TimelineEvent;
+      // Without the timing part an envelope starts where the event is read now.
+      const now = sourceTime(moves || (q.rate ?? 1) === 1 ? want : ({ ...want, sourceStart: firstStart(q) } as TimelineEvent), q.start + at);
+      const own = sourceTime(e, e.start);
+      const alike = (e.rate ?? 1) === (q.rate ?? 1) && !!e.reverse === !!q.reverse && (!has || same(has.map((k) => [k.time, k.value]), q.type === 'video' ? q.velocity?.map((k) => [k.time, k.value]) : undefined));
+      const placed = Math.abs(own - now) <= 2 && (!curve || !!has);
+      if (!placed) {
+        if (!alike || Math.abs(own - was) > frame) left(curve && !has ? 'velocity' : 'timing');
+        else {
+          if (curve && !has) did('velocity', 'Events');
+          if (Math.abs(own - now) > 2 && moves) did('timing', 'Events');
+          out = { ...e, sourceStart: now, ...(curve ? { velocity: curve } : {}) } as TimelineEvent;
+        }
+      }
+    }
+    if (out === e) return e;
+    // What the file says is kept with the event.
+    return { ...out, native: { ...out.native!, ...(q.native?.take ? { take: q.native.take } : {}), ...(q.native?.envelopes ? { envelopes: q.native.envelopes } : {}), ...(curve && out.native?.notes ? { notes: out.native.notes.filter((n) => n !== 'envelope-202') } : {}) } };
+  }
+
+  const mapList = <T>(list: T[], f: (x: T) => T): T[] => { const next = list.map(f); return next.some((x, i) => x !== list[i]) ? next : list; };
+  let tracks = mapList(p.tracks, (t): Track => {
+    const events = mapList(t.events, reviseEvent);
+    let out = events === t.events ? t : { ...t, events };
+    const chain = t.type === 'video' ? t.videoEffects : t.audioEffects;
+    if (chain?.length && t.native?.records?.length) {
+      const r = reviseChain(chain as readonly { id: Id }[], t.native.records, t.type === 'audio', undefined);
+      if (r) out = { ...out, [t.type === 'video' ? 'videoEffects' : 'audioEffects']: r.chain, native: { ...t.native, records: r.records } };
+    }
+    return out;
+  });
+  let project: Project = p;
+
+  if (on('levels') && opts.original?.settings.videoLevels && !p.settings.videoLevels) { did('levels', 'Project'); project = { ...project, settings: { ...project.settings, videoLevels: opts.original.settings.videoLevels } }; }
+
+  // Resampling: the project takes the file's mode; what did not come from the file keeps holding its frames.
+  if (on('resample') && opts.original?.settings.resample && !p.settings.resample) {
+    let n = 0;
+    tracks = mapList(tracks, (t) => {
+      const events = mapList(t.events, (e) => {
+        if (e.type !== 'video' || e.resample || e.source.kind !== 'media' || p.assets[e.source.assetId]?.kind === 'image') return e;
+        const q = e.native?.id ? natives.get(e.native.id) : undefined;
+        const mode = q?.type === 'video' ? q.resample : 'disable';
+        if (mode !== 'disable') n++;
+        return mode ? { ...e, resample: mode } : e;
+      });
+      return events === t.events ? t : { ...t, events };
+    });
+    if (n) { did('resample', 'Events', n); project = { ...project, settings: { ...project.settings, resample: opts.original.settings.resample } }; } else tracks = mapList(tracks, (t) => t);
+  }
+
+  if (p.outputEffects?.length && p.native?.records?.length) {
+    const r = reviseChain(p.outputEffects, p.native.records, false, undefined);
+    if (r) project = { ...project, outputEffects: r.chain, native: { ...p.native, records: r.records } };
+  }
+
+  if (on('sound') && opts.media) {
+    const assets: Record<Id, Asset> = {};
+    for (const [id, m] of opts.media) {
+      const a = p.assets[id];
+      if (!a?.origin) continue;
+      let next = a;
+      if (a.loop && a.kind === 'video' && a.video && !a.video.duration && m.videoDuration && Math.abs(m.videoDuration - a.duration) > 2) next = { ...next, video: { ...a.video, duration: m.videoDuration } };
+      if (a.audio && a.audio.lead === undefined && m.unstatedLead) next = { ...next, audio: { ...a.audio, lead: VEGAS_AAC_LEAD } };
+      if (next !== a) { assets[id] = next; did('sound', a.name); }
+    }
+    if (Object.keys(assets).length) project = { ...project, assets: { ...project.assets, ...assets } };
+  }
+  if (tracks !== p.tracks) project = { ...project, tracks };
+  return { project, changed, edited, notes, ...(opts.original ? { matched } : {}) };
+}
+
+/** Whether a project came from VEGAS and may hold something to correct without its file. */
+export function mayRevise(p: Project): boolean {
+  if (!p.native) return false;
+  return p.tracks.some((t) => t.events.some((e) => e.native?.id));
+}

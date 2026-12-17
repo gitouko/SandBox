@@ -162,10 +162,10 @@ def part_b(page):
     check('B 7 tracks and 1,455 events, none skipped', (rep['tracks'], rep['events'], rep['skipped']) == (7, 1455, 0), str((rep['tracks'], rep['events'], rep['skipped'])))
     p = page.evaluate("""() => { const p = window.sandbox.app.project; const ev = p.tracks.flatMap((t) => t.events); const n = (k) => ev.flatMap((e) => e.effects ?? []).filter((f) => f.kind === k).length;
       return { deform: n('deform-2'), old: n('deform'), out: (p.outputEffects ?? []).map((f) => f.kind), diff: p.tracks.filter((t) => t.compositeMode === 'difference').length, masks: ev.filter((e) => e.panCrop?.mask).length,
-        others: Object.fromEntries(['newsprint', 'swirl', 'light-rays-2', 'soft-contrast-2', 'gradient-map', 'threshold', 'wave', 'tv-simulator-2'].map((k) => [k, n(k)])) }; }""")
+        others: Object.fromEntries(['newsprint-2', 'swirl-2', 'light-rays-2', 'soft-contrast-2', 'gradient-map-2', 'threshold', 'wave-2', 'tv-simulator-3'].map((k) => [k, n(k)])) }; }""")
     check('B 685 event Deforms and one on the output, as the corrected effect', (p['deform'], p['old'], p['out']) == (685, 0, ['deform-2']), str(p))
     check('B four Difference tracks and seven masks', (p['diff'], p['masks']) == (4, 7))
-    check('B the other legacy effects, every one', p['others'] == {'newsprint': 21, 'swirl': 18, 'light-rays-2': 14, 'soft-contrast-2': 13, 'gradient-map': 12, 'threshold': 12, 'wave': 3, 'tv-simulator-2': 1}, str(p['others']))
+    check('B the other legacy effects, every one', p['others'] == {'newsprint-2': 21, 'swirl-2': 18, 'light-rays-2': 14, 'soft-contrast-2': 13, 'gradient-map-2': 12, 'threshold': 12, 'wave-2': 3, 'tv-simulator-3': 1}, str(p['others']))
     left = relink_all(page, 'clipA.mp4')
     check('B its media replaced by a synthetic clip (Replace Media)', not left, str(left))
     b.small_frame(page, 480, 270)
@@ -181,7 +181,11 @@ def part_b(page):
     check('B Deforms are seen in the picture (bypassed one by one, the picture differs)', len(seen) >= 10, f'{len(seen)} of {len(cands)} sampled')
     at, with_fx = [seen[0][0]], seen[0][1]
     page.evaluate("() => { const a = window.sandbox.app; a.player.resetStats(); a.seek(Math.round(10 * 141120000)); a.player.play(); }")
-    page.wait_for_timeout(2500)
+    # A software renderer needs up to a second and a half for a picture here (0.2.5 as well): wait for four.
+    for _ in range(40):
+        page.wait_for_timeout(250)
+        if page.evaluate("() => window.sandbox.app.player.stats.rendered") > 3:
+            break
     st = page.evaluate("() => { const s = { ...window.sandbox.app.player.stats }; window.sandbox.app.player.pause(); return s; }")
     check('B playback presents pictures, none failing', st['rendered'] > 3 and st['failed'] == 0, json.dumps(st))
     t0 = math.floor(at[0] * 30) / 30
@@ -474,8 +478,8 @@ def part_e(page):
     check('E saved and reopened', page.evaluate(count) == c2)
 
 
-NEW_VIDEO = [('Picture in Picture', 'picture-in-picture', None), ('Newsprint', 'newsprint', None), ('Crop', 'crop', 'Crop Left Half, No Angle, Opaque'), ('Levels', 'levels', 1), ('Brightness and Contrast', 'brightness-contrast', 1), ('Color Corrector', 'color-corrector', 1),
-             ('Chroma Keyer', 'chroma-keyer', None), ('Channel Blend', 'channel-blend', 1), ('Black and White', 'black-white', None), ('Chroma Blur', 'chroma-blur', None), ('Sharpen', 'sharpen', None), ('Radial Blur', 'radial-blur', None)]
+NEW_VIDEO = [('Picture in Picture', 'picture-in-picture', None), ('Newsprint', 'newsprint-2', None), ('Crop', 'crop', 'Crop Left Half, No Angle, Opaque'), ('Levels', 'levels-2', 1), ('Brightness and Contrast', 'brightness-contrast', 1), ('Color Corrector', 'color-corrector-2', 1),
+             ('Chroma Keyer', 'chroma-keyer-2', None), ('Channel Blend', 'channel-blend', 1), ('Black and White', 'black-white', None), ('Chroma Blur', 'chroma-blur', None), ('Sharpen', 'sharpen-2', None), ('Radial Blur', 'radial-blur', None)]
 
 
 def part_f(page):
@@ -621,6 +625,7 @@ def part_h(page):
     left, tone = new_with(page, ['left.wav', 'tone.wav'])
     page.evaluate(f"""() => {{ const s = window.sandbox; const a = s.app; a.insertAsset('{left}', 0, null, null); let id = ''; a.edit('Track', (p) => {{ const r = s.edit.addTrack(p, 'audio'); id = r.trackId; return r.project; }}); a.insertAsset('{tone}', 0, null, id); }}""")
     ids = page.evaluate("() => window.sandbox.app.project.tracks.filter((t) => t.type === 'audio').map((t) => t.id)")
+    page.wait_for_timeout(200)
     check('H every audio track has its meter', page.locator('.track-header.audio canvas.track-meter').count() == 2 and len(ids) == 2)
     spy = """() => { const p = window.sandbox.app.player; window.__tl = {}; if (!p.__tspy) { const o = p.trackLevels.bind(p); p.trackLevels = () => { const r = o(); if (r) for (const [k, v] of r) { const g = (window.__tl[k] ??= [0, 0]); g[0] = Math.max(g[0], v[0]); g[1] = Math.max(g[1], v[1]); } return r; }; p.__tspy = true; } }"""
 
@@ -663,6 +668,8 @@ def part_h(page):
     check('H hidden, nothing is measured', got == {}, str(got))
     page.reload()
     page.wait_for_function('!!window.sandbox')
+    # Preferences are read from the browser's storage a moment after the page starts.
+    page.wait_for_timeout(1000)
     check('H the choice is remembered', page.evaluate("() => window.sandbox.app.prefs.audioTrackMeters") is False)
     page.evaluate("() => window.sandbox.app.setPref('audioTrackMeters', true)")
 

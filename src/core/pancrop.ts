@@ -130,58 +130,70 @@ export function setKeyInterp(pc: PanCrop, t: Ticks, interp: Interp): PanCrop {
 
 /**
  * Replaced media. Keys stay in the coordinates of the source they were made
- * for (`PanCrop.ref`); evaluation maps them onto the current source so that
- * the new picture sits where the old one did, fitted inside the old picture's
- * area without stretching: with the same aspect ratio the framing is
- * identical, with another aspect ratio the new picture is centered in it with
- * bars on two sides. Rotation and flips are unchanged.
+ * for (`PanCrop.ref`); evaluation maps them onto the current source.
+ *
+ * Fitted (`fit` absent): the new picture sits where the old one did, inside
+ * the old picture's area without stretching: with the same aspect ratio the
+ * framing is identical, with another aspect ratio the new picture is centered
+ * in it with bars on two sides.
+ *
+ * Stretched (0.2.6, `fit: 'stretch'`): across and down on their own, so a box
+ * over the whole old picture is the box over the whole new one, and any other
+ * box covers the same share of the picture. This is what VEGAS does with
+ * Maintain aspect ratio off (the owner's pair of screenshots: 480×360 replaced
+ * by 624×352 gives a 624×352 box).
+ *
+ * Rotation and flips are unchanged either way.
  */
-function refMapping(ref: [number, number], src: [number, number]) {
+export interface RefMap { kx: number; ky: number; ox: number; oy: number }
+
+export function refMapping(ref: [number, number], src: [number, number], fit?: PanCrop['fit']): RefMap {
+  if (fit === 'stretch') return { kx: ref[0] / src[0], ky: ref[1] / src[1], ox: 0, oy: 0 };
   const k = Math.min(ref[0] / src[0], ref[1] / src[1]);
-  return { k, ox: (ref[0] - src[0] * k) / 2, oy: (ref[1] - src[1] * k) / 2 };
+  return { kx: k, ky: k, ox: (ref[0] - src[0] * k) / 2, oy: (ref[1] - src[1] * k) / 2 };
 }
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 
 /** A state in reference coordinates `ref` expressed for the source size `src`. */
-export function fromRef(s: PanState, ref: [number, number], src: [number, number]): PanState {
+export function fromRef(s: PanState, ref: [number, number], src: [number, number], fit?: PanCrop['fit']): PanState {
   if (ref[0] === src[0] && ref[1] === src[1]) return s;
-  const { k, ox, oy } = refMapping(ref, src);
+  const { kx, ky, ox, oy } = refMapping(ref, src, fit);
   const [l, t, r, b] = s.crop;
   // A zero crop means "no crop" on either side of the mapping.
   const edge = (v: number, f: number) => (v === 0 ? 0 : clamp01(f));
   return {
     ...s,
-    x: (s.x - ox) / k,
-    y: (s.y - oy) / k,
-    w: s.w / k,
-    h: s.h / k,
+    x: (s.x - ox) / kx,
+    y: (s.y - oy) / ky,
+    w: s.w / kx,
+    h: s.h / ky,
     crop: [
-      edge(l, (l * ref[0] - ox) / (k * src[0])),
-      edge(t, (t * ref[1] - oy) / (k * src[1])),
-      edge(r, 1 - ((1 - r) * ref[0] - ox) / (k * src[0])),
-      edge(b, 1 - ((1 - b) * ref[1] - oy) / (k * src[1])),
+      edge(l, (l * ref[0] - ox) / (kx * src[0])),
+      edge(t, (t * ref[1] - oy) / (ky * src[1])),
+      edge(r, 1 - ((1 - r) * ref[0] - ox) / (kx * src[0])),
+      edge(b, 1 - ((1 - b) * ref[1] - oy) / (ky * src[1])),
     ],
   };
 }
 
 /** Inverse of `fromRef`. */
-export function toRef(s: PanState, ref: [number, number], src: [number, number]): PanState {
+export function toRef(s: PanState, ref: [number, number], src: [number, number], fit?: PanCrop['fit']): PanState {
   if (ref[0] === src[0] && ref[1] === src[1]) return s;
-  const { k, ox, oy } = refMapping(ref, src);
+  const { kx, ky, ox, oy } = refMapping(ref, src, fit);
   const [l, t, r, b] = s.crop;
   const edge = (v: number, f: number) => (v === 0 ? 0 : clamp01(f));
   return {
     ...s,
-    x: s.x * k + ox,
-    y: s.y * k + oy,
-    w: s.w * k,
-    h: s.h * k,
+    x: s.x * kx + ox,
+    y: s.y * ky + oy,
+    w: s.w * kx,
+    h: s.h * ky,
     crop: [
-      edge(l, (l * k * src[0] + ox) / ref[0]),
-      edge(t, (t * k * src[1] + oy) / ref[1]),
-      edge(r, 1 - ((1 - r) * k * src[0] + ox) / ref[0]),
-      edge(b, 1 - ((1 - b) * k * src[1] + oy) / ref[1]),
+      edge(l, (l * kx * src[0] + ox) / ref[0]),
+      edge(t, (t * ky * src[1] + oy) / ref[1]),
+      edge(r, 1 - ((1 - r) * kx * src[0] + ox) / ref[0]),
+      edge(b, 1 - ((1 - b) * ky * src[1] + oy) / ref[1]),
     ],
   };
 }
@@ -189,12 +201,12 @@ export function toRef(s: PanState, ref: [number, number], src: [number, number])
 /** The state at animation time `t` for the current source size `src`. */
 export function panAt(pc: PanCrop, t: Ticks, src: [number, number]): PanState {
   const s = evalPan(pc, t);
-  return pc.ref ? fromRef(s, pc.ref, src) : s;
+  return pc.ref ? fromRef(s, pc.ref, src, pc.fit) : s;
 }
 
 /** `setPanAt` for a state given in the current source's coordinates. */
 export function writePanAt(pc: PanCrop, t: Ticks, state: PanState, src: [number, number]): PanCrop {
-  return setPanAt(pc, t, pc.ref ? toRef(state, pc.ref, src) : state);
+  return setPanAt(pc, t, pc.ref ? toRef(state, pc.ref, src, pc.fit) : state);
 }
 
 /** Frame→source mapping for one state. */

@@ -16,6 +16,8 @@ import { generatedUniforms } from '../../src/engine/frame.ts';
 import { COMPOSITE_MODES, compositePixel, type CompositeMode } from '../../src/core/compositing.ts';
 import { COMPOSITOR_INFO, compositePicture, type CompositorKind } from '../../src/core/compositors.ts';
 import type { Params } from '../../src/core/params.ts';
+import { lutValue } from '../../src/core/lut.ts';
+import { meshAtRest } from '../../src/core/effects026Info.ts';
 import { apply, boxMatrix, compose, DEFAULT_GLOW, DEFAULT_SHADOW, haloMatrix, haloSigma, IDENTITY_BOX, invert, type Affine, type HaloLook, type MotionAt, type MotionBox } from '../../src/core/motion.ts';
 
 const W = 96;
@@ -212,6 +214,116 @@ rows.push(...v022.map(([name, effects]) => row(name, checkImage(effects))));
 
 // 0.2.4 effects (FX24 against `effects024.ts`). Time-dependent ones at a fixed animation time, as `effectAt` gives them.
 const timed = (e: Effect, seconds: number): Effect => ({ ...e, params: { ...e.params, time: seconds } } as Effect);
+/** `?only=` a name's part (or 026): only 0.2.6's effects whose names have it. */
+const only = new URLSearchParams(location.search).get('only');
+if (only) rows.length = 0;
+
+// 0.2.6 effects (`shaders026.ts` against `effects026.ts`).
+const clocked = (f: Effect, t: number): Effect => effectAt(f, Math.round(t * 141_120_000), { since: Math.round(t * 141_120_000), ruler: Math.round(t * 141_120_000), fps: 30 });
+const cube = (dims: 1 | 3, size: number, f: (r: number, g: number, b: number) => [number, number, number]): string => {
+  const n = dims === 3 ? size ** 3 : size;
+  const data = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) data.set(dims === 3 ? f((i % size) / (size - 1), (Math.floor(i / size) % size) / (size - 1), Math.floor(i / size / size) / (size - 1)) : f(i / (size - 1), i / (size - 1), i / (size - 1)), i * 4);
+  return lutValue({ title: 'test', dims, size, min: [0, 0, 0], max: [1, 1, 1], data });
+};
+const bentMesh = meshAtRest(4, 3).map((v, i) => v + 0.06 * Math.sin(i * 2.3));
+const sCurve = [0, 0, -0.2, 0, 0.3, 0, 0.5, 0.6, -0.15, -0.2, 0.15, 0.2, 1, 1, -0.3, 0, 0.2, 0];
+const bent = (y: number) => [0, 0.5, -0.2, 0, 0.2, 0.1, 0.5, y, -0.2, 0, 0.2, 0, 1, 0.5, -0.2, 0.1, 0.2, 0];
+const q026: [string, Effect[], number?][] = [
+  ['TV Simulator (0.2.6): defaults, at 1.25 s', [clocked(fx('tv-simulator-3', {}), 1.25)]],
+  ['TV Simulator (0.2.6): everything, at 0.4 s', [clocked(fx('tv-simulator-3', { detailZoom: 0.5, lineSync: 0.9, verticalSync: 0.7, static: 0.3, apertureGrill: 0.8, scanPhasing: 0.4, phosphorescence: 0.7 }), 0.4)], 10],
+  ['Levels (0.2.6): gamma 2.2 and ranges', [fx('levels-2', { inputStart: 0.1, inputEnd: 0.8, outputStart: 0.05, outputEnd: 0.9, gamma: 2.2 })]],
+  ['Levels (0.2.6): green only, gamma 0.5', [fx('levels-2', { channel: 'green', gamma: 0.5 })]],
+  ['Levels (0.2.6): alpha', [fx('levels-2', { channel: 'alpha', outputStart: 0.3 })]],
+  ['Color Corrector (0.2.6): wheels, gamma, gain, offset', [fx('color-corrector-2', { lowAngle: 347.1, lowMagnitude: 0.6, midAngle: 103.5, midMagnitude: 0.5, highAngle: 240, highMagnitude: 0.7, saturation: 1.4, gamma: 1.5, gain: 0.9, offset: 8 })]],
+  ['Color Corrector (0.2.6): gamma 0.5, gray', [fx('color-corrector-2', { gamma: 0.5, saturation: 0 })]],
+  ['Chroma Keyer (0.2.6): blue', [fx('chroma-keyer-2', { color: [0, 0, 1, 1], low: 0.2, high: 0.6 })]],
+  ['Chroma Keyer (0.2.6): green mask, blurred', [fx('chroma-keyer-2', { color: [0, 1, 0, 1], low: 0.2, high: 0.5, blur: 0.2, showMask: true })]],
+  ['Sharpen (0.2.6): heavy', [fx('sharpen-2', { amount: 1 })]],
+  ['Newsprint (0.2.6): color', [fx('newsprint-2', { dotSize: 0.5 })]],
+  ['Newsprint (0.2.6): black dots, small', [fx('newsprint-2', { dotSize: 0.1, type: 'monochrome' })]],
+  ['Newsprint (0.2.6): offset', [fx('newsprint-2', { dotSize: 1, type: 'offset' })], 8],
+  ...['dust', 'flicker', 'hair', 'jitter', 'scratches'].map((type, i): [string, Effect[]] => [`Film Effects (0.2.6): ${type}`, [clocked(fx('film-effects-2', { particles: true, type, amount: 1, grayscale: i % 2 === 0 }), 2 + i / 7)]]),
+  ['Color Balance: red highlights', [fx('color-balance', { red: 0.3, blue: -0.1, type: 'highlights' })]],
+  ['Color Balance: shadows, brightness not kept', [fx('color-balance', { green: 0.4, type: 'shadow', preserve: false })]],
+  ['White Balance: warm light', [fx('white-balance', { temperature: 3000, tint: 20, amount: 0.7, brightness: 1.2 })]],
+  ['White Balance: equalized', [fx('white-balance', { brightness: 0.7, equalize: true })]],
+  ['Saturation Adjust: less in the middle, more above', [fx('saturation-adjust', { amount: -0.8, center: 0.4, spread: 0.5, high: 0.6 })]],
+  ['LUT Filter: 3D, trilinear', [fx('lut-filter', { lut: cube(3, 9, (r, g, b) => [g * g, (r + b) / 2, 1 - b * r]) })]],
+  ['LUT Filter: 3D, tetrahedral, 60 %', [fx('lut-filter', { lut: cube(3, 5, (r, g, b) => [g * g, (r + b) / 2, 1 - b * r]), interpolation: 'tetrahedral', strength: 0.6 })]],
+  ['LUT Filter: 1D', [fx('lut-filter', { lut: cube(1, 33, (r) => [r * r, Math.sqrt(r), 1 - r]) })]],
+  ['LAB Adjust: all', [fx('lab-adjust', { lightness: 1.2, channelA: 0.2, channelB: -0.3, desaturate: 0.4 })]],
+  ['LAB Adjust: inverted luminance', [fx('lab-adjust', { invert: true })]],
+  ['Black Restore', [fx('black-restore', { threshold: 0.4 })]],
+  ['Broadcast Colors: hard limits', [fx('broadcast-colors', { lumaMin: 7.5, lumaMax: 100, chromaMax: 100, compositeMin: -20, compositeMax: 110 })]],
+  ['Broadcast Colors: soft limits, computer RGB', [fx('broadcast-colors', { lumaMin: 10, lumaMax: 90, lumaMinSmooth: 0.5, lumaMaxSmooth: 0.5, chromaMax: 80, chromaSmooth: 0.5, compositeMax: 110, compositeMaxSmooth: 0.6, compositeMinSmooth: 0.4, studio: false, setup: false })]],
+  ['Fill Light: warm, soft', [fx('fill-light', { strength: 90, tint: 100, softness: 20, bias: -30 })]],
+  ...['restored', 'bleach-bypass', 'cross-process', 'warm-summer', 'cold-night', 'faded-film', 'high-contrast', 'noir', 'two-strip', 'neon'].map((look): [string, Effect[]] => [`Looks: ${look}`, [fx('looks', { look, strength: 0.8 })]]),
+  ['Denoise: both, sharpened', [fx('denoise', { luminance: 12, chrominance: 15, amount: 0.4 })]],
+  ['Defocus: circle with bloom', [fx('defocus', { radius: 6 })], 8],
+  ['Defocus: hexagon, bright rim, smoothed', [fx('defocus', { radius: 8, iris: 'hexagon', curvature: -100, orientation: 20, threshold: 80, strength: 5, reduceFlicker: true })], 8],
+  ['Quick Blur', [fx('quick-blur', { blend: 0.8 })]],
+  ['Median: rectangle', [fx('median', { rangeX: 0.6, rangeY: 0.4 })]],
+  ['Median: round, upper quarter, wide', [fx('median', { rangeX: 1, rangeY: 1, offset: 0.75, circular: true })]],
+  ['Min and Max: maximum', [fx('min-max', { rangeX: 1, rangeY: 0.5 })]],
+  ['Min and Max: minimum, round', [fx('min-max', { operation: 'minimum', rangeX: 1, rangeY: 1, circular: true })]],
+  ['Offset and Wrap: repeated', [fx('offset-wrap', { offset: [0.3, -0.2], count: 2 })], 8],
+  ['Offset and Wrap: mirrored across, off below', [fx('offset-wrap', { offset: [0.3, 0.2], wrapX: 'mirror', wrapY: 'off' })]],
+  ['Black Bar Fill', [fx('black-bar-fill', { scale: 0.6, shadow: 1, location: [0.45, 0.5] })]],
+  ['Lens Correction: ptLens', [fx('lens-correction', { k1: 0.05, k2: -0.1, k3: 0.02, scale: 1.1, center: [0.45, 0.5] })]],
+  ['Lens Correction: polynomial', [fx('lens-correction', { model: 'polynomial', k1: 0.4, k2: -0.2, scale: 1 })]],
+  ['Lens Correction: the grid', [fx('lens-correction', { k2: 0.2, show: true })], 12],
+  ['Tiny Planet', [fx('tiny-planet', { longitude: 40, latitude: 20, z: 15 })], 8],
+  ['Tiny Planet: the horizon', [fx('tiny-planet', { latitude: 90 })], 8],
+  ['Add Noise: even, gray', [clocked(fx('add-noise', {}), 0.5)]],
+  ['Add Noise: Gaussian, colored', [clocked(fx('add-noise', { gaussian: true, monochromatic: false, level: 0.8 }), 0.5)]],
+  ['Film Grain: colored', [clocked(fx('film-grain', { amount: 0.8, chromaticity: 1 }), 0.5)]],
+  ['Glint: two streaks', [fx('glint', { threshold: 40, boost: 100, radiusX: 80, radiusY: 80 })], 8],
+  ['Glint: masked, alone', [fx('glint', { threshold: 40, streaks: 1, orientation: 0, effectOnly: true, maskMode: 'effect', maskType: 'ellipse', maskSoftness: 20 })], 8],
+  ['Rays: colored, uneven', [fx('rays', { threshold: 40, noise: 60, saturation: 80, hueSweep: 90, position: [0.3, 0.6] })]],
+  ['Rays: the mask', [fx('rays', { maskMode: 'show', maskType: 'wipe', maskAngle: 30, maskSoftness: 40 })]],
+  ['Mask Generator: green, turned round', [fx('mask-generator', { type: 'green', invert: true, lowIn: 0.2, highIn: 0.7, highOut: 0.9 })]],
+  ['Layer Dimensionality: drop shadow and outer glow', [fx('picture-in-picture', { scaleX: 0.5 }), fx('layer-dimensionality', { shadowHeight: 0.2, shadowBlur: 0.6, glow: 'outer', glowAmount: 0.4 })]],
+  ['Layer Dimensionality: inner shadow, inner glow', [fx('picture-in-picture', { scaleX: 0.5 }), fx('layer-dimensionality', { shadow: 'inner', shadowHeight: 0.5, shadowBlur: 1, glow: 'inner', glowAmount: 0.6 })]],
+  ['Layer Dimensionality: embossed', [fx('picture-in-picture', { scaleX: 0.5 }), fx('layer-dimensionality', { shadow: 'none', foreground: 0.6, background: -0.4, roundness: 0.8, shininess: 0.6, opacity: 0.9 })], 8],
+  ['Mesh Warp', [fx('mesh-warp', { gridX: 4, gridY: 3, mesh: bentMesh })], 12],
+  ['Bézier Masking: a soft oval and a diamond', [fx('bezier-masking', { type1: 'oval', feather1: 20, enable2: true, type2: 'diamond', location2: [0.2, 0.3], width2: 0.3, angle2: 20, opacity2: 0.6 })], 8],
+  ['Bézier Masking: inverted, blended', [fx('bezier-masking', { angle1: 15, invert: true, blend: 0.3 })], 8],
+  ['Swirl (0.2.6): half, off the middle', [fx('swirl-2', { amount: 0.5, center: [0.4, 0.55], width: 0.8 })], 12],
+  ['Swirl (0.2.6): the other way, not proportional', [fx('swirl-2', { amount: -0.3, proportional: false, width: 1, height: 0.5 })], 12],
+  ['Pinch/Punch (0.2.6): punch', [fx('pinch-punch-2', { amount: 0.8 })], 8],
+  ['Pinch/Punch (0.2.6): pinch', [fx('pinch-punch-2', { amount: -0.6, width: 0.7 })], 8],
+  ['Spherize (0.2.6): out', [fx('spherize-2', { center: [0.6, 0.5] })], 8],
+  ['Spherize (0.2.6): in', [fx('spherize-2', { amount: -0.7, proportional: false, width: 0.8, height: 0.5 })], 8],
+  ['Gradient Map (0.2.6): three colors, blended', [fx('picture-in-picture', { scaleX: 0.7 }), fx('gradient-map-2', { count: 3, p1: 0, c1: [0, 0, 0, 0.6], p2: 0.45, c2: [0.94, 0, 0, 1], p3: 0.8, c3: [0, 0.93, 0.94, 1], blend: 0.8 })]],
+  ['Gradient Map (0.2.6): nine colors', [fx('gradient-map-2', { count: 9 })]],
+  ['Wave (0.2.6)', [fx('wave-2', { verticalPhase: 0.1, horizontalPhase: 0.3 })], 12],
+  ['Bump Map (0.2.6): directional', [fx('bump-map-2', {})]],
+  ['Bump Map (0.2.6): spotlight', [fx('bump-map-2', { light: 'spotlight', source: [-1, 1, 2], focus: 0.9, height: 0.8 })]],
+  ['Bump Map (0.2.6): omnidirectional, black high', [fx('bump-map-2', { light: 'omni', source: [0.3, 0.2, 1], whiteIsHigh: false, shininess: 0.9, channel: 'red' })]],
+  ...['circle', 'oval', 'oval-side', 'rectangle', 'diamond', 'square', 'triangle-right', 'arrow-down'].map((shape, i): [string, Effect[], number] => [`Cookie Cutter (0.2.6): ${shape}`, [fx('cookie-cutter-2', { shape, method: i % 2 ? 'cut' : 'keep', size: 0.2, border: 0.1, feather: i % 3 ? 0 : 0.1, repeatX: 1 + (i % 2), color: [0.2, 0.5, 1, 1] })], 8]),
+  ['Border (0.2.6): blurred', [fx('border-2', { type: 'blurred', size: 0.2 })]],
+  ['Border (0.2.6): a pyramid', [fx('border-2', { type: 'beveled', size: 1, angle: 240, color: [0.4, 0.6, 1, 1] })], 8],
+  ['Border (0.2.6): solid, half transparent', [fx('border-2', { type: 'solid', size: 0.21, color: [0, 0, 1, 0.5] })]],
+  ...['35mm', '105mm', '70-300mm', 'standard', 'sunburst'].map((lensType, i): [string, Effect[], number] => [`Lens Flare (0.2.6): ${lensType}`, [fx('lens-flare-2', { lensType, lightPosition: [0.3 + 0.1 * i, 0.35], tint: 0.2 * i, perspective: 0.3 - 0.15 * i, lightColor: [1, 0.8, 0.5, 1] })], 8]),
+  // A pixel right at the threshold is kept or moved by it: one of the two.
+  ['Unsharp Mask (0.2.6): extreme', [fx('unsharp-mask-2', { amount: 4, radius: 0.025, threshold: 0.1 })], 32],
+  ['Unsharp Mask (0.2.6): outline', [fx('unsharp-mask-2', { amount: -3, radius: 0.05 })]],
+  ['Color Match', [fx('color-match', { matchBrightness: true, sourceMean: [60, 10, 20], sourceSpread: [15, 12, 10], targetMean: [50, 0, 0], targetSpread: [25, 30, 30], strength: 0.8 })]],
+  ['Flicker Control: added to the highlights', [clocked(fx('flicker-control', { mode: 'addition', type: 'highlights', frequency: 7 }), 0.4)]],
+  ['Flicker Control: what it changed', [clocked(fx('flicker-control', { mode: 'addition', frequency: 7, mask: true }), 0.4)]],
+  // Hue turned on nearly gray colors: ill-conditioned between float32 and float64.
+  ['Color Grading: wheels and adjustments', [fx('color-grading', { lift: [0.1, 0, -0.05, 0.02], gamma: [1.2, 1, 0.8, 1.1], gain: [1.1, 0.9, 1, 1.05], offset: [0, 0.05, 0, -0.02], exposure: 0.3, contrast: 0.2, saturation: 1.3, hue: 0.05, temperature: 800, tint: 10 })], 10],
+  ['Color Grading: RL wheels and levels', [fx('color-grading', { shadows: [0.4, 0, -0.5, 0], midtones: [0, 0.5, 0, 0.2], highlights: [-0.4, 0, 0.5, 0], master: [0, 0, 0, 0.05], inMin: 0.05, outMax: 0.9 })]],
+  ['Color Grading: color curves', [fx('color-grading', { curveR: sCurve, curveY: sCurve })]],
+  ...(['hueHue', 'hueSat', 'hueLum', 'satSat', 'satLum', 'lumSat'] as const).map((id, i): [string, Effect[], number] => [`Color Grading: ${id}`, [fx('color-grading', { [id]: bent(i % 2 ? 0.8 : 0.3) })], 10]),
+  ['Color Grading: a look LUT', [fx('color-grading', { lut: cube(3, 9, (r, g, b) => [g, b, r]), lutStrength: 0.5 })]],
+];
+for (const [name, effects, tol] of q026) {
+  if (only && only !== '026' && !name.toLowerCase().includes(only.toLowerCase())) continue;
+  try { rows.push(row(name, checkImage(effects), tol)); } catch (err) { rows.push(`<tr><td>${name}</td><td>${(err as Error).message.slice(0, 300)}</td><td></td><td class="fail">FAIL</td></tr>`); }
+}
+if (only) { finish(); await new Promise(() => {}); }
 const v024: [string, Effect[]][] = [
   ['Swirl: default', [fx('swirl', {})]],
   ['Swirl: counter-clockwise, ellipse off centre', [fx('swirl', { amount: -0.8, center: [0.4, 0.6], width: 0.7, height: 0.5, proportional: false })]],
@@ -320,6 +432,8 @@ const q025: [string, Effect[], number?][] = [
   ['Chain: Picture in Picture after Levels, Sharpen after both', [fx('levels', { gamma: 1.5 }), fx('picture-in-picture', { scaleX: 0.6, angle: 10 }), fx('sharpen', {})]],
 ];
 rows.push(...q025.map(([name, effects, tol]) => row(name, checkImage(effects), tol)));
+
+
 {
   // Effects that need spare targets, before Pan/Crop on a source larger than the frame (0.2.4 took frame-sized ones there).
   const big: [number, number] = [W * 2, H * 2];
@@ -686,9 +800,14 @@ rows.push(...compCases.map(([name, kind, q, level]) => row(`Custom compositor: $
   rows.push(row('Wide blur, reduced against full size: 2D Shadow', both([{ opacity: 1, layers: [layer([])], motion: { box: { ...IDENTITY_BOX, w: 0.5, h: 0.5 }, shadow } }]), 1));
   big.dispose();
 }
-const gl = (new OffscreenCanvas(1, 1).getContext('webgl2') as WebGL2RenderingContext);
-const info = gl.getExtension('WEBGL_debug_renderer_info');
-document.getElementById('out')!.innerHTML =
-  `<p>Renderer: ${info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)} · float targets: ${compositor.usesFloatTargets}</p>` +
-  `<table><tr><th>Case</th><th>Max diff</th><th>Mean diff</th><th>Result</th></tr>${rows.join('')}</table>`;
-document.title = rows.every((r) => r.includes('class="pass"')) ? 'PASS' : 'FAIL';
+finish();
+
+/** Writes the table and the page's result. */
+function finish(): void {
+  const gl = (new OffscreenCanvas(1, 1).getContext('webgl2') as WebGL2RenderingContext);
+  const info = gl.getExtension('WEBGL_debug_renderer_info');
+  document.getElementById('out')!.innerHTML =
+    `<p>Renderer: ${info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)} · float targets: ${compositor.usesFloatTargets}</p>` +
+    `<table><tr><th>Case</th><th>Max diff</th><th>Mean diff</th><th>Result</th></tr>${rows.join('')}</table>`;
+  document.title = rows.every((r) => r.includes('class="pass"')) ? 'PASS' : 'FAIL';
+}

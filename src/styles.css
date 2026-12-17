@@ -442,6 +442,12 @@ kbd { font: 11px var(--mono); background: var(--input); border: 1px solid var(--
 .mask-tools .seg { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; }
 .pancrop-position-tools { display: inline-flex; align-items: center; gap: 4px; }
 .section-label.sub { margin-top: 4px; }
+/* 0.2.6: settings under headings that fold, and the drawing areas of meshes and mask curves. */
+.param-group { border-top: 1px solid var(--line); padding: 2px 0 4px; }
+.param-group > summary { color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; font-size: 10px; cursor: default; padding: 3px 0; }
+.curve-canvas.board { width: 288px; height: 162px; max-width: 100%; background: #141618; border: 1px solid var(--line); touch-action: none; }
+.lut-row .lut-name { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+.lut-row .hint:empty { display: none; }
 
 /* Master Bus (0.2.4) */
 .master { overflow: hidden; }
@@ -473,3 +479,8 @@ kbd { font: 11px var(--mono); background: var(--input); border: 1px solid var(--
 .master-auto .auto-row .field { flex: none; }
 .master-auto .auto-row .field input[type='text'] { width: 70px; flex: none; }
 .master-auto .auto-tools { display: flex; gap: 6px; margin-top: 8px; }
+/* Render As: the file's own picture (0.2.6). */
+.export-output { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px; border: 1px solid var(--border); }
+.export-output .rate-text { width: 110px; }
+/* Re-evaluate: corrections since the import (0.2.6). */
+.corrections { border: 1px solid var(--border); margin: 6px 0; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }

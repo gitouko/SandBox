@@ -20,7 +20,7 @@ import type { Channels, Params, ParamValue } from '../params.ts';
 import { createEffect, EFFECT_INFO, sanitizeChannels, type Effect, type EffectKind } from '../effects.ts';
 import type { MapNote, NativeFx } from './nativeFx.ts';
 
-export type LegacyKind = Extract<EffectKind, 'deform-2' | 'swirl' | 'pinch-punch' | 'threshold' | 'wave' | 'gradient-map' | 'light-rays-2' | 'soft-contrast-2' | 'tv-simulator-2' | 'film-effects' | 'newsprint'>;
+export type LegacyKind = Extract<EffectKind, 'deform-2' | 'swirl-2' | 'pinch-punch-2' | 'threshold' | 'wave-2' | 'gradient-map-2' | 'light-rays-2' | 'soft-contrast-2' | 'tv-simulator-3' | 'film-effects-2' | 'newsprint-2'>;
 
 interface Layout {
   kind: LegacyKind;
@@ -38,17 +38,21 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
 const bgra = (d: DataView, at: number): number[] | null => { const v = [8, 4, 0, 12].map((o) => f32(d, at + o)); return v.every((x) => within(x, 0, 1)) ? v.map((x) => clamp(x, 0, 1)) : null; };
 
 /** Amount, the centre from the frame's middle, the area's sizes and whether they go together (Swirl, Pinch/Punch). */
-const twist = (kind: 'swirl' | 'pinch-punch'): Layout => ({
+const twist = (kind: 'swirl-2' | 'pinch-punch-2'): Layout => ({
   kind,
-  basis: 'its first number is 1 or −1 in its Maximum presets and its last three are the scaling; the center is read as a distance from the frame\'s middle, up positive (inferred)',
+  basis: 'its first number is 1 or −1 in its Maximum presets and its last three are the scaling; the center is a distance from the frame\'s middle, down positive (confirmed for Swirl on the owner\'s VEGAS render)',
   read: (d, note) => {
     if (d.byteLength < 44) return null;
     const [amount, cx, cy, w, h] = [0, 8, 16, 24, 32].map((o) => f64(d, o));
     if (!within(amount, -1, 1) || ![cx, cy].every((v) => within(v, -2, 2)) || ![w, h].every((v) => within(v, 0, 1))) return null;
-    if (cx !== 0 || cy !== 0) note('legacy-center', `${kind === 'swirl' ? 'Swirl' : 'Pinch/Punch'} with its center moved: the unit and direction of the stored center are not established (read as parts of the frame from its middle, up positive)`);
-    return { amount: clamp(amount, -1, 1), center: [0.5 + cx, 0.5 - cy], width: clamp(w, 0, 1), height: clamp(h, 0, 1), proportional: u32(d, 40) !== 0 };
+    if (kind === 'pinch-punch-2' && (cx !== 0 || cy !== 0)) note('legacy-center', 'Pinch/Punch with its center moved: read like Swirl\'s (parts of the frame from its middle, down positive), which VEGAS\'s render confirms for Swirl only');
+    return { amount: clamp(amount, -1, 1), center: [0.5 + cx, 0.5 + cy], width: clamp(w, 0, 1), height: clamp(h, 0, 1), proportional: u32(d, 40) !== 0 };
   },
 });
+
+/** Effects whose reading and drawing were compared with a VEGAS render (docs/veg-format.md, 0.2.6): a legacy record of theirs is reported as implemented, not inferred. */
+export const COMPARED: ReadonlySet<string> = new Set<EffectKind>(['deform-2', 'swirl-2', 'threshold', 'gradient-map-2', 'light-rays-2', 'soft-contrast-2', 'newsprint-2', 'tv-simulator-3', 'wave-2',
+  'invert', 'hsl', 'color-curves', 'mirror', 'spherize-2', 'convolution', 'gaussian-blur', 'bump-map-2', 'cookie-cutter-2', 'border-2', 'lens-flare-2', 'unsharp-mask-2']);
 
 export const LEGACY_FX: Readonly<Record<string, Layout>> = {
   'F4205AB4-E8C1-468F-9AD2-4FEB8DF04538': {
@@ -71,15 +75,15 @@ export const LEGACY_FX: Readonly<Record<string, Layout>> = {
       };
     },
   },
-  'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E': twist('swirl'),
-  'C8E20570-4059-4EDF-9CAE-EEF966DF3B19': twist('pinch-punch'),
+  'B3A8C4CF-E5AD-4B2F-A603-2F0FCB3B546E': twist('swirl-2'),
+  'C8E20570-4059-4EDF-9CAE-EEF966DF3B19': twist('pinch-punch-2'),
   'C3062BE8-E69D-11D1-9AA9-00A0C99B12C5': {
     kind: 'threshold',
     basis: 'one number, 0.4, 0.5 and 0.6 in its "40 %", "50 %" and "60 %" presets',
     read: (d) => { const v = f32(d, 0); return d.byteLength === 4 && within(v, 0, 1) ? { threshold: clamp(v, 0, 1), mode: 'channels' } : null; },
   },
   'EC1A2314-0C38-11D2-9AAC-00A0C99B12C5': {
-    kind: 'wave',
+    kind: 'wave-2',
     basis: 'its "Vertical Only" preset fills the first of each pair and "Horizontal Only" the second: waves, amplitudes, phases (phases read as radians, 2π being one wave)',
     read: (d) => {
       const [vw, hw, va, ha, vp, hp] = [0, 8, 16, 24, 32, 40].map((o) => f64(d, o));
@@ -88,7 +92,7 @@ export const LEGACY_FX: Readonly<Record<string, Layout>> = {
     },
   },
   '300F2F5F-D7C7-48BE-B796-90FC740B654E': {
-    kind: 'gradient-map',
+    kind: 'gradient-map-2',
     basis: 'a blend, the number of colors, then 32 bytes each: the color (blue, green, red, alpha) and its place from 0 to 1',
     read: (d, note) => {
       const blend = f64(d, 0);
@@ -123,12 +127,12 @@ export const LEGACY_FX: Readonly<Record<string, Layout>> = {
     },
   },
   'B892D510-9487-4022-B261-738123B55E47': {
-    kind: 'tv-simulator-2',
-    basis: 'eight numbers in the order of its controls: "Reset to None" has 1 where Detail zoom, Line sync and Vertical sync are, and "Bad Sync" lowers the two syncs',
+    kind: 'tv-simulator-3',
+    basis: 'eight numbers in the order of its controls, each confirmed on the owner\'s VEGAS render of controlled settings (TV Simulator Research, 0.2.6); Detail zoom is stored as the size itself, 1 to 4',
     read: (d) => {
       const v = [0, 8, 16, 24, 32, 40, 48, 56].map((o) => f64(d, o));
-      if (d.byteLength !== 64 || !v.every((x) => within(x, 0, 1))) return null;
-      return { detailZoom: v[0], apertureGrill: v[1], interlacing: v[2], lineSync: v[3], verticalSync: v[4], scanPhasing: v[5], phosphorescence: v[6], static: v[7] };
+      if (d.byteLength !== 64 || !within(v[0], 0, 4) || !v.slice(1).every((x) => within(x, 0, 1))) return null;
+      return { detailZoom: clamp((v[0] - 1) / 3, 0, 1), apertureGrill: v[1], interlacing: v[2], lineSync: v[3], verticalSync: v[4], scanPhasing: v[5], phosphorescence: v[6], static: v[7] };
     },
   },
   '0065ED0E-1232-42BF-A455-133867EE9A4A': {
@@ -165,8 +169,8 @@ export const LEGACY_FX: Readonly<Record<string, Layout>> = {
     },
   },
   'D9A65BA3-0D06-11D2-9AAC-00A0C99B12C5': {
-    kind: 'film-effects',
-    basis: 'grain, grayscale, tint amount and tint color (blue, green, red) at VEGAS\'s values for its preset; grain on SandBox\'s scale',
+    kind: 'film-effects-2',
+    basis: 'grain, grayscale, tint amount and tint color (blue, green, red) at VEGAS\'s values for its preset',
     read: (d, note) => {
       const [grain, tint, b, g, r] = [0, 16, 24, 32, 40].map((o) => f64(d, o));
       if (d.byteLength < 56 || ![grain, tint, r, g, b].every((v) => within(v, 0, 1))) return null;
@@ -174,11 +178,11 @@ export const LEGACY_FX: Readonly<Record<string, Layout>> = {
       let on = 0;
       for (let at = 56; at + 32 <= d.byteLength; at += 32) if (u32(d, at + 24) === 1) on++;
       if (on) note('legacy-particles', 'Film Effects\' particles (dust, hairs, scratches and the like) are kept, not drawn: their order and units are not established', 'partial');
-      return { grain, tintAmount: tint, tint: [r, g, b, 1], grayscale: u32(d, 8) !== 0, jitter: 0, flicker: 0, specks: 0, lines: 0 };
+      return { grain, tint, color: [r, g, b, 1], grayscale: u32(d, 8) !== 0, particles: false };
     },
   },
   'F32240A5-0996-475C-973A-BFCCF166E472': {
-    kind: 'newsprint',
+    kind: 'newsprint-2',
     basis: 'its first number is the Dot size VEGAS Pro 18 reports; type 0, which all 21 records of THE EPICNESS OF FLIPPY hold, is what VEGAS reports as Monochrome',
     read: (d, note) => {
       const size = f64(d, 0);

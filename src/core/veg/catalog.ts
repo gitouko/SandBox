@@ -57,48 +57,73 @@ const OFX: Record<string, VideoFxIdentity> = {
   colorcurves: { name: 'Color Curves', source: 'file', sandbox: 'color-curves' },
   convolutionkernel: { name: 'Convolution Kernel', source: 'file', sandbox: 'convolution' },
   mirror: { name: 'Mirror', source: 'file', sandbox: 'mirror' },
-  spherize: { name: 'Spherize', source: 'file', sandbox: 'spherize' },
-  bumpmapfilter: { name: 'Bump Map', source: 'file', sandbox: 'bump-map' },
+  spherize: { name: 'Spherize', source: 'file', sandbox: 'spherize-2' },
+  bumpmapfilter: { name: 'Bump Map', source: 'file', sandbox: 'bump-map-2' },
   gaussianblur: { name: 'Gaussian Blur', source: 'file', sandbox: 'gaussian-blur' },
   // 0.2.4: the parameter names, types and choice lists of these are VEGAS Pro 18's own (the owner's
   // inventory of the Flippy project lists them); radialpixelate, pixelate, glow, colorcorrectorsecondary
   // and sepia are from the corpus's files only. Units SandBox cannot confirm are reported per mapping.
-  cookiecutter: { name: 'Cookie Cutter', source: 'host', sandbox: 'cookie-cutter' },
+  cookiecutter: { name: 'Cookie Cutter', source: 'host', sandbox: 'cookie-cutter-2' },
   radialpixelate: { name: 'Radial Pixelate', source: 'file', sandbox: 'radial-pixelate' },
   linearblur: { name: 'Linear Blur', source: 'file', sandbox: 'linear-blur' },
-  unsharpmask: { name: 'Unsharp Mask', source: 'host', sandbox: 'unsharp-mask' },
+  unsharpmask: { name: 'Unsharp Mask', source: 'host', sandbox: 'unsharp-mask-2' },
   // 0.2.5: SandBox's Starburst has VEGAS's controls (0.2.4's did not, and its record was only kept).
   starburstvelvetmatter: { name: 'Starburst', source: 'host', sandbox: 'starburst-2' },
-  lensflare: { name: 'Lens Flare', source: 'host', sandbox: 'lens-flare' },
+  lensflare: { name: 'Lens Flare', source: 'host', sandbox: 'lens-flare-2' },
   pixelate: { name: 'Pixelate', source: 'file', sandbox: 'pixelate' },
   glow: { name: 'Glow', source: 'file', sandbox: 'glow' },
   colorcorrectorsecondary: { name: 'Secondary Color Corrector', source: 'file', sandbox: 'color-corrector-secondary' },
   sepia: { name: 'Sepia', source: 'file', sandbox: 'sepia' },
-  border: { name: 'Border', source: 'host', sandbox: 'border' },
-  newsprint: { name: 'Newsprint', source: 'host', sandbox: 'newsprint' },
+  border: { name: 'Border', source: 'host', sandbox: 'border-2' },
+  newsprint: { name: 'Newsprint', source: 'host', sandbox: 'newsprint-2' },
   // 0.2.5: ids as VEGAS Pro 18 lists them. Picture in Picture's parameters are the file's (New MAD VEG 3
   // Remake, VEGAS Pro 15); the others' have not been seen in a project: they are read by the names the file
   // gives them, and only when those are this effect's controls (nativeFx.ts, `NAMED`).
   pictureinpicture: { name: 'Picture in Picture', source: 'file', sandbox: 'picture-in-picture' },
   crop: { name: 'Crop', source: 'host', sandbox: 'crop' },
-  levels: { name: 'Levels', source: 'host', sandbox: 'levels' },
+  levels: { name: 'Levels', source: 'host', sandbox: 'levels-2' },
   brightnessandcontrast: { name: 'Brightness and Contrast', source: 'host', sandbox: 'brightness-contrast' },
-  chromakeyer: { name: 'Chroma Keyer', source: 'host', sandbox: 'chroma-keyer' },
+  chromakeyer: { name: 'Chroma Keyer', source: 'host', sandbox: 'chroma-keyer-2' },
   channelblend: { name: 'Channel Blend', source: 'host', sandbox: 'channel-blend' },
   blackandwhite: { name: 'Black and White', source: 'host', sandbox: 'black-white' },
   chromablur: { name: 'Chroma Blur', source: 'host', sandbox: 'chroma-blur' },
-  sharpen: { name: 'Sharpen', source: 'host', sandbox: 'sharpen' },
+  sharpen: { name: 'Sharpen', source: 'host', sandbox: 'sharpen-2' },
   radialblur: { name: 'Radial Blur', source: 'host', sandbox: 'radial-blur' },
   // Its wheels are stored in a way no project here shows: identified, kept.
-  colorcorrector: { name: 'Color Corrector', source: 'host', sandbox: 'color-corrector' },
+  colorcorrector: { name: 'Color Corrector', source: 'host', sandbox: 'color-corrector-2' },
   vignette: { name: 'Vignette', source: 'file' },
+  // 0.2.6: ids as VEGAS Pro 18 lists them (the owner's inventory). No project here holds one, so their
+  // parameters are read by the names VEGAS shows (nativeFx.ts, `NAMED`), and only when all of them fit.
+  addnoise: { name: 'Add Noise', source: 'host', sandbox: 'add-noise' },
+  autolooks: { name: 'AutoLooks', source: 'host' },
+  blackbarfill: { name: 'Black Bar Fill', source: 'host', sandbox: 'black-bar-fill' },
+  blackrestore: { name: 'Black Restore', source: 'host', sandbox: 'black-restore' },
+  broadcastcolors: { name: 'Broadcast Colors', source: 'host', sandbox: 'broadcast-colors' },
+  bzmasking: { name: 'Bézier Masking', source: 'host' },
+  colorbalance: { name: 'Color Balance', source: 'host', sandbox: 'color-balance' },
+  colorgrading: { name: 'Color Grading', source: 'host' },
+  colormatch: { name: 'Color Match', source: 'host' },
+  defocusvelvetmatter: { name: 'Defocus', source: 'host', sandbox: 'defocus' },
+  filllightvelvetmatter: { name: 'Fill Light', source: 'host', sandbox: 'fill-light' },
+  labadjust: { name: 'LAB Adjust', source: 'host', sandbox: 'lab-adjust' },
+  layerdimensionality: { name: 'Layer Dimensionality', source: 'host' },
+  lutfilter: { name: 'LUT Filter', source: 'host' },
+  maskgenerator: { name: 'Mask Generator', source: 'host', sandbox: 'mask-generator' },
+  median: { name: 'Median', source: 'host', sandbox: 'median' },
+  minandmax: { name: 'Min and Max', source: 'host', sandbox: 'min-max' },
+  quickblur: { name: 'Quick Blur', source: 'host', sandbox: 'quick-blur' },
+  saturationadjust: { name: 'Saturation Adjust', source: 'host', sandbox: 'saturation-adjust' },
+  smart_upscale: { name: 'Smart Upscale', source: 'host' },
+  smart_zoom: { name: 'Smart Zoom', source: 'host' },
+  timecode: { name: 'Timecode', source: 'host', sandbox: 'timecode' },
+  whitebalance: { name: 'White Balance', source: 'host', sandbox: 'white-balance' },
 };
 
 /** Legacy (non-OFX) video plug-in classes, by GUID. */
 const NATIVE_VIDEO: Record<string, VideoFxIdentity> = {
   'C3062BE7-E69D-11D1-9AA9-00A0C99B12C5': {
-    name: 'Invert (legacy)', source: 'inferred', sandbox: 'invert',
-    evidence: 'preset "100% Inversion"; its settings are one 64-bit number in 0–1 (1 for that preset); VEGAS Pro 18 reports the 87 instances of the Flippy project as its OFX Invert, Blend amount 1 (0.2.4)',
+    name: 'Invert (legacy)', source: 'host', sandbox: 'invert',
+    evidence: 'preset "100% Inversion"; its settings are one 64-bit number in 0–1 (1 for that preset); VEGAS Pro 18 reports the 87 instances of the Flippy project as its OFX Invert, Blend amount 1 (0.2.4), and draws 57 events that have nothing else as SandBox\'s Invert does (28 dB, H.264 noise included; 0.2.6)',
   },
   '8DBE8301-D9A5-4FD5-8901-1D8BF4D3A6C0': {
     name: 'Linear Blur (legacy)', source: 'inferred', sandbox: 'linear-blur',
@@ -126,7 +151,7 @@ const NATIVE_VIDEO: Record<string, VideoFxIdentity> = {
   // record holds exactly those: a 32-bit type (1, Beveled in the OFX order), then 32-bit floats size 1.0,
   // angle 240.0 and four color components. Read so (nativeFx.ts); the color's component order is inferred.
   '7F6B9FB2-61D8-4D24-999B-405396B27769': {
-    name: 'Border (legacy)', source: 'host', sandbox: 'border',
+    name: 'Border (legacy)', source: 'host', sandbox: 'border-2',
     evidence: 'VEGAS Pro 18 reports the instance as its OFX Border with Type Beveled, Size 1, Angle 240; the record stores 1, 1.0 and 240.0 in that order, then four color floats',
   },
   // VEGAS Pro 18 reports the Flippy project's 21 records of this class as 21 Newsprint (OFX) instances, and its
@@ -245,7 +270,22 @@ const AUDIO: Record<string, string> = {
   '869419DD-501F-11D3-8CDC-00C04F6B8E4C': 'Track Noise Gate',
   '8010C341-6D4C-4390-B828-E4D246C3DDB2': 'Wave Hammer Surround',
   'D6802BA0-A056-11D0-AEBC-00A0C9053912': 'Vibrato',
+  // 0.2.6: the studio set (BananaV's table).
+  '4D583231-8A7A-478E-024A-0007E95D36FA': 'Chorus/Flanger',
+  '4D583237-3C15-7005-024A-0007E95D36FA': 'Studio Compressor',
+  '4D583238-1767-B5FF-024A-0007E95D36FA': 'DeEsser',
+  '4D583239-72C1-E1B5-024A-0007E95D36FA': 'Studio Gate',
+  '4D583241-CEE4-D900-024A-0007E95D36FA': 'Studio Limiter',
+  '4D583232-8725-70EB-024A-0007E95D36FA': 'Phaser',
+  '4D583233-BDF1-E94D-024A-0007E95D36FA': 'Studio Reverb',
+  '4D583234-D195-D4C0-024A-0007E95D36FA': 'Stereo Delay',
+  '4D583332-97F3-37C3-024A-0007E95D36FA': 'Tremolo/Pan',
+  '4D583242-9D12-E479-024A-0007E95D36FA': 'Tube Stage',
+  '4D583330-F3CB-88E9-024A-0007E95D36FA': 'Vocal Strip',
 };
+
+/** Every audio plug-in class with a name. */
+export const NATIVE_AUDIO_CLASSES: readonly string[] = Object.keys(AUDIO);
 
 /** VEGAS adds these three to every audio track; at their defaults they are meant to leave the sound as it is. */
 export const DEFAULT_TRACK_AUDIO_FX = new Set(['23C9F225-40EC-11D2-9D36-00C04F8EDC1E', '8CB69A0A-10E8-11D2-9B89-00104B8D13C2', '869419DD-501F-11D3-8CDC-00C04F6B8E4C']);

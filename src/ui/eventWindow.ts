@@ -24,7 +24,9 @@ import type { App } from '../app.ts';
 import type { GeneratedSource, Id, MaskKey, MaskPath, Project, TextStyle, VideoEvent } from '../core/model.ts';
 import { addMaskKey, evalMask, writeMaskAt } from '../core/mask.ts';
 import { findEvent, isText, sourceSize } from '../core/model.ts';
-import { PAN_CROP, chainOrder, moveChainItem, removeEffect, updateEvent } from '../core/edit.ts';
+import { PAN_CROP, chainOrder, moveChainItem, removeEffect, updateEvent, withVelocity } from '../core/edit.ts';
+import { insertKey } from '../core/anim.ts';
+import { VELOCITY_RANGE, velocityAt, type VelocityPoint } from '../core/velocity.ts';
 import { EFFECT_INFO } from '../core/effects.ts';
 import { GENERATOR_INFO, generatorDefaults } from '../core/generators.ts';
 import { addKey, panAt, writePanAt, type PanState } from '../core/pancrop.ts';
@@ -253,7 +255,44 @@ export class EventWindow {
       };
       rows.push({ id: `fx:${fx.id}`, label: `${info.name}${fx.bypass ? ' (bypassed)' : ''}`, children: paramRows(access), open: this.tab === fx.id });
     }
+    if (e.source.kind === 'media') rows.push(this.velocityRow());
     return rows;
+  }
+
+  /** Velocity (0.2.6): how fast the source runs, as a factor of the playback rate; off until animated. */
+  private velocityRow(): Row {
+    const at = (e: VideoEvent, t: Ticks) => velocityAt(e.velocity ?? [], t);
+    return {
+      id: 'velocity',
+      label: 'Velocity',
+      title: 'How fast the source plays at each time, as a share of the playback rate: 100 % as it is, 0 % stands still, below 0 % backward. The event keeps its place and length.',
+      track: {
+        id: 'velocity', kind: 'velocity',
+        get: (e) => e.velocity ?? null,
+        set: (e, keys) => withVelocity(e, keys as VelocityPoint[]),
+        addAt: (keys, t) => insertKey(keys as VelocityPoint[], t, (k) => k.value, (base, value) => ({ ...base, value })),
+        minKeys: 1,
+      },
+      animate: {
+        get: (e) => !!e.velocity?.length,
+        set: (on, view) => {
+          const n = view.current()?.velocity?.length ?? 0;
+          if (!on && n > 1 && !confirm(`Remove the velocity envelope and its ${n} points? (Undo brings them back.)`)) { view.sync(); return; }
+          view.edit(on ? 'Add velocity envelope' : 'Remove velocity envelope', (e) => withVelocity(e, on ? [{ time: view.at(e), interp: 'linear', value: 1 }] : null), true);
+        },
+      },
+      curve: { at, unit: '%', digits: 1, scale: 100, min: -1, max: 3 },
+      control: (view) => {
+        const field = numberControl('Velocity', 100, { step: 1, min: VELOCITY_RANGE[0] * 100, max: VELOCITY_RANGE[1] * 100, digits: 2, unit: '%', onCancel: () => view.cancelEdit(), onInput: (v, final) => view.edit('Velocity', (e) => {
+          const t = view.at(e);
+          const keys = e.velocity ?? [{ time: t, interp: 'linear' as const, value: 1 }];
+          const with1 = keys.some((k) => k.time === t) || keys.length === 1 && !e.velocity ? keys : insertKey(keys, t, (k) => k.value, (base, value) => ({ ...base, value }));
+          return withVelocity(e, with1.map((k) => (k.time === t ? { ...k, value: v / 100 } : k)));
+        }, final) });
+        field.el.classList.add('key-value');
+        return { el: field.el, update: (e, t) => field.set(at(e, t) * 100) };
+      },
+    };
   }
 
   /** Pan/Crop: one track for all its values (they share keys); its values are curve rows. */

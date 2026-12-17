@@ -9,7 +9,7 @@
  */
 
 import { curveAt, curvePoints, flattenCurve, type CurvePoint } from '../core/curves.ts';
-import type { CurveDef, ParamValue } from '../core/params.ts';
+import { HANDLE_REACH, type CurveDef, type ParamValue } from '../core/params.ts';
 import { h, numberControl, type NumberControl } from './dom.ts';
 
 const W = 240;
@@ -37,9 +37,13 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
   let sel = 0;
   let drag: { what: 'point' | 'in' | 'out'; moved: boolean } | null = null;
   const canvas = h('canvas', { class: 'curve-canvas', width: String(W), height: String(H), tabindex: '0', 'aria-label': `${d.label} curve`, title: d.help ?? 'Click to add a point, drag to move one, double-click or Delete to remove it' }) as HTMLCanvasElement;
-  const sx = (x: number) => PAD + ((x - d.x[0]) / (d.x[1] - d.x[0])) * (W - 2 * PAD);
+  // Along octaves (0.2.6) the graph's width counts in logarithms, and lines are straight there.
+  const along = (x: number) => (d.log ? Math.log2(x) : x);
+  const [x0, x1] = [along(d.x[0]), along(d.x[1])];
+  const sx = (x: number) => PAD + ((along(x) - x0) / (x1 - x0)) * (W - 2 * PAD);
   const sy = (y: number) => H - PAD - ((y - d.y[0]) / (d.y[1] - d.y[0])) * (H - 2 * PAD);
-  const vx = (px: number) => d.x[0] + ((px - PAD) / (W - 2 * PAD)) * (d.x[1] - d.x[0]);
+  const vx = (px: number) => { const v = x0 + ((px - PAD) / (W - 2 * PAD)) * (x1 - x0); return d.log ? 2 ** v : v; };
+  const drawn = (points: CurvePoint[], px: number) => (d.log ? curveAt(points.map((p) => ({ ...p, x: along(p.x) })), along(vx(px)), false) : curveAt(points, vx(px), bezier));
   const vy = (py: number) => d.y[0] + ((H - PAD - py) / (H - 2 * PAD)) * (d.y[1] - d.y[0]);
   const clampX = (x: number) => Math.min(d.x[1], Math.max(d.x[0], x));
   const clampY = (y: number) => Math.min(d.y[1], Math.max(d.y[0], y));
@@ -50,7 +54,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
   const handleFields: NumberControl[] = bezier
     ? (['inX', 'inY', 'outX', 'outY'] as const).map((k, i) => numberControl(`${d.label} ${k.startsWith('in') ? 'in' : 'out'} handle ${i % 2 ? 'y' : 'x'}`, 0, {
       short: `${k.startsWith('in') ? 'In' : 'Out'} d${i % 2 ? 'y' : 'x'}`, title: `The ${k.startsWith('in') ? 'incoming' : 'outgoing'} handle's ${i % 2 ? 'height' : 'width'} from the point`,
-      step: 0.01, min: -(i % 2 ? d.y[1] - d.y[0] : d.x[1] - d.x[0]), max: i % 2 ? d.y[1] - d.y[0] : d.x[1] - d.x[0], digits,
+      step: 0.01, min: -(i % 2 ? HANDLE_REACH * (d.y[1] - d.y[0]) : d.x[1] - d.x[0]), max: i % 2 ? HANDLE_REACH * (d.y[1] - d.y[0]) : d.x[1] - d.x[0], digits,
       onInput: (v, f) => { if (!pts[sel]) return; pts[sel] = { ...pts[sel], [k]: v }; commit(f); }, onCancel: cancel,
     }))
     : [];
@@ -109,7 +113,8 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
       g.beginPath(); g.moveTo(PAD, y + 0.5); g.lineTo(W - PAD, y + 0.5); g.stroke();
     }
     g.setLineDash([3, 3]);
-    g.beginPath(); g.moveTo(sx(d.x[0]), sy(d.y[0])); g.lineTo(sx(d.x[1]), sy(d.y[1])); g.stroke();
+    // What changes nothing: the diagonal, or 0 dB along octaves.
+    g.beginPath(); g.moveTo(sx(d.x[0]), sy(d.log ? 0 : d.y[0])); g.lineTo(sx(d.x[1]), sy(d.log ? 0 : d.y[1])); g.stroke();
     g.setLineDash([]);
     for (const o of opts.others?.() ?? []) {
       const op = curvePoints(o.v as number[], d.stride);
@@ -118,7 +123,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
       g.lineWidth = 1;
       g.beginPath();
       for (let px = PAD; px <= W - PAD; px++) {
-        const y = sy(curveAt(op, vx(px), bezier));
+        const y = sy(drawn(op, px));
         if (px === PAD) g.moveTo(px, y); else g.lineTo(px, y);
       }
       g.stroke();
@@ -128,7 +133,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
     g.lineWidth = 2;
     g.beginPath();
     for (let px = PAD; px <= W - PAD; px++) {
-      const y = sy(curveAt(pts, vx(px), bezier));
+      const y = sy(drawn(pts, px));
       if (px === PAD) g.moveTo(px, y); else g.lineTo(px, y);
     }
     g.stroke();

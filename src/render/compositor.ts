@@ -22,10 +22,14 @@ import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
 import type { Placement } from '../core/pancrop.ts';
 import type { TransitionStep } from '../core/timeline.ts';
 import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
-import { BLUR, COMPOSITE, COPY, CUSTOM_COMPOSITE, EFFECT, FX24, GENERATE, HALO, HEIGHTS, MASK, PLACE, PRESENT, SAMPLE_EFFECT, TRANSITION, VERTEX, WIDE, wideFactor, wideSigma } from './shaders.ts';
+import { BLUR, COMPOSITE, COPY, CUSTOM_COMPOSITE, EFFECT, FX24, GENERATE, HALO, HEIGHTS, MASK, PLACE, PRESENT, LEVELS_OUT, SAMPLE_EFFECT, TRANSITION, VERTEX, WIDE, wideFactor, wideSigma } from './shaders.ts';
 import { isKind024, pack } from '../core/effects024.ts';
 import { isKind025, neutral025, pack025, starRays, streakDecay, streakGain, streakPasses, streakSum, type Packed025 } from '../core/effects025.ts';
 import { FX25 } from './shaders025.ts';
+import { isKind026 } from '../core/effects026Info.ts';
+import { meshTriangles, plan026, type Pass026 } from '../core/effects026.ts';
+import { MESH_FRAGMENT, MESH_VERTEX, shader026 } from './shaders026.ts';
+import { rasterizeTimecode } from './text.ts';
 import { compositorNumbers, heightTaps, type CompositorKind } from '../core/compositors.ts';
 import type { Params } from '../core/params.ts';
 import { maskCoverage, maskSignature, type MaskState } from '../core/mask.ts';
@@ -53,6 +57,8 @@ export interface LayerInput {
   generate?: Generated;
   srcSize: [number, number];
   orientation: 0 | 90 | 180 | 270;
+  /** A video's picture in a project at video levels (0.2.6): put at 16-235 as it is placed. */
+  studio?: boolean;
   placement: Placement;
   /** Effects before Pan/Crop, on the source picture. */
   pre: readonly Effect[];
@@ -66,6 +72,11 @@ export interface LayerInput {
   next?: { key: string; version: string; source: () => Upload | null; weight: number };
   /** Pan/Crop masks at the frame's time (0.2.3), in source pixels; absent when they change nothing. `key` names its coverage texture. */
   mask?: { key: string; state: MaskState };
+  /**
+   * Flicker Control's neighbouring frames (0.2.6), by effect: this layer as it was some frames
+   * away, up to that effect (`at` says whether the effect is before or after Pan/Crop).
+   */
+  around?: Record<string, { at: 'pre' | 'post'; layers: LayerInput[] }>;
 }
 
 export interface TrackInput {
@@ -96,6 +107,8 @@ export interface RenderOptions {
   output?: readonly Effect[];
   /** Full-resolution rendering quality: 'best' samples scaled-down sources through mipmaps (trilinear). */
   quality?: 'good' | 'best';
+  /** The project works at video levels (0.2.6): the finished frame's 16-235 is spread out to 0-255. */
+  studio?: boolean;
   /** Keep the frame's alpha (transparent snapshots) instead of compositing over opaque black. */
   transparent?: boolean;
   /** Read the finished frame back into `captured` (snapshots): premultiplied RGBA8, top row first. */
@@ -208,6 +221,8 @@ export class Compositor {
   private sampleEffect!: Program;
   private copy!: Program;
   private present!: Program;
+  private levelsOut!: Program;
+
   private generator!: Program;
   private transition!: Program;
   private compositeProg!: Program;
@@ -271,11 +286,12 @@ export class Compositor {
   private init(): void {
     const gl = this.gl;
     this.floatTargets = !!gl.getExtension('EXT_color_buffer_float');
-    this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix']);
+    this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix', 'u_studio']);
     this.effect = this.program(EFFECT, ['u_tex', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_color']);
     this.sampleEffect = this.program(SAMPLE_EFFECT, ['u_tex', 'u_lut', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_c', 'u_d', 'u_k']);
     this.copy = this.program(COPY, ['u_tex', 'u_alpha']);
     this.present = this.program(PRESENT, ['u_tex', 'u_size', 'u_keepAlpha']);
+    this.levelsOut = this.program(LEVELS_OUT, ['u_tex']);
     this.compositeProg = this.program(COMPOSITE, ['u_under', 'u_top', 'u_level', 'u_mode']);
     this.generator = this.program(GENERATE, ['u_kind', 'u_frame', 'u_scale', 'u_c1', 'u_c2', 'u_a', 'u_b']);
     this.transition = this.program(TRANSITION, ['u_a', 'u_b', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_kind', 'u_p', 'u_frame', 'u_scale', 'u_q0', 'u_q1']);
@@ -291,7 +307,7 @@ export class Compositor {
     this.vao = gl.createVertexArray()!;
   }
 
-  private program(fs: string, uniforms: string[]): Program {
+  private program(fs: string, uniforms: string[], vs = VERTEX): Program {
     const gl = this.gl;
     const compile = (type: number, src: string) => {
       const s = gl.createShader(type)!;
@@ -301,7 +317,7 @@ export class Compositor {
       return s;
     };
     const prog = gl.createProgram()!;
-    gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERTEX));
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
     gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(`Shader link failed: ${gl.getProgramInfoLog(prog)}`);
@@ -593,6 +609,17 @@ export class Compositor {
         }
       }
       gl.disable(gl.BLEND);
+      if (opts.studio) {
+        const spread = this.acquire();
+        gl.viewport(0, 0, w, h);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, spread.fb);
+        gl.useProgram(this.levelsOut.prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, out.tex);
+        gl.uniform1i(this.levelsOut.u.u_tex, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        out = spread;
+      }
       if (opts.capture) this.captured = this.readTarget(out, w, h);
       this.presentTarget(out, w, h, !!opts.transparent);
     } finally {
@@ -851,6 +878,7 @@ export class Compositor {
     if (!direct) this.clear(trackT, 0);
     const dest = () => direct ?? trackT;
     for (const layer of track.layers) {
+      this.layerNow = layer;
       let tex = this.texture(layer, scale);
       const next = layer.next && layer.next.weight > 0 ? this.texture({ ...layer, key: layer.next.key, version: layer.next.version, source: layer.next.source, generate: undefined }, scale) : null;
       gl.viewport(0, 0, w, h);
@@ -863,7 +891,7 @@ export class Compositor {
         tex = processed.tex;
         blendTex = null;
         // The processed picture is upright; its texture spans `size` source pixels.
-        srcLayer = { ...layer, orientation: 0, srcSize: processed.size };
+        srcLayer = { ...layer, orientation: 0, studio: false, srcSize: processed.size };
         gl.viewport(0, 0, w, h);
       }
       const active = layer.effects.filter((e) => !e.bypass);
@@ -1162,6 +1190,7 @@ export class Compositor {
     gl.uniform1i(p.u.u_orient, layer.orientation / 90);
     gl.uniform1f(p.u.u_srcPerPx, 2 / ((s[0] + s[1]) * scale));
     gl.uniform1f(p.u.u_alpha, alpha);
+    gl.uniform1i(p.u.u_studio, layer.studio ? 1 : 0);
     // The second sampler is always bound (to the same texture when unused); u_mix 0 skips it.
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, blendTex?.tex ?? tex);
@@ -1479,9 +1508,169 @@ export class Compositor {
     if (aux) this.giveBack(aux);
   }
 
+  /** The layer whose effects are being drawn: Flicker Control finds its neighbouring frames there. */
+  private layerNow: LayerInput | null = null;
+  /** 0.2.6's programs, compiled when first used. */
+  private fx26 = new Map<string, Program>();
+  /** Tables on the GPU by the array they came from, the latest last. */
+  private tables = new Map<Float32Array, WebGLTexture>();
+  private letters: WebGLTexture | null = null;
+
+  private program26(run: string): Program {
+    let p = this.fx26.get(run);
+    if (!p) {
+      p = this.program(run === 'mesh' ? MESH_FRAGMENT : shader026(run), ['u_in0', 'u_in1', 'u_in2', 'u_in3', 'u_in4', 'u_in5', 'u_in6', 'u_in7', 'u_in8', 'u_table', 'u_scale', 'u_frame', 'u_p'], run === 'mesh' ? MESH_VERTEX : VERTEX);
+      this.fx26.set(run, p);
+    }
+    return p;
+  }
+
+  /** A table of four-number rows as a texture 1024 wide. The sixteen latest stay. */
+  private tableTexture(t: Float32Array): WebGLTexture {
+    const gl = this.gl;
+    let tex = this.tables.get(t);
+    if (tex) { this.tables.delete(t); this.tables.set(t, tex); return tex; }
+    const n = t.length / 4;
+    const rows = Math.ceil(n / 1024);
+    const data = rows * 1024 === n ? t : new Float32Array(rows * 4096);
+    if (data !== t) data.set(t);
+    tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, rows);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, rows, gl.RGBA, gl.FLOAT, data);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    this.tables.set(t, tex);
+    if (this.tables.size > 16) { const [old, oldTex] = this.tables.entries().next().value!; gl.deleteTexture(oldTex); this.tables.delete(old); }
+    return tex;
+  }
+
+  /** One pass of a 0.2.6 effect. */
+  private drawPass26(dest: Target, inputs: readonly WebGLTexture[], pass: Pass026, frame: [number, number], scale: number, run = pass.run, numbers = pass.p): void {
+    const gl = this.gl;
+    const p = this.program26(run);
+    const triangles = run === 'mesh' ? Float32Array.from(meshTriangles(pass).flat(2)) : null;
+    const table = triangles ?? pass.table;
+    const tableTex = table ? this.tableTexture(table) : null;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    if (triangles) { gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+    gl.useProgram(p.prog);
+    // Every sampler gets a unit of its own; those a pass does not read show its first picture.
+    for (let i = 0; i < 9; i++) {
+      const at = p.u[`u_in${i}`];
+      if (at === null && i >= inputs.length) continue;
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, inputs[i] ?? inputs[0]);
+      gl.uniform1i(at, i);
+    }
+    gl.activeTexture(gl.TEXTURE0 + 9);
+    gl.bindTexture(gl.TEXTURE_2D, tableTex);
+    gl.uniform1i(p.u.u_table, 9);
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
+    if (numbers?.length) gl.uniform1fv(p.u.u_p, numbers);
+    gl.drawArrays(gl.TRIANGLES, 0, triangles ? triangles.length / 4 : 3);
+    for (let i = 9; i >= 0; i--) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); }
+    if (triangles) { gl.deleteTexture(tableTex); this.tables.delete(triangles); }
+  }
+
+  /** 0.2.6's effects (`effects026.ts`): the passes of their plan, each result given back after its last reader. */
+  private drawFx26(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    const q = fx.params as Params;
+    const around = fx.kind === 'flicker-control' ? this.neighbours(fx.id, frame, scale) : [];
+    const plan = plan026(fx.kind as Parameters<typeof plan026>[0], fx.kind === 'flicker-control' && around.length < ((q.weights as number[] | undefined)?.length ?? 1) - 1 ? { ...q, weights: [] } : q, frame[0], frame[1]);
+    if (!plan.length) { this.drawCopyOpaque(dest, src); for (const t of around) this.giveBack(t); return; }
+    const results: (Target | null)[] = [src];
+    const last = plan.map((_, i) => Math.max(i + 1, ...plan.map((p, j) => (p.from.includes(i + 1) ? j + 1 : 0))));
+    plan.forEach((pass, i) => {
+      const out = i === plan.length - 1 ? dest : this.borrow();
+      const inputs = pass.from.map((k) => (k < 0 ? around[-k - 1] : results[k]!).tex);
+      if (pass.run === 'blur') this.blur2(out, results[pass.from[0]]!, pass.p![0] * scale, pass.p![1] * scale, pass.p![2] > 0);
+      else if (pass.run === 'coverage') this.drawCoverage(out, pass, frame, scale);
+      else if (pass.run === 'text') this.drawLetters(out, inputs[0], pass, frame, scale);
+      else this.drawPass26(out, inputs, pass, frame, scale);
+      results.push(out);
+      for (let k = 1; k <= i + 1; k++) { const t = results[k]; if (t && t !== dest && last[k - 1] <= i + 1) { this.giveBack(t); results[k] = null; } }
+    });
+    for (const t of around) this.giveBack(t);
+  }
+
+  /** Bézier Masking's masks drawn on the CPU (as Pan/Crop's are) and kept while they do not change. */
+  private drawCoverage(dest: Target, pass: Pass026, frame: [number, number], scale: number): void {
+    const key = `fxmask:${maskSignature(pass.mask!)}@${frame.join('x')}`;
+    const layer = { key, version: 'static', source: () => null } as unknown as LayerInput;
+    const tex = this.maskTexture({ ...layer, srcSize: frame, placement: { scale: [1, 1] } as unknown as Placement }, { key, state: pass.mask! }, scale);
+    const gl = this.gl;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    const p = this.program26('spread');
+    gl.useProgram(p.prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform1i(p.u.u_in0, 0);
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** Timecode: the letters drawn by the browser, laid over the picture. */
+  private drawLetters(dest: Target, src: WebGLTexture, pass: Pass026, frame: [number, number], scale: number): void {
+    const gl = this.gl;
+    const t = rasterizeTimecode(pass.text ?? '', pass.p!, Math.round(frame[0] * scale), Math.round(frame[1] * scale));
+    if (t) {
+      this.letters ??= gl.createTexture()!;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.letters);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, t.canvas);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    }
+    this.drawPass26(dest, t ? [src, this.letters!] : [src, src], pass, frame, scale, 'overlay', t ? [t.x, t.y, t.canvas.width, t.canvas.height] : [0, 0, 0, 0]);
+  }
+
+  /** Flicker Control's neighbouring frames, each drawn as the effect's input was then. The caller gives them back. */
+  private neighbours(id: string, frame: [number, number], scale: number): Target[] {
+    const mine = this.layerNow;
+    const around = mine?.around?.[id];
+    if (!around) return [];
+    const gl = this.gl;
+    const vp = Int32Array.from(gl.getParameter(gl.VIEWPORT) as Int32Array);
+    const out: Target[] = [];
+    for (const layer of around.layers) {
+      this.layerNow = layer;
+      let tex = this.texture(layer, scale);
+      if (!tex) break;
+      let placed = layer;
+      const pre = layer.pre.filter((e) => !e.bypass);
+      const own = around.at === 'pre';
+      const [size, level]: [[number, number], number] = own ? [layer.srcSize, frame[0] === layer.srcSize[0] ? scale : 1] : [frame, scale];
+      if (!own && pre.length) {
+        const r = this.processSource(tex, layer, pre, scale, null);
+        tex = r.tex;
+        placed = { ...layer, orientation: 0, studio: false, srcSize: r.size };
+      }
+      gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+      let a = this.borrow();
+      let b = this.borrow();
+      gl.disable(gl.BLEND);
+      this.clear(a, 0);
+      const [sw, sh] = layer.srcSize;
+      this.drawPlace(a, tex, own ? { ...layer, placement: { m: [1, 0, 0, 1, 0, 0], clip: [0, 0, sw, sh], limits: [0, 0, sw, sh], scale: [1, 1] } } : placed, level, 1);
+      for (const fx of own ? pre : layer.effects.filter((e) => !e.bypass)) { this.drawEffect(b, a, fx, size, level); [a, b] = [b, a]; }
+      this.giveBack(b);
+      out.push(a);
+    }
+    this.layerNow = mine;
+    gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+    return out;
+  }
+
   private drawEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
     if (isKind024(fx.kind)) { this.drawFx24(dest, src, fx, frame, scale); return; }
     if (isKind025(fx.kind)) { this.drawFx25(dest, src, fx, frame, scale); return; }
+    if (isKind026(fx.kind)) { this.drawFx26(dest, src, fx, frame, scale); return; }
     if (fx.kind === 'gaussian-blur' || fx.kind === 'linear-blur') { this.drawBlurEffect(dest, src, fx, frame, scale); return; }
     if (fx.kind !== 'hsl' && fx.kind !== 'invert' && fx.kind !== 'vignette') { this.drawSampleEffect(dest, src, fx, frame, scale); return; }
     const gl = this.gl;
@@ -1550,6 +1739,8 @@ export class Compositor {
   dispose(): void {
     const gl = this.gl;
     for (const t of this.textures.values()) this.deleteEntry(t);
+    for (const t of this.tables.values()) gl.deleteTexture(t);
+    this.tables.clear();
     for (const t of this.targets) this.deleteTarget(t);
     for (const t of [...this.pool, ...this.inUse]) this.deleteTarget(t);
     for (const pair of this.sourceTargets.values()) for (const t of pair) this.deleteTarget(t);

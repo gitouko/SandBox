@@ -10,7 +10,7 @@
 
 import type { NativeRecord, ProcessingCounts, Project } from '../model.ts';
 import { compositorIdentity, videoFxIdentity } from './catalog.ts';
-import { legacyKind } from './legacyFx.ts';
+import { COMPARED, legacyKind } from './legacyFx.ts';
 import type { MapNote } from './nativeFx.ts';
 
 export const PROCESSING_LABELS: readonly (readonly [keyof ProcessingCounts, string, string])[] = [
@@ -35,7 +35,7 @@ function standing(r: NativeRecord, exists: boolean): keyof ProcessingCounts | 'r
     if (!exists) return 'removed';
     if (r.read === 'partial' || r.read === 'inferred') return r.read;
     // Records from before 0.2.5 do not say: what is known of the identity does.
-    if (r.kind === 'video-fx' && (videoFxIdentity(r.layout ?? '', r.plugin).source === 'inferred' || (r.layout !== 'ofx' && legacyKind(r.plugin) && legacyKind(r.plugin) !== 'deform-2'))) return 'inferred';
+    if (r.kind === 'video-fx' && (videoFxIdentity(r.layout ?? '', r.plugin).source === 'inferred' || (r.layout !== 'ofx' && legacyKind(r.plugin) && !COMPARED.has(legacyKind(r.plugin)!)))) return 'inferred';
     return 'processed';
   }
   return r.read === 'unread' || r.cut ? 'unreadable' : 'kept';

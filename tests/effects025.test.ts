@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyImage, createEffect, effectAt, EFFECT_INFO, EFFECT_SINCE, isRetired, upgradeEffect, type Effect, type Picture } from '../src/core/effects.ts';
 import { KINDS_025, PIP_CORNERS, RETIRED, REVISED, linkedParams, pipQuad } from '../src/core/effects025Info.ts';
+import { REVISED_026 } from '../src/core/effects026Info.ts';
 import { COMPONENTS, componentById, componentsOf } from '../src/core/components.ts';
 import { dragPip, effectSpace, pipHandles, pipOutline, through, trackMatrix } from '../src/core/pipEdit.ts';
 import { insertGenerator, updateEvent } from '../src/core/edit.ts';
@@ -16,7 +17,7 @@ import { createProject } from '../src/core/model.ts';
 import { defaultPanCrop } from '../src/core/pancrop.ts';
 import { createMotion } from '../src/core/motion.ts';
 import type { Params } from '../src/core/params.ts';
-import { parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
+import { FORMAT_VERSION, parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
 
 const [W, H] = [48, 32];
 /** A premultiplied test picture: a gradient with a hard edge and a half-transparent corner. */
@@ -39,7 +40,7 @@ test('Every new effect: an identity, a place in the catalog, presets in range, s
   assert.equal(KINDS_025.length, 17);
   for (const kind of KINDS_025) {
     const c = componentById(kind, 'video-fx')!;
-    assert.ok(c && !c.retired && c.description.length > 20, kind);
+    assert.ok(c && !!c.retired === isRetired(kind) && c.description.length > 20, kind);
     assert.equal(EFFECT_SINCE[kind], 11, kind);
     for (const preset of c.presets) {
       const e = fx(kind, preset.params);
@@ -72,11 +73,12 @@ test('Effects that were replaced render projects as before and are not offered; 
   assert.deepEqual([...RETIRED].sort(), Object.keys(REVISED).sort());
   const offered = new Set(componentsOf('video-fx').map((c) => c.id));
   for (const [old, now] of Object.entries(REVISED)) {
-    assert.ok(isRetired(old) && !isRetired(now) && !offered.has(old) && offered.has(now), old);
+    const latest = REVISED_026[now] ?? now;
+    assert.ok(isRetired(old) && !isRetired(latest) && !offered.has(old) && offered.has(latest), old);
     assert.ok(/\(0\.2\.[24]\)/.test(EFFECT_INFO[old as Effect['kind']].name), 'its name says which version it is');
     const e = { ...fx(old), bypass: true };
     const up = upgradeEffect(e, 0);
-    assert.deepEqual([up.id, up.kind, up.bypass], [e.id, now, true]);
+    assert.deepEqual([up.id, up.kind, up.bypass], [e.id, latest, true]);
   }
   // Deform keeps every setting and keyframe.
   const d = { ...fx('deform', { amount: 0.5, curveTop: 0.25 }), anim: { amount: [{ time: 0, interp: 'linear', value: 0 }, { time: 100, interp: 'linear', value: 1 }] } } as Effect;
@@ -173,7 +175,7 @@ test('Generated pictures keep their own size in projects; formats before 11 neve
   const made = insertGenerator(createProject(), 'checkerboard', 0);
   const p = updateEvent<VideoEvent>(made.project, made.id, (x) => ({ ...x, source: { ...x.source, size: [640, 360] } as VideoEvent['source'] }));
   const text = serializeProject(p, 'test');
-  assert.equal(JSON.parse(text).version, 11);
+  assert.equal(JSON.parse(text).version, FORMAT_VERSION);
   assert.deepEqual(parseProjectFile(text).project, p);
   const bad = JSON.parse(text);
   bad.project.tracks.flatMap((t: { events: { source: unknown }[] }) => t.events)[0].source.size = [640, 1e9];

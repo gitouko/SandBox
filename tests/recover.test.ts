@@ -31,12 +31,14 @@ test('VEGAS Mirror, Spherize, Convolution Kernel and Bump Map settings read into
   assert.equal(q(m).angle, -90);
   assert.ok(Math.abs((q(m).center as number[])[1] - 0.2) < 1e-12, 'OFX y up becomes y down');
   assert.deepEqual(m.anim?.angle?.map((k) => [k.time, k.interp, k.value]), [[0, 'linear', 0], [S, 'smooth', 180]]);
-  const s = mapVideoFx(ofx('spherize', { Center: [0.6087, 0.4448], Amount: 1, Scaling: 1, ScalingHorizontal: 0.5789, ScalingVertical: 0.5789, ScalingProportional: 1 }), 'spherize', notes)!;
+  const s = mapVideoFx(ofx('spherize', { Center: [0.6087, 0.4448], Amount: 1, Scaling: 1, ScalingHorizontal: 0.5789, ScalingVertical: 0.5789, ScalingProportional: 1 }), 'spherize-2', notes)!;
+  // Its Center's 0 to 1 reaches half a frame past each edge (0.2.6: measured on VEGAS's render of this record).
+  assert.deepEqual((q(s).center as number[]).map((v) => Math.round(v * 1e4) / 1e4), [0.7174, 0.6104]);
   assert.deepEqual([q(s).width, q(s).height], [0.5789, 0.5789]);
   assert.equal(q(s).proportional, true);
   const c = mapVideoFx(ofx('convolutionkernel', { Row1: 0, Row1Column1: 1, Row1Column2: 1, Row1Column3: 1, Row2: 0, Row2Column1: 1, Row2Column2: -8, Row2Column3: 1, Row3: 0, Row3Column1: 1, Row3Column2: 1, Row3Column3: 1, Rotation: 0, Scale: 1, Offset: 0, AutoNormalize: 1 }), 'convolution', notes)!;
   assert.deepEqual(['r1c1', 'r1c2', 'r1c3', 'r2c1', 'r2c2', 'r2c3', 'r3c1', 'r3c2', 'r3c3'].map((k) => q(c)[k]), [1, 1, 1, 1, -8, 1, 1, 1, 1]);
-  const b = mapVideoFx(ofx('bumpmapfilter', { Location: 0, LocationSrc: [-1, 1, 3], LocationDst: [0, 0], Type: 1, Intensity: 0.25, Focus: 0.5, Ambience: 0.1, Shininess: 0.5, BumpHeight: 0.5, BumpChannel: 2, WhiteIsHigh: 0 }), 'bump-map', notes)!;
+  const b = mapVideoFx(ofx('bumpmapfilter', { Location: 0, LocationSrc: [-1, 1, 3], LocationDst: [0, 0], Type: 1, Intensity: 0.25, Focus: 0.5, Ambience: 0.1, Shininess: 0.5, BumpHeight: 0.5, BumpChannel: 2, WhiteIsHigh: 0 }), 'bump-map-2', notes)!;
   assert.equal(q(b).light, 'spotlight');
   assert.equal(q(b).channel, 'blue');
   assert.equal(q(b).whiteIsHigh, false);
@@ -46,7 +48,7 @@ test('VEGAS Mirror, Spherize, Convolution Kernel and Bump Map settings read into
   assert.deepEqual(anim.anim?.r1c1?.map((k) => [k.time, k.value]), [[0, 1], [S, 3]]);
   assert.deepEqual(anim.anim?.r2c2?.map((k) => [k.time, k.value]), [[0, 1], [S / 2, 2], [2 * S, 4]]);
   assert.equal(anim.anim?.r1c2, undefined);
-  const sz = mapVideoFx(ofx('spherize', { ScalingHorizontal: 0.5, ScalingVertical: 0.4, ScalingProportional: 0 }, { ScalingHorizontal: [k2(0, 0.5), k2(S, 1)], ScalingVertical: [k2(0, 0.4), k2(S / 3, 0.2)] }), 'spherize', notes)!;
+  const sz = mapVideoFx(ofx('spherize', { ScalingHorizontal: 0.5, ScalingVertical: 0.4, ScalingProportional: 0 }, { ScalingHorizontal: [k2(0, 0.5), k2(S, 1)], ScalingVertical: [k2(0, 0.4), k2(S / 3, 0.2)] }), 'spherize-2', notes)!;
   assert.deepEqual(sz.anim?.width?.map((k) => k.time), [0, S]);
   assert.deepEqual(sz.anim?.height?.map((k) => k.time), [0, S / 3]);
   assert.ok(!notes.some((n) => n.code === 'fx-keys-static'), 'nothing was left static');
@@ -83,7 +85,7 @@ test('Color Curves settings decode to four Bézier curves (the third inverted he
   const notes: MapNote[] = [];
   const e = mapVideoFx(ofx('colorcurves', { Property: curvesRecord() }), 'color-curves', notes)!;
   assert.equal(e.kind, 'color-curves');
-  assert.ok(notes.some((n) => n.code === 'curves-read' && n.status === 'inferred'));
+  assert.ok(notes.some((n) => n.code === 'curves-read' && n.status === 'implemented'));
 });
 
 test('Distortion, ExpressFX Distortion and Pitch Shift records read into the event chain', () => {
@@ -99,7 +101,7 @@ test('Distortion, ExpressFX Distortion and Pitch Shift records read into the eve
   const x = mapAudioFx('00000002-0F56-11D2-9887-00A0C969725B', rec(g, [0, 1000, 1, 1000, 2]), false, notes)!;
   assert.deepEqual(x.params, { distortion: 0, slew: 1, hard: true, mix: 1 }, 'the "Mangle" preset as the corpus stores it');
   const p = mapAudioFx('ED1B4100-93BE-11D0-AEBC-00A0C9053912', rec(g, [-4, 0, 2, 1, 18, 0, 0, 0, 0]), false, notes)!;
-  assert.equal(p.kind, 'pitch-shift-fx');
+  assert.equal(p.kind, 'pitch-shift-2');
   assert.equal(q(p).semitones, -4);
   assert.equal(q(p).preserve, true);
   assert.equal(q(p).mode, 'a19');
@@ -130,7 +132,7 @@ test('Re-evaluate carries kept effects in their native order around Pan/Crop, on
   assert.equal(recoverableCount(p), 2);
   const r = reevaluateNative(p);
   const e = video(r.project);
-  assert.deepEqual(e.effects.map((f) => f.kind), ['mirror', 'hsl', 'spherize']);
+  assert.deepEqual(e.effects.map((f) => f.kind), ['mirror', 'hsl', 'spherize-2']);
   assert.equal(e.panCropIndex, 1, 'Mirror ran before Pan/Crop');
   assert.equal(r.appended, 0);
   assert.equal(e.native!.records!.filter((x) => x.mapped).length, 2);
@@ -140,7 +142,7 @@ test('Re-evaluate carries kept effects in their native order around Pan/Crop, on
   assert.equal(reevaluateNative(r.project).added.size, 0);
   // The user removes the carried Mirror: it does not come back.
   const removed: Project = { ...r.project, tracks: r.project.tracks.map((t) => ({ ...t, events: t.events.map((x) => (x.type === 'video' ? { ...x, effects: x.effects.filter((f) => f.kind !== 'mirror'), panCropIndex: undefined } as VideoEvent : x)) })) };
-  assert.deepEqual(video(reevaluateNative(removed).project).effects.map((f) => f.kind), ['hsl', 'spherize']);
+  assert.deepEqual(video(reevaluateNative(removed).project).effects.map((f) => f.kind), ['hsl', 'spherize-2']);
   // It saves and reopens exactly (format 7 records with `mapped`).
   assert.deepEqual(parseProjectFile(serializeProject(r.project, 'test')).project, r.project);
 });
@@ -150,7 +152,7 @@ test('effects the user added after the native ones stay after them; unmatched pl
   // Two effects added at the end: taken to come after the native chain.
   const edited: Project = { ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.type === 'video' ? { ...e, effects: [...e.effects, createEffect('invert'), createEffect('vignette')] } as VideoEvent : e)) })) };
   const r = reevaluateNative(edited);
-  assert.deepEqual(video(r.project).effects.map((f: Effect) => f.kind), ['mirror', 'hsl', 'spherize', 'invert', 'vignette']);
+  assert.deepEqual(video(r.project).effects.map((f: Effect) => f.kind), ['mirror', 'hsl', 'spherize-2', 'invert', 'vignette']);
   assert.equal(r.appended, 0);
   // A chain whose carried effects were all replaced by the user's: nothing to place by, so Spherize goes last.
   const replaced: Project = { ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((e) => {
@@ -159,7 +161,7 @@ test('effects the user added after the native ones stay after them; unmatched pl
     return { ...e, effects: [createEffect('invert'), createEffect('vignette')], native: { ...e.native!, records } } as VideoEvent;
   }) })) };
   const q = reevaluateNative(replaced);
-  assert.deepEqual(video(q.project).effects.map((f: Effect) => f.kind), ['invert', 'vignette', 'spherize']);
+  assert.deepEqual(video(q.project).effects.map((f: Effect) => f.kind), ['invert', 'vignette', 'spherize-2']);
   assert.equal(q.appended, 1, 'Spherize could not be placed by position');
   // 0.2.2: the caller can leave such effects as kept records instead of appending them.
   const kept = reevaluateNative(replaced, { appendUnmatched: false });
@@ -184,7 +186,7 @@ test('audio records become Audio Event FX; Pitch Shift stays a record on tracks'
   const r = reevaluateNative(p);
   const track = r.project.tracks.find((t) => t.type === 'audio')!;
   const e = track.events[0] as AudioEvent;
-  assert.deepEqual(e.effects?.map((f) => f.kind), ['pitch-shift-fx', 'express-distortion']);
+  assert.deepEqual(e.effects?.map((f) => f.kind), ['pitch-shift-2', 'express-distortion']);
   assert.equal(track.audioEffects, undefined, 'no Pitch Shift on a track');
   assert.ok(!track.native!.records![0].mapped);
 });
@@ -223,9 +225,9 @@ for (const name of ['THE EPICNESS OF FLIPPY VEG FILE.veg', 'X Goes Crazy.veg', '
     // A fresh import has nothing left to re-evaluate.
     assert.equal(recoverableCount(project), 0);
     if (name.startsWith('THE EPICNESS')) {
-      for (const k of ['color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'distortion', 'pitch-shift-fx']) assert.ok(kinds.get(k), `${k} carried`);
+      for (const k of ['color-curves', 'convolution', 'mirror', 'spherize-2', 'bump-map-2', 'distortion', 'pitch-shift-2']) assert.ok(kinds.get(k), `${k} carried`);
       // 0.2.5: the legacy families, every instance.
-      for (const [k, n] of Object.entries({ 'deform-2': 685, newsprint: 21, swirl: 18, 'light-rays-2': 14, 'soft-contrast-2': 13, 'gradient-map': 12, threshold: 12, wave: 3, 'tv-simulator-2': 1 })) assert.equal(kinds.get(k), n, k);
+      for (const [k, n] of Object.entries({ 'deform-2': 685, 'newsprint-2': 21, 'swirl-2': 18, 'light-rays-2': 14, 'soft-contrast-2': 13, 'gradient-map-2': 12, threshold: 12, 'wave-2': 3, 'tv-simulator-3': 1 })) assert.equal(kinds.get(k), n, k);
       assert.deepEqual(project.outputEffects?.map((f) => f.kind), ['deform-2']);
     }
   });

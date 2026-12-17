@@ -310,7 +310,7 @@ def part_f(page):
         wait(page)
         kinds = page.evaluate(f"() => window.sandbox.app.project.tracks.flatMap((t) => t.events).find((e) => e.id === '{vid}').effects.map((f) => f.kind)")
         m = page.evaluate(MEAN)
-        check(f'F {name} added from the organizer and rendered (mean {base:.1f} → {m:.1f})', kinds[-1] in ('mirror', 'spherize', 'convolution', 'bump-map', 'color-curves') and m > 1, str(kinds))
+        check(f'F {name} added from the organizer and rendered (mean {base:.1f} → {m:.1f})', kinds[-1] in ('mirror', 'spherize-2', 'convolution', 'bump-map-2', 'color-curves') and m > 1, str(kinds))
         page.evaluate(f"() => window.sandbox.app.edit('clear', (p) => ({{ ...p, tracks: p.tracks.map((t) => ({{ ...t, events: t.events.map((e) => e.id === '{vid}' ? {{ ...e, effects: [] }} : e) }})) }}))")
     # Color Curves' editor: open the event's FX on Color Curves and drag the red curve's middle up.
     page.evaluate(f"() => window.sandbox.app.addEffect('color-curves', '{vid}')")

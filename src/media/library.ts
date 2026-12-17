@@ -7,7 +7,7 @@
 import { ADTS, AudioSampleSink, BlobSource, FLAC, Input, MATROSKA, MP3, MP4, OGG, QTFF, VideoSampleSink, WAVE, WEBM, type InputAudioTrack, type InputVideoTrack } from 'mediabunny';
 import type { Asset, Id } from '../core/model.ts';
 import { newId } from '../core/model.ts';
-import { secondsToTicks } from '../core/time.ts';
+import { type Ticks, secondsToTicks } from '../core/time.ts';
 
 /** Local file containers SandBox opens; streaming formats (HLS, MPEG-TS) are left out of the bundle. */
 const FORMATS = [MP4, QTFF, WEBM, MATROSKA, MP3, WAVE, ADTS, OGG, FLAC];
@@ -49,7 +49,15 @@ function isImage(file: File): boolean {
 }
 
 /** Opens a file and describes it. Codec support is checked against the actual stream configuration. */
-export async function probeFile(file: File, id: Id = newId()): Promise<{ asset: Asset; media: LoadedMedia; warnings: string[] }> {
+export interface ProbedMedia {
+  asset: Asset;
+  media: LoadedMedia;
+  warnings: string[];
+  /** AAC sound whose file does not state the silence its encoder put first (`AudioInfo.lead`). */
+  unstatedLead?: boolean;
+}
+
+export async function probeFile(file: File, id: Id = newId()): Promise<ProbedMedia> {
   const base = { id, name: file.name, size: file.size, lastModified: file.lastModified, fingerprint: await fingerprint(file) };
   const warnings: string[] = [];
   if (isImage(file)) {
@@ -104,10 +112,14 @@ export async function probeFile(file: File, id: Id = newId()): Promise<{ asset: 
         fps,
         rotation: (await video.getRotation()) as 0 | 90 | 180 | 270,
       };
+      const own = secondsToTicks(await video.computeDuration());
+      if (own > 0) asset.video.duration = own;
     }
     if (audio) asset.audio = { sampleRate: audio.sampleRate, channels: audio.numberOfChannels, codec: audio.codec ?? 'unknown' };
     const videoStart = video ? await video.getFirstTimestamp() : undefined;
-    return { asset, media: { file, input, video, videoStart, audio }, warnings };
+    // A stated delay (edit list, iTunes gapless information) puts the first samples before time 0.
+    const unstatedLead = audio?.codec === 'aac' && (await audio.getFirstTimestamp()) >= 0;
+    return { asset, media: { file, input, video, videoStart, audio }, warnings, ...(unstatedLead ? { unstatedLead } : {}) };
   } catch (e) {
     input.dispose();
     throw e;
@@ -171,6 +183,16 @@ export class MediaLibrary {
 
   get(id: Id): LoadedMedia | undefined {
     return this.entry(id)?.media;
+  }
+
+  /** What the attached media says of its own timing: its picture's length, and whether an AAC sound leaves its encoder's silence unstated. */
+  async timingOf(id: Id): Promise<{ videoDuration?: Ticks; unstatedLead?: boolean } | null> {
+    const m = this.get(id);
+    if (!m || m.image) return null;
+    const out: { videoDuration?: Ticks; unstatedLead?: boolean } = {};
+    if (m.video) { const own = secondsToTicks(await m.video.computeDuration()); if (own > 0) out.videoDuration = own; }
+    if (m.audio?.codec === 'aac' && (await m.audio.getFirstTimestamp()) >= 0) out.unstatedLead = true;
+    return out;
   }
 
   has(id: Id): boolean {

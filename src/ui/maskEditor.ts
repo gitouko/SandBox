@@ -19,9 +19,10 @@ import type { AnchorKind, MaskAnchor, MaskFeather, MaskMode, MaskPath, PanMask, 
 import { sourceSize } from '../core/model.ts';
 import {
   ANCHOR_KINDS, MAX_FEATHER, activePath, addPath, affineAbout, anchor, createMask, cubicPoint, editPathAllKeys, ellipsePath, evalMask, insertAnchor, insidePath, maskCoverage, maskId,
-  maskIds, maskSignature, nearestOnPath, newPath, pathBounds, pathsToSource, rectanglePath, removeAnchors, removePath, segment, segmentCount, setAnchorKind, setHandle, transformPath,
+  featherBase, maskIds, maskSignature, nearestOnPath, newPath, pathBounds, pathsToSource, rectanglePath, removeAnchors, removePath, segment, segmentCount, setAnchorKind, setHandle, transformPath,
   writeMaskAt, type Affine, type MaskState,
 } from '../core/mask.ts';
+import { refMapping, type RefMap } from '../core/pancrop.ts';
 import type { Ticks } from '../core/time.ts';
 import { store } from '../persist/store.ts';
 import { checkControl, h, icon, numberControl, type NumberControl } from './dom.ts';
@@ -80,19 +81,16 @@ type Gesture =
   | { kind: 'transform'; pointerId: number; pathId: string; mode: 'move' | 'rotate' | 'scale'; hx: number; hy: number; p0: Pt; box: [number, number, number, number]; toSource: (x: number, y: number) => Pt };
 
 /** The map from the current source's pixels to the keys' own (the Pan/Crop reference), and back. */
-interface Frame { k: number; ox: number; oy: number }
-function frameOf(e: VideoEvent, src: [number, number]): Frame {
-  const ref = e.panCrop.ref;
-  if (!ref || (ref[0] === src[0] && ref[1] === src[1])) return { k: 1, ox: 0, oy: 0 };
-  const k = Math.min(ref[0] / src[0], ref[1] / src[1]);
-  return { k, ox: (ref[0] - src[0] * k) / 2, oy: (ref[1] - src[1] * k) / 2 };
-}
+type Frame = RefMap;
+const frameOf = (e: VideoEvent, src: [number, number]): Frame => refMapping(e.panCrop.ref ?? src, src, e.panCrop.fit);
 /** An affine map given in source pixels, as the same map in reference pixels. */
 function inRef(f: Frame, m: Affine): Affine {
-  // ref = k·src + o; src = (ref − o)/k; M_ref = T(o)·S(k)·M·S(1/k)·T(−o).
-  const [a, b, c, d, e, g] = m;
-  const ex = f.k * e + f.ox - (a * f.ox + c * f.oy);
-  const ey = f.k * g + f.oy - (b * f.ox + d * f.oy);
+  // ref = k·src + o (k for each axis); src = (ref − o)/k; M_ref = T(o)·S(k)·M·S(1/k)·T(−o).
+  const [a, b0, c0, d, e, g] = m;
+  const b = (b0 * f.ky) / f.kx;
+  const c = (c0 * f.kx) / f.ky;
+  const ex = f.kx * e + f.ox - (a * f.ox + c * f.oy);
+  const ey = f.ky * g + f.oy - (b * f.ox + d * f.oy);
   return [a, b, c, d, ex, ey];
 }
 
@@ -142,7 +140,7 @@ export class MaskEditor {
       overlay: checkControl('Show mask', prefs.overlay, (v) => { prefs = { ...prefs, overlay: v }; this.savePrefs(); host.requestDraw(); }, 'Dim what the mask removes in the workspace'),
     };
     // Bounds of the selected path at the cursor, in the current source's pixels.
-    const bounds = (p: MaskPath, f: Frame) => { const b = pathBounds(p)!; return [(b[0] - f.ox) / f.k, (b[1] - f.oy) / f.k, (b[2] - f.ox) / f.k, (b[3] - f.oy) / f.k]; };
+    const bounds = (p: MaskPath, f: Frame) => { const b = pathBounds(p)!; return [(b[0] - f.ox) / f.kx, (b[1] - f.oy) / f.ky, (b[2] - f.ox) / f.kx, (b[3] - f.oy) / f.ky]; };
     // Labelled "Path X" and so on for assistive technology (the Pan/Crop window has its own X, Y, Width
     // and Height), shown short under the Path section's "Position" heading.
     const transformField = (label: string, unit: string, step: number, digits: number, make: (b: number[], v: number) => Affine, min?: number, short?: string) => numberControl(label, 0, {
@@ -153,11 +151,11 @@ export class MaskEditor {
     const anchorField = (label: string, key: 'x' | 'y' | 'ix' | 'iy' | 'ox' | 'oy') => numberControl(label, 0, {
       step: 1, digits: 2, unit: 'px',
       onInput: (v, final) => this.editAnchorsAt(`Anchor ${label.toLowerCase()}`, (a, f) => {
-        if (key === 'x') return { ...a, x: v * f.k + f.ox };
-        if (key === 'y') return { ...a, y: v * f.k + f.oy };
+        if (key === 'x') return { ...a, x: v * f.kx + f.ox };
+        if (key === 'y') return { ...a, y: v * f.ky + f.oy };
         const which = key[0] === 'i' ? 'in' : 'out';
         const cur: Pt = which === 'in' ? [a.ix, a.iy] : [a.ox, a.oy];
-        const next: Pt = key[1] === 'x' ? [v * f.k, cur[1]] : [cur[0], v * f.k];
+        const next: Pt = key[1] === 'x' ? [v * f.kx, cur[1]] : [cur[0], v * f.ky];
         return setHandle(a, which, next[0], next[1], a.kind === 'corner' ? 'split' : a.kind);
       }, final),
       onCancel,
@@ -302,7 +300,7 @@ export class MaskEditor {
       if (!m) return m;
       const taken = maskIds(m);
       made = maskId(taken);
-      const offset = 12 * this.frame(e).f.k;
+      const offset = 12 * this.frame(e).f.kx;
       return { ...m, keys: m.keys.map((k) => {
         const p = k.paths.find((x) => x.id === id);
         return p ? { ...k, paths: [...k.paths, transformPath({ ...p, id: made }, [1, 0, 0, 1, offset, offset])] } : k;
@@ -364,7 +362,7 @@ export class MaskEditor {
   /** Arrow keys: moves the selected anchors (or path) by a source pixel (Shift: ten). */
   nudge(dx: number, dy: number): void {
     const ids = this.anchorIds.size ? new Set(this.anchorIds) : undefined;
-    this.editAtCursor('Nudge mask', (p, f) => transformPath(p, [1, 0, 0, 1, dx * f.k, dy * f.k], ids), true);
+    this.editAtCursor('Nudge mask', (p, f) => transformPath(p, [1, 0, 0, 1, dx * f.kx, dy * f.ky], ids), true);
   }
 
   // Fields
@@ -398,22 +396,22 @@ export class MaskEditor {
       this.fields.opacity.set(p.opacity * 100);
       this.fields.feather.set(p.featherAmount * 100);
       const b = pathBounds(p)!;
-      this.fields.x.set(((b[0] + b[2]) / 2 - f.ox) / f.k);
-      this.fields.y.set(((b[1] + b[3]) / 2 - f.oy) / f.k);
-      this.fields.w.set((b[2] - b[0]) / f.k);
-      this.fields.h.set((b[3] - b[1]) / f.k);
+      this.fields.x.set(((b[0] + b[2]) / 2 - f.ox) / f.kx);
+      this.fields.y.set(((b[1] + b[3]) / 2 - f.oy) / f.ky);
+      this.fields.w.set((b[2] - b[0]) / f.kx);
+      this.fields.h.set((b[3] - b[1]) / f.ky);
       this.fields.rotate.set(0);
     }
     const single = p && this.anchorIds.size === 1 ? p.anchors.find((a) => this.anchorIds.has(a.id)) ?? null : null;
     this.anchorSection.hidden = !single;
     if (single) {
       const { f } = this.frame(e);
-      this.fields.ax.set((single.x - f.ox) / f.k);
-      this.fields.ay.set((single.y - f.oy) / f.k);
-      this.fields.ix.set(single.ix / f.k);
-      this.fields.iy.set(single.iy / f.k);
-      this.fields.ox.set(single.ox / f.k);
-      this.fields.oy.set(single.oy / f.k);
+      this.fields.ax.set((single.x - f.ox) / f.kx);
+      this.fields.ay.set((single.y - f.oy) / f.ky);
+      this.fields.ix.set(single.ix / f.kx);
+      this.fields.iy.set(single.iy / f.ky);
+      this.fields.ox.set(single.ox / f.kx);
+      this.fields.oy.set(single.oy / f.ky);
       this.kindSelect.value = single.kind;
     }
     this.host.requestDraw();
@@ -424,7 +422,7 @@ export class MaskEditor {
   /** Paths at the cursor in the current source's pixels. */
   private shown(e: VideoEvent): MaskPath[] {
     const { src } = this.frame(e);
-    return pathsToSource(this.pathsAt(e), e.panCrop.ref, src);
+    return pathsToSource(this.pathsAt(e), e.panCrop.ref, src, e.panCrop.fit);
   }
 
   /**
@@ -440,7 +438,7 @@ export class MaskEditor {
     const { src } = this.frame(e);
     const paths = this.shown(e);
     if (!faint && prefs.overlay && m.enabled && paths.some(activePath)) {
-      const state: MaskState = { applyToFx: m.applyToFx, paths: paths.filter(activePath), featherBase: Math.min(...(e.panCrop.ref ?? src)) / this.frame(e).f.k };
+      const state: MaskState = { applyToFx: m.applyToFx, paths: paths.filter(activePath), featherBase: featherBase(e.panCrop, src) };
       const k = Math.min(1, 480 / Math.max(src[0], src[1]));
       const w = Math.max(1, Math.round(src[0] * k));
       const hh = Math.max(1, Math.round(src[1] * k));
@@ -613,7 +611,7 @@ export class MaskEditor {
     const paths = this.shown(e);
     const s = toSource(...p);
     const { f } = this.frame(e);
-    const refPt = (q: Pt): Pt => [q[0] * f.k + f.ox, q[1] * f.k + f.oy];
+    const refPt = (q: Pt): Pt => [q[0] * f.kx + f.ox, q[1] * f.ky + f.oy];
     const pid = ev.pointerId;
     switch (prefs.tool) {
       case 'rect':
@@ -769,7 +767,7 @@ export class MaskEditor {
         const shape = gs.shape;
         host.edit(shape === 'rect' ? 'Rectangle mask' : 'Oval mask', (e) => {
           const f = this.frame(e).f;
-          const r = (q: Pt): Pt => [q[0] * f.k + f.ox, q[1] * f.k + f.oy];
+          const r = (q: Pt): Pt => [q[0] * f.kx + f.ox, q[1] * f.ky + f.oy];
           const [a0, a1] = [r([x0, y0]), r([x1, y1])];
           const path = shape === 'rect' ? rectanglePath(id, a0[0], a0[1], a1[0], a1[1]) : ellipsePath(id, a0[0], a0[1], a1[0], a1[1]);
           // Anchor ids unique in the mask: the shape's own are prefixed by the path's.
@@ -782,21 +780,21 @@ export class MaskEditor {
         gs.moved = true;
         const dx = s[0] - gs.p0[0];
         const dy = s[1] - gs.p0[1];
-        move('Move mask anchors', (q, f) => transformPath(q, [1, 0, 0, 1, dx * f.k, dy * f.k], gs.ids));
+        move('Move mask anchors', (q, f) => transformPath(q, [1, 0, 0, 1, dx * f.kx, dy * f.ky], gs.ids));
         return;
       }
       case 'path': {
         const dx = s[0] - gs.p0[0];
         const dy = s[1] - gs.p0[1];
-        move('Move mask path', (q, f) => transformPath(q, [1, 0, 0, 1, dx * f.k, dy * f.k]));
+        move('Move mask path', (q, f) => transformPath(q, [1, 0, 0, 1, dx * f.kx, dy * f.ky]));
         return;
       }
       case 'handle': {
         const split = gs.split || ev.altKey;
         move('Mask handle', (q, f) => ({ ...q, anchors: q.anchors.map((a) => {
           if (a.id !== gs.anchorId) return a;
-          const [ax, ay] = [(a.x - f.ox) / f.k, (a.y - f.oy) / f.k];
-          return setHandle(a, gs.which, (s[0] - ax) * f.k, (s[1] - ay) * f.k, split ? 'split' : a.kind);
+          const [ax, ay] = [(a.x - f.ox) / f.kx, (a.y - f.oy) / f.ky];
+          return setHandle(a, gs.which, (s[0] - ax) * f.kx, (s[1] - ay) * f.ky, split ? 'split' : a.kind);
         }) }));
         return;
       }
@@ -806,7 +804,7 @@ export class MaskEditor {
         if (!gs.moved && Math.hypot(dx, dy) * host.zoom() < 3) return;
         gs.moved = true;
         // Pulling out handles: out along the drag, in mirrored (an even anchor), as the pen does.
-        move(gs.all ? 'Add mask anchor' : 'Pull out mask handles', (q, f) => ({ ...q, anchors: q.anchors.map((a) => (a.id === gs.anchorId ? { ...a, kind: 'even', ox: dx * f.k, oy: dy * f.k, ix: -dx * f.k, iy: -dy * f.k } : a)) }), gs.all);
+        move(gs.all ? 'Add mask anchor' : 'Pull out mask handles', (q, f) => ({ ...q, anchors: q.anchors.map((a) => (a.id === gs.anchorId ? { ...a, kind: 'even', ox: dx * f.kx, oy: dy * f.ky, ix: -dx * f.kx, iy: -dy * f.ky } : a)) }), gs.all);
         return;
       }
       case 'transform': {

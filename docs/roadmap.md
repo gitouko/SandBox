@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated at the end of Prototype 0.2.5 (2026-12-17). Items past 0.1.4 are directions, not
+Updated at the end of Prototype 0.2.6 (2026-12-17). Items past 0.1.4 are directions, not
 commitments: each gets its own specification and owner approval before work starts.
 
 ## Product mission
@@ -31,6 +31,11 @@ Pan/Crop, FX chains, compositing, keyframes) and no installation. These hold for
 5. **Design phase**: the owner approves a design system before any interface reconstruction.
 6. **Public launch**: after owner acceptance on the supported browsers and hardware, with the
    distribution reviewed (one README, licenses and notices, no private test media).
+   **Mandatory checkpoint before launch (owner's rule, 0.2.6): the final logo.** Before public launch,
+   obtain the owner's final SandBox logo, put it in every place that shows one (the page's icon, the
+   header, the About dialog, the README, the release), and have the owner approve how it looks there.
+   Until then the present mark is a placeholder; nobody else designs or invents the logo, and the
+   launch waits for it.
 
 ## 0.1.4: compositing, track processing and precision editing (done)
 
@@ -139,41 +144,49 @@ Simple Delay, Parametric EQ with its response drawn, Gapper/Snipper); tempo sync
 a processing summary in the reports; cheaper wide blurs, Reverb and seeks; format 11. Evidence and
 limits: [status.md](status.md).
 
-## Proposed 0.2.6
+## 0.2.6: VEGAS processing completion and native render fidelity (done)
 
-In order of value for the owner's projects (details in [status.md](status.md), "Inventory for 0.2.6").
-A proposal: each item needs the owner's specification.
+Done: the native source clock of rated events, loops by the picture's length, AAC's start, events a few
+microseconds off their frame, velocity envelopes, Smart resample, replacement framing without Maintain
+aspect ratio, video levels of older projects; keyframed Color Curves; 25 core and 5 advanced Video FX
+(72 in all) and 17 corrected ones; 31 Audio FX (51 in all), with Pitch Shift's Preserve duration and Time
+Stretch built as VEGAS builds them; renders with their own size, rate and shape and saved setups;
+Re-evaluate corrects what earlier versions imported; two projects and TV Simulator compared frame by frame
+with VEGAS's renders; format 12. Evidence and limits: [status.md](status.md).
 
-1. **Compare with VEGAS renders.** Only Deform has been. The inferred legacy effects come first, by use:
-   Swirl 24, Newsprint 21, Gradient Map 18, Light Rays 14, Soft Contrast and Threshold 13 each; then
-   Picture in Picture, the audio effects and Flippy's Difference tracks.
-2. **The rest of Deform**: a visible background, negative amounts and several controls with a shape.
-3. **Pitch Shift with Preserve duration** (264 in Flippy, "Drums (tiny echo)" on one-frame events).
-4. **Event envelopes** (one in New MAD VEG 3 Remake; kind 202).
-5. **Real-hardware performance** on the RTX 4070 and what it calls for.
-6. Master FX, master automation and the project tempo from `.veg` files, once a sample has them.
-7. NewBlue's legacy plug-ins (66 in Flippy) only if the owner wants SandBox's own effects under
-   SandBox's own names: their settings are unknown and their processing is proprietary.
+## Proposed 0.2.7
+
+In order of value (details in [status.md](status.md), "Inventory for 0.2.7"). A proposal: each item needs
+the owner's specification.
+
+1. **Transitions:** the ones VEGAS has and SandBox lacks.
+2. **Generators:** Noise Texture and fuller Titles & Text first.
+3. **Reference renders** of CoolVEGReplace, X Goes Crazy and one of each new effect, then what they correct.
+4. **Real-hardware performance** on the RTX 4070 and what it calls for.
+5. **Workflows:** the velocity line on events, regions, window layouts, 3D Track Motion, busses.
+6. **Specialized effects:** Scene Rotation, Stitching and Smart Zoom; then motion analysis for Video
+   Stabilization; then optical flow.
+7. **Rendering:** MP3 (with the owner's approval of its encoder), WAV bit depths, a render queue.
+8. Master FX, master automation and the project tempo from `.veg` files, once a sample has them.
 
 ## 0.2.x: what is still open from the 0.2.0–0.2.3 scopes
 
-- Event envelopes (velocity, transition progress), regions as regions (they import as markers).
-- Window Layouts; an independent output frame rate in Render As; busses and a mixing console.
+- Transition progress envelopes, a velocity line on the event itself, regions as regions (they import as markers).
+- Window Layouts; busses and a mixing console.
 - MP3 render (needs the owner's approval of `@mediabunny/mp3-encoder`); WMV and AVI have no
   browser writer and stay listed as unavailable.
 - More native effects mapped by identity (each needs a measured parameter correspondence): NewBlue's
-  legacy plug-ins, the legacy Displacement Map and Height Map compositors, Film Effects' particles,
-  Newsprint types other than the one seen; VEGAS's Time Stretch modes for Pitch Shift's Preserve
-  duration; the native track pan type.
-- Comparing the 0.2.1–0.2.3 effects, masks, Track Motion, envelopes and the audio plug-ins with
-  VEGAS renders (none was compared; the owner's VEGAS is needed).
+  legacy plug-ins, the legacy Displacement Map and Height Map compositors, Newsprint types other than
+  the one seen; the native track pan type.
+- Comparing masks, Track Motion, the envelopes other than velocity and the audio plug-ins with VEGAS
+  renders (the owner's VEGAS is needed).
 
 ## 0.2.x: more Video FX, transitions, generators and audio effects
 
 - Each new component is a definition in `core/components.ts` plus its parameter list, CPU reference,
   GPU shader, presets and a GPU-vs-reference check. Candidates: more wipes; noise generators (Color Curves, Mirror, Spherize,
   Convolution Kernel and Bump Map came in 0.2.1; Gaussian Blur, Linear Blur and Deform in 0.2.2;
-  nineteen more, Test Pattern and three compositors in 0.2.4; twelve more in 0.2.5).
+  nineteen more, Test Pattern and three compositors in 0.2.4; twelve more in 0.2.5; thirty in 0.2.6).
 - Audio effects build on the Audio Track FX chain (0.1.4); stateful ones follow the block-independence
   rule in AGENTS.md.
 

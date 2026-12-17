@@ -17,6 +17,7 @@
  */
 
 import { evaluate, insertKey, type KeyBase } from './anim.ts';
+import { MAX_LUT_TEXT, lutOf } from './lut.ts';
 import type { Ticks } from './time.ts';
 
 export type ParamValue = number | number[] | boolean | string;
@@ -34,6 +35,8 @@ interface Base {
   help?: string;
   /** Never animated (0.2.1): e.g. settings that change an effect's timing. */
   fixed?: boolean;
+  /** A heading the effect's window puts it under (0.2.6). */
+  group?: string;
 }
 
 export interface NumberDef extends Base {
@@ -64,7 +67,8 @@ export interface TextDef extends Base { type: 'text'; maxLength: number; multili
  * A curve drawn through points (0.2.1): the value is a flat list of
  * `stride` numbers per point, sorted by x — x and y (stride 2: straight
  * lines between points), plus the in and out Bézier handles as offsets
- * (stride 6: x, y, in-dx, in-dy, out-dx, out-dy). Curves are static.
+ * (stride 6: x, y, in-dx, in-dy, out-dx, out-dy). Video effects' curves have
+ * keyframes since 0.2.6 (`mixCurves`); an audio effect's are marked `fixed`.
  */
 export interface CurveDef extends Base {
   type: 'curve';
@@ -76,21 +80,40 @@ export interface CurveDef extends Base {
   xUnit?: string;
   yUnit?: string;
   digits?: number;
+  /** The graph runs along octaves: x is shown, and lines are straight, by its logarithm (0.2.6). */
+  log?: boolean;
   /** The first point stays at the left edge and the last at the right one (both can move up and down; neither can be removed). */
   pinned?: boolean;
 }
 
-export type ParamDef = NumberDef | VectorDef | ColorDef | BoolDef | ChoiceDef | TextDef | CurveDef;
+/** A color look-up table kept in the project (0.2.6, `lut.ts`): the empty text for none. Never animated. */
+export interface LutDef extends Base { type: 'lut' }
+/** Mesh Warp's points (0.2.6): each one's place, x and y, row by row from the top left, as fractions of the frame. */
+export interface MeshDef extends Base { type: 'mesh' }
+/** A closed curve in its mask's own box (0.2.6): per point x, y and the in and out handles as offsets, −0.5 to 0.5 across and down. Empty: not drawn yet. */
+export interface PathDef extends Base { type: 'path' }
 
-/** Whether a parameter can have keyframes. Text and curves never; everything else can. */
-export const animatable = (d: ParamDef): boolean => d.type !== 'text' && d.type !== 'curve' && !d.fixed;
+/** Most numbers a mesh or a path may hold. */
+export const MAX_MESH_NUMBERS = 1250;
+export const MAX_PATH_POINTS = 64;
 
-/** A curve value in range: whole points, sorted by x, x and y clamped (handles too, within the curve's span). */
+export type ParamDef = NumberDef | VectorDef | ColorDef | BoolDef | ChoiceDef | TextDef | CurveDef | LutDef | MeshDef | PathDef;
+
+/** Whether a parameter can have keyframes. Text and tables never; everything else can unless it is marked fixed. */
+export const animatable = (d: ParamDef): boolean => d.type !== 'text' && d.type !== 'lut' && !d.fixed;
+
+/**
+ * How far a handle may reach up or down, in heights of the curve's graph (1 before 0.2.6, which
+ * flattened steep native curves: VEGAS's reach 1.6 in CoolVEGReplace).
+ */
+export const HANDLE_REACH = 8;
+
+/** A curve value in range: whole points, sorted by x, x and y clamped, handles within the curve's width and `HANDLE_REACH`. */
 export function sanitizeCurve(d: CurveDef, v: unknown): number[] | null {
   if (!Array.isArray(v) || v.length % d.stride || v.length / d.stride < d.minPoints || v.length / d.stride > d.maxPoints) return null;
   if (!v.every((x) => typeof x === 'number' && Number.isFinite(x))) return null;
   const pts: number[][] = [];
-  const span = [d.x[1] - d.x[0], d.y[1] - d.y[0]];
+  const span = [d.x[1] - d.x[0], HANDLE_REACH * (d.y[1] - d.y[0])];
   for (let i = 0; i < v.length; i += d.stride) {
     const p = (v as number[]).slice(i, i + d.stride);
     p[0] = clamp(p[0], d.x[0], d.x[1]);
@@ -134,6 +157,12 @@ export function sanitizeValue(d: ParamDef, v: unknown, fallback: ParamValue): Pa
       return typeof v === 'string' && v.length <= d.maxLength ? v : fallback;
     case 'curve':
       return sanitizeCurve(d, v) ?? fallback;
+    case 'lut':
+      return typeof v === 'string' && (v === '' || (v.length <= MAX_LUT_TEXT && lutOf(v) !== null)) ? v : fallback;
+    case 'mesh':
+      return Array.isArray(v) && v.length >= 8 && v.length % 2 === 0 && v.length <= MAX_MESH_NUMBERS && v.every((x) => typeof x === 'number' && Number.isFinite(x)) ? v.map((x: number) => clamp(x, -4, 5)) : fallback;
+    case 'path':
+      return Array.isArray(v) && v.length % 6 === 0 && v.length <= 6 * MAX_PATH_POINTS && v.every((x) => typeof x === 'number' && Number.isFinite(x)) ? v.map((x: number) => clamp(x, -20, 20)) : fallback;
   }
 }
 

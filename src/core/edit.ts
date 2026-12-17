@@ -8,7 +8,8 @@
 import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, MasterBus, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
 import { withMaster } from './master.ts';
 import { isIdentityBox, type TrackMotion } from './motion.ts';
-import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE } from './model.ts';
+import { MAX_VELOCITY_POINTS, VELOCITY_RANGE, type VelocityPoint } from './velocity.ts';
+import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE, MAX_LEAD, VEGAS_AAC_LEAD } from './model.ts';
 import { addKey, defaultPanCrop } from './pancrop.ts';
 import { addMaskKey } from './mask.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
@@ -517,6 +518,17 @@ export function setReverse(p: Project, ids: Iterable<Id>, reverse: boolean): Pro
     const end = sourceBase(e) + sourceDelta(e, e.length);
     return withClock({ ...e, sourceStart: end, reverse });
   });
+}
+
+/**
+ * A video event with this velocity envelope (animation times), or without one. The source position
+ * at the event's start stays; what follows runs as the envelope says.
+ */
+export function withVelocity(e: VideoEvent, points: readonly VelocityPoint[] | null): VideoEvent {
+  const { velocity: _v, ...rest } = e;
+  if (!points?.length) return withClock({ ...rest, sourceStart: sourceBase(e) });
+  const value = (v: number) => Math.min(VELOCITY_RANGE[1], Math.max(VELOCITY_RANGE[0], v));
+  return { ...rest, sourceStart: sourceBase(e), velocity: points.slice(0, MAX_VELOCITY_POINTS).map((p) => ({ ...p, value: value(p.value) })) };
 }
 
 /** Whether rated audio events keep their pitch (true) or let it follow the rate (false). Video events are left alone. */
@@ -1228,7 +1240,7 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
     if (Math.abs(ov.width / ov.height - nv.width / nv.height) < 0.005 * (ov.width / ov.height)) {
       notes.push(`The picture is ${nv.width}×${nv.height} instead of ${ov.width}×${ov.height}, with the same aspect ratio: Pan/Crop framing stays the same.`);
     } else {
-      notes.push(`The picture's shape differs (${nv.width}×${nv.height} instead of ${ov.width}×${ov.height}). It is fitted inside the area the old picture covered, without stretching, so it shows with bars on two sides there. Pan/Crop keyframes keep their values; adjust or reset the box to frame it differently.`);
+      notes.push(`The picture's shape differs (${nv.width}×${nv.height} instead of ${ov.width}×${ov.height}). Events that maintain the aspect ratio show it fitted inside the area the old picture covered, with bars on two sides there; events that do not are framed by the new picture's shape, as VEGAS does. Pan/Crop keyframes keep their values; adjust or reset the box to frame it differently.`);
     }
   }
   if (videos && nv?.rotation) notes.push(`${found.name} is turned ${nv.rotation}° by its metadata; Pan/Crop works on the upright picture.`);
@@ -1237,7 +1249,7 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
     const needs = Math.max(...using.map((e) => sourceRange(e)[1]));
     // Container durations may differ from the stream ends by parser rounding; allow a millisecond.
     if (needs > found.duration + TICKS_PER_SECOND / 1000) {
-      tooShort = `The events read the source up to ${seconds(needs)}, but ${found.name} is ${seconds(found.duration)} long. It can replace this media only by looping: each repeat lasts the file's full length, a stream that ends earlier holds its last frame or is silent until the next repeat.`;
+      tooShort = `The events read the source up to ${seconds(needs)}, but ${found.name} is ${seconds(found.duration)} long. It can replace this media only by looping: each repeat lasts as long as its ${found.kind === 'video' ? 'picture' : 'sound'}${found.video?.duration && Math.abs(found.video.duration - found.duration) > TICKS_PER_SECOND / 1000 ? ` (${seconds(found.video.duration)})` : ''}.`;
     }
   }
   return { events: using.length, errors, notes, tooShort };
@@ -1253,23 +1265,31 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
  * back to that size drops the reference again. Other entries, even ones
  * reading the same file, are untouched.
  */
-export function replaceAsset(p: Project, id: Id, found: Asset, loop: boolean): Project {
+export function replaceAsset(p: Project, id: Id, found: Asset, loop: boolean, unstatedLead = false): Project {
   const old = p.assets[id];
   if (!old) return p;
-  const asset = bindAsset(old, found);
+  const asset = bindAsset(old, found, unstatedLead);
   if (loop && asset.kind !== 'image' && asset.duration > 0) asset.loop = true;
   else delete asset.loop;
   return rebind(p, old, asset);
 }
 
 /** Replaces several entries by one file (each keeps its own id and settings); one edit. */
-export function replaceAssets(p: Project, ids: readonly Id[], found: Asset, loop: boolean): Project {
-  return ids.reduce((q, id) => replaceAsset(q, id, found, loop), p);
+export function replaceAssets(p: Project, ids: readonly Id[], found: Asset, loop: boolean, unstatedLead = false): Project {
+  return ids.reduce((q, id) => replaceAsset(q, id, found, loop, unstatedLead), p);
 }
 
-/** `old` (a logical entry) bound to the file `found` describes: identity from the file, the rest from the entry. */
-function bindAsset(old: Asset, found: Asset): Asset {
+/**
+ * `old` (a logical entry) bound to the file `found` describes: identity from the file, the rest
+ * from the entry. An entry of an imported VEGAS project reads AAC sound as far in as VEGAS does
+ * (`VEGAS_AAC_LEAD`) when the file does not state its encoder's silence (`unstatedLead`).
+ */
+function bindAsset(old: Asset, found: Asset, unstatedLead: boolean): Asset {
   const asset: Asset = { ...found, id: old.id };
+  if (asset.audio) {
+    const { lead: _l, ...audio } = asset.audio;
+    asset.audio = old.origin !== undefined && unstatedLead ? { ...audio, lead: VEGAS_AAC_LEAD } : audio;
+  }
   delete asset.unresolved;
   delete asset.loop;
   delete asset.original;
@@ -1293,8 +1313,12 @@ function rebind(p: Project, old: Asset, asset: Asset): Project {
   return mapEvents(project, ids, (e) => {
     if (e.type !== 'video') return e;
     const ref = e.panCrop.ref ?? oldSize;
-    const { ref: _r, ...pc } = e.panCrop;
-    return { ...e, panCrop: ref[0] === newSize[0] && ref[1] === newSize[1] ? pc : { ...pc, ref: [ref[0], ref[1]] } };
+    const { ref: _r, fit, ...pc } = e.panCrop;
+    if (ref[0] === newSize[0] && ref[1] === newSize[1]) return { ...e, panCrop: pc };
+    // Without Maintain aspect ratio the framing follows the new picture's shape, as VEGAS's does (`PanCrop.fit`);
+    // framing already kept for another size stays the way it is mapped.
+    const stretch = e.panCrop.ref ? fit : pc.keepAspect ? undefined : 'stretch';
+    return { ...e, panCrop: { ...pc, ref: [ref[0], ref[1]], ...(stretch ? { fit: stretch } : {}) } };
   });
 }
 
@@ -1304,12 +1328,21 @@ function rebind(p: Project, old: Asset, asset: Asset): Project {
  * and settings. Pan/Crop keys stay in the native media size they were made
  * in (`PanCrop.ref`) when the located picture has another size.
  */
-export function resolveAsset(p: Project, id: Id, found: Asset): Project {
+export function resolveAsset(p: Project, id: Id, found: Asset, unstatedLead = false): Project {
   const old = p.assets[id];
   if (!old) return p;
-  const asset = bindAsset(old, found);
+  const asset = bindAsset(old, found, unstatedLead);
   if (old.loop && asset.kind !== 'image' && asset.duration > 0) asset.loop = true;
   return rebind(p, old, asset);
+}
+
+/** Sets how many samples of an entry's sound are skipped at its start (`AudioInfo.lead`). */
+export function setAssetLead(p: Project, id: Id, lead: number): Project {
+  const a = p.assets[id];
+  const n = Math.max(0, Math.min(MAX_LEAD, Math.round(lead)));
+  if (!a?.audio || (a.audio.lead ?? 0) === n) return p;
+  const { lead: _l, ...audio } = a.audio;
+  return { ...p, assets: { ...p.assets, [id]: { ...a, audio: n ? { ...audio, lead: n } : audio } } };
 }
 
 /** Turns looping on or off; off is refused (null) while events read past the end of the file. */

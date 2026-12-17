@@ -124,7 +124,7 @@ export const INFO_024: Record<Kind024, Info024> = {
     defaults: { threshold: 0.6, radius: 0.2, intensity: 1, color: [1, 1, 1, 1] },
   },
   'film-effects': {
-    name: 'Film Effects',
+    name: 'Film Effects (0.2.4)',
     params: [PCT('grain', 'Grain'), PCT('jitter', 'Frame jitter', 'The picture jumps up and down'), PCT('flicker', 'Flicker', 'The brightness changes from frame to frame'), PCT('specks', 'Dust specks'), PCT('lines', 'Scratches', 'How likely a vertical scratch is each frame'),
       COLOR('tint', 'Color'), PCT('tintAmount', 'Color amount', 'How much the picture takes the color (a toned black and white)'), BOOL('grayscale', 'Convert to grayscale', 'Black and white film: each pixel the average of its colors, before the color')],
     defaults: { grain: 0.2, jitter: 0.1, flicker: 0.2, specks: 0.2, lines: 0.2, tint: [0.75, 0.62, 0.45, 1], tintAmount: 0.6, grayscale: false },

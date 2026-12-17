@@ -55,9 +55,116 @@ export function curveAt(points: readonly CurvePoint[], x: number, bezier: boolea
   return bez(a.y, a.y + a.outY, b.y + b.inY, b.y, (lo + hi) / 2);
 }
 
-/** The curve sampled at `n` evenly spaced x from `x0` to `x1` (a lookup table). */
+/** The curve sampled at `n` evenly spaced x from `x0` to `x1` (a lookup table): `curveAt`'s values, found going along each segment. */
 export function curveTable(points: readonly CurvePoint[], bezier: boolean, x0: number, x1: number, n: number): Float32Array {
   const out = new Float32Array(n);
-  for (let i = 0; i < n; i++) out[i] = curveAt(points, x0 + ((x1 - x0) * i) / (n - 1), bezier);
+  const last = points.length - 1;
+  let seg = -1;
+  let t = 0;
+  for (let i = 0; i < n; i++) {
+    const x = x0 + ((x1 - x0) * i) / (n - 1);
+    if (!bezier || last < 1 || x <= points[0].x || x >= points[last].x) { out[i] = curveAt(points, x, bezier); continue; }
+    let k = Math.max(0, seg);
+    while (k < last - 1 && points[k + 1].x <= x) k++;
+    if (k !== seg) { seg = k; t = 0; }
+    const a = points[k];
+    const b = points[k + 1];
+    if (b.x - a.x <= 1e-12) { out[i] = b.y; continue; }
+    const xa = Math.min(b.x, Math.max(a.x, a.x + a.outX));
+    const xb = Math.min(b.x, Math.max(a.x, b.x + b.inX));
+    // Newton from the sample before (x grows with t), kept in the bracket; halved where it stalls.
+    let lo = t;
+    let hi = 1;
+    for (let it = 0; it < 60; it++) {
+      const e = bez(a.x, xa, xb, b.x, t) - x;
+      if (Math.abs(e) < 1e-13 || hi - lo < 1e-14) break;
+      if (e < 0) lo = t; else hi = t;
+      const u = 1 - t;
+      const d = 3 * (u * u * (xa - a.x) + 2 * u * t * (xb - xa) + t * t * (b.x - xb));
+      const next = d > 1e-9 ? t - e / d : NaN;
+      t = next > lo && next < hi ? next : (lo + hi) / 2;
+    }
+    out[i] = bez(a.y, a.y + a.outY, b.y + b.inY, b.y, t);
+  }
   return out;
+}
+
+const dist = (a: CurvePoint, b: CurvePoint) => Math.abs(a.x - b.x) + 1e-3 * Math.abs(a.y - b.y);
+
+/** The Bézier segment from `a` to `b` cut at `x`, without changing its shape: `a`, the new point and `b` with their handles. */
+function cutSegment(a: CurvePoint, b: CurvePoint, x: number): [CurvePoint, CurvePoint, CurvePoint] {
+  const x1 = Math.min(b.x, Math.max(a.x, a.x + a.outX));
+  const x2 = Math.min(b.x, Math.max(a.x, b.x + b.inX));
+  let lo = 0;
+  let hi = 1;
+  for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (bez(a.x, x1, x2, b.x, mid) < x) lo = mid; else hi = mid; }
+  const t = (lo + hi) / 2;
+  const at = (p: number, q: number) => p + (q - p) * t;
+  const P = [[a.x, a.y], [x1, a.y + a.outY], [x2, b.y + b.inY], [b.x, b.y]];
+  const l = [0, 1, 2].map((i) => [at(P[i][0], P[i + 1][0]), at(P[i][1], P[i + 1][1])]);
+  const m = [0, 1].map((i) => [at(l[i][0], l[i + 1][0]), at(l[i][1], l[i + 1][1])]);
+  const c = [at(m[0][0], m[1][0]), at(m[0][1], m[1][1])];
+  return [
+    { ...a, outX: l[0][0] - a.x, outY: l[0][1] - a.y },
+    { x: c[0], y: c[1], inX: m[0][0] - c[0], inY: m[0][1] - c[1], outX: m[1][0] - c[0], outY: m[1][1] - c[1] },
+    { ...b, inX: l[2][0] - b.x, inY: l[2][1] - b.y },
+  ];
+}
+
+/** `short` with the points `long` has more of, put on its own curve; its shape stays. */
+function withPointsOf(short: CurvePoint[], long: CurvePoint[]): CurvePoint[] {
+  const n = short.length;
+  const m = long.length;
+  // Which of the longer curve's points is which of the shorter's: in order, ends with ends, nearest over all.
+  const cost = Array.from({ length: n }, () => new Array<number>(m).fill(Infinity));
+  const from = Array.from({ length: n }, () => new Array<number>(m).fill(-1));
+  cost[0][0] = 0;
+  for (let i = 1; i < n; i++) {
+    let best = Infinity;
+    let at = -1;
+    for (let j = i; j <= m - (n - i); j++) {
+      if (cost[i - 1][j - 1] < best) { best = cost[i - 1][j - 1]; at = j - 1; }
+      cost[i][j] = best + dist(short[i], long[j]);
+      from[i][j] = at;
+    }
+  }
+  const pair = new Array<number>(n);
+  pair[n - 1] = m - 1;
+  for (let i = n - 1; i > 0; i--) pair[i - 1] = from[i][pair[i]];
+  const out: CurvePoint[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push(short[i]);
+    if (i === n - 1) break;
+    const [j0, j1] = [pair[i], pair[i + 1]];
+    let a = short[i];
+    let b = short[i + 1];
+    const span = long[j1].x - long[j0].x;
+    for (let j = j0 + 1; j < j1; j++) {
+      const f = span > 1e-9 ? (long[j].x - long[j0].x) / span : (j - j0) / (j1 - j0);
+      const [p, q, r] = cutSegment(a, b, Math.min(b.x, Math.max(a.x, short[i].x + (short[i + 1].x - short[i].x) * f)));
+      out[out.length - 1] = p;
+      out.push(q);
+      a = q;
+      b = r;
+    }
+    if (j1 > j0 + 1) short = short.map((p, k) => (k === i + 1 ? b : p));
+  }
+  return out;
+}
+
+/**
+ * Two Bézier curve values (stride 6) with the same number of points, so that each point of one
+ * belongs to a point of the other and they can be mixed one by one. The curve with fewer points
+ * gets the others' extra points on its own line (an exact cut: its shape does not change), each
+ * at the same share of the way between its neighbours; points belong together in order, ends with
+ * ends, at the least distance across. A key put between two such curves therefore continues the
+ * same motion. This is SandBox's own rule: what VEGAS does between curves of different numbers of
+ * points is not established.
+ */
+export function matchCurves(a: readonly number[], b: readonly number[]): [number[], number[]] {
+  if (a.length === b.length || a.length < 12 || b.length < 12) return [[...a], a.length === b.length ? [...b] : [...a]];
+  const [p, q] = [curvePoints(a, 6), curvePoints(b, 6)];
+  // Not curves over x (masks' closed paths): held until the next key.
+  if (![p, q].every((c) => c.every((v, i) => i === 0 || v.x >= c[i - 1].x))) return [[...a], [...a]];
+  return p.length < q.length ? [flattenCurve(withPointsOf(p, q), 6), [...b]] : [[...a], flattenCurve(withPointsOf(q, p), 6)];
 }

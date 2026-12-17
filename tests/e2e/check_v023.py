@@ -494,12 +494,14 @@ def part_e(page):
     if not os.path.exists(os.path.join(VEG, FLIPPY)):
         print('SKIP E: the Flippy fixture is absent')
         return
-    close_dialogs(page)
-    page.evaluate(IMPORT_VEG, FLIPPY)
-    page.wait_for_selector('.report-dialog', timeout=60000)
+    # Made from what 0.2.5's own importer saved (media/025, see check_v026.py): what 0.2.6 imports holds more than older formats can.
+    made = os.path.join(harness.MEDIA, '025', os.path.splitext(FLIPPY)[0] + '.sbx')
+    if not os.path.exists(made):
+        print('SKIP E: no 0.2.5 project to start from')
+        return
     close_dialogs(page)
     # What 0.2.2 saved: format 8, no editable masks, kept masks never mapped, numeric ids.
-    old = json.loads(page.evaluate('() => window.sandbox.app.serialize()'))
+    old = json.load(open(made))
     old['version'] = 8
     # (Later releases map more: as 0.2.2 saved it, those effects, modes and the master are not there and their records unmapped.)
     OLDV = {'hsl', 'invert', 'vignette', 'color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'gaussian-blur', 'linear-blur', 'deform'}

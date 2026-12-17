@@ -35,7 +35,7 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
-import { eventEnd, isRetimed, sourceBase } from '../core/model.ts';
+import { eventEnd, isRetimed, loopPeriod, sourceBase } from '../core/model.ts';
 import { audioParts } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, type Ticks } from '../core/time.ts';
 import type { MediaLibrary } from '../media/library.ts';
@@ -159,6 +159,8 @@ export interface Run {
   base: number;
   /** Loop length in ticks for looping media, else 0. */
   loop: Ticks;
+  /** Samples of the file before its sound starts (`AudioInfo.lead`). */
+  lead: number;
   l: Float32Array;
   r: Float32Array;
   /** Chunk length, join crossfade, pre-roll and lookahead in samples. */
@@ -244,7 +246,7 @@ export class PitchCache {
   }
 
   /** The run an event reads, if the event is pitched and its media is attached. */
-  private spec(p: Project, track: Track, e: AudioEvent): Pick<Run, 'key' | 'assetId' | 'generation' | 'rate' | 'i0' | 'n' | 'cents' | 'loop' | 'speed' | 'dir' | 'base'> | null {
+  private spec(p: Project, track: Track, e: AudioEvent): Pick<Run, 'key' | 'assetId' | 'generation' | 'rate' | 'i0' | 'n' | 'cents' | 'loop' | 'lead' | 'speed' | 'dir' | 'base'> | null {
     const spec = pitchRuns(track).get(e.id);
     const rate = this.pcm.rateOf(e.source.assetId);
     if (!spec || !rate) return null;
@@ -252,13 +254,14 @@ export class PitchCache {
     const nt = TICKS_PER_SECOND / rate;
     const i0 = Math.ceil(spec.s0 / nt);
     const n = Math.max(0, Math.ceil(spec.s1 / nt) - i0);
-    const loop = asset?.loop ? asset.duration : 0;
+    const loop = loopPeriod(asset);
+    const lead = asset?.audio?.lead ?? 0;
     const generation = this.library.generation(spec.assetId);
     const speed = spec.speed ?? 1;
     const dir = spec.dir ?? 1;
     const base = spec.base ?? 0;
     const retimed = spec.speed !== undefined;
-    return { key: `${spec.assetId}@${generation}|${rate}|${i0}|${n}|${spec.cents}|${loop}${retimed ? `|x${speed}|${dir}|${base}` : ''}`, assetId: spec.assetId, generation, rate, i0, n, cents: spec.cents, loop, speed, dir, base };
+    return { key: `${spec.assetId}@${generation}|${rate}|${i0}|${n}|${spec.cents}|${loop}${lead ? `|+${lead}` : ''}${retimed ? `|x${speed}|${dir}|${base}` : ''}`, assetId: spec.assetId, generation, rate, i0, n, cents: spec.cents, loop, lead, speed, dir, base };
   }
 
   /** The processed run for a pitched event, or null when not requested yet. */
@@ -434,24 +437,24 @@ export class PitchCache {
       const m1 = run.base + run.dir * run.speed * (run.i0 + b) * nt;
       const lo = Math.floor(Math.min(m0, m1) / nt) - 64;
       const hi = Math.ceil(Math.max(m0, m1) / nt) + 64;
-      if (run.loop) await this.pcm.load(run.assetId, 0, Math.ceil(run.loop / nt) + 1);
-      else await this.pcm.load(run.assetId, Math.max(0, lo), Math.max(0, hi));
+      if (run.loop) await this.pcm.load(run.assetId, 0, Math.ceil(run.loop / nt) + run.lead + 64);
+      else await this.pcm.load(run.assetId, Math.max(0, lo + run.lead), Math.max(0, hi + run.lead));
       const at: [number, number] = [0, 0];
       const cut = run.speed > 1 ? 0.5 / run.speed : 0.5;
       for (let k = 0; k < n; k++) {
         let m = run.base + run.dir * run.speed * (run.i0 + a + k) * nt;
         if (run.loop) m = ((m % run.loop) + run.loop) % run.loop;
         if (m < 0) { l[k] = 0; r[k] = 0; continue; }
-        if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt, at, cut)) throw new Error('audio could not be decoded');
+        if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt + run.lead, at, cut)) throw new Error('audio could not be decoded');
         l[k] = at[0];
         r[k] = at[1];
       }
       return [l, r];
     }
     if (!run.loop) {
-      await this.pcm.load(run.assetId, run.i0 + a, run.i0 + b);
+      await this.pcm.load(run.assetId, run.i0 + a + run.lead, run.i0 + b + run.lead);
       for (let k = 0; k < n;) {
-        const i = run.i0 + a + k;
+        const i = run.i0 + a + k + run.lead;
         if (i < 0) { k++; continue; }
         const c = this.pcm.chunkAt(run.assetId, i, run.rate);
         if (!c) throw new Error('audio could not be decoded');
@@ -463,12 +466,12 @@ export class PitchCache {
       }
       return [l, r];
     }
-    await this.pcm.load(run.assetId, 0, Math.ceil(run.loop / nt) + 1);
+    await this.pcm.load(run.assetId, 0, Math.ceil(run.loop / nt) + run.lead + 64);
     const at: [number, number] = [0, 0];
     for (let k = 0; k < n; k++) {
       // Logical sample times are whole ticks, so wrapping them is exact; the media position may fall between samples.
       const m = (((run.i0 + a + k) * nt) % run.loop + run.loop) % run.loop;
-      if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt, at)) throw new Error('audio could not be decoded');
+      if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt + run.lead, at)) throw new Error('audio could not be decoded');
       l[k] = at[0];
       r[k] = at[1];
     }

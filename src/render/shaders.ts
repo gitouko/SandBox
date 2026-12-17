@@ -27,6 +27,7 @@ uniform float u_srcPerPx;   // source px per render px, for edge antialiasing
 uniform float u_alpha;
 uniform sampler2D u_tex2;   // Frame Blend: the next source frame
 uniform float u_mix;        // its weight; 0 samples u_tex alone
+uniform int u_studio;       // 1: the picture's 0-255 put at 16-235 (video in a project at video levels)
 out vec4 o;
 void main() {
   vec2 p = gl_FragCoord.xy / u_scale;
@@ -41,6 +42,7 @@ void main() {
   else if (u_orient == 3) uv = vec2(1.0 - uv.y, uv.x);
   vec4 c = texture(u_tex, uv);
   if (u_mix > 0.0) c = mix(c, texture(u_tex2, uv), u_mix);
+  if (u_studio == 1) c.rgb = c.rgb * (219.0 / 255.0) + c.a * (16.0 / 255.0);
   o = c * (cov * u_alpha);
 }`;
 
@@ -559,6 +561,16 @@ uniform sampler2D u_tex;
 uniform float u_alpha;
 out vec4 o;
 void main() { o = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0) * u_alpha; }`;
+
+/** The finished frame of a project at video levels (0.2.6): 16-235 spread out to 0-255, what lies beyond held. Premultiplied. */
+export const LEVELS_OUT = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+out vec4 o;
+void main() {
+  vec4 c = texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0);
+  o = vec4(clamp((c.rgb - c.a * (16.0 / 255.0)) * (255.0 / 219.0), 0.0, c.a), c.a);
+}`;
 
 /**
  * Draws the finished frame to the canvas, flipping rows: over black, or with

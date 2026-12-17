@@ -6,6 +6,22 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 12 (SandBox 0.2.6) adds: velocity envelopes and a resampling mode
+ * per event (`velocity`, `resample`) and the Smart resample mode; video
+ * levels (`settings.videoLevels`); the picture's own length and the skipped
+ * start of AAC sound on media (`video.duration`, `audio.lead`); how Pan/Crop
+ * follows a replacement's shape (`panCrop.fit`); keyframes of video effects'
+ * curves; 0.2.6's effects and corrected kinds; look-up tables, each written
+ * once in `tables` and named by the effects that use it; and, on native
+ * records, the take's clock, envelopes of every kind, text keyframes and
+ * parameters that could not be read. Older files have none of it and keep
+ * what they showed: their loops repeat by the whole file's length, their
+ * levels are full range, their replacements are fitted inside.
+ *
+ * Version 11 (SandBox 0.2.5) adds 0.2.5's effects and corrected kinds,
+ * generated media with a size of their own, and how far a native record was
+ * understood (`read`, `cut`).
+ *
  * Version 9 (SandBox 0.2.3) adds Bézier masks on Pan/Crop (`panCrop.mask`:
  * the Mask lane's switch, Apply to FX and keyframes holding paths of anchors
  * with their handles, modes, opacity, feathering and anti-aliasing; ids
@@ -91,12 +107,16 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 10,
+ * version 2. They are never rewritten by opening. Saving writes version 12,
  * which older SandBox versions refuse rather than misread.
  */
 
 import type { Asset, AudioEvent, MasterBus, Crop, MaskAnchor, MaskKey, MaskPath, PanMask, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
-import { GENERATED_SIZE, MAX_OFX_KEYS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
+import type { NativeEnvelope } from './model.ts';
+import { LUT_PREFIX, MAX_LUT_TEXT } from './lut.ts';
+import { MAX_VELOCITY_POINTS, VELOCITY_RANGE } from './velocity.ts';
+import { GENERATED_SIZE, MAX_LEAD, MAX_OFX_KEYS, MAX_OFX_NUMBERS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
+import { AUDIO_KINDS_026 } from './audioFx026Info.ts';
 import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
 import type { TrackDefaults } from './edit.ts';
@@ -115,7 +135,7 @@ import { MASTER_MAX_GAIN } from './master.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 11;
+export const FORMAT_VERSION = 12;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -137,7 +157,29 @@ export class ProjectFileError extends Error {}
 export function serializeProject(project: Project, appVersion: string, session: SessionInfo = {}): string {
   const doc: Record<string, unknown> = { format: FORMAT, version: FORMAT_VERSION, app: `SandBox ${appVersion}`, savedAt: new Date().toISOString(), project };
   if (session.timeSelection) doc.session = { timeSelection: session.timeSelection };
-  return JSON.stringify(doc);
+  // Look-up tables (0.2.6) are long texts that many effects can share: each is written once, in `tables`.
+  const tables = new Map<string, string>();
+  const text = JSON.stringify(doc, (_key, v: unknown) => {
+    if (typeof v !== 'string' || v.length < 200 || !v.startsWith(LUT_PREFIX)) return v;
+    let name = tables.get(v);
+    if (!name) tables.set(v, name = `${TABLE_MARK}${tables.size + 1}`);
+    return name;
+  });
+  if (!tables.size) return text;
+  return `${text.slice(0, -1)},"tables":${JSON.stringify(Object.fromEntries([...tables].map(([v, name]) => [name, v])))}}`;
+}
+
+/** Stands for a look-up table in a project file. */
+const TABLE_MARK = '@table:';
+/** Tables one project file may hold. */
+const MAX_TABLES = 256;
+
+/** Puts the file's tables back where their names are; a name without a table stays and fails as a value. */
+function withTables(v: unknown, tables: Record<string, string>): unknown {
+  if (typeof v === 'string') return v.startsWith(TABLE_MARK) && Object.hasOwn(tables, v) ? tables[v] : v;
+  if (Array.isArray(v)) return v.length && typeof v[0] === 'number' ? v : v.map((x) => withTables(x, tables));
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withTables(x, tables)]));
+  return v;
 }
 
 export function parseProject(text: string): Project {
@@ -157,7 +199,15 @@ export function parseProjectFile(text: string): ProjectFile {
   if (typeof root.version !== 'number' || !Number.isInteger(root.version)) throw new ProjectFileError('The project file has no valid format version.');
   if (root.version > FORMAT_VERSION) throw new ProjectFileError(`This project was saved by a newer SandBox (format ${root.version}); this version reads formats up to ${FORMAT_VERSION}.`);
   if (root.version < 1) throw new ProjectFileError('The project file has no valid format version.');
-  return { project: validateProject(root.project, root.version), session: validateSession(root.session), version: root.version };
+  let project = root.project;
+  if (root.version >= 12 && root.tables !== undefined) {
+    const tables = obj(root.tables, 'tables');
+    const names = Object.keys(tables);
+    if (names.length > MAX_TABLES) fail('tables', 'too many look-up tables');
+    for (const n of names) if (!n.startsWith(TABLE_MARK) || !str(tables[n], `tables.${n}`, MAX_LUT_TEXT).startsWith(LUT_PREFIX)) fail(`tables.${n}`, 'expected a look-up table');
+    project = withTables(project, tables as Record<string, string>);
+  }
+  return { project: validateProject(project, root.version), session: validateSession(root.session), version: root.version };
 }
 
 /** Session information is optional and never fails a load: anything invalid is dropped. */
@@ -238,10 +288,13 @@ function validateSettings(v: unknown, version: number): ProjectSettings {
   if (version < 4) return out;
   if (s.ruler !== undefined) out.ruler = validateRuler(s.ruler);
   if (s.grid !== undefined) out.grid = validateGrid(s.grid, 'settings.grid');
-  if (s.resample !== undefined) out.resample = oneOf(s.resample, 'settings.resample', ['disable', 'frame-blend'] as const);
+  if (s.resample !== undefined) out.resample = oneOf(s.resample, 'settings.resample', resampleModes(version));
   if (s.quality !== undefined) out.quality = oneOf(s.quality, 'settings.quality', ['good', 'best'] as const);
+  if (s.videoLevels !== undefined && version >= 12) out.videoLevels = oneOf(s.videoLevels, 'settings.videoLevels', ['studio'] as const);
   return out;
 }
+
+const resampleModes = (version: number) => (version >= 12 ? (['disable', 'frame-blend', 'smart'] as const) : (['disable', 'frame-blend'] as const));
 
 function validateRuler(v: unknown): RulerSettings {
   const r = obj(v, 'settings.ruler');
@@ -283,6 +336,7 @@ function validateAsset(v: unknown, path: string, version: number): Asset {
       fps: num(vi.fps, `${path}.video.fps`, 0, 1000),
       rotation: [0, 90, 180, 270].includes(vi.rotation as number) ? (vi.rotation as 0 | 90 | 180 | 270) : fail(`${path}.video.rotation`, 'expected 0, 90, 180 or 270'),
     };
+    if (version >= 12 && vi.duration !== undefined) asset.video.duration = int(vi.duration, `${path}.video.duration`, 1);
   }
   if (a.audio !== undefined) {
     const au = obj(a.audio, `${path}.audio`);
@@ -291,6 +345,7 @@ function validateAsset(v: unknown, path: string, version: number): Asset {
       channels: int(au.channels, `${path}.audio.channels`, 1, 64),
       codec: str(au.codec, `${path}.audio.codec`, 64),
     };
+    if (version >= 12 && au.lead !== undefined) { const lead = int(au.lead, `${path}.audio.lead`, 0, MAX_LEAD); if (lead) asset.audio.lead = lead; }
   }
   if (asset.kind !== 'audio' && !asset.video) fail(path, 'visual asset without picture information');
   if (asset.kind === 'audio' && !asset.audio) fail(path, 'audio asset without sound information');
@@ -461,7 +516,7 @@ function validateChannels(v: unknown, path: string, version: number): Channels {
     const keys = arr(o[name], `${path}.${name}`).map((k, i): ParamKey => {
       const ko = obj(k, `${path}.${name}[${i}]`);
       const value = ko.value;
-      if (!(typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string' || (Array.isArray(value) && value.length <= 16 && value.every((x) => typeof x === 'number')))) fail(`${path}.${name}[${i}].value`, 'expected a number, a list of numbers, true/false or text');
+      if (!(typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string' || (Array.isArray(value) && value.length <= (version >= 12 ? 2048 : 16) && value.every((x) => typeof x === 'number')))) fail(`${path}.${name}[${i}].value`, 'expected a number, a list of numbers, true/false or text');
       if (typeof value === 'string' && value.length > 1000) fail(`${path}.${name}[${i}].value`, 'text too long');
       return { ...validateKeyBase(ko, `${path}.${name}[${i}]`, version), value };
     });
@@ -472,8 +527,7 @@ function validateChannels(v: unknown, path: string, version: number): Channels {
 
 function validateEffect(v: unknown, path: string, version: number): Effect {
   const f = obj(v, path);
-  const allowed = (Object.keys(EFFECT_INFO) as EffectKind[]).filter((k) => version >= (EFFECT_SINCE[k] ?? 0));
-  const kind = isEffectKind(f.kind) && allowed.includes(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${allowed.join(', ')}`);
+  const kind = isEffectKind(f.kind) && version >= (EFFECT_SINCE[f.kind] ?? 0) ? f.kind : fail(`${path}.kind`, `expected one of ${(Object.keys(EFFECT_INFO) as EffectKind[]).filter((k) => version >= (EFFECT_SINCE[k] ?? 0)).join(', ')}`);
   let raw = obj(f.params, `${path}.params`);
   let rawAnim = f.anim;
   // Format 8 keeps vector parameters that animate per part as separate numbers (see SPLIT_PARAMS).
@@ -511,12 +565,12 @@ function validateCompositor(v: unknown, path: string, version: number): TrackCom
 }
 
 /** The format version that introduced each audio effect. */
-const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7, reverb: 10, 'smooth-enhance': 10, chorus: 10, vibrato: 10, 'express-delay': 10, 'express-chorus': 10, 'express-flange': 10, 'amplitude-modulation': 11, 'simple-delay': 11, 'parametric-eq': 11, 'gapper-snipper': 11 };
+const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7, reverb: 10, 'smooth-enhance': 10, chorus: 10, vibrato: 10, 'express-delay': 10, 'express-chorus': 10, 'express-flange': 10, 'amplitude-modulation': 11, 'simple-delay': 11, 'parametric-eq': 11, 'gapper-snipper': 11, ...Object.fromEntries(AUDIO_KINDS_026.map((k) => [k, 12])) };
 
 function validateAudioEffect(v: unknown, path: string, version: number, scope: 'track' | 'event' | 'master' = 'track'): AudioEffect {
   const f = obj(v, path);
-  const allowed = Object.keys(AUDIO_EFFECT_INFO).filter((k) => version >= (AUDIO_FX_SINCE[k] ?? 0) && (scope === 'event' || !EVENT_ONLY_AUDIO_FX.includes(k as AudioEffect['kind'])));
-  const kind = isAudioEffectKind(f.kind) && allowed.includes(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${allowed.join(', ')}`);
+  const allowed = (k: string) => version >= (AUDIO_FX_SINCE[k] ?? 0) && (scope === 'event' || !EVENT_ONLY_AUDIO_FX.includes(k as AudioEffect['kind']));
+  const kind = isAudioEffectKind(f.kind) && allowed(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${Object.keys(AUDIO_EFFECT_INFO).filter(allowed).join(', ')}`);
   const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params: sanitizeAudioEffectParams(kind, obj(f.params, `${path}.params`)) } as AudioEffect;
   if (f.anim !== undefined) {
     const anim = sanitizeAudioChannels(kind, validateChannels(f.anim, `${path}.anim`, version));
@@ -565,6 +619,7 @@ function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
     if (r.length !== 2) fail(`${path}.ref`, 'expected a width and a height');
     out.ref = [num(r[0], `${path}.ref[0]`, 1, 1e5), num(r[1], `${path}.ref[1]`, 1, 1e5)];
   }
+  if (version >= 12 && pc.fit !== undefined && out.ref) out.fit = oneOf(pc.fit, `${path}.fit`, ['stretch'] as const);
   if (version >= 9 && pc.mask !== undefined) out.mask = validatePanMask(pc.mask, `${path}.mask`, version);
   return out;
 }
@@ -690,11 +745,19 @@ function validateNativeRecord(v: unknown, path: string): NativeRecord {
         const q = `${path}.ofxKeys.${n}[${i}]`;
         const kk = obj(k, q);
         const value = arr(kk.value, `${q}.value`);
-        if (value.length > 16) fail(`${q}.value`, 'too many numbers');
-        return { time: int(kk.time, `${q}.time`), frame: num(kk.frame, `${q}.frame`, -1e9, 1e9), interp: int(kk.interp, `${q}.interp`, -1000, 1000), value: value.map((x, j) => num(x, `${q}.value[${j}]`, -1e12, 1e12)) };
+        if (value.length > MAX_OFX_NUMBERS) fail(`${q}.value`, 'too many numbers');
+        const key: NonNullable<NativeRecord['ofxKeys']>[string][number] = { time: int(kk.time, `${q}.time`), frame: num(kk.frame, `${q}.frame`, -1e9, 1e9), interp: int(kk.interp, `${q}.interp`, -1000, 1000), value: value.map((x, j) => num(x, `${q}.value[${j}]`, -1e12, 1e12)) };
+        if (kk.text !== undefined) key.text = str(kk.text, `${q}.text`, MAX_NATIVE_TEXT);
+        return key;
       });
     }
     r.ofxKeys = out;
+  }
+  if (o.ofxRaw !== undefined) {
+    const ro = obj(o.ofxRaw, `${path}.ofxRaw`);
+    const names = Object.keys(ro);
+    if (names.length > 64) fail(`${path}.ofxRaw`, 'too many parameters');
+    r.ofxRaw = Object.fromEntries(names.map((n) => (n.length > 128 ? fail(`${path}.ofxRaw`, 'parameter name too long') : [n, nativeData(ro[n], `${path}.ofxRaw.${n}`)])));
   }
   if (o.rate !== undefined) {
     const rr = arr(o.rate, `${path}.rate`);
@@ -840,6 +903,27 @@ function nativeNotes(v: unknown, path: string): string[] {
   return list.map((x, i) => str(x, `${path}[${i}]`, 200));
 }
 
+/** A native envelope keeps at most this many points. */
+export const MAX_NATIVE_POINTS = 20_000;
+
+function validateNativeEnvelope(v: unknown, path: string, version: number): NativeEnvelope {
+  const o = obj(v, path);
+  const points = arr(o.points, `${path}.points`);
+  if (points.length > MAX_NATIVE_POINTS) fail(`${path}.points`, 'too many points');
+  const out: NativeEnvelope = {
+    kind: int(o.kind, `${path}.kind`, -0x80000000, 0x7fffffff),
+    points: points.map((p, i): [string, number, number] => {
+      const q = `${path}.points[${i}]`;
+      const t = arr(p, q);
+      if (t.length !== 3) fail(q, 'expected a time, a value and a curve');
+      return [nativeInt(t[0], `${q}[0]`, version), num(t[1], `${q}[1]`, -1e12, 1e12), int(t[2], `${q}[2]`, -0x80000000, 0x7fffffff)];
+    }),
+  };
+  if (o.mapped !== undefined) out.mapped = str(o.mapped, `${path}.mapped`, 64);
+  if (o.cut !== undefined && bool(o.cut, `${path}.cut`)) out.cut = true;
+  return out;
+}
+
 function validateNativeEvent(v: unknown, path: string, version: number): NativeEventInfo {
   const o = obj(v, path);
   const out: NativeEventInfo = { id: str(o.id, `${path}.id`, 32) };
@@ -858,6 +942,18 @@ function validateNativeEvent(v: unknown, path: string, version: number): NativeE
   if (o.records !== undefined) out.records = nativeRecords(o.records, `${path}.records`);
   if (o.notes !== undefined) out.notes = nativeNotes(o.notes, `${path}.notes`);
   if (o.mask !== undefined) out.mask = validateMask(o.mask, `${path}.mask`, version);
+  if (version >= 12) {
+    if (o.take !== undefined) {
+      const t = obj(o.take, `${path}.take`);
+      out.take = { offset: nativeInt(t.offset, `${path}.take.offset`, version), start: int(t.start, `${path}.take.start`) };
+      if (t.rate !== undefined) out.take.rate = num(t.rate, `${path}.take.rate`, 1e-6, 1e6);
+    }
+    if (o.envelopes !== undefined) {
+      const list = arr(o.envelopes, `${path}.envelopes`);
+      if (list.length > 64) fail(`${path}.envelopes`, 'too many envelopes');
+      out.envelopes = list.map((x, i) => validateNativeEnvelope(x, `${path}.envelopes[${i}]`, version));
+    }
+  }
   return out;
 }
 
@@ -946,6 +1042,19 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
       if (e[key] === undefined) continue;
       const len = fadeLength(e[key], `${path}.${key}`);
       if (len) out[key] = len;
+    }
+  }
+  if (version >= 12) {
+    if (e.resample !== undefined) out.resample = oneOf(e.resample, `${path}.resample`, resampleModes(version));
+    if (e.velocity !== undefined) {
+      const list = arr(e.velocity, `${path}.velocity`);
+      if (list.length > MAX_VELOCITY_POINTS) fail(`${path}.velocity`, 'too many points');
+      if (out.sourceStart === undefined) fail(`${path}.sourceStart`, 'expected with a velocity envelope');
+      out.velocity = sortedKeys(list.map((x, i) => {
+        const q = `${path}.velocity[${i}]`;
+        const k = obj(x, q);
+        return { ...validateKeyBase(k, q, version), value: num(k.value, `${q}.value`, VELOCITY_RANGE[0], VELOCITY_RANGE[1]) };
+      }), `${path}.velocity`);
     }
   }
   return withClock(out);

@@ -19,8 +19,10 @@
 
 import type { Interp } from './anim.ts';
 import { EFFECT_INFO, isRetired, type EffectKind } from './effects.ts';
-import { AUDIO_EFFECT_INFO, type AudioEffectKind } from './audioEffects.ts';
+import { AUDIO_EFFECT_INFO, isRevisedAudio, type AudioEffectKind } from './audioEffects.ts';
 import { AUDIO_PRESETS_025 } from './audioFx025.ts';
+import { AUDIO_INFO_026, AUDIO_KINDS_026, AUDIO_PRESETS_026 } from './audioFx026Info.ts';
+import { VIDEO_026 } from './components026.ts';
 import { GENERATOR_INFO, TEST_PATTERNS, type GeneratorKind } from './generators.ts';
 import { COMPOSITOR_INFO, compositorComponentId, type CompositorKind } from './compositors.ts';
 import type { ParamDef, Params } from './params.ts';
@@ -60,7 +62,7 @@ const fx = (id: EffectKind, category: string, description: string, presets: Pres
   ({ id, type: 'video-fx', name: EFFECT_INFO[id].name, category, description, params: EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets], ...(isRetired(id) ? { retired: true } : {}) });
 
 const afx = (id: AudioEffectKind, category: string, description: string, presets: Preset[]): Component =>
-  ({ id, type: 'audio-fx', name: AUDIO_EFFECT_INFO[id].name, category, description, params: AUDIO_EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets] });
+  ({ id, type: 'audio-fx', name: AUDIO_EFFECT_INFO[id].name, category, description, params: AUDIO_EFFECT_INFO[id].params, presets: [{ name: 'Default', params: {} }, ...presets], ...(isRevisedAudio(id) ? { retired: true } : {}) });
 
 /** A Distortion preset: both halves' level curves (the negative one defaults to the positive one), levels and switches. */
 const dist = (name: string, positive: number[], extra: Params = {}, negative = positive): Preset => ({ name, params: { positive, negative, ...extra } });
@@ -83,7 +85,7 @@ const gen = (id: GeneratorKind, category: string, description: string, presets: 
 /** Pitch is the audio event's own property (`AudioEvent.pitch`, in cents); this entry sets it. */
 export const PITCH_SHIFT_ID = 'pitch-shift';
 
-export const COMPONENTS: readonly Component[] = [
+const BASE: readonly Component[] = [
   fx('hsl', 'Color', 'Turns hue and scales saturation and luminance in the HSL model.', [
     { name: 'Grayscale', params: { saturation: 0 } },
     { name: 'Vivid', params: { saturation: 1.6 } },
@@ -544,6 +546,7 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Mad wah', params: { effect: 'wah', rate: 20, depth: 1, mix: 1 } },
     { name: 'Tremolo wah', params: { effect: 'wah', rate: 15, depth: 0.25, mix: 0.5 } },
   ]),
+  ...AUDIO_KINDS_026.map((k) => afx(k, AUDIO_INFO_026[k].category, AUDIO_INFO_026[k].description, AUDIO_PRESETS_026[k])),
   afx('amplitude-modulation', 'Modulation', 'The level follows a wave drawn on a graph, at a frequency or a note of the project\'s tempo; the right channel can run behind the left, and the modulated sound can be softened. VEGAS\'s Amplitude Modulation settings and factory presets; SandBox\'s own processing (not compared with VEGAS).', AUDIO_PRESETS_025['amplitude-modulation']),
   afx('simple-delay', 'Ambience', 'One echo, or many that fall 30 dB in the decay time; the times can follow the project\'s tempo. VEGAS\'s Simple Delay settings and factory presets; SandBox\'s own processing (not compared with VEGAS).', AUDIO_PRESETS_025['simple-delay']),
   afx('parametric-eq', 'EQ', 'One shelf, band-pass or notch/boost, drawn as its response, with a linear-phase filter. VEGAS\'s Parametric EQ settings and factory presets; SandBox\'s own filter (not compared with VEGAS).', AUDIO_PRESETS_025['parametric-eq']),
@@ -652,6 +655,12 @@ export const COMPONENTS: readonly Component[] = [
     { name: 'Strong bumps', params: { height: 1, intensity: 0.5 } },
   ]),
   gen('test-pattern', 'Test', 'Color bars and test patterns, drawn at any size (VEGAS\'s Test Pattern presets; the color bars follow their published layouts in full-range RGB).', TEST_PATTERNS.map(([value, label]) => ({ name: label, params: { pattern: value } }))),
+];
+
+/** Every component. 0.2.6's video effects stand among the others by category; one that replaces an earlier one has its presets. */
+export const COMPONENTS: readonly Component[] = [
+  ...VIDEO_026.map((e) => fx(e.kind, e.category, e.description, e.like ? BASE.find((c) => c.id === e.like)!.presets.filter((x) => x.name !== 'Default') : e.presets)),
+  ...BASE,
 ];
 
 export const componentById = (id: string, type?: ComponentType): Component | undefined =>

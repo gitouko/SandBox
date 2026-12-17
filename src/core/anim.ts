@@ -24,6 +24,7 @@
  * the inserted key joins them again. Linear segments never need a span.
  */
 
+import { matchCurves } from './curves.ts';
 import type { Ticks } from './time.ts';
 
 export type Interp = 'linear' | 'fast' | 'slow' | 'smooth' | 'sharp' | 'hold';
@@ -90,12 +91,17 @@ export function keyBefore(keys: readonly KeyBase[], t: Ticks): number {
 /**
  * Interpolates two values of the same shape: numbers and number arrays by
  * `p`, everything else from `a`. Values are immutable: at p = 0 `a` itself is
- * returned.
+ * returned. Lists of different lengths are Bézier curves with different
+ * numbers of points: they are given the same points first (`matchCurves`).
  */
 export function mix<T>(a: T, b: T, p: number): T {
   if (p === 0) return a;
   if (typeof a === 'number') return (a + ((b as number) - a) * p) as T;
   if (Array.isArray(a)) {
+    if (a.length !== (b as unknown[]).length) {
+      const [x, y] = matchCurves(a as number[], b as unknown as number[]);
+      return x.map((v, i) => v + (y[i] - v) * p) as T;
+    }
     const out = new Array(a.length);
     for (let i = 0; i < a.length; i++) out[i] = mix(a[i], (b as unknown[])[i], p);
     return out as T;

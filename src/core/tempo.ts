@@ -42,19 +42,22 @@ export function noteSeconds(note: string, multiplier: number, s: ProjectSettings
   return multiplier * (n.quarters ? (n.quarters * beat * r.beatNote) / 4 : beat * r.beatsPerMeasure);
 }
 
-interface Target { prefix: string; param: string; /** The parameter's value for a period in seconds. */ value: (seconds: number) => number; range: [number, number]; unit: string }
+interface Target { prefix: string; /** The note's setting where it is not the prefix's (0.2.6); there is no multiplier then. */ note?: string; param: string; /** The parameter's value for a period in seconds. */ value: (seconds: number) => number; range: [number, number]; unit: string }
 /** What each effect's sync sets. */
 export const SYNCS: Partial<Record<AudioEffect['kind'], Target[]>> = {
   chorus: [{ prefix: '', param: 'rate', value: (s) => 1 / s, range: [0.001, 20], unit: 'Hz' }],
   'amplitude-modulation': [{ prefix: '', param: 'frequency', value: (s) => 1 / s, range: [0.001, 1000], unit: 'Hz' }],
   'simple-delay': [{ prefix: '', param: 'time', value: (s) => s, range: [0.001, 5], unit: 's' }, { prefix: 'decay', param: 'decay', value: (s) => s, range: [0.1, 20], unit: 's' }],
+  'flange-wah-wah': [{ prefix: '', param: 'rate', value: (s) => 1 / s, range: [0.001, 20], unit: 'Hz' }],
+  'tremolo-pan': [{ prefix: '', param: 'rate', value: (s) => 1 / s, range: [0.2, 2850], unit: 'Hz' }],
+  'stereo-delay': (['left', 'right'] as const).map((side) => ({ prefix: '', note: `${side}Note`, param: side, value: (s: number) => s * 1000, range: [13.9, 4108] as [number, number], unit: 'ms' })),
 };
 
 /** The synced value of one target (within the parameter's range), or null when it is not synced. */
 export function syncedValue(fx: AudioEffect, t: Target, s: ProjectSettings): number | null {
   const q = fx.params as Params;
   if (q[`${t.prefix}sync`] !== true) return null;
-  const v = t.value(noteSeconds(String(q[`${t.prefix}note`]), Number(q[`${t.prefix}multiplier`]), s));
+  const v = t.value(noteSeconds(String(q[t.note ?? `${t.prefix}note`]), t.note ? 1 : Number(q[`${t.prefix}multiplier`]), s));
   return Math.min(t.range[1], Math.max(t.range[0], v));
 }
 

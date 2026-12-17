@@ -88,6 +88,7 @@ test('a format 8 file opens with its kept masks unapplied and unchanged in meani
   const p = old();
   const doc = JSON.parse(serializeProject(p, 'test'));
   doc.version = 8;
+  delete doc.project.settings.resample; // (0.2.6 reads Smart resample)
   const m = doc.project.tracks.flatMap((t: { events: { native?: { mask?: { keys: { time: unknown; paths: { id: unknown; anchors: { id: unknown }[] }[] }[] } } }[] }) => t.events).find((e: { native?: unknown }) => e.native).native.mask;
   for (const k of m.keys) { k.time = Number(k.time); for (const path of k.paths) { path.id = Number(path.id); for (const a of path.anchors) a.id = Number(a.id); } }
   const back = parseProjectFile(JSON.stringify(doc));
@@ -104,6 +105,7 @@ test('THE EPICNESS OF FLIPPY imported by 0.2.2: Re-evaluate applies its 7 masks 
   // What 0.2.2 saved: no editable masks, kept masks never mapped, numbers for ids, no origin.
   const doc = JSON.parse(serializeProject(fresh, 'test'));
   doc.version = 8;
+  delete doc.project.settings.resample; // (0.2.6 reads Smart resample)
   // (0.2.4 maps effects 0.2.2 had no kinds for: as 0.2.2 saved, they are not there and their records unmapped.)
   const OLD_KINDS = new Set(['hsl', 'invert', 'vignette', 'color-curves', 'convolution', 'mirror', 'spherize', 'bump-map', 'gaussian-blur', 'linear-blur', 'deform']);
   const OLD_AUDIO = new Set(['gain', 'pan', 'eq', 'distortion', 'express-distortion', 'pitch-shift-fx', 'track-gate', 'track-compressor', 'track-eq']);
@@ -124,6 +126,7 @@ test('THE EPICNESS OF FLIPPY imported by 0.2.2: Re-evaluate applies its 7 masks 
       e.effects = e.effects.filter((f: { id: string }) => !gone.has(f.id));
       for (const r of e.native?.records ?? []) if (gone.has(r.mapped)) delete r.mapped;
     }
+    for (const f of e.effects ?? []) if (f.kind === 'color-curves') delete f.anim; // (0.2.6 animates curves)
     if (e.panCrop) delete e.panCrop.mask;
     const m = e.native?.mask;
     if (!m) continue;

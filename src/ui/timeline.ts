@@ -6,7 +6,7 @@
 
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, eventEnd, findEvent, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
+import { AUDIO_CHANNELS, eventEnd, findEvent, loopPeriod, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
 import { waveRange } from '../media/peaks.ts';
 import { isNeutralMotion } from '../core/motion.ts';
 import { rippleMove, rippleTrim } from '../core/ripple.ts';
@@ -2109,14 +2109,15 @@ export class TimelineView {
     }
     // Loop boundaries of looping media: where the source wraps to the file's start.
     // Placed through the source clock, so retimed and reversed events mark where they really wrap.
-    if (asset?.loop && asset.duration > 0) {
+    const period = loopPeriod(asset ?? undefined);
+    if (period > 0) {
       g.fillStyle = 'rgba(229,231,234,0.55)';
       const [lo, hi] = sourceRange(e);
       const base = sourceBase(e);
       const speed = (e.rate ?? 1) * (e.reverse ? -1 : 1);
-      const first = Math.floor(lo / asset.duration) + 1;
-      for (let k = first, n = 0; k * asset.duration < hi && n < 4096; k++, n++) {
-        const lx = this.x(e.start + (k * asset.duration - base) / speed);
+      const first = Math.floor(lo / period) + 1;
+      for (let k = first, n = 0; k * period < hi && n < 4096; k++, n++) {
+        const lx = this.x(e.start + (k * period - base) / speed);
         if (lx < left - 1 || lx > right + 1) continue;
         for (let yy = top + head; yy < top + hh; yy += 4) g.fillRect(Math.round(lx), yy, 1, 2);
       }

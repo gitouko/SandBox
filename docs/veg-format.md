@@ -144,6 +144,67 @@ The video track settings item holds the compositing mode at `0x64` and the level
 
 **0.2.2 research outcome:** the four track blocks are `0xB4` bytes each: mode −1, level 1.0, the class at `0x6C`, nothing else non-zero; no other chunk of the file names the class or holds compositor parameters. BananaV `b90f413` reads compositing modes 1, 2, 3 and 12 and treats every other number, −1 included, as Source Alpha; its compositor implementations (Displacement Map, Height Map, Bump Map) carry OFX-style identities, not this class. A web search for the GUID found nothing. The compositor stays unidentified: preserved and disclosed, never guessed.
 
+## Research notes (0.2.6)
+
+Evidence of this round: the owner's VEGAS Pro 18 renders of New MAD VEG 3 Remake and THE EPICNESS OF FLIPPY ("TEOX"), both with `fredcrazy.mp4` (624 × 352, 23.976 fps, AAC) in place of every media file and looped; lossless frames of TV Simulator Research at 59.94 fps; the owner's controlled Deform project. With the same clip SandBox draws the same moments, so TEOX, 636 of whose events last one frame, became a test of nearly every legacy effect. BananaV (`b90f413…`) gave the arithmetic of many effects; what the renders confirm or correct is said per item.
+
+### Time and place
+
+- **A take's offset counts in the event's own time**: the media is read at (offset + time) × rate, not at offset + time × rate (VEGAS 8, 11 and 15 files; 0.2.0 to 0.2.5 read it unscaled). Confirmed on the rated events of New MAD VEG 3 Remake.
+- **Looping repeats by the picture's length** (740 frames, 30.864 s), for the sound too, although the clip's sound is 0.13 s longer.
+- **AAC starts 2,112 samples into the file** where the file does not state its encoder delay: VEGAS does not trim it (one file; inferred for others). VEGAS's own MP4 renders start their sound 2,112 samples late: 44 ms.
+- **Pictures just off their frame.** One-frame events placed one after another are 333,667 or 333,668 units long where a frame is 333,666.67, so their starts drift: up to 11 µs in TEOX and X Goes Crazy and CoolVEGReplace. VEGAS shows an event on the frame it stands for although it starts 0.1 to 0.4 µs after that frame's time: of 55 such events that can be told apart in TEOX, 46 are where SandBox 0.2.5 had them one frame later, 6 fit both, 3 neither. Picture edges within 20 µs of a frame are read as that frame, and a fade that short as none. *Open:* where VEGAS shows a picture that starts a tenth or a half of a frame late; no render has one.
+- **Media of another shape** in an event without Maintain aspect ratio fills what the old picture filled (Pan/Crop follows the new shape). With it, the new picture is fitted inside.
+- **Event video flags** (`BananaV`'s reading, confirmed on the corpus's counts): 0x1 keep aspect, 0x100 reduce interlace flicker, 0x200 Smart resample, 0x480 frame blend, 0x800 optical flow; without any of the last three, resampling is off. Smart resample is a linear mix of the two neighbouring source frames by the time between them.
+- **Envelope 202** is the velocity envelope (one project event); 200 is a transition's progress.
+
+### Video levels
+
+Projects saved before VEGAS Pro 18 open there as *Legacy 8-bit (video levels)*: a video's 16–235 is not spread out, effects, fades and compositing work on it, and it leaves as it is. Measured on TEOX: thresholds of 0.77, 0.64 and 0.4 flip at 212, 171 and 100 of 255 (16–235 arithmetic: 210.0, 171.4, 100.1; full range: 196, 163, 102), and the output of Color Curves' "Infrared" fits its stored curves with an error of 3.8 of 255 at video levels and 37.7 at full range. Every file here stores pixel format 28 (8 bits); which of the two 8-bit formats a Pro 18 project has is not known to be stored anywhere, and the two here (Deform, TV Simulator) render at full range, Pro 18's default. Rule: 28 and older than Pro 18 means video levels. *Inferred:* that stills and generated media keep 0–255 there.
+
+### Color Curves
+
+The order red, green, blue, alpha and the Bézier handles are confirmed (see above). Handles may reach past the graph (0.2.2 to 0.2.5 cut them at ±1). Two records have keyframes (CoolVEGReplace three, TEOX two); each holds whole curves. How VEGAS moves between curves with different points stays inferred: the TEOX event is under two NewBlue effects.
+
+### Effects compared with VEGAS's render
+
+Mean PSNR over the events that have the effect alone (after their Deform), at 480 × 270, H.264 noise included; an untouched picture reaches 29 dB.
+
+| Effect | Events | 0.2.5 | 0.2.6 | What VEGAS does |
+|---|---|---|---|---|
+| Swirl (legacy) | 9 | 11.0 | 28.3 | turns by 15 × Amount × (1 − r)² radians, r in the ellipse of its size; its center counts **down** from the middle (two events) |
+| Spherize (OFX) | 10 | 11.3 | 31.3 | reads 1 − 0.8 × Amount × cos(90° × r) of the way out; Center's 0–1 reaches half a frame past each edge |
+| Gradient Map (legacy) | 11 | 10.0 | 26.9 | a spline through the colors (BananaV); transparent parts take the first color |
+| Cookie Cutter (OFX) | 2 | 9.2 | 22.8 | sizes on the frame's diagonal; each repeat is a frame of its own size, so circles stay round at 4 × 3 (BananaV squeezes them) |
+| Border (legacy) | 1 | 9.6 | 24.6 | Beveled at size 1 is a pyramid; the color is blue, green, red, alpha |
+| Bump Map (OFX) | 2 | 7.2 | 23.2 | BananaV's light (the two also have a NewBlue blur) |
+| Lens Flare (OFX) | 1 | 10.8 | 23.6 | the light counts from the middle, edges at ±1, up positive; BananaV's tables, its own ray lengths |
+| Newsprint (legacy) | 15 | 4.9 | 17.4 | the grid lies dot on dot; small differences in dot size count much here |
+| Threshold (legacy) | 6 | 8.4 | 20.9 | each channel against the threshold at video levels |
+| Soft Contrast, Light Rays | 8, 8 | 15.9, 21.4 | 25.7, 26.6 | as 0.2.5 reads them, at video levels |
+| Mirror, HSL, Gaussian Blur, Invert | 12, 2, 2, 57 | 12–18 | 28–31 | unchanged arithmetic |
+| Wave, then Threshold | 1 | 8.9 | 21.1 | BananaV's: "vertical" waves move rows across |
+| Convolution Kernel | 5 + 10 | 9–17 | 20 | the neighbours are pixels of the full frame: compare at full size |
+| Deform alone | 335 | 15.8 | 29.4 | |
+
+The whole render: mean 13.4 → **24.6 dB**, median 11.9 → **27.3 dB**. What remains are the NewBlue effects, pixel-sized kernels and the events below.
+
+- **TV Simulator** (lossless frames): every control's arithmetic measured; formulas in `core/effects026.ts`. Its noise differs from render to render in VEGAS itself, so tears and static agree in their statistics only.
+- **An effect whose plug-in VEGAS does not have ends the chain.** In the owner's VEGAS the classes `2246E033` and `8EFD2490` are missing: the three events with effects after one of them show none of those (30.6, 26.1 and 21.9 dB without them; 8.0, 7.3 and 6.4 with them). SandBox does not imitate this: it draws the effects it has, which is what the project asks for, and lists the unidentified one.
+- **`2246E033`**: u32 100, four bytes that mean nothing, nine f64 (0.5, 0, 0.5, 1, 0.5, 0.5, 0.8, 0.5 and one that differs, 0.65 to 0.9), u32 1. **`8EFD2490`**: the same head and a color in between (−10, 0.3, 0.8, 0.8). **`4F0EAA90`**: 32,770 bytes, mostly zeros. None is identified; none is in BananaV or the public lists.
+
+### Sound
+
+- **Pitch Shift with Preserve duration, mode "Drums (tiny echo)" (A19).** 249 pairs of events with and without it: the sound at tape speed for 25 ms, then 25 ms of crossfade into the next piece, which starts within a quarter hop of its even place. Where exactly VEGAS joins is not reproduced (2 of 13 looked at agree). Whole events agree with VEGAS's at a correlation of 0.87 (0.2.5: 0.19).
+- **What an Audio Event FX makes longer than the event** is still in the sound the next whole piece reads; a raised sound goes on in its media past the event's end.
+- **Stretch method 2** (all 99 rated audio events of New MAD VEG 3 Remake) keeps the pitch: spectra agree at 0.94 to 0.96. The stretch itself is SandBox's, not VEGAS's, so wave forms differ.
+
+### Still open
+
+- **Displacement Map** `A0EA25A6` in a Track FX chain, unchanged: no render of CoolVEGReplace exists.
+- **Regions, Master FX, effect automation, OFX Bézier keys, the project's tempo:** no project here has any; nothing new is known.
+- **NewBlue** (67 events): kept. Their classes are identified, their arithmetic is NewBlue's own and is not imitated.
+
 ## Research notes (0.2.5)
 
 Evidence: the owner's controlled project `Deform Research.veg` (VEGAS Pro 18: twenty events of one picture, one control moved at a time) with VEGAS's own render of it and the original picture; the corpus, now with `New MAD VEG 3 Remake.veg` (VEGAS Pro 15); BananaV's tables for four more audio plug-ins (facts only).

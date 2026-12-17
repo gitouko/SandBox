@@ -297,13 +297,25 @@ export function peqFilter(q: Params, sr: number): Float64Array {
   const key = `${sr}|${n}|${q.style}|${q.frequency}|${q.width}|${q.amount}|${q.output}`;
   const hit = filters.get(key);
   if (hit) return hit;
+  return storeFilter(key, linearFilter(n, (k) => gainOf(peqTarget(q, (k * sr) / n)), gainOf(Number(q.output))));
+}
+const storeFilter = (key: string, h: Float64Array): Float64Array => { if (filters.size > 256) filters.clear(); filters.set(key, h); return h; };
+
+/** The filter of a drawn equalizer (0.2.6): `target` is its gain in dB at a frequency, kept under `key`. */
+export function drawnFilter(key: string, accuracy: unknown, target: (hz: number) => number, output: number, sr: number): Float64Array {
+  const n = peqSize(accuracy);
+  const id = `${sr}|${n}|${output}|${key}`;
+  return filters.get(id) ?? storeFilter(id, linearFilter(n, (k) => gainOf(target((k * sr) / n)), gainOf(output)));
+}
+
+/** A linear-phase filter `n` bins long from the gain wanted at each bin (0 to n / 2). */
+function linearFilter(n: number, gainAt: (bin: number) => number, out: number): Float64Array {
   const re = new Float64Array(n);
   const im = new Float64Array(n);
-  for (let k = 0; k <= n / 2; k++) re[k] = re[(n - k) % n] = gainOf(peqTarget(q, (k * sr) / n));
+  for (let k = 0; k <= n / 2; k++) re[k] = re[(n - k) % n] = gainAt(k);
   fft(re, im, 1);
   // Half the FFT long, around 0, under a Blackman window: what is cut off would ring.
   const half = n / 4;
-  const out = gainOf(Number(q.output));
   for (let i = 0; i < n; i++) {
     const t = i <= n / 2 ? i : n - i;
     const w = t < half ? 0.42 + 0.5 * Math.cos((Math.PI * t) / half) + 0.08 * Math.cos((2 * Math.PI * t) / half) : 0;
@@ -311,14 +323,13 @@ export function peqFilter(q: Params, sr: number): Float64Array {
     im[i] = 0;
   }
   fft(re, im, -1);
-  if (filters.size > 256) filters.clear();
-  filters.set(key, re);
   return re;
 }
 
 /** The response in dB (as processed, not as asked) at `hz`, for the graph. */
-export function peqResponse(q: Params, sr: number, hz: number): number {
-  const h = peqFilter(q, sr);
+export const peqResponse = (q: Params, sr: number, hz: number): number => filterResponse(peqFilter(q, sr), sr, hz);
+/** A filter's response in dB at `hz`. */
+export function filterResponse(h: Float64Array, sr: number, hz: number): number {
   const n = h.length;
   const pos = Math.min(n / 2, (hz * n) / sr);
   const k = Math.min(n / 2 - 1, Math.floor(pos));
@@ -330,9 +341,9 @@ export function peqResponse(q: Params, sr: number, hz: number): number {
  * it enough of both). Sound is taken in blocks of half the FFT on the project's sample grid; with
  * automation each block goes from its start's filter to the next block's, sample by sample.
  */
-export function applyParametricEq(at: (sample: number) => Params, animated: boolean, start: number, sr: number, l: Float32Array, r: Float32Array): void {
+export function applyLinearEq(filterAt: (sample: number) => Float64Array, animated: boolean, start: number, l: Float32Array, r: Float32Array): void {
   const frames = l.length;
-  const n = peqSize(at(start).accuracy);
+  const n = filterAt(start).length;
   const block = n / 2;
   const half = n / 4;
   const inL = l.slice();
@@ -354,8 +365,8 @@ export function applyParametricEq(at: (sample: number) => Params, animated: bool
     const from = Math.max(0, -a);
     const to = Math.min(block, frames - a);
     if (!any) { for (let i = from; i < to; i++) { l[a + i] = 0; r[a + i] = 0; } continue; }
-    const h = peqFilter(at(k * block), sr);
-    const next = animated ? peqFilter(at((k + 1) * block), sr) : h;
+    const h = filterAt(k * block);
+    const next = animated ? filterAt((k + 1) * block) : h;
     fft(re, im, -1);
     if (next !== h) {
       for (let i = 0; i < n; i++) { re2[i] = re[i] * next[i]; im2[i] = im[i] * next[i]; }

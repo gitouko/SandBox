@@ -2,7 +2,7 @@
 
 import { APP_VERSION, type App } from '../app.ts';
 import type { AudioChannels, Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, MAX_RATE, MIN_RATE, entryName, projectEnd, sourceDelta, sourceLimit, sourceRange } from '../core/model.ts';
+import { AUDIO_CHANNELS, MAX_LEAD, MAX_RATE, MIN_RATE, VEGAS_AAC_LEAD, entryName, loopPeriod, projectEnd, sourceDelta, sourceLimit, sourceRange } from '../core/model.ts';
 import { MAX_PASTED_EVENTS, clipSpan, expandGroups, moveEvents, pasteRepeat, setAudioFade, setPitch, setPreservePitch, setRate, setReverse, slipEvents, stretchEvents, trimEvents, updateEvent } from '../core/edit.ts';
 import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, unitTicks, wholeCount } from '../core/timing.ts';
 import type { FadeCurve, GridUnit, Project, RulerFormat, RulerSettings } from '../core/model.ts';
@@ -13,8 +13,10 @@ import { PROJECT_RATES, TICKS_PER_SECOND, durationFrames, durationTicks, formatT
 import { renderRange } from '../engine/export.ts';
 import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
-import { exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
+import { BUILT_IN_OUTPUTS, MAX_OUTPUT_SETUPS, OUTPUT_BITRATE, OUTPUT_SIZE, outputBox, type OutputPicture, type OutputSetup } from '../core/output.ts';
+import { AUDIO_ONLY, exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
 import { checkControl, dbField, formatSeconds, h, icon, numberControl } from './dom.ts';
+import { promptName } from './trackUi.ts';
 import { importReportDialog, nativeSummary } from './importReport.ts';
 import { currentCompatibility } from '../core/veg/current.ts';
 
@@ -70,6 +72,82 @@ export function exportDialog(app: App, selectionOnly = false): void {
     h('option', { value: 'selection', disabled: !sel }, sel ? `Time selection (${formatTimecode(sel[0], p.settings.rate)} – ${formatTimecode(sel[1], p.settings.rate)})` : 'Time selection (none)'));
   region.value = selectionOnly && sel ? 'selection' : 'all';
   region.addEventListener('change', () => void describe());
+  // The file's picture (0.2.6): the project's, or one of its own, kept by name for other projects.
+  let picture: OutputPicture | null = null;
+  let bitrate: number | null = null;
+  const setups = () => [...BUILT_IN_OUTPUTS, ...app.prefs.outputs];
+  const setup = h('select', { 'aria-label': 'Output' });
+  const fillSetups = (chosen: string) => {
+    setup.replaceChildren(h('option', { value: '' }, `Project (${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps)`),
+      h('optgroup', { label: 'Setups' }, ...BUILT_IN_OUTPUTS.map((s) => h('option', { value: s.name }, s.name))),
+      ...(app.prefs.outputs.length ? [h('optgroup', { label: 'Your setups' }, ...app.prefs.outputs.map((s) => h('option', { value: s.name }, s.name)))] : []),
+      h('option', { value: '?' }, 'Custom…'));
+    setup.value = chosen;
+  };
+  const even = (v: number) => Math.round(v / 2) * 2;
+  const outW = numberControl('Output width', p.settings.width, { step: 2, min: OUTPUT_SIZE[0], max: OUTPUT_SIZE[1], digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) own({ width: even(v) }); } });
+  const outH = numberControl('Output height', p.settings.height, { step: 2, min: OUTPUT_SIZE[0], max: OUTPUT_SIZE[1], digits: 0, integer: true, unit: 'px', onInput: (v, f) => { if (f) own({ height: even(v) }); } });
+  const outRate = h('select', { 'aria-label': 'Output frame rate' }, ...PROJECT_RATES.map((r, i) => h('option', { value: String(i) }, `${rateLabel(r)} fps${r.den === 1001 ? ' (NTSC)' : ''}`)), h('option', { value: 'custom' }, 'Custom…'));
+  const outRateText = h('input', { type: 'text', class: 'rate-text', 'aria-label': 'Custom output frame rate', spellcheck: 'false', title: 'Frames per second, up to three decimals, or a fraction such as 60000/1001. Press Enter to use it' });
+  const outFit = h('select', { 'aria-label': 'Fit', title: 'For an output of another shape than the project' }, h('option', { value: 'letterbox' }, 'Keep the shape (black borders)'), h('option', { value: 'stretch' }, 'Stretch to fill'));
+  const outBitrate = numberControl('Video bit rate', 0, { step: 1, min: 0, max: OUTPUT_BITRATE[1], digits: 1, unit: 'Mb/s', title: '0 chooses it by the size and the frame rate', onInput: (v, f) => { if (f) { bitrate = v >= OUTPUT_BITRATE[0] ? v : null; setup.value = '?'; refreshOutput(); void describe(); } } });
+  const keep = button('Save Setup…', () => {
+    const o = outputPicture();
+    promptName('Save Output Setup', 'Name', app.prefs.outputs.some((s) => s.name === setup.value) ? setup.value : `${o.width}×${o.height} ${rateLabel(o.rate)}`, (typed) => {
+      const name = typed.trim().slice(0, 80);
+      if (!name) return;
+      if (BUILT_IN_OUTPUTS.some((s) => s.name === name)) { app.notify(`"${name}" is one of SandBox's own setups; choose another name.`, 'warn'); return; }
+      if (app.prefs.outputs.some((s) => s.name === name) && !confirm(`Replace the output setup "${name}"?`)) return;
+      const made: OutputSetup = { name, container: format.value, picture: o, ...(bitrate ? { bitrate } : {}) };
+      app.setPref('outputs', [...app.prefs.outputs.filter((s) => s.name !== name), made].slice(-MAX_OUTPUT_SETUPS));
+      app.setPref('lastOutput', name);
+      fillSetups(name);
+      refreshOutput();
+    });
+  });
+  const drop = button('Delete Setup', () => {
+    app.setPref('outputs', app.prefs.outputs.filter((s) => s.name !== setup.value));
+    app.setPref('lastOutput', '');
+    fillSetups('?');
+    refreshOutput();
+  });
+  const outputPicture = (): OutputPicture => picture ?? { width: p.settings.width, height: p.settings.height, rate: p.settings.rate, fit: 'letterbox' };
+  const own = (patch: Partial<OutputPicture>) => { picture = { ...outputPicture(), ...patch }; setup.value = '?'; refreshOutput(); void describe(); };
+  const custom = h('div', { class: 'export-output' },
+    h('div', { class: 'panel-grid' }, outW.el, outH.el),
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Frame rate'), outRate, outRateText),
+    h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Fit'), outFit),
+    outBitrate.el,
+    h('div', { class: 'button-row' }, keep, drop));
+  const refreshOutput = () => {
+    const o = outputPicture();
+    outW.set(o.width);
+    outH.set(o.height);
+    const at = PROJECT_RATES.findIndex((r) => r.num === o.rate.num && r.den === o.rate.den);
+    outRate.value = at < 0 ? 'custom' : String(at);
+    outRateText.hidden = at >= 0;
+    if (at < 0) outRateText.value = `${o.rate.num}/${o.rate.den}`;
+    outFit.value = o.fit;
+    outBitrate.set(bitrate ?? 0);
+    custom.hidden = setup.value !== '?' && !app.prefs.outputs.some((s) => s.name === setup.value);
+    drop.disabled = !app.prefs.outputs.some((s) => s.name === setup.value);
+    outputRow.hidden = AUDIO_ONLY.has(format.value as Container);
+  };
+  const choose = (name: string) => {
+    const s = setups().find((x) => x.name === name);
+    picture = s?.picture ? { ...s.picture } : name === '?' ? picture : null;
+    bitrate = s ? s.bitrate ?? null : name === '?' ? bitrate : null;
+    if (s) format.value = s.container;
+    if (name !== '?') app.setPref('lastOutput', s ? name : '');
+    refreshOutput();
+  };
+  setup.addEventListener('change', () => { choose(setup.value); void describe(); });
+  outRate.addEventListener('change', () => { if (outRate.value === 'custom') { outRateText.hidden = false; outRateText.value = `${outputPicture().rate.num}/${outputPicture().rate.den}`; outRateText.focus(); } else own({ rate: { ...PROJECT_RATES[Number(outRate.value)] } }); });
+  const typedRate = () => { const r = parseRate(outRateText.value); const bad = r ? rateProblem(r) : 'Type frames per second or a fraction such as 60000/1001.'; outRateText.setAttribute('aria-invalid', String(!!bad)); if (bad) app.notify(bad, 'warn'); else own({ rate: r! }); };
+  outRateText.addEventListener('change', typedRate);
+  outRateText.addEventListener('keydown', (ev) => ev.stopPropagation());
+  outFit.addEventListener('change', () => own({ fit: outFit.value as OutputPicture['fit'] }));
+  const outputRow = h('div', {}, h('label', { class: 'field wide', title: 'The file\'s picture: the project\'s own size and frame rate, or others. The project is not changed; pictures, text and effects are composed at the output\'s size' }, h('span', { class: 'field-label' }, 'Output'), setup), custom);
   const info = h('div', { class: 'export-info' });
   const silenceBox = h('input', { type: 'checkbox' });
   const silence = h('label', { class: 'check', hidden: true }, silenceBox, h('span', {}, 'Render without sound'));
@@ -94,12 +172,14 @@ export function exportDialog(app: App, selectionOnly = false): void {
   const d = modal('Render As',
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Format'), format),
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Range'), region),
+    outputRow,
     info, disclosure, silence, progress, status,
   );
   const range = (): [Ticks, Ticks] | null => (region.value === 'selection' && app.timeSelection ? app.timeSelection : null);
   d.onClose = () => { app.exporting = false; };
   const audible = hasAudibleAudio(p);
   let plan: ExportPlan | null = null;
+  let asking = 0;
   let running = false;
   const updateStart = () => { start.disabled = running || !plan || (!plan.audioCodec && audible && !silenceBox.checked) || (kept.length > 0 && !ackBox.checked); };
   silenceBox.addEventListener('change', updateStart);
@@ -110,17 +190,22 @@ export function exportDialog(app: App, selectionOnly = false): void {
     info.textContent = 'Checking encoder support…';
     const container = format.value as Container;
     try {
-      const next = await planExport(p, container);
-      if (format.value !== container) return;
+      const asked = ++asking;
+      const next = await planExport(p, container, picture ?? undefined, bitrate ?? undefined);
+      if (asked !== asking) return;
       plan = next;
-      const r = renderRange(p, range());
+      const o = outputPicture();
+      const box = outputBox([p.settings.width, p.settings.height], o);
+      const r = renderRange(p, range(), next.videoCodec ? o.rate : undefined);
       info.replaceChildren(
         next.videoCodec
-          ? h('div', {}, `${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)} (${r.frames} frames${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''})`)
+          ? h('div', {}, `${o.width}×${o.height}, ${rateLabel(o.rate)} fps, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)} (${r.frames} frames${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''})`)
           : h('div', {}, `Audio only: ${p.settings.sampleRate} Hz stereo, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)}${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''}`),
         h('div', {}, next.videoCodec
           ? `Video ${next.videoCodec.toUpperCase()} ${(next.videoBitrate / 1e6).toFixed(1)} Mb/s · Audio ${next.audioCodec ? `${next.audioCodec.toUpperCase()} ${next.audioBitrate / 1000} kb/s` : 'none'}`
           : next.audioCodec === 'flac' ? 'FLAC, lossless' : 'PCM, 16-bit'),
+        next.videoCodec && (box.w !== o.width || box.h !== o.height) ? h('div', { class: 'note' }, `The project's ${p.settings.width}×${p.settings.height} picture is ${box.w}×${box.h} in it, with black borders.`) : '',
+        next.videoCodec && box.scale > 1.001 ? h('div', { class: 'hint' }, 'Composed larger than the project: media with more detail than the project\'s size shows it.') : '',
         ...next.notes.map((n) => h('div', { class: 'note' }, n)),
         app.prefs.bypassAudioFx ? h('div', { class: 'note' }, 'Bypass All Audio FX is on: the render leaves out track audio effects (Options › Bypass All Audio FX).') : '',
       );
@@ -130,7 +215,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
     }
     updateStart();
   };
-  format.addEventListener('change', () => void describe());
+  format.addEventListener('change', () => { refreshOutput(); void describe(); });
   let controller: AbortController | null = null;
   const cancel = button('Cancel', () => { if (controller) controller.abort(); else if (!running) d.close(); });
   const start = button('Render', () => void go(), 'primary');
@@ -157,6 +242,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
     const outName = dest?.handle.name ?? `${base}.${container}`;
     controller = new AbortController();
     format.disabled = true;
+    for (const x of outputRow.querySelectorAll<HTMLInputElement>('select, input, button')) x.disabled = true;
     region.disabled = true;
     silenceBox.disabled = true;
     ackBox.disabled = true;
@@ -185,6 +271,8 @@ export function exportDialog(app: App, selectionOnly = false): void {
       else status.replaceChildren(h('span', { class: 'note error' }, `${e instanceof RenderError ? e.message : `Render failed: ${(e as Error).message}`}${untouched}`));
       delete d.el.dataset.busy;
       format.disabled = false;
+      for (const x of outputRow.querySelectorAll<HTMLInputElement>('select, input, button')) x.disabled = false;
+      refreshOutput();
       region.disabled = false;
       silenceBox.disabled = false;
       ackBox.disabled = false;
@@ -195,6 +283,9 @@ export function exportDialog(app: App, selectionOnly = false): void {
       updateStart();
     }
   };
+  // The setup used last, as long as there is one of that name.
+  fillSetups(setups().some((s) => s.name === app.prefs.lastOutput) ? app.prefs.lastOutput : '');
+  choose(setup.value);
   void describe();
 }
 
@@ -330,8 +421,10 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
   });
   const quality = h('select', { 'aria-label': 'Full-resolution rendering quality' }, h('option', { value: 'good' }, 'Good (bilinear)'), h('option', { value: 'best' }, 'Best (filtered when scaling down)'));
   quality.addEventListener('change', () => change({ quality: quality.value === 'good' ? undefined : 'best' }));
-  const resample = h('select', { 'aria-label': 'Resample mode' }, h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'));
-  resample.addEventListener('change', () => change({ resample: resample.value === 'disable' ? undefined : 'frame-blend' }));
+  const resample = h('select', { 'aria-label': 'Resample mode' }, h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'), h('option', { value: 'smart' }, 'Smart resample'));
+  resample.addEventListener('change', () => change({ resample: resample.value === 'disable' ? undefined : resample.value as 'frame-blend' | 'smart' }));
+  const levels = h('select', { 'aria-label': 'Video levels' }, h('option', { value: 'full' }, 'Full range (0 to 255)'), h('option', { value: 'studio' }, 'Video levels (16 to 235), as VEGAS\'s legacy 8-bit projects'));
+  levels.addEventListener('change', () => change({ videoLevels: levels.value === 'studio' ? 'studio' : undefined }));
   const startAll = checkControl('Start all new projects with these settings', false, () => {}, 'New projects (File › New) start with this size, rate, sample rate, quality, resampling and ruler');
   const videoTab = h('div', { class: 'prop-section' },
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Template'), template),
@@ -339,8 +432,9 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Frame rate'), rate),
     customRow,
     h('label', { class: 'field wide', title: 'Good samples scaled pictures bilinearly; Best also filters over several source pixels where a picture is scaled down (sharper renders of large stills, more work)' }, h('span', { class: 'field-label' }, 'Rendering quality'), quality),
-    h('label', { class: 'field wide', title: 'For media with fewer frames per second than the project: Disable shows each source frame until the next; Frame blend mixes the two neighbouring frames by how far between them each project frame falls. No optical flow.' }, h('span', { class: 'field-label' }, 'Resample mode'), resample),
-    h('p', { class: 'hint' }, 'Fixed in SandBox: square pixels (1.0), progressive scan, no output rotation, 8-bit full-range values composited at video gamma (2.222, as VEGAS\'s 8-bit modes) in 16-bit floating-point intermediates where the GPU allows. VEGAS\'s Smart resample is not reproduced.'),
+    h('label', { class: 'field wide', title: 'The values effects, fades and compositing work on. At video levels a video\'s black is 16 and its white 235 until the frame is finished, as in VEGAS projects whose pixel format is Legacy 8-bit (video levels); curves, thresholds and other effects then change a picture as they do there. Pictures without effects look the same either way; stills and generated media get more contrast' }, h('span', { class: 'field-label' }, 'Video levels'), levels),
+    h('label', { class: 'field wide', title: 'Disable shows each source frame until the next. Frame blend mixes the two neighbouring frames, by how far between them each project frame falls, for media with fewer frames per second than the project. Smart does so whenever the media\'s frames, at the event\'s rate, do not come exactly as often as the project\'s, as VEGAS does. An event can have its own mode. No optical flow.' }, h('span', { class: 'field-label' }, 'Resample mode'), resample),
+    h('p', { class: 'hint' }, 'Fixed in SandBox: square pixels (1.0), progressive scan, no output rotation, 8-bit values composited at video gamma (2.222, as VEGAS\'s 8-bit modes) in 16-bit floating-point intermediates where the GPU allows.'),
     startAll.el,
   );
   // Audio
@@ -400,6 +494,7 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
     if (document.activeElement !== rateText) rateText.value = rateField(next.rate);
     if (!rateProblem(next.rate) && rate.value === 'custom') rateNote.textContent = describeRate(next.rate);
     quality.value = next.quality ?? 'good';
+    levels.value = next.videoLevels ?? 'full';
     resample.value = next.resample ?? 'disable';
     sr.value = String(next.sampleRate);
     const r = ruler();
@@ -495,7 +590,7 @@ export function eventPropertiesDialog(app: App): void {
   const focusId: Id = (app.focusEvent()?.event ?? first).id;
   const owner = {};
   /** Pending changes per field, applied in this order to the committed project. */
-  const ORDER = ['position', 'length', 'offset', 'rate', 'reverse', 'preservePitch', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'channels'] as const;
+  const ORDER = ['position', 'length', 'offset', 'rate', 'reverse', 'preservePitch', 'resample', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'channels'] as const;
   type Field = (typeof ORDER)[number];
   const pending = new Map<Field, (p: Project) => Project>();
   const rate = () => app.project.settings.rate;
@@ -586,7 +681,14 @@ export function eventPropertiesDialog(app: App): void {
   const timingNote = h('p', { class: 'hint' });
   const status = h('p', { class: 'hint' });
   const live = previewToggle(app);
-  const videoRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Video'), opacity.el);
+  const resample = h('select', { 'aria-label': 'Resample mode', title: 'How the source\'s frames are fitted to the project\'s: Project follows Project Properties; Disable shows each source frame until the next; Frame blend and Smart mix the two neighbouring frames (Smart whenever their rates differ)' },
+    h('option', { value: 'project' }, 'Project'), h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'), h('option', { value: 'smart' }, 'Smart resample'));
+  resample.addEventListener('change', () => set('resample', each<VideoEvent>('video', (e) => {
+    const { resample: _old, ...rest } = e;
+    return resample.value === 'project' ? rest as VideoEvent : { ...rest, resample: resample.value as NonNullable<VideoEvent['resample']> };
+  })));
+  const videoRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Video'), opacity.el,
+    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Resample'), resample));
   const audioRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Audio'), gain.el,
     h('div', { class: 'button-row' }, pitch.el, pitchCents, h('button', { type: 'button', onclick: () => { pitch.set(0); set('pitch', (p) => setPitch(p, audioIds(p), 0)); } }, 'Reset')),
     h('div', { class: 'button-row' }, fadeIn.el, fadeInCurve),
@@ -638,6 +740,8 @@ export function eventPropertiesDialog(app: App): void {
       reach.length ? `${reach.length === 1 ? 'An event reads' : `${reach.length} events read`} past the end of its media: a picture holds its last frame there, sound is silent.` : '',
     ].filter(Boolean).join(' ');
     videoRows.hidden = !videos.length;
+    const modes = new Set(videos.map((x) => x.resample ?? 'project'));
+    if (document.activeElement !== resample) resample.value = modes.size === 1 ? [...modes][0] : '';
     audioRows.hidden = !audios.length;
     same(videos.map((x) => x.opacity), opacity, (v) => v * 100);
     same(audios.map((x) => x.gain), gain, (v) => v);
@@ -763,7 +867,8 @@ export function mediaPropertiesDialog(app: App, a0: Asset, onMediaFx: (a: Asset)
       row('Content', `${a.kind}${a.video && a.kind !== 'audio' ? `, ${a.video.width}×${a.video.height}` : ''}${a.audio ? `, ${a.audio.sampleRate} Hz ${a.audio.channels === 1 ? 'mono' : 'stereo'}` : ''}${a.kind !== 'image' ? `, ${formatSeconds(a.duration / TICKS_PER_SECOND)}` : ''}`),
       row('Events', String(events.length)),
       row('Media FX', fx.length ? fx.map((f) => `${f.bypass ? '(bypassed) ' : ''}${f.kind}`).join(', ') : 'none'),
-      row('Looping', a.loop ? 'on' : 'off'),
+      row('Looping', a.loop ? `on, repeating every ${formatSeconds(loopPeriod(a) / TICKS_PER_SECOND)}` : 'off'),
+      a.audio ? numberControl('Sound starts at sample', a.audio.lead ?? 0, { step: 1, digits: 0, integer: true, min: 0, max: MAX_LEAD, title: `Samples skipped at the start of the sound. AAC encoders put silence first; VEGAS leaves out ${VEGAS_AAC_LEAD} where the file does not say how long it is, so media located for an imported VEGAS project starts there`, onInput: (v, final) => { if (final) app.setLead(a.id, v); } }).el : '',
       sharing.length ? h('p', { class: 'hint' }, `${sharing.length} other entr${sharing.length === 1 ? 'y reads' : 'ies read'} the same file (${sharing.slice(0, 3).map(entryName).join(', ')}${sharing.length > 3 ? ', …' : ''}). They share the decoded file but not their settings.`) : '',
     ),
   );

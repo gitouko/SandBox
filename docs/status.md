@@ -1,5 +1,181 @@
 # Status and continuation
 
+Updated: 2026-12-17, at the end of the Prototype 0.2.6 session ("VEGAS Processing Completion & Native Render Fidelity Corrections").
+
+## Where things stand
+
+- **Version:** 0.2.6 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.6`).
+- **Base:** 0.2.5 (`2178d0f`), continued in place (same architecture); the stage commits are in `sandbox-history-0.2.6.bundle`. **Nothing was pushed, merged, published or released.** The owner's `.veg` projects, renders, clips and pictures stay private, in the git-ignored `tests/e2e/media/`; only facts from them are in [veg-format.md](veg-format.md).
+- **Project format 12.** 0.2.6 opens formats 1–11 with the meaning they had and saves format 12, which 0.2.5 refuses with its "newer SandBox" message. Opening an older project changes nothing; **Re-evaluate Native Compatibility** offers the corrections, part by part.
+- **Dependencies:** unchanged; none added. **BananaV's processing code is used** for many effects (approved for 0.2.6): what, from where, changed how and checked how is in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+
+## What 0.2.6 changed
+
+| Area | 0.2.5 | 0.2.6 |
+|---|---|---|
+| Source time of events with a playback rate | Read at offset + time × rate | **(offset + time) × rate**, as VEGAS does; the single largest cause of wrong pictures and sounds in New MAD VEG 3 Remake |
+| Looping | Picture and sound each by its own length | Both by the picture's length; AAC starts where VEGAS starts it |
+| Events a few microseconds off their frame | Shown one frame late | Shown on their frame; fades that short are dropped |
+| Velocity envelope (kind 202) | Kept, not applied | Imported; its own row in the Event FX window's keyframe view |
+| Smart resample | Off | Mixed as VEGAS mixes, per event |
+| Maintain aspect ratio off | New media kept its shape | It fills what the old picture filled; with it on, it is fitted inside |
+| Video levels | Full range always | 16–235 for projects saved before VEGAS Pro 18 (Project Properties › Video) |
+| Color Curves | Static; steep handles cut | **Animated**: keyframes hold whole curves per channel; native keyframes read; handles past the graph kept |
+| Video FX | 42 | **72**: 25 core ones and 5 advanced (Mesh Warp, Bézier Masking, Color Match, Flicker Control, Color Grading) |
+| Corrected Video FX | — | TV Simulator, Levels, Color Corrector, Chroma Keyer, Sharpen, Newsprint, Film Effects (with particles), Swirl, Pinch/Punch, Spherize, Gradient Map, Wave, Bump Map, Cookie Cutter, Border, Lens Flare, Unsharp Mask: new kinds, the earlier ones kept for the projects that have them |
+| Audio FX | 20 | **51**: 31 new with VEGAS's controls, ranges and factory presets; Pitch Shift's Preserve duration and Time Stretch built as VEGAS builds them |
+| Render As | The project's size and rate | Own size, frame rate, shape (letterbox, crop, stretch) and bit rate; saved output setups |
+| Re-evaluate | Adds what was kept | Also **corrects** what 0.2.0 to 0.2.5 imported, in nine parts the user ticks; some need the original `.veg` |
+| LUT | — | `.cube` files, checked and kept in the project |
+
+Organizers: 72 Video FX; 49 Audio FX rows, which are the 48 chain effects and Event Pitch (the 51 also count the three track tools, shown on audio tracks). Every effect has typed fields, reset, bypass, factory presets where VEGAS has them, user presets, Live Preview and keyframes for what can be animated.
+
+## Compared with VEGAS's renders
+
+**THE EPICNESS OF FLIPPY** (1,455 events; the clip looped in place of every file), 480 × 270, every frame: mean luma PSNR **13.4 → 24.6 dB**, median **11.9 → 27.3 dB**. An untouched picture reaches 29 dB through both renders' H.264. Effect by effect: the table in [veg-format.md](veg-format.md) ("Effects compared with VEGAS's render").
+
+**New MAD VEG 3 Remake**, 1920 × 1080, 384 frames: mean **14.1 → 25.7 dB**, median 26.8. Sound: correlation **−0.03 → 0.89** once VEGAS's own 44 ms of encoder delay is taken out, level −20.8 → −15.0 dB (VEGAS −15.1).
+
+**TV Simulator Research** (lossless frames): unchanged frames 138 dB; Aperture Grill 43–48, Interlacing 52, Phosphorescence 41–52, Scan Phasing 28–59 dB; Vertical Sync exact; tears and static agree in their statistics (VEGAS's own noise differs between renders).
+
+**Deform Research:** as 0.2.5 left it (its Deform is unchanged). **X Goes Crazy, CoolVEGReplace and scan** have no VEGAS render: their figures rest on the rules the others settled.
+
+### What still differs, and why
+
+- **NewBlue's effects** (67 events): kept, not drawn.
+- **Effects after a plug-in VEGAS lacks:** the owner's VEGAS stops the chain there, so three events of Flippy show less in its render than in SandBox. SandBox draws what the project asks for (see "For the owner").
+- **Newsprint** (17.4 dB) differs in dot size by a fraction of a pixel; Threshold and Convolution Kernel at edges the size of a pixel.
+- **Time-stretched sound** (99 events of New MAD VEG 3 Remake): the same spectrum and level, another wave form.
+- One black frame of VEGAS's render (Flippy, frame 25) is VEGAS's own.
+
+## Verified here (Linux VM, headless Chrome with software WebGL)
+
+- `npm test`: **485 pass, none skipped** (with the private fixtures present). `npm run check` and `npm run build`: clean (Vite's note on chunk size only).
+- `check_effects.py`: every video effect, GPU against the CPU reference, within the tolerance stated per row.
+- `check_v026.py`: **81 of 81**: renders with their own size, rate and shape; New MAD VEG 3 Remake beside VEGAS's render; Color Curves from the window to the rendered file; all 37 new or first-corrected video effects and 32 audio effects through the interface, saved, reopened and rendered; recovery of projects 0.2.5 wrote; Replace Media with other shapes, rates and lengths.
+- `check_v014.py` (69), with the 0.1.3 build beside this one: the owner's project opens unchanged, **all 304 preview frames have identical RGB**, its rendered sound is identical, and the render matches the owner's own 0.1.3 render.
+- `check_owner_project.py` (15) and `check_lifecycle.py` (16) with the real source `fredcrazy.mp4`; `check_format1.py` (14) with the 0.1.1 build, and `check_legacy.py` (8) with the 0.1.2 build: 304 frames and the sound identical, before and after Replace Media.
+- The other suites: v012 (68), v013 (46), v020 (67), v021 (48), v022 (87), v023 (51), v024 (87), v025 (82), export (12), integrity (19), pancrop (47), features, timeline, rotation, sync/scale: all pass. Where a check named an effect kind that 0.2.6 corrected, it now names the new kind; projects older than 0.2.6 are checked from files 0.2.5's own importer wrote.
+
+### The owner's `.veg` projects
+
+Structure unchanged: 44 tracks and 10,998 events in all (scan 24 / 7,943, THE EPICNESS OF FLIPPY 7 / 1,455, CoolVEGReplace 7 / 774, X Goes Crazy 2 / 628, New MAD VEG 3 Remake 4 / 198). The new reports (a JSON and a text file per project, as for 0.2.5; the JSON also holds the Current report) were made by the app's own report code.
+
+| Project | Findings processed / inferred / partial / kept: 0.2.5 | 0.2.6 |
+|---|---|---|
+| THE EPICNESS OF FLIPPY | 2,601 / 258 / 264 / 75 | 2,855 / 268 / 0 / 75 |
+| New MAD VEG 3 Remake | 230 / 4 / 0 / 0 | 233 / 1 / 0 / 0 |
+| CoolVEGReplace | 19 / 6 / 3 / 3 | 22 / 6 / 0 / 3 |
+| X Goes Crazy | 340 / 96 / 1 / 0 | 425 / 11 / 1 / 0 |
+| scan | 28 / 224 / 1 / 0 | 28 / 224 / 1 / 0 |
+| Deform Research | 17 / 3 / 0 / 0 | 17 / 3 / 0 / 0 |
+| TV Simulator Research | — | 27 / 0 / 0 / 0 |
+
+An effect counts as processed only where its record names its parameters (OFX) or a VEGAS render confirmed how SandBox reads and draws it; the report says which.
+
+**Recovery.** Projects written by 0.2.5's own importer, corrected with their `.veg`, equal a fresh 0.2.6 import on all seven files; a second Re-evaluate offers nothing. Parts and counts:
+
+| Project | Corrected |
+|---|---|
+| scan | timing of 6,119 events, edges of 8, Smart resample on 6,738, video levels (about 0.5 s) |
+| THE EPICNESS OF FLIPPY | edges of 299 events, 12 Color Curves, 87 effects, 705 Pitch Shifts, timing of 1, video levels |
+| New MAD VEG 3 Remake | 157 Pitch Shifts, 3 TV Simulators, timing of 11 events, velocity of 1, Smart resample on 99, video levels |
+| X Goes Crazy | edges of 144 events, 21 effects, timing of 2, Smart resample on 314, video levels |
+| CoolVEGReplace | edges of 88 events, 1 Color Curves, 3 effects, 3 Pitch Shifts, Smart resample on 274, video levels |
+| TV Simulator Research | all 27 TV Simulators (6 of them kept unread by 0.2.5) |
+| Deform Research | nothing to correct |
+
+### Research outcomes
+
+- **Transition progress (200)** is told apart from velocity (202); no project here has one.
+- **`2246E033`, `8EFD2490`, `4F0EAA90`:** still unidentified; layouts noted. They are in no public list, not in BananaV and not in the owner's VEGAS.
+- **Displacement Map as a Track FX** (CoolVEGReplace): still kept; no render of that project exists.
+- **Regions, Master FX, effect automation, OFX Bézier keys, the project's tempo:** no file here has any, so nothing can be read from evidence.
+
+**Specialized effects: what each would take.** Only researched, as specified. BananaV's versions are its own work, not VEGAS's, except where said.
+
+| Effect | Needs | Judgement |
+|---|---|---|
+| Scene Rotation | One pass: a turned sphere, read bilinearly | **Ready to build**; BananaV has VEGAS's math |
+| Stitching (dual fish-eye) | One pass: two fish-eye circles to a sphere | **Ready to build**; test footage needed |
+| Stereoscopic 3D Adjust | One pass: a perspective map; Auto Correct needs feature matching | Buildable for 2D projects; of little use without stereoscopic projects |
+| Smart Zoom | Two passes (Lanczos, four lobes) | Buildable; VEGAS's enhancement is a learned filter that cannot be read, a plain one would replace it |
+| Video Stabilization, Stabilize | **Motion analysis** of a whole clip: decoding, feature tracking (C to WASM or a compute pass), stored motion data, progress and cancel | The largest piece; the drawing itself is one pass. Worth a version of its own |
+| 360° Video Stabilization | The same analysis, for turns of a sphere | After both |
+| Optical Flow Motion Blur | Dense flow between neighbouring frames in the render path | Possible in WebGL2 at reduced size; first needs the previous and next frame in an effect pass |
+| Optical Flow Slow Motion | Flow plus frames made in between, and event lengths | After Motion Blur |
+| AI Smoothen, Sharpen, Dehaze | Trained networks in VEGAS | Not as VEGAS does it without a model and its license. Classical stand-ins (a smoothing, a sharpening, the dark-channel dehaze) could be built under plain names |
+
+## Performance
+
+Software WebGL (llvmpipe) on two cores: figures for comparing versions, **not** for a real GPU. `measure_v026.py --old=<0.2.5>` and `measure_v022.py` (Flippy), same machine, same afternoon.
+
+**0.2.5's gains hold.** Redraw of a 1080p frame in ms, Full quality, 0.2.5 → 0.2.6: no effect 72 → 78; Gaussian Blur 226 → 230; Glow 468 → 482; Deform 209 → 201; Picture in Picture 190 → 180; Newsprint 793 → 791; Starburst 1,892 → 1,843; Light Rays 727 → 717; Soft Contrast 360 → 343; Height Map 2,079 → 2,026. First sound after a deep seek: 445 → 427 ms (means of three).
+
+**Flippy, 0.2.5 → 0.2.6:** import 320 → 297 ms; drawing a frame 24.6 → 24.5 ms (median, small preview); seeking 61 → 62 ms; 1,455 events moved in 7 → 5 ms; memory 12.0 → 13.5 MB; rendering 3 s at 1080p 44.7 → 48.6 s; first mix of the densest 10 s 345 → 426 ms, repeated mixes alike (11–30 ms).
+
+**New and corrected effects,** redraw in ms at the preview's Auto size / Full (no effect: 16 / 78):
+
+| Cost | Effects |
+|---|---|
+| Close to none (20–50 / 124–265) | Levels, Color Corrector, Sharpen, Film Effects, TV Simulator, Color Balance, White Balance, Saturation Adjust, LUT Filter, LAB Adjust, Black Restore, Broadcast Colors, Looks, Swirl, Pinch/Punch, Spherize, Gradient Map, Wave, Bump Map, Cookie Cutter, Border, Lens Flare, Quick Blur, Offset and Wrap, Lens Correction, Tiny Planet, Add Noise, Film Grain, Mask Generator, Timecode, Mesh Warp, Bézier Masking, Color Match, Color Grading |
+| Medium (65–190 / 280–1,200) | Chroma Keyer, Flicker Control, Black Bar Fill, Fill Light, Min and Max, Unsharp Mask, Newsprint, Layer Dimensionality, Rays |
+| Dear (600–2,500 / 3,600–14,800) | Glint, Denoise, Defocus, Median (preset 50%) |
+
+The dear ones read dozens to hundreds of places per pixel. A GPU does that in parallel; how well an RTX 4070 does is for the check below. Until then: preview them at Auto or Draft. The dearest audio effects take 20–43 ms per second of sound (Audio Restoration, Chorus/Flanger, Studio Reverb), the others 0.6–9 ms. The app's scripts are 1.81 MB (1.50 MB in 0.2.5).
+
+**Owner-side check (Dell G16 7630, RTX 4070 Laptop), about ten minutes:**
+
+1. Windows Settings › Display › Graphics: Chrome on *High performance*; plugged in. `chrome://gpu` should name the RTX 4070.
+2. `npm ci && npm run build && npm run preview`, then open the printed address.
+3. Open Flippy with its media, preview quality Full. Note the frame rate the preview shows while playing 0:20–0:30, with 0.2.5 and with 0.2.6.
+4. On one 1080p clip, add in turn Median (preset 50%), Defocus, Denoise, Glint, Newsprint: note the shown rate for each.
+5. Render the first 10 s to MP4 and note the time.
+6. If Python and Playwright are at hand: `SANDBOX_GPU=1 python3 tests/e2e/measure_v026.py` does step 4 for every effect and writes `tests/e2e/out/measure_v026.json` with the GPU's name.
+
+## Decisions made without the owner's guidance
+
+1. **Projects older than VEGAS Pro 18 import at video levels** (measured on Flippy). It shows only where an effect, fade or compositing mode works on brightness; Project Properties › Video turns it off.
+2. **Re-evaluate may now correct, not only add,** because the specification asked for recovery. Every part is listed with its count and can be unticked; one undo step; effects the user changed since the import stay as they are.
+3. **Ten more effects were corrected than the specification named** (Swirl to Unsharp Mask in the table), because VEGAS's render showed them far off. Old kinds stay for saved projects.
+4. **Velocity is edited in the Event FX window** (a row of keyframes and its curve), not yet as a line on the event itself.
+5. **The output chosen last in Render As is remembered** between projects, as VEGAS's templates are; the dialog shows its size before rendering.
+6. **Cheaper versions where the exact one is too slow in a browser:** Denoise looks at 49 places (VEGAS 441); Defocus takes 256 readings; Median is exact up to 15 pixels; Flicker Control averages at most 8 frames and works on events only.
+7. **Film Effects' particles are SandBox's own drawing:** the native records give their amounts, not their look. Timecode uses the computer's Arial Bold or the nearest font.
+8. **LUTs live in the project file** (a 65³ table adds about 1 MB), so a project never depends on a path.
+
+## For the owner
+
+- **To decide: should SandBox stop a chain at an effect it does not have,** as your VEGAS did with Flippy's two missing plug-ins? It would match that render and lose effects the project asks for. I left them drawn.
+- **Please look at** Flippy and New MAD VEG 3 Remake beside VEGAS's renders, above all Newsprint and the drums with Pitch Shift.
+- **To recover a project imported by 0.2.5:** open it, File › Re-evaluate Native Compatibility, choose its `.veg` for the timing parts, Apply.
+- **Owner-side performance check (Dell G16 / RTX 4070):** the steps under "Performance".
+- **What would settle most next:** a VEGAS render of CoolVEGReplace and of X Goes Crazy with `fredcrazy.mp4`; a small project with one of each of the new effects; one with a region, a Master FX and an automated Track FX.
+
+## Not verified / open
+
+- **No figure from real graphics hardware.**
+- **The 25 + 5 new video effects and 31 audio effects have not been compared with VEGAS's output.** They follow BananaV's measurements of VEGAS and are checked against their own reference math. Their native records are read by BananaV's layouts; no project here has one.
+- How VEGAS moves between two Color Curves with different points; where VEGAS shows a picture that starts part of a frame late; video levels on stills.
+- `check_v015.py` was not run: the 0.1.4 revision it compares with (`7ac443f`) is not in the repository's history.
+- The inventory script's version 2 has still not run inside VEGAS.
+
+## Inventory for 0.2.7 (prioritized)
+
+1. **Transitions.** VEGAS's remaining ones; 6 exist. BananaV has many; each needs its license checked (its GL Transitions come from elsewhere).
+2. **Generators.** Noise Texture and the rest of Titles & Text first; 6 exist. Both draw in one pass.
+3. **Reference renders** to settle what is inferred: the three under "For the owner".
+4. **Real-hardware performance** (RTX 4070), then the effects it points at.
+5. **Workflows:** the velocity line on the event itself, regions as regions, window layouts, 3D Track Motion, busses.
+6. **Specialized effects:** Scene Rotation, Stitching and Smart Zoom (ready), then motion analysis for Video Stabilization, then optical flow.
+7. **Rendering:** MP3 (needs the approval of `@mediabunny/mp3-encoder`), more bit depths for WAV, a render queue.
+8. **Native mappings still open:** Displacement Map as Track FX, Master FX and automation, project tempo, NewBlue (only as SandBox's own effects, if wanted).
+9. **Before any public launch: the final logo** (see [roadmap.md](roadmap.md)).
+
+---
+
+# Record of 0.2.5 (kept for reference)
+
 Updated: 2026-12-17, at the end of the Prototype 0.2.5 session ("Legacy FX Compatibility Recovery & Modern VEGAS Editing Expansion").
 
 ## Where things stand

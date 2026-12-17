@@ -12,16 +12,18 @@
 
 import type { VideoSample } from 'mediabunny';
 import type { GeneratedSource, Project, TextStyle, VideoEvent } from '../core/model.ts';
-import { REVERSE_FRAME_BIAS, animTime, mediaTime, sourceSize, sourceTime } from '../core/model.ts';
-import { effectAt, type Effect } from '../core/effects.ts';
+import { REVERSE_FRAME_BIAS, animTime, mediaTime, sourceSize, sourceTime, velocityOf } from '../core/model.ts';
+import { velocityAt } from '../core/velocity.ts';
+import { effectAt, type Effect, type EffectClock } from '../core/effects.ts';
+import { flickerFrames } from '../core/effects026.ts';
 import { TEST_PATTERNS, generatorParamsAt } from '../core/generators.ts';
 import { compositorParams } from '../core/compositors.ts';
 import type { Params } from '../core/params.ts';
 import { panAt, placement } from '../core/pancrop.ts';
 import { maskAt } from '../core/mask.ts';
 import { motionAt } from '../core/motion.ts';
-import { trackLevelAt, videoTree, type TrackLayers, type VideoLayer } from '../core/timeline.ts';
-import { formatTimecode, rateToFps, ticksToSeconds, type Ticks } from '../core/time.ts';
+import { chainOf, trackLevelAt, videoTree, type TrackLayers, type VideoLayer } from '../core/timeline.ts';
+import { formatTimecode, frameAt, frameStart, nominalFrameTicks, rateToFps, ticksToSeconds, type Rate, type Ticks } from '../core/time.ts';
 import { SUPERSEDED, newFrameBatch, type FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import type { Generated, LayerInput, TrackInput } from '../render/compositor.ts';
@@ -67,21 +69,33 @@ export interface BuiltFrame {
 
 const EPS = 1e-7;
 
-export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, frames: FrameProvider, mode: FetchMode, strict = false, channel = 'preview'): Promise<BuiltFrame> {
+export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, frames: FrameProvider, mode: FetchMode, strict = false, channel = 'preview', shownRate: Rate = p.settings.rate): Promise<BuiltFrame> {
   const frame: [number, number] = [p.settings.width, p.settings.height];
   const owned: { close(): void }[] = [];
   let current = true;
   // One picture's exact requests share a batch, so they never supersede each other.
   const batch = newFrameBatch();
   const projectFps = rateToFps(p.settings.rate);
-  const blendFrames = p.settings.resample === 'frame-blend';
+  // Resampling looks at how often pictures are shown: a render's own rate where it has one (0.2.6).
+  const shownFps = rateToFps(shownRate);
+  const clock = (since: Ticks, at: Ticks): EffectClock => ({ since, ruler: at + (p.settings.ruler?.start ?? 0), fps: projectFps });
 
-  const layerInput = async ({ event, mode: blend, weight, steps }: VideoLayer): Promise<LayerInput | null> => {
+  /** Where the split chain an event belongs to began: a split does not start its moving effects again. */
+  const began = (e: VideoEvent): Ticks => {
+    const track = p.tracks.find((x) => x.events.includes(e));
+    return (e.continues && track && chainOf(track, e.id)?.first.start) || e.start;
+  };
+
+  const layerInput = async (layer: VideoLayer, now: Ticks = t, until: string | null = null): Promise<LayerInput | null> => {
+    const { event, mode: blend, weight, steps } = layer;
     const e = event as VideoEvent;
     const src = sourceSize(p, e);
+    const lane = until === null ? '' : `~${Math.round((now - t) / nominalFrameTicks(p.settings.rate))}`;
     // Animation time never wraps; only reading looping media does.
-    const local = animTime(e, t);
-    const effects = e.effects.map((fx) => effectAt(fx, local));
+    const local = animTime(e, now);
+    const own = clock(now - began(e), now);
+    const stop = until === null ? e.effects.length : e.effects.findIndex((fx) => fx.id === until);
+    const effects = e.effects.slice(0, stop).map((fx) => effectAt(fx, local, own));
     const split = Math.min(effects.length, e.panCropIndex ?? 0);
     // Masks (0.2.3) at animation time, like the box; none when they change nothing (the plain path stays).
     const mask = maskAt(e.panCrop, local, src);
@@ -110,12 +124,12 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const asset = p.assets[e.source.assetId];
     // Media FX (0.2.1): the entry's own chain, at the media time this event reads, before the event's chain and Pan/Crop.
     if (asset?.effects?.length) {
-      const mt = mediaTime(asset, sourceTime(e, t));
-      base.pre = [...asset.effects.map((fx) => effectAt(fx, mt)), ...base.pre];
+      const mt = mediaTime(asset, sourceTime(e, now));
+      base.pre = [...asset.effects.map((fx) => effectAt(fx, mt, clock(mt, now))), ...base.pre];
     }
     const media = library.get(e.source.assetId);
     const name = asset?.name ?? e.source.assetId;
-    const at = () => formatTimecode(t, p.settings.rate);
+    const at = () => formatTimecode(now, p.settings.rate);
     if (!asset || !media) {
       if (strict) throw new RenderError(`${name} is offline (needed at ${at()}).`);
       return null;
@@ -130,10 +144,10 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       if (strict) throw new RenderError(`${name}: this browser cannot decode its video (needed at ${at()}).`);
       return null;
     }
-    const seconds = ticksToSeconds(mediaTime(asset, sourceTime(e, t) - (e.reverse ? REVERSE_FRAME_BIAS : 0)));
+    const seconds = ticksToSeconds(mediaTime(asset, sourceTime(e, now) - (e.reverse ? REVERSE_FRAME_BIAS : 0)));
     let sample: VideoSample | null;
     try {
-      const got = mode === 'exact' ? await frames.exact(asset.id, seconds, channel, batch) : await frames.sequential(e.id, asset.id, seconds);
+      const got = until !== null ? await frames.exact(asset.id, seconds, `${channel}${lane}`, batch) : mode === 'exact' ? await frames.exact(asset.id, seconds, channel, batch) : await frames.sequential(e.id, asset.id, seconds);
       if (got === SUPERSEDED) { current = false; return null; }
       sample = got;
     } catch (err) {
@@ -149,9 +163,10 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const s = sample;
     const input: LayerInput = {
       ...base,
-      key: `ev:${e.id}`,
+      key: `ev:${e.id}${lane}`,
       version: `${asset.id}#${generation}@${s.timestamp}`,
       orientation: asset.video?.rotation ?? 0,
+      ...(p.settings.videoLevels === 'studio' ? { studio: true } : {}),
       source: () => {
         const vf = s.toVideoFrame();
         owned.push(vf);
@@ -162,7 +177,12 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     // its frames, both mixed by how far the time is from the first to the second (their actual
     // timestamps, so variable frame rates blend correctly). Never across the end of the file or a loop.
     const fps = asset.video?.fps ?? 0;
-    if (blendFrames && fps > 0 && fps < projectFps - 1e-3 && seconds > s.timestamp + EPS) {
+    const resample = e.resample ?? p.settings.resample;
+    const envelope = velocityOf(e);
+    const shown = fps * (e.rate ?? 1) * (envelope ? Math.abs(velocityAt(envelope, local)) : 1);
+    const blendFrames = resample === 'smart' ? Math.abs(shown - shownFps) > 1e-3 : resample === 'frame-blend' && fps < shownFps - 1e-3;
+    if (until === null) await flickerFramesOf(layer, input);
+    if (until === null && blendFrames && fps > 0 && seconds > s.timestamp + EPS) {
       let next: VideoSample | null = null;
       try {
         if (mode === 'sequential') next = frames.sequentialNext(e.id);
@@ -184,10 +204,36 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     return input;
   };
 
+  /**
+   * Flicker Control's neighbouring frames (0.2.6): the layer as it was at the project frames round
+   * this one that the event has, up to the effect. Where one is missing (the event's ends, a frame
+   * that does not decode) this frame counts for it.
+   */
+  const flickerFramesOf = async (layer: VideoLayer, input: LayerInput): Promise<void> => {
+    const e = layer.event as VideoEvent;
+    for (const [i, fx] of e.effects.entries()) {
+      if (fx.kind !== 'flicker-control' || fx.bypass || (fx.params as Params).mode !== 'reduction') continue;
+      const shown = [...input.pre, ...input.effects].find((x) => x.id === fx.id)!;
+      const q = shown.params as Params;
+      const want = flickerFrames(Number(q.window), Number(q.sensitivity));
+      const layers: LayerInput[] = [];
+      const weights = [want[0].weight];
+      for (const n of want.slice(1)) {
+        const at = frameStart(frameAt(t, p.settings.rate) + n.offset, p.settings.rate);
+        const got = at >= e.start && at < e.start + e.length ? await layerInput(layer, at, fx.id).catch(() => null) : null;
+        if (got) { layers.push(got); weights.push(n.weight); } else weights[0] += n.weight;
+      }
+      (input.around ??= {})[fx.id] = { at: i < (e.panCropIndex ?? 0) ? 'pre' : 'post', layers };
+      const put = (list: readonly Effect[]) => list.map((x) => (x.id === fx.id ? ({ ...x, params: { ...q, weights } } as unknown as Effect) : x));
+      input.pre = put(input.pre);
+      input.effects = put(input.effects);
+    }
+  };
+
   // allSettled: when one layer fails, wait for the others so every decoded frame can be closed.
   const trackInput = async (node: TrackLayers): Promise<TrackInput> => {
     const [layers, children] = await Promise.all([
-      Promise.allSettled(node.layers.map(layerInput)),
+      Promise.allSettled(node.layers.map((l) => layerInput(l))),
       Promise.allSettled(node.children.map(trackInput)),
     ]);
     const inputs: LayerInput[] = [];
@@ -207,7 +253,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     if (track.compositor && !track.compositor.bypass) out.compositor = { kind: track.compositor.kind, params: compositorParams(track.compositor, t) };
     if (kids.length) { out.children = kids; if (track.parentMode) out.parentMode = track.parentMode; }
     // Track FX are animated in project time: moving events does not move them.
-    if (track.videoEffects?.length) out.effects = track.videoEffects.map((fx) => effectAt(fx, t));
+    if (track.videoEffects?.length) out.effects = track.videoEffects.map((fx) => effectAt(fx, t, clock(t, t)));
     // Track and Parent Motion too; neutral motion is left out (the direct path stays).
     const motion = motionAt(track.motion, t);
     if (motion) out.motion = motion;
@@ -227,7 +273,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
   }
   return {
     tracks,
-    output: (p.outputEffects ?? []).map((fx) => effectAt(fx, t)),
+    output: (p.outputEffects ?? []).map((fx) => effectAt(fx, t, clock(t, t))),
     current,
     release: () => { for (const o of owned) o.close(); },
   };

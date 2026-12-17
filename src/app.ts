@@ -22,7 +22,7 @@ import { History } from './core/history.ts';
 import type { Asset, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
 import { assetMismatch, createProject, DEFAULT_SETTINGS, entryName, findEvent, newId, projectEnd, sourceRange } from './core/model.ts';
 import { COMPOSITOR_INFO, createCompositor, type CompositorKind } from './core/compositors.ts';
-import { grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, copyAssetEffects, removeAsset, removeAssets, replaceAssets, replacementPlan, resolveAsset, setAssetLoop, setAssetsLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, getNewTrackDefaults, setNewTrackDefaults, type TrackDefaults, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, copyAssetEffects, removeAsset, removeAssets, replaceAssets, replacementPlan, resolveAsset, setAssetLead, setAssetLoop, setAssetsLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, getNewTrackDefaults, setNewTrackDefaults, type TrackDefaults, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
 import { makeCompositingChild, makeCompositingParent, type CompositeMode, COMPOSITE_LABELS } from './core/compositing.ts';
 import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
 import { AUDIO_EFFECT_INFO, createAudioEffect, type AudioEffectKind } from './core/audioEffects.ts';
@@ -36,17 +36,18 @@ import { PcmCache } from './audio/pcm.ts';
 import { PitchCache, workerBackend } from './audio/pitch.ts';
 import { EventFxCache } from './audio/eventFx.ts';
 import { FrameProvider } from './media/frames.ts';
-import { MediaLibrary, closeMedia, physicalKey, probeFile, ImportError, type LoadedMedia } from './media/library.ts';
+import { MediaLibrary, closeMedia, physicalKey, probeFile, ImportError, type LoadedMedia, type ProbedMedia } from './media/library.ts';
 import { Compositor } from './render/compositor.ts';
 import { buildFrame } from './engine/frame.ts';
 import { Player } from './engine/player.ts';
 import { store, requestPersistence } from './persist/store.ts';
 import { RIPPLE_SCOPES, rippleDelete, rippleInsert, rippleTrim, type RippleScope } from './core/ripple.ts';
 import { readVeg } from './core/veg/read.ts';
+import { validSetups, type OutputSetup } from './core/output.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.5';
+export const APP_VERSION = '0.2.6';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -99,6 +100,9 @@ export interface Prefs {
   dimDb: number;
   /** Audio track headers show their meters (0.2.5). */
   audioTrackMeters: boolean;
+  /** Kept render setups (0.2.6), and the one last used ('' for the project's own picture). */
+  outputs: OutputSetup[];
+  lastOutput: string;
   /** Video Preview: its status bar of project, preview and display sizes and frame statistics. */
   previewStatusBar: boolean;
   /** Video Preview overlays (preview only, never rendered or in snapshots): a grid and safe areas. */
@@ -112,7 +116,7 @@ export const DEFAULT_PREFS: Prefs = {
   livePreview: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
   ignoreGrouping: false, autoRipple: false, rippleScope: 'tracks', bypassAudioFx: false,
   stretchTool: false, mediaView: 'grouped',
-  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true,
+  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true, outputs: [], lastOutput: '',
   previewStatusBar: true, previewGrid: false, previewSafeAreas: false,
 };
 
@@ -125,6 +129,7 @@ function validPrefs(stored: unknown): Partial<Prefs> {
   for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
     const d = (DEFAULT_PREFS as unknown as Record<string, unknown>)[k];
     if (d === undefined || typeof v !== typeof d) continue;
+    if (k === 'outputs') { out[k] = validSetups(v); continue; }
     if (typeof v === 'number' && !Number.isFinite(v)) continue;
     if (k === 'rippleScope' && !RIPPLE_VALUES.has(v as string)) continue;
     if (k === 'previewQuality' && !['auto', 'full', 'half', 'quarter'].includes(v as string)) continue;
@@ -438,6 +443,9 @@ export class App {
     this.changed();
     return id;
   }
+
+  /** Notices that offer an edit of the open project. */
+  private offers: number[] = [];
 
   dismiss(id: number): void {
     this.notices = this.notices.filter((n) => n.id !== id);
@@ -812,8 +820,7 @@ export class App {
    * project's full resolution; `transparent` keeps the frame's alpha instead
    * of black. Returns straight (unpremultiplied) RGBA, top row first.
    */
-  async captureFrame(scale: number, transparent: boolean): Promise<ImageData> {
-    const p = this.project;
+  async captureFrame(scale: number, transparent: boolean, p: Project = this.project): Promise<ImageData> {
     const t = floorToFrame(this.time, p.settings.rate);
     const w = Math.max(1, Math.round(p.settings.width * scale));
     const h = Math.max(1, Math.round(p.settings.height * scale));
@@ -821,7 +828,7 @@ export class App {
     try {
       const built = await buildFrame(p, t, this.library, this.frames, 'exact', false, 'snapshot');
       try {
-        comp.render(built.tracks, [p.settings.width, p.settings.height], scale, { output: built.output, quality: p.settings.quality, transparent, capture: true });
+        comp.render(built.tracks, [p.settings.width, p.settings.height], scale, { output: built.output, quality: p.settings.quality, studio: p.settings.videoLevels === 'studio', transparent, capture: true });
       } finally {
         built.release();
       }
@@ -945,6 +952,7 @@ export class App {
       { label: 'Match', run: () => { this.dismiss(id); this.edit('Match project settings', (p) => ({ ...p, settings: { ...p.settings, width: even(v.width), height: even(v.height), rate } })); } },
       { label: 'Keep', run: () => this.dismiss(id) },
     ]);
+    this.offers.push(id);
   }
 
   insertAsset(assetId: Id, at: Ticks, videoTrack?: Id | null, audioTrack?: Id | null): void {
@@ -980,7 +988,7 @@ export class App {
     const { asset: found, media } = probed;
     const recorded = this.project.assets[asset.id];
     if (session !== this.session || !recorded || recorded.fingerprint !== asset.fingerprint) { discard(media); return false; }
-    if (recorded.unresolved) return this.resolve(recorded, found, media, handle ?? null, quiet);
+    if (recorded.unresolved) return this.resolve(recorded, probed, handle ?? null, quiet);
     const mismatch = assetMismatch(recorded, found);
     if (mismatch) {
       discard(media);
@@ -999,22 +1007,24 @@ export class App {
    * project (one undo step). Its identity was unknown, so any file is
    * accepted that has the streams its events use.
    */
-  private resolve(recorded: Asset, found: Asset, media: LoadedMedia, handle: FileSystemFileHandle | null, quiet: boolean): boolean {
+  private resolve(recorded: Asset, probed: ProbedMedia, handle: FileSystemFileHandle | null, quiet: boolean): boolean {
+    const { asset: found, media } = probed;
     const using = this.project.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === recorded.id);
     const needPicture = using.some((e) => e.type === 'video');
     const needSound = using.some((e) => e.type === 'audio');
     const refuse = (why: string) => { discard(media); if (!quiet) this.notify(`${found.name} cannot stand for ${recorded.name}: ${why}.`, 'error'); return false; };
     if (needPicture && !found.video) return refuse('its events need a picture and it has none');
     if (needSound && !found.audio) return refuse('its events need sound and it has none');
-    if (!this.edit(`Locate ${recorded.name}`, (p) => resolveAsset(p, recorded.id, found))) { discard(media); return false; }
+    if (!this.edit(`Locate ${recorded.name}`, (p) => resolveAsset(p, recorded.id, found, probed.unstatedLead))) { discard(media); return false; }
     this.attachMedia(recorded.id, media);
     if (handle) void store.saveHandle(recorded.id, handle).catch(() => {});
     const needs = Math.max(0, ...using.map((e) => sourceRange(e)[1]));
     const asset = this.project.assets[recorded.id];
     if (asset.kind !== 'image' && !asset.loop && needs > asset.duration + TICKS_PER_SECOND / 1000 && !quiet) {
-      this.notify(`${asset.name} is ${(asset.duration / TICKS_PER_SECOND).toFixed(2)} s long, but its events read up to ${(needs / TICKS_PER_SECOND).toFixed(2)} s. Past its end a picture holds its last frame and sound is silent.`, 'warn', [
-        { label: 'Loop the file', run: () => this.setLoop(recorded.id, true) },
+      const notice = this.notify(`${asset.name} is ${(asset.duration / TICKS_PER_SECOND).toFixed(2)} s long, but its events read up to ${(needs / TICKS_PER_SECOND).toFixed(2)} s. Past its end a picture holds its last frame and sound is silent.`, 'warn', [
+        { label: 'Loop the file', run: () => { this.setLoop(recorded.id, true); this.dismiss(notice); } },
       ]);
+      this.offers.push(notice);
     }
     if (found.name.toLowerCase() !== recorded.name.toLowerCase() && !quiet) this.notify(`${found.name} now stands for ${recorded.name} in every event that used it.`);
     return true;
@@ -1043,13 +1053,13 @@ export class App {
    * they read the same file. The previous files stay open, so undo and redo
    * switch instantly. Returns false when the edit was refused.
    */
-  replaceMedia(ids: Id | readonly Id[], probed: { asset: Asset; media: LoadedMedia; warnings: string[] }, handle: FileSystemFileHandle | null, loop: boolean): boolean {
+  replaceMedia(ids: Id | readonly Id[], probed: ProbedMedia, handle: FileSystemFileHandle | null, loop: boolean): boolean {
     const list = (typeof ids === 'string' ? [ids] : [...ids]).filter((id) => this.project.assets[id]);
     const plans = list.map((id) => replacementPlan(this.project, id, probed.asset));
     if (!list.length || plans.some((pl) => pl.errors.length || (pl.tooShort && !loop))) { discard(probed.media); return false; }
     const names = list.map((id) => entryName(this.project.assets[id]));
     for (const id of list) { this.frames.forget(id); this.pcm.forget(id); this.pitchRuns.forget(id); }
-    if (!this.edit(list.length === 1 ? `Replace ${names[0]}` : `Replace ${list.length} media entries`, (p) => replaceAssets(p, list, probed.asset, loop))) {
+    if (!this.edit(list.length === 1 ? `Replace ${names[0]}` : `Replace ${list.length} media entries`, (p) => replaceAssets(p, list, probed.asset, loop, probed.unstatedLead))) {
       discard(probed.media);
       return false;
     }
@@ -1070,6 +1080,11 @@ export class App {
     const next = setAssetLoop(this.project, id, loop);
     if (!next) { this.notify(`${this.project.assets[id]?.name ?? 'This media'} cannot stop looping: events read past the end of the file. Shorten them first.`, 'warn'); return; }
     this.edit(loop ? 'Loop media' : 'Stop looping media', () => next);
+  }
+
+  /** Samples skipped at the start of an entry's sound (Media Properties). */
+  setLead(id: Id, lead: number): void {
+    if (this.edit('Sound start', (p) => setAssetLead(p, id, lead))) { this.pcm.forget(id); this.pitchRuns.forget(id); }
   }
 
   /** Looping for several entries in one undo step; refused as a whole when one cannot stop looping. */
@@ -1144,6 +1159,8 @@ export class App {
     this.savedProject = saved ? project : null;
     this.fileHandle = null;
     if (this.missingNotice !== null) { this.dismiss(this.missingNotice); this.missingNotice = null; }
+    // Offers about the project that was open must not act on this one.
+    for (const id of this.offers.splice(0)) this.dismiss(id);
     this.player.seek(0);
     this.changed();
   }

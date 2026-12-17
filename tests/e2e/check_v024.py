@@ -33,6 +33,7 @@ Part I: a project imported before 0.2.4 (built from CoolVEGReplace as 0.2.3 save
 Usage: python3 tests/e2e/check_v024.py [--only=A,B,...]
 """
 import base64, io, json, math, os, struct, subprocess, sys, wave
+import numpy as np
 import harness
 from playwright.sync_api import sync_playwright
 
@@ -564,7 +565,7 @@ def part_e(page):
     org.locator('.org-item', has_text='Wave').first.click()
     org.locator('.org-preset', has_text='Default').first.dblclick()
     page.wait_for_timeout(300)
-    page.evaluate(f"""() => {{ const a = window.sandbox.app; a.edit('Animate wave', (p) => ({{ ...p, tracks: p.tracks.map((t) => ({{ ...t, events: t.events.map((e) => e.id === '{ev}' ? {{ ...e, effects: e.effects.map((f) => f.kind === 'wave' ? {{ ...f, anim: {{ horizontalAmplitude: [{{ time: 0, interp: 'linear', value: 0 }}, {{ time: 4 * 141120000, interp: 'linear', value: 0.2 }}] }} }} : f) }} : e) }})) }})); }}""")
+    page.evaluate(f"""() => {{ const a = window.sandbox.app; a.edit('Animate wave', (p) => ({{ ...p, tracks: p.tracks.map((t) => ({{ ...t, events: t.events.map((e) => e.id === '{ev}' ? {{ ...e, effects: e.effects.map((f) => f.kind === 'wave-2' ? {{ ...f, anim: {{ horizontalAmplitude: [{{ time: 0, interp: 'linear', value: 0 }}, {{ time: 4 * 141120000, interp: 'linear', value: 0.2 }}] }} }} : f) }} : e) }})) }})); }}""")
     s1, s2 = sig_at(page, 0.0), sig_at(page, 3.0)
     check('E Wave animated (set-up through the API): frames differ over time', s1 != s2)
     org.locator('.org-search').fill('Border')
@@ -578,7 +579,7 @@ def part_e(page):
     if byp.count():
         byp.click()
         page.wait_for_timeout(150)
-    bypassed = page.evaluate(f"() => window.sandbox.app.project.tracks.flatMap((t) => t.events).find((e) => e.id === '{ev}').effects.find((f) => f.kind === 'border').bypass")
+    bypassed = page.evaluate(f"() => window.sandbox.app.project.tracks.flatMap((t) => t.events).find((e) => e.id === '{ev}').effects.find((f) => f.kind === 'border-2').bypass")
     no_border = sig_at(page, 1.0)
     check('E Border: bypass from its window changes the picture back', bypassed and with_border != no_border, f'{kinds} {bypassed}')
     if byp.count():
@@ -595,11 +596,14 @@ def part_e(page):
     after = page.evaluate(f"() => window.sandbox.app.project.tracks.flatMap((t) => t.events).find((e) => e.id === '{ev}').effects")
     check('E save and reopen keep the chain (kinds, values, animation, bypass, order) and the picture', json.dumps(before, sort_keys=True) == json.dumps(after, sort_keys=True) and sig_at(page, 1.0) == live)
     out = render(page, 'v024 E fx.mp4', 'mp4', (0.9, 1.2))
-    page.evaluate("() => window.sandbox.app.seek(Math.round(0.95 * 141120000))")
+    # Frame 28 of the project is the render's second; the wave moves, so the frames beside it fit less.
+    page.evaluate("() => { window.sandbox.app.setPref('previewQuality', 'full'); window.sandbox.app.seek(Math.round(28 / 30 * 141120000)); }")
     settle(page)
-    pts = ((0.02, 0.5), (0.5, 0.02), (0.5, 0.5), (0.8, 0.7))
-    worst = max(max(abs(x - y) for x, y in zip(frame_rgb(out, 0.05, fx, fy), page.evaluate(PIXEL, [fx, fy]))) for fx, fy in pts)
-    check('E an MP4 frame (ffmpeg) matches the preview of the chain (border, edge and centre)', worst < 40, f'max diff {worst}')
+    w, h, px = page.evaluate("() => { const c = window.sandbox.app.compositor; const px = c.readPixels(); let s = ''; for (let i = 0; i < px.length; i += 0x8000) s += String.fromCharCode(...px.subarray(i, i + 0x8000)); return [c.canvas.width, c.canvas.height, btoa(s)]; }")
+    shown = np.frombuffer(base64.b64decode(px), np.uint8).reshape(h, w, 4)[::-1, :, :3].astype(int)
+    frames = np.frombuffer(subprocess.run(['ffmpeg', '-v', 'error', '-i', out, '-frames:v', '3', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True, check=True).stdout, np.uint8).reshape(-1, h, w, 3)
+    db = [round(float(10 * np.log10(255 ** 2 / max(1e-9, ((shown - f) ** 2).mean()))), 1) for f in frames]
+    check('E an MP4 frame (ffmpeg) matches the preview of the chain, whole and better than the frames beside it', db[1] > 23 and db[1] == max(db), f'{db} dB')
 
 
 AUDIO_FX = [('Reverb', 'reverb'), ('Smooth/Enhance', 'smooth-enhance'), ('Chorus', 'chorus'), ('Vibrato', 'vibrato'), ('ExpressFX Delay', 'express-delay'), ('ExpressFX Chorus', 'express-chorus'), ('ExpressFX Flange/Wah-Wah', 'express-flange')]
@@ -803,11 +807,12 @@ def part_i(page):
         print('SKIP I: private fixture not present')
         return
     close_dialogs(page)
-    page.evaluate("() => window.sandbox.app.newProject()")
-    b64 = base64.b64encode(open(path, 'rb').read()).decode()
-    page.evaluate("""(b) => { const s = atob(b); const u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); window.sandbox.app.importNative(u, 'CoolVEGReplace.veg'); }""", b64)
-    close_dialogs(page)
-    old = page.evaluate(OLD, page.evaluate("() => window.sandbox.app.serialize()"))
+    # Made from what 0.2.5's own importer saved (media/025, see check_v026.py): what 0.2.6 imports holds more than older formats can.
+    made = os.path.join(harness.MEDIA, '025', 'CoolVEGReplace.sbx')
+    if not os.path.exists(made):
+        print('SKIP I: no 0.2.5 project to start from')
+        return
+    old = page.evaluate(OLD, open(made).read())
     page.evaluate("async ([t, n]) => { await window.sandbox.workspace.openText(t, n); }", [old, 'CoolVEGReplace 0.2.3.sbx'])
     page.wait_for_timeout(500)
     close_dialogs(page)

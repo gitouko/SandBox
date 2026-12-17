@@ -27,7 +27,7 @@ import { GENERATED_SIZE } from '../model.ts';
 import { mapGenerator } from './generated.ts';
 import { audioFxKind, fromRecord, mapAudioFx, mapVideoFx, type MapNote } from './nativeFx.ts';
 import { mapNativeMask } from './nativeMask.ts';
-import { legacyKind } from './legacyFx.ts';
+import { COMPARED, legacyKind } from './legacyFx.ts';
 import { readingOf } from './summary.ts';
 import { maskList } from './read.ts';
 import { Block } from './riff.ts';
@@ -165,7 +165,7 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
     r.mapped = id;
     r.recovered = true;
     const ident = r.kind === 'video-fx' ? videoFxIdentity(r.layout ?? '', r.plugin) : null;
-    const read = readingOf(notes.slice(at), !!ident && (ident.source === 'inferred' || (r.layout !== 'ofx' && !!legacyKind(r.plugin) && ident.sandbox !== 'deform-2')));
+    const read = readingOf(notes.slice(at), !!ident && (ident.source === 'inferred' || (r.layout !== 'ofx' && !!legacyKind(r.plugin) && !COMPARED.has(ident.sandbox ?? ''))));
     if (read) r.read = read; else delete r.read;
   };
 

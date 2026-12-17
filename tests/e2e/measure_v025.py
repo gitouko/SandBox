@@ -48,6 +48,7 @@ def measure(page, kinds):
               a.edit('fx', (p) => ({ ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.id === id ? { ...e, effects: fx } : e)) })) })); }""", [ev, kind, PARAMS.get(kind, {})])
             m.settle(page)
             row[kind or 'no effect'] = page.evaluate(m.REDRAW, [10])['median_ms']
+            print(size, kind or 'no effect', row[kind or 'no effect'], flush=True)
         # Height Map: the second clip above as the map.
         page.evaluate("""([id, map]) => { const s = window.sandbox; const a = s.app; let top = ''; a.edit('map', (p) => { const r = s.edit.addTrack({ ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.id === id ? { ...e, effects: [] } : e)) })) }, 'video', 0); top = r.trackId; return r.project; });
           a.insertAsset(map, 0, top, null); a.edit('height', (p) => ({ ...p, tracks: p.tracks.map((t) => (t.id === top ? { ...t, compositor: s.compositors.createCompositor('height-map', 'hm') } : t)) })); window.__top = top; a.seek(141120000); }""", [ev, ids[1]])

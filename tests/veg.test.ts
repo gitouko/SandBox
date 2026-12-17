@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { LIST, RIFF, VegFormatError, readChunks } from '../src/core/veg/riff.ts';
 import { PROJECT_TYPE, readVeg } from '../src/core/veg/read.ts';
-import { frameAligned, importVeg, rateOf, unitsToTicks } from '../src/core/veg/import.ts';
+import { EDGE_UNITS, frameAligned, importVeg, rateOf, unitsToTicks, videoLevelsOf } from '../src/core/veg/import.ts';
 import { parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
 import { TICKS_PER_SECOND, frameTicks } from '../src/core/time.ts';
 
@@ -218,6 +218,13 @@ test('times convert exactly: 100 ns units to ticks, and frame boundaries to fram
   }
   // A time between frames keeps its own value.
   assert.equal(frameAligned(1_234_567n, ntsc), unitsToTicks(1_234_567n));
+  // A picture's edge 1.3 units past frame 79 (one-frame events placed one after another) is on it; 0.1 ms is not.
+  assert.equal(frameAligned(26_359_668n, ntsc, EDGE_UNITS), 79 * ft);
+  assert.notEqual(frameAligned(26_359_668n, ntsc), 79 * ft);
+  assert.equal(frameAligned(26_360_668n, ntsc, EDGE_UNITS), unitsToTicks(26_360_668n));
+  // Video levels: 8-bit projects saved before VEGAS Pro 18.
+  const levels = (version: number, pixelFormat: number) => videoLevelsOf({ version, settings: { pixelFormat } as never });
+  assert.deepEqual([levels(0x0b0100, 28), levels(0x0f0000, 28), levels(0x120000, 28), levels(0x0f0000, 32)], [true, true, false, false]);
   assert.deepEqual(rateOf(29.97002997002997), ntsc);
   assert.deepEqual(rateOf(23.976023976023978), { num: 24000, den: 1001 });
   assert.deepEqual(rateOf(24), { num: 24, den: 1 });
@@ -250,7 +257,7 @@ test('import maps timing, rates, pitch, groups and the legacy Invert; the projec
   assert.equal(r.sourceStart, 0);
   assert.equal(p.assets[(a as { source: { assetId: string } }).source.assetId].unresolved, true);
   assert.equal(p.assets[(a as { source: { assetId: string } }).source.assetId].origin, 'C:\\a.avi');
-  assert.ok(report.items.some((i) => i.code === 'fx-inferred'));
+  assert.ok(report.items.some((i) => i.code === 'fx-mapped' && /compared with the owner's VEGAS renders/.test(i.title)));
   assert.ok(report.items.some((i) => i.code === 'rate'));
   const back = parseProjectFile(serializeProject(p, 'test')).project;
   assert.deepEqual(back, p);

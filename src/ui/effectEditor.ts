@@ -29,13 +29,14 @@ import type { KeyframeView } from './keyframes.ts';
 import { paramControl, type ParamControl } from './params.ts';
 import { previewToggle } from './toolWindow.ts';
 import { currentKind, isRetired, upgradeEffect } from '../core/effects.ts';
+import { pictureColors } from '../core/colorMath026.ts';
 import { linkedParams } from '../core/effects025Info.ts';
 import { effectSpace } from '../core/pipEdit.ts';
 import type { Affine } from '../core/motion.ts';
 import type { PipTarget } from '../app.ts';
 import { SYNCS, syncedValue } from '../core/tempo.ts';
 import { peqResponse } from '../core/audioFx025.ts';
-import type { AudioEffect } from '../core/audioEffects.ts';
+import { REVISED_AUDIO, isRevisedAudio, upgradeAudioEffect, type AudioEffect } from '../core/audioEffects.ts';
 
 type Edit = (label: string, fn: (e: VideoEvent) => VideoEvent, final: boolean) => void;
 
@@ -48,6 +49,10 @@ export interface ChainHost {
   /** The picture the chain works on at the cursor and where it is in the frame, for handles on the preview; null when it shows nothing there. */
   space?: () => { size: [number, number]; toFrame: Affine } | null;
 }
+
+/** Groups folded or opened by the user, for the session; those that start folded. */
+const folds = new Map<string, boolean>();
+const FOLDED = /^(Mask( [2-5])?|RL color wheels|HSL curves|Look LUT)$/;
 
 export class EffectEditor {
   readonly el: HTMLElement;
@@ -92,10 +97,30 @@ export class EffectEditor {
       this.curves = colorCurvesControl(curveDefs, (patch, label, final) => this.edit(label, (fx, at) => setEffectParamsAt(fx, at, patch as Partial<EffectParams>), final), () => this.cancel(), info.defaults as Record<string, ParamValue>);
     }
     const rows = info.params.filter((d) => !curveDefs.includes(d as CurveDef)).map((d) => {
-      const c = paramControl(d, (v, final) => this.setParam(d.label, d.id, v, final), () => this.cancel(), info.defaults[d.id]);
+      const c = paramControl(d, (v, final) => this.setParam(d.label, d.id, v, final), () => this.cancel(), info.defaults[d.id], () => { const e = this.event(); const f = this.fx(); return e && f ? effectParams(f, this.keys.at(e)) as unknown as Params : info.defaults; });
       this.controls.set(d.id, c);
       return c.el;
     });
+    // Effects with many settings have them under headings that fold (0.2.6).
+    const defs = info.params.filter((d) => !curveDefs.includes(d as CurveDef));
+    if (defs.some((d) => d.group)) {
+      const grouped: HTMLElement[] = [];
+      let open: { name: string; el: HTMLDetailsElement } | null = null;
+      defs.forEach((d, i) => {
+        if (!d.group) { open = null; grouped.push(rows[i]); return; }
+        if (open?.name !== d.group) {
+          const key = `${this.kind}|${d.group}`;
+          const el = h('details', { class: 'param-group' }, h('summary', {}, d.group)) as HTMLDetailsElement;
+          el.open = folds.get(key) ?? !FOLDED.test(d.group);
+          el.addEventListener('toggle', () => folds.set(key, el.open));
+          open = { name: d.group, el };
+          grouped.push(el);
+        }
+        open.el.append(rows[i]);
+      });
+      rows.splice(0, rows.length, ...grouped);
+    }
+    if (this.kind === 'color-match') rows.splice(2, 0, this.matchButtons());
     if (this.curves) rows.unshift(this.curves.el);
     // 0.2.5: Parametric EQ draws the response it has; synced settings say what the project's tempo makes of them.
     if (this.kind === 'parametric-eq') { this.graph = h('canvas', { class: 'response-graph', role: 'img', 'aria-label': 'Frequency response' }); rows.unshift(this.graph); }
@@ -119,16 +144,14 @@ export class EffectEditor {
     const comp = componentById(fx0.kind, type);
     this.presets = presetBar({
       type, component: fx0.kind, label: info.name,
-      factory: () => (comp?.presets ?? [{ name: 'Default', params: {} }]).map((p) => ({ name: p.name, params: { ...structuredClone(info.defaults as Params), ...structuredClone(p.params) } })),
+      factory: () => (comp?.presets ?? [{ name: 'Default', params: {} }]).map((p) => ({ name: p.name, params: { ...structuredClone(info.defaults as Params), ...(p.params.sourceMean ? this.ownTarget() : {}), ...structuredClone(p.params) } })),
       current: () => { const e = this.event(); const fx = this.fx(); return e && fx ? structuredClone(effectParams(fx, this.keys.at(e)) as unknown as Params) : null; },
       apply: (name, params) => this.edit(`Preset: ${name}`, (f, at) => setEffectParamsAt(f, at, params as Partial<EffectParams>), true),
       notify: (t, k) => app.notify(t, k),
     });
     this.el = h('div', { class: 'effect-editor' },
       h('div', { class: 'effect-panel' },
-        ...(isRetired(this.kind) ? [h('div', { class: 'retired-note' },
-          h('p', { class: 'hint' }, `An earlier version of this effect, kept so that this project looks as it did. The current ${effectInfo(currentKind(this.kind)).name} follows VEGAS's controls more closely and can look different.`),
-          h('button', { type: 'button', title: 'Replaces this one by the current version with the nearest settings, in its place (one undo step)', onclick: () => this.edit(`Update to the current ${effectInfo(currentKind(this.kind)).name}`, (fx, at) => upgradeEffect(fx, at), true) }, 'Use the current version'))] : []),
+        ...(isRetired(this.kind) || isRevisedAudio(this.kind) ? [this.retiredNote()] : []),
         this.presets.el,
         h('div', { class: 'button-row wrap' },
           this.bypass.el,
@@ -147,6 +170,14 @@ export class EffectEditor {
     this.update();
   }
 
+  private retiredNote(): HTMLElement {
+    const heard = isRevisedAudio(this.kind);
+    const now = effectInfo((heard ? REVISED_AUDIO[this.kind as AudioEffect['kind']]! : currentKind(this.kind))).name;
+    return h('div', { class: 'retired-note' },
+      h('p', { class: 'hint' }, `An earlier version of this effect, kept so that this project ${heard ? 'sounds' : 'looks'} as it did. The current ${now} follows VEGAS more closely and can ${heard ? 'sound' : 'look'} different.`),
+      h('button', { type: 'button', title: 'Replaces this one by the current version with the nearest settings, in its place (one undo step)', onclick: () => this.edit(`Update to the current ${now}`, (fx, at) => (heard ? (upgradeAudioEffect(fx as unknown as AudioEffect) as unknown as Effect) : upgradeEffect(fx, at)), true) }, 'Use the current version'));
+  }
+
   get busy(): boolean {
     return [...this.controls.values()].some((c) => c.busy) || !!this.curves?.busy;
   }
@@ -155,6 +186,55 @@ export class EffectEditor {
     if (this.host) return this.host.event();
     const ref = findEvent(this.app.project, this.eventId);
     return ref?.event.type === 'video' ? ref.event : null;
+  }
+
+  /** Color Match's presets name the colors to have; what was measured of this picture stays. */
+  private ownTarget(): Params {
+    const e = this.event();
+    const fx = this.fx();
+    const { targetMean, targetSpread } = e && fx ? effectParams(fx, this.keys.at(e)) as unknown as Params : {} as Params;
+    return targetMean && targetSpread ? { targetMean, targetSpread } : {};
+  }
+
+  /** Color Match's images: measured once, their means and spreads kept as ordinary settings. */
+  private matchButtons(): HTMLElement {
+    const note = h('p', { class: 'hint', role: 'status' }, 'Take the colors to have from a picture file or from the Video Preview, and the colors this picture has from the picture itself.');
+    const keep = (which: 'source' | 'target', what: string, px: ArrayLike<number>) => {
+      const c = pictureColors(px);
+      if (!c) { note.textContent = `${what} has no visible colors.`; return; }
+      const r = (v: number) => Math.round(v * 1000) / 1000;
+      this.edit(`Color Match: ${which} image`, (fx, at) => setEffectParamsAt(fx, at, { [`${which}Mean`]: c.mean.map(r), [`${which}Spread`]: c.spread.map(r) } as Partial<EffectParams>), true);
+      note.textContent = `${which === 'source' ? 'Source' : 'Target'}: ${what}, measured.${c.spread[1] < 1 || c.spread[2] < 1 ? ' It has few colors; the match can be rough.' : ''}`;
+    };
+    const take = async (which: 'source' | 'target', own: boolean) => {
+      const s = this.app.project.settings;
+      const until = own ? this.app.project.tracks.find((t) => t.events.some((e) => e.id === this.eventId)) : undefined;
+      // The picture as it enters this effect: its event alone, with only the effects before this one.
+      const p = until ? { ...this.app.project, outputEffects: [], tracks: [{ ...until, mute: false, videoEffects: [], events: until.events.filter((e) => e.id === this.eventId).map((e) => (e.type === 'video' ? { ...e, effects: e.effects.slice(0, e.effects.findIndex((f) => f.id === this.fxId)) } : e)) }] } as typeof this.app.project : this.app.project;
+      try {
+        const d = await this.app.captureFrame(Math.min(1, 640 / Math.max(s.width, s.height)), own, p);
+        keep(which, own ? 'this picture at the cursor' : 'the Video Preview\'s frame', d.data);
+      } catch (e) { note.textContent = `The picture could not be read: ${(e as Error).message}.`; }
+    };
+    const file = h('input', { type: 'file', accept: 'image/*', hidden: true, 'aria-label': 'Source image file' });
+    file.addEventListener('change', async () => {
+      const f = file.files?.[0];
+      file.value = '';
+      if (!f) return;
+      try {
+        const b = await createImageBitmap(f);
+        const k = Math.min(1, 640 / Math.max(b.width, b.height));
+        const c = new OffscreenCanvas(Math.max(1, Math.round(b.width * k)), Math.max(1, Math.round(b.height * k)));
+        const g = c.getContext('2d')!;
+        g.drawImage(b, 0, 0, c.width, c.height);
+        b.close();
+        keep('source', f.name, g.getImageData(0, 0, c.width, c.height).data);
+      } catch { note.textContent = `${f.name} could not be decoded as a picture.`; }
+    });
+    return h('div', { class: 'match-buttons' },
+      h('div', { class: 'button-row wrap' }, h('span', { class: 'field-label' }, 'Source image'), h('button', { type: 'button', onclick: () => file.click() }, 'File…'), h('button', { type: 'button', title: 'The frame the Video Preview shows, with every effect', onclick: () => void take('source', false) }, 'Preview'), file),
+      h('div', { class: 'button-row wrap' }, h('span', { class: 'field-label' }, 'Target image'), h('button', { type: 'button', title: 'The picture at the cursor as it enters this effect', onclick: () => void take('target', !this.host) }, 'This picture')),
+      note);
   }
 
   private fx(): Effect | null {

@@ -38,7 +38,7 @@
  */
 
 import type { AudioEvent, FadeCurve, Id, Project, TimelineEvent, Track, VideoEvent } from './model.ts';
-import { eventEnd, sourceBase, sourceDelta } from './model.ts';
+import { eventEnd, sourceBase, sourceDelta, velocityOf } from './model.ts';
 import type { Ticks } from './time.ts';
 import { ease } from './anim.ts';
 import { compositeTree, playingVideoTracks, trackDepth } from './compositing.ts';
@@ -81,6 +81,8 @@ function continuesFrom(a: TimelineEvent, b: TimelineEvent): boolean {
   if (a.type !== b.type || eventEnd(a) !== b.start || a.offset + a.length !== b.offset) return false;
   // Both clocks continue: the source at the same rate and direction (within the rounding of one split).
   if ((a.rate ?? 1) !== (b.rate ?? 1) || !!a.reverse !== !!b.reverse) return false;
+  const [va, vb] = [velocityOf(a), velocityOf(b)];
+  if (va !== vb && JSON.stringify(va) !== JSON.stringify(vb)) return false;
   if (Math.abs(sourceBase(a) + sourceDelta(a, a.length) - sourceBase(b)) > 1) return false;
   if (a.type === 'audio' && b.type === 'audio' && (a.preservePitch ?? true) !== (b.preservePitch ?? true)) return false;
   const sa = a.source;

@@ -7,12 +7,14 @@
  */
 
 import type { VideoEvent } from '../core/model.ts';
+import { curveAt, curvePoints } from '../core/curves.ts';
 import { animatable, animateParam, insertParamKey, paramsAt, stopParam, writeParamsAt, type Channels, type ParamDef, type ParamKey, type Params, type ParamValue } from '../core/params.ts';
 import type { KeyBase } from '../core/anim.ts';
 import type { Ticks } from '../core/time.ts';
 import { checkControl, h, numberControl, type NumberControl } from './dom.ts';
 import type { KeyTrack, KeyframeView, Row } from './keyframes.ts';
 import { curveControl } from './curveEditor.ts';
+import { lutControl, meshControl, pathControl } from './controls026.ts';
 
 export interface ParamControl {
   el: HTMLElement;
@@ -26,9 +28,10 @@ const fromHex = (v: string) => [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 
 
 /**
  * A control for one parameter: `set(value, final)` writes it (inside the
- * caller's transaction; `final` ends the edit), `cancel` reverts a scrub.
+ * caller's transaction; `final` ends the edit), `cancel` reverts a scrub, `params` the component's
+ * other values at the cursor (a mesh needs its grid).
  */
-export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) => void, cancel: () => void, reset?: ParamValue): ParamControl {
+export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) => void, cancel: () => void, reset?: ParamValue, params: () => Params = () => ({})): ParamControl {
   let sliding = false;
   let current: ParamValue = reset ?? 0;
   if (d.type === 'number') {
@@ -72,6 +75,9 @@ export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) =
     return { el: h('label', { class: 'field' }, h('span', { class: 'field-label' }, d.label), sel), update: (v) => { if (document.activeElement !== sel) sel.value = String(v); }, busy: false };
   }
   if (d.type === 'curve') return curveControl(d, set, cancel, reset);
+  if (d.type === 'lut') return lutControl(d, set);
+  if (d.type === 'mesh') return meshControl(d, set, cancel, params);
+  if (d.type === 'path') return pathControl(d, set, cancel);
   const input = d.multiline ? h('textarea', { class: 'text-input', rows: '3', spellcheck: 'false', 'aria-label': d.label }) : h('input', { type: 'text', 'aria-label': d.label, maxlength: String(d.maxLength) });
   input.addEventListener('input', () => set(input.value, false));
   input.addEventListener('change', () => set(input.value, true));
@@ -177,6 +183,15 @@ export function paramRows(a: ParamAccess): Row[] {
       };
       return row;
     }
+    if (d.type === 'curve') {
+      // A curve is edited in its own editor, at the cursor; its row shows the keys and where its middle goes.
+      const middle = (d.x[0] + d.x[1]) / 2;
+      row.title = `${d.help ?? d.label}. The line here is the height at the middle (${middle})`;
+      row.curve = { at: (e, t) => { const v = valueAt(a, e, t, d.id); return Array.isArray(v) ? curveAt(curvePoints(v, d.stride), middle, d.stride === 6) : 0; }, min: d.y[0], max: d.y[1], digits: d.digits };
+      return row;
+    }
+    // Meshes and drawn curves are edited in their own controls; their rows show the keys.
+    if (d.type === 'mesh' || d.type === 'path') return row;
     // Switches and choices change at keys: drawn as steps.
     const options = d.type === 'choice' ? d.options.map((o) => o.value) : [];
     row.curve = { at: (e, t) => { const v = valueAt(a, e, t, d.id); return d.type === 'bool' ? (v ? 1 : 0) : Math.max(0, options.indexOf(String(v))); }, discrete: true, min: 0, max: Math.max(1, options.length - 1) };

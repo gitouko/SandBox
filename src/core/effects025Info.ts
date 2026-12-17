@@ -18,6 +18,7 @@
 
 import type { ParamDef, Params } from './params.ts';
 import type { Info024 } from './effects024Info.ts';
+import { isKind026, linked026 } from './effects026Info.ts';
 
 export const KINDS_025 = ['deform-2', 'picture-in-picture', 'newsprint', 'crop', 'levels', 'brightness-contrast', 'color-corrector', 'chroma-keyer', 'channel-blend', 'black-white', 'chroma-blur', 'sharpen',
   'radial-blur', 'starburst-2', 'light-rays-2', 'tv-simulator-2', 'soft-contrast-2'] as const;
@@ -96,7 +97,7 @@ export const INFO_025: Record<Kind025, Info024> = {
     defaults: { mode: 'fixed-shape', location: [0.5, 0.5], scaleX: 0.5, scaleY: 0.5, angle: 0, shear: 0, opacity: 1, topLeft: [0.25, 0.25], topRight: [0.75, 0.25], bottomLeft: [0.25, 0.75], bottomRight: [0.75, 0.75] },
   },
   newsprint: {
-    name: 'Newsprint',
+    name: 'Newsprint (0.2.5)',
     params: [
       N('dotSize', 'Dot size', 0, 1, 3, 'How big the printing dots are: cells of 3 pixels plus a twentieth of the longer side at 1. Under 0.15 the picture shows through, at 0 nothing changes'),
       CHOICE('type', 'Type', NEWSPRINT_TYPES, 'Dots of each place\'s own color, black dots by its brightness, or cyan, magenta and yellow dots on grids of their own, as an offset press prints'),
@@ -116,7 +117,7 @@ export const INFO_025: Record<Kind025, Info024> = {
     defaults: { xCrop: 1, yCrop: 1, anchor: 'right', location: [0.5, 0.5], angle: 0, opacity: 1 },
   },
   levels: {
-    name: 'Levels',
+    name: 'Levels (0.2.5)',
     params: [
       CHOICE('channel', 'Channel', LEVEL_CHANNELS, 'What the levels change: red, green and blue together, or one channel'),
       N('inputStart', 'Input start', 0, 1, 3, 'This level and darker come out at Output start'),
@@ -137,7 +138,7 @@ export const INFO_025: Record<Kind025, Info024> = {
     defaults: { brightness: 0, contrast: 0, center: 0.5 },
   },
   'color-corrector': {
-    name: 'Color Corrector',
+    name: 'Color Corrector (0.2.5)',
     params: [
       ...WHEELS.flatMap(([id, label]): ParamDef[] => [
         N(`${id}Angle`, `${label} angle`, 0, 360, 1, `The color added to the ${id === 'low' ? 'dark' : id === 'mid' ? 'middle' : 'light'} tones, as a vectorscope's angle (red 103.5, green 240.7, blue 347.1)`, { ...DEG, cyclic: true } as Partial<ParamDef>),
@@ -151,7 +152,7 @@ export const INFO_025: Record<Kind025, Info024> = {
     defaults: { lowAngle: 0, lowMagnitude: 0, midAngle: 0, midMagnitude: 0, highAngle: 0, highMagnitude: 0, saturation: 1, gamma: 1, gain: 1, offset: 0 },
   },
   'chroma-keyer': {
-    name: 'Chroma Keyer',
+    name: 'Chroma Keyer (0.2.5)',
     params: [
       COLOR('color', 'Color', 'The color made transparent'),
       N('low', 'Low threshold', 0, 1, 3, 'Colors this near the key or nearer are transparent'),
@@ -186,7 +187,7 @@ export const INFO_025: Record<Kind025, Info024> = {
     defaults: { horizontal: 4, vertical: 4 },
   },
   sharpen: {
-    name: 'Sharpen',
+    name: 'Sharpen (0.2.5)',
     params: [N('amount', 'Amount', 0, 1, 3, 'How far each pixel moves away from its neighbours\' average (0: nothing changes)')],
     defaults: { amount: 0.5 },
   },
@@ -233,7 +234,7 @@ export const INFO_025: Record<Kind025, Info024> = {
     defaults: { lightSource: [0.5, 0.5], tint: [1, 1, 1, 1], sensitivity: 0.6, strength: 0.25, bound: false, radiusX: 0.5, radiusY: 0.5, feather: 0.5, blend: 0, noise: 0 },
   },
   'tv-simulator-2': {
-    name: 'TV Simulator',
+    name: 'TV Simulator (0.2.5)',
     params: [
       N('detailZoom', 'Detail zoom', 0, 1, 3, 'How large the screen\'s stripes and lines are'),
       N('apertureGrill', 'Aperture grill', 0, 1, 3, 'How visible the red, green and blue stripes are'),
@@ -309,6 +310,7 @@ export function pipQuad(q: Params, w: number, h: number): [number, number][] {
  * time before the change, `patch` what the user changed. Returns the whole patch.
  */
 export function linkedParams(kind: string, before: Params, patch: Params, w = 16, h = 9): Params {
+  if (isKind026(kind)) return linked026(kind, before, patch);
   if (kind === 'crop' && (patch.xCrop !== undefined || patch.yCrop !== undefined) && patch.location === undefined) {
     const a = CROP_ANCHORS.find(([v]) => v === (patch.anchor ?? before.anchor)) ?? CROP_ANCHORS[0];
     const dx = (num(before.xCrop, 1) - num(patch.xCrop ?? before.xCrop, 1)) / 2;

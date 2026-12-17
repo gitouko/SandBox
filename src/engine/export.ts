@@ -11,6 +11,10 @@
  * start of its runs as always, so the range sounds as that part of the full
  * render does.
  *
+ * The file's picture can have a size and a frame rate of its own (0.2.6,
+ * `core/output.ts`): frame n then shows the project at start + n × frame of the
+ * output's rate, composed at the output's size.
+ *
  * A render either completes or changes nothing: the destination file is
  * written through the File System Access API's pending copy and replaced only
  * after the output is finalized. Required media that is offline or cannot be
@@ -21,7 +25,8 @@ import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, FlacOutputF
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { audibleTracks, videoLayers } from '../core/timeline.ts';
-import { TICKS_PER_SECOND, ceilToFrame, frameAt, frameStart, nominalFrameTicks, rateToFps, type Ticks } from '../core/time.ts';
+import { TICKS_PER_SECOND, ceilToFrame, frameAt, frameStart, nominalFrameTicks, rateToFps, type Rate, type Ticks } from '../core/time.ts';
+import { outputBox, outputFrames, outputProblem, type OutputPicture } from '../core/output.ts';
 import { mixInto, neededAudio, prepareRange } from '../audio/mixer.ts';
 import { PcmCache } from '../audio/pcm.ts';
 import { PitchCache, workerBackend } from '../audio/pitch.ts';
@@ -53,6 +58,8 @@ export interface ExportPlan {
   notes: string[];
   /** The user accepted a render without sound although the project has audio (no audio encoder). */
   acceptSilence?: boolean;
+  /** The file's own picture; absent: the project's size and rate (0.2.6). */
+  picture?: OutputPicture;
   /** Render only this range of the timeline [start, end) in ticks (see `renderRange`). */
   range?: [Ticks, Ticks];
 }
@@ -64,7 +71,9 @@ export interface RenderRange {
   /** Project frames [f0, f1) at the project's rate. */
   f0: number;
   f1: number;
+  /** How many frames the file has, and the project time of each (`at(frames)` ends the last). */
   frames: number;
+  at: (i: number) => Ticks;
   /** Project audio samples [s0, s1) at the project's rate. */
   s0: number;
   s1: number;
@@ -81,13 +90,19 @@ export interface RenderRange {
  * at 48 kHz is the same duration exactly (off by under half a sample for
  * rates whose frames are not whole samples, such as 29.97 fps).
  */
-export function renderRange(p: Project, range: [Ticks, Ticks] | null | undefined): RenderRange {
+export function renderRange(p: Project, range: [Ticks, Ticks] | null | undefined, output?: Rate): RenderRange {
+  const r = projectRange(p, range);
+  if (!output || (output.num === p.settings.rate.num && output.den === p.settings.rate.den)) return r;
+  return { ...r, frames: outputFrames(r.end - r.start, output), at: (i) => r.start + frameStart(i, output) };
+}
+
+function projectRange(p: Project, range: [Ticks, Ticks] | null | undefined): RenderRange {
   const rate = p.settings.rate;
   const tps = TICKS_PER_SECOND / p.settings.sampleRate;
   if (!range) {
     const end = projectEnd(p);
     const f1 = frameAt(ceilToFrame(end, rate), rate);
-    return { start: 0, end, f0: 0, f1, frames: f1, s0: 0, s1: Math.round(end / tps) };
+    return { start: 0, end, f0: 0, f1, frames: f1, at: (i) => frameStart(i, rate), s0: 0, s1: Math.round(end / tps) };
   }
   // The frame boundary nearest each end (halfway to the later one).
   const nearest = (t: Ticks) => { const n = frameAt(t, rate); return t - frameStart(n, rate) < frameStart(n + 1, rate) - t ? n : n + 1; };
@@ -95,16 +110,19 @@ export function renderRange(p: Project, range: [Ticks, Ticks] | null | undefined
   const f1 = Math.max(f0 + 1, nearest(range[1]));
   const a = frameStart(f0, rate);
   const b = frameStart(f1, rate);
-  return { start: a, end: b, f0, f1, frames: f1 - f0, s0: Math.round(a / tps), s1: Math.round(b / tps) };
+  return { start: a, end: b, f0, f1, frames: f1 - f0, at: (i) => frameStart(f0 + i, rate), s0: Math.round(a / tps), s1: Math.round(b / tps) };
 }
 
 export class ExportError extends RenderError {}
 
 /** Picks codecs the browser can actually encode at the project's size, or explains why it cannot. */
-export async function planExport(p: Project, container: Container): Promise<ExportPlan> {
-  const { width, height, sampleRate } = p.settings;
-  const pixels = width * height * rateToFps(p.settings.rate);
-  const videoBitrate = Math.round(Math.min(40e6, Math.max(2e6, pixels * 0.15)));
+export async function planExport(p: Project, container: Container, picture?: OutputPicture, bitrate?: number): Promise<ExportPlan> {
+  const { sampleRate } = p.settings;
+  const { width, height, rate } = picture ?? p.settings;
+  const problem = picture && !AUDIO_ONLY.has(container) ? outputProblem(picture) : null;
+  if (problem) throw new ExportError(problem);
+  const pixels = width * height * rateToFps(rate);
+  const videoBitrate = Math.round(bitrate ? bitrate * 1e6 : Math.min(40e6, Math.max(2e6, pixels * 0.15)));
   const audioBitrate = 192_000;
   const notes: string[] = [];
   const video = { width, height, bitrate: videoBitrate };
@@ -117,14 +135,14 @@ export async function planExport(p: Project, container: Container): Promise<Expo
   const videoCandidates = container === 'mp4' ? (['avc'] as const) : (['vp9', 'vp8'] as const);
   let videoCodec: ExportPlan['videoCodec'] | null = null;
   for (const c of videoCandidates) if (await canEncodeVideo(c, video)) { videoCodec = c; break; }
-  if (!videoCodec) throw new ExportError(container === 'mp4' ? 'This browser cannot encode H.264 video at the project size. Try WebM.' : 'This browser cannot encode VP9 or VP8 video at the project size. Try MP4.');
+  if (!videoCodec) throw new ExportError(container === 'mp4' ? 'This browser cannot encode H.264 video at this size and rate. Try a smaller size.' : 'This browser cannot encode VP9 or VP8 video at this size and rate.');
   let audioCodec: ExportPlan['audioCodec'] = null;
   if (container === 'mp4' && (await canEncodeAudio('aac', audio))) audioCodec = 'aac';
   else if (await canEncodeAudio('opus', audio)) {
     audioCodec = 'opus';
     if (container === 'mp4') notes.push('This browser has no AAC encoder, so the MP4 uses Opus audio. Most modern players accept it; some older ones (and QuickTime) do not.');
   } else notes.push('This browser cannot encode AAC or Opus audio; the file will have no sound.');
-  return { container, videoCodec, audioCodec, videoBitrate, audioBitrate, notes };
+  return { container, videoCodec, audioCodec, videoBitrate, audioBitrate, notes, ...(picture ? { picture } : {}) };
 }
 
 export interface ExportProgress {
@@ -213,9 +231,12 @@ export async function runExport(
   onProgress: (pr: ExportProgress) => void,
   signal: AbortSignal,
 ): Promise<Blob | null> {
-  const { width, height, rate, sampleRate } = p.settings;
+  const { sampleRate } = p.settings;
+  const { width, height, rate } = plan.picture ?? p.settings;
+  const size: [number, number] = [p.settings.width, p.settings.height];
+  const box = outputBox(size, { width, height, fit: plan.picture?.fit ?? 'letterbox' });
   const end = projectEnd(p);
-  const r = renderRange(p, plan.range);
+  const r = renderRange(p, plan.range, plan.picture && plan.videoCodec ? rate : undefined);
   let compositor: Compositor | null = null;
   let frames: FrameProvider | null = null;
   let pcm: PcmCache | null = null;
@@ -230,9 +251,13 @@ export async function runExport(
     if (!plan.audioCodec && hasAudibleAudio(p, plan.range) && !plan.acceptSilence) throw new ExportError('This browser cannot encode audio; confirm rendering without sound first.');
     const ft = nominalFrameTicks(rate);
     const pictures = plan.videoCodec !== null;
+    // The project's frame is composed as large as it ends up; borders and half pixels are put around it on a second canvas.
+    const direct = Math.round(size[0] * box.scale) === width && Math.round(size[1] * box.scale) === height;
     const canvas = new OffscreenCanvas(width, height);
+    const composed = direct ? canvas : new OffscreenCanvas(16, 16);
+    const sheet = direct ? null : canvas.getContext('2d', { alpha: false });
     if (pictures) {
-      compositor = new Compositor(canvas);
+      compositor = new Compositor(composed);
       frames = new FrameProvider(library);
     }
     pcm = new PcmCache(library);
@@ -292,21 +317,27 @@ export async function runExport(
         onProgress({ frame: Math.min(r.frames, Math.round((Math.min(r.end, t + TICKS_PER_SECOND) - r.start) / ft)), frames: r.frames, elapsedMs: performance.now() - started });
       }
     }
-    for (let i = r.f0; video && compositor && frames && i < r.f1; i++) {
+    for (let i = 0; video && compositor && frames && i < r.frames; i++) {
       aborted();
-      const t = frameStart(i, rate);
-      const next = frameStart(i + 1, rate);
+      const t = r.at(i);
+      const next = r.at(i + 1);
       await addAudioUntil(t + TICKS_PER_SECOND);
-      const built = await buildFrame(p, t, library, frames, 'sequential', true);
+      const built = await buildFrame(p, t, library, frames, 'sequential', true, undefined, rate);
       try {
-        compositor.render(built.tracks, [width, height], 1, { output: built.output, quality: p.settings.quality });
+        compositor.render(built.tracks, size, box.scale, { output: built.output, quality: p.settings.quality, studio: p.settings.videoLevels === 'studio' });
       } finally {
         built.release();
       }
       if (compositor.lost) throw new ExportError('The graphics context was lost during export.');
+      if (sheet) {
+        sheet.fillStyle = '#000';
+        sheet.fillRect(0, 0, width, height);
+        sheet.imageSmoothingQuality = 'high';
+        sheet.drawImage(composed, box.x, box.y, box.w, box.h);
+      }
       await video.add((t - r.start) / TICKS_PER_SECOND, (next - t) / TICKS_PER_SECOND);
       frames.releaseLanes(0, new Set(videoLayers(p, next).flatMap((x) => x.layers.map((l) => l.event.id))));
-      onProgress({ frame: i - r.f0 + 1, frames: r.frames, elapsedMs: performance.now() - started });
+      onProgress({ frame: i + 1, frames: r.frames, elapsedMs: performance.now() - started });
     }
     await addAudioUntil(r.end);
     aborted();

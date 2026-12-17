@@ -63,7 +63,7 @@ test('the current report: carried, removed and kept effects; masks, switches and
   const cur = currentCompatibility(q)!;
   assert.deepEqual(cur.effects, { carried: 1, recovered: 0, removed: 1, kept: 1 });
   const codes = new Map(cur.items.map((i) => [i.code, i]));
-  assert.equal(codes.get('fx-carried')!.status, 'inferred', 'Invert (legacy) is an inferred identity');
+  assert.equal(codes.get('fx-carried')!.status, 'implemented', 'Invert (legacy): VEGAS\'s render draws it as Invert (0.2.6)');
   assert.ok(codes.get('fx-removed')!.title.includes('since removed'));
   assert.equal(codes.get('fx-kept')!.count, 1);
   assert.equal(codes.get('pan-mask')!.native, '1 mask keyframe, 1 path, 3 anchors at the first');

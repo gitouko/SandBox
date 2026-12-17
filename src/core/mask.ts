@@ -35,6 +35,7 @@
 
 import type { AnchorKind, Interp, MaskAnchor, MaskFeather, MaskKey, MaskMode, MaskPath, PanCrop, PanMask } from './model.ts';
 import { insertKey, keyBefore, progress, removeKeys, setInterp, shiftKeys } from './anim.ts';
+import { refMapping } from './pancrop.ts';
 import type { Ticks } from './time.ts';
 
 /** Bounds on a mask (project files are refused beyond them). */
@@ -350,21 +351,17 @@ export function maskInEffect(m: PanMask | undefined): m is PanMask {
 export const maskInert = (m: PanMask | undefined): boolean => !maskInEffect(m);
 
 /** The mask's paths moved from the reference picture `ref` onto the current source `src` (as the Pan/Crop box is: `pancrop.ts`). */
-export function pathsToSource(paths: readonly MaskPath[], ref: [number, number] | undefined, src: [number, number]): MaskPath[] {
+export function pathsToSource(paths: readonly MaskPath[], ref: [number, number] | undefined, src: [number, number], fit?: PanCrop['fit']): MaskPath[] {
   if (!ref || (ref[0] === src[0] && ref[1] === src[1])) return paths as MaskPath[];
-  const k = Math.min(ref[0] / src[0], ref[1] / src[1]);
-  const ox = (ref[0] - src[0] * k) / 2;
-  const oy = (ref[1] - src[1] * k) / 2;
-  return paths.map((p) => transformPath(p, [1 / k, 0, 0, 1 / k, -ox / k, -oy / k]));
+  const { kx, ky, ox, oy } = refMapping(ref, src, fit);
+  return paths.map((p) => transformPath(p, [1 / kx, 0, 0, 1 / ky, -ox / kx, -oy / ky]));
 }
 
 /** Inverse of `pathsToSource`: current source coordinates back to the reference picture's. */
-export function pathsToRef(paths: readonly MaskPath[], ref: [number, number] | undefined, src: [number, number]): MaskPath[] {
+export function pathsToRef(paths: readonly MaskPath[], ref: [number, number] | undefined, src: [number, number], fit?: PanCrop['fit']): MaskPath[] {
   if (!ref || (ref[0] === src[0] && ref[1] === src[1])) return paths as MaskPath[];
-  const k = Math.min(ref[0] / src[0], ref[1] / src[1]);
-  const ox = (ref[0] - src[0] * k) / 2;
-  const oy = (ref[1] - src[1] * k) / 2;
-  return paths.map((p) => transformPath(p, [k, 0, 0, k, ox, oy]));
+  const { kx, ky, ox, oy } = refMapping(ref, src, fit);
+  return paths.map((p) => transformPath(p, [kx, 0, 0, ky, ox, oy]));
 }
 
 /** What the renderer needs of a mask at one time: its active paths in source pixels and how to apply them. */
@@ -382,9 +379,13 @@ export function maskAt(pc: PanCrop, t: Ticks, src: [number, number]): MaskState 
   if (!maskInEffect(m)) return null;
   const paths = evalMask(m, t).filter(activePath);
   if (!paths.length) return null;
+  return { applyToFx: m.applyToFx, paths: pathsToSource(paths, pc.ref, src, pc.fit), featherBase: featherBase(pc, src) };
+}
+
+/** Source pixels per unit of feather amount: the reference picture's shorter side as it lands on the source (stretched: the source's own). */
+export function featherBase(pc: PanCrop, src: [number, number]): number {
   const ref = pc.ref ?? src;
-  const k = Math.min(ref[0] / src[0], ref[1] / src[1]);
-  return { applyToFx: m.applyToFx, paths: pathsToSource(paths, pc.ref, src), featherBase: Math.min(ref[0], ref[1]) / k };
+  return pc.fit === 'stretch' ? Math.min(src[0], src[1]) : Math.min(ref[0], ref[1]) / refMapping(ref, src).kx;
 }
 
 /** A key for a mask state's pixels (the texture cache's version). */

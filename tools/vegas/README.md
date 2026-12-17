@@ -73,19 +73,21 @@ with the project. Save each as its own `.veg` and keep the VEGAS version.
 
 | Question | Samples |
 | --- | --- |
-| Legacy Deform `{F4205AB4…}` | **Layout settled in 0.2.5** by the owner's `Deform Research` project. Still open, each as one event on a picture with detail (not a plain color), with VEGAS's render, PNG if possible: a Squeeze of 0.5 with Amount −1 and −0.5; the same Squeeze with an opaque **blue** background, then red at half alpha; a Squeeze with a Shear and a Curve together; Squeeze Top with Center image off, Curve Left with it on; one control at two keyframes with different values (not Amount alone) |
-| Newsprint `{F32240A5…}` (its dot size and type 0 are read since 0.2.5, inferred) | Each Type (Color, Monochrome, Offset color) saved as the legacy class if an older VEGAS is at hand; the Newspaper preset rendered on a photograph (PNG) |
+| Legacy Deform `{F4205AB4…}` | Layout settled in 0.2.5; combined shapes and negative amounts in 0.2.6 (the owner's render of THE EPICNESS OF FLIPPY). Still open, on a picture with detail, with VEGAS's render (PNG if possible): a Squeeze of 0.5 with an opaque **blue** background, then red at half alpha |
+| Newsprint `{F32240A5…}` (its dot size and type 0 compared with VEGAS's render in 0.2.6) | Each Type (Color, Monochrome, Offset color) saved as the legacy class if an older VEGAS is at hand, with a PNG |
 | Master Bus (faders read since 0.2.5 from New MAD VEG 3 Remake, −2 dB both) | One project with left and right unlinked (−3/−9 dB), one with the master muted, one with VEGAS Reverb on the Master Bus FX, one with Reverb bypassed, one with a master volume envelope |
 | Test Pattern `{C55DDAF9…}` (pattern number 5 = Gradient in the corpus) | one project per VEGAS Test Pattern preset (SMPTE Bars NTSC/PAL, Color Bars NTSC/PAL, White/Yellow Porches, Pluge and Porches, Ramp, Gradient), each unchanged, plus a frame-0 PNG of each |
 | Legacy Linear Blur `{8DBE8301…}` (214 uses, identity inferred) | the plug-in's name as VEGAS shows it (from the inventory or the FX window); defaults; Angle moved; Amount moved |
 | Custom compositor `{C8C5F00A…}` (THE EPICNESS OF FLIPPY, 4 tracks) | Answered in 0.2.4: VEGAS Pro 18 reports those tracks as Difference. Still open: the legacy Displacement Map `{A0EA25A6…}` and Height Map `{784AC605…}` compositors' settings — a track with Custom compositing by each at defaults, then each control moved alone |
 | OFX Bézier keyframes (interpolation numbers 7–10; none in the corpus) | one OFX effect (e.g. Gaussian Blur) with two keyframes set to each of VEGAS's Bézier-type curves, handles moved |
-| Color Curves animation (no keyed Color Curves in the corpus) | Color Curves with two keyframes whose curves differ (one point moved; one point added) |
+| Color Curves animation (read since 0.2.6; how VEGAS moves between curves with different points is inferred) | Color Curves with two keyframes whose curves differ (one point moved; one point added), with VEGAS's render |
 | Modern OFX Deform (no instance in the corpus) | the inventory with **Yes** on a project using it (parameter names), plus a saved sample at defaults and one per control |
 | Pan/Crop mask parity | a mask (positive, negative, feathered In/Out/Both, Apply to FX on/off) rendered to stills by VEGAS next to the saved `.veg` |
-| The other legacy effects read since 0.2.5 (inferred) | VEGAS's PNG of one frame of THE EPICNESS OF FLIPPY (or X Goes Crazy) for an event with each of: Newsprint, Swirl, Light Rays, Soft Contrast, Gradient Map, Threshold, Wave, TV Simulator, with only that effect left on the event, and a PNG of the same frame without it |
-| OFX Crop, Levels, Brightness and Contrast, Color Corrector, Chroma Keyer, Channel Blend, Black and White, Chroma Blur, Sharpen, Radial Blur (parameter names unknown) | the inventory with **Yes** on one project that has each of them once |
-| Pitch Shift, Preserve duration | a WAV of a few of Flippy's pitched drum events from VEGAS, and the same events unpitched |
+| Legacy Pinch/Punch `{C8E20570…}` with its center moved, Film Effects' particles | one event each with VEGAS's PNG; the other legacy effects were compared with VEGAS's render in 0.2.6 |
+| The Video FX of 0.2.5 and 0.2.6 no project here has (names read from BananaV) | one project with each of them once at a setting other than its default, with VEGAS's render of it; the inventory with **Yes** |
+| The 31 Audio FX of 0.2.6 (layouts read from BananaV) | one project with each of them once on a short drum or speech clip, with a WAV per effect |
+| Pitch Shift, Preserve duration | mode "Drums (tiny echo)" was measured in 0.2.6; a WAV of a tone and of speech in three of the other modes |
 | Project tempo | two projects that differ only in the tempo of Project Properties (120 and 150) |
-| Regions, event envelopes | one project with a named region; one with an event velocity envelope of three points |
-| 0.2.4 effect parity (none compared with VEGAS yet) | next to each saved `.veg`, VEGAS's render: Reverb, Chorus, ExpressFX Delay and Flange/Wah-Wah on a short click or tone (WAV, a few seconds, at defaults and one preset each); Swirl, Glow, Unsharp Mask, Lens Flare, Cookie Cutter, Radial Pixelate and Film Effects on one still picture (PNG of frame 0); a Displacement Map, Height Map and Bump Map Custom compositor over a still at defaults |
+| Regions, Master FX, effect automation | one project with a named region, an effect on the Master Bus and one automated Track FX |
+| Whole projects | VEGAS's renders of CoolVEGReplace and X Goes Crazy with `fredcrazy.mp4` in place of every file, as THE EPICNESS OF FLIPPY was rendered |
+| 0.2.4 effect parity (what Flippy does not have) | next to each saved `.veg`, VEGAS's render: Reverb, Chorus, ExpressFX Delay and Flange/Wah-Wah on a short click or tone (WAV); Glow, Radial Pixelate on one still picture; a Displacement Map, Height Map and Bump Map Custom compositor over a still at defaults |

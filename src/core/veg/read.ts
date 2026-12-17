@@ -201,6 +201,7 @@ function effectAt(r: Reader, b: Block, at: number, where: string): { fx: VegEffe
       const got = paramsAt(b, end + 8, Math.min(n, MAX.params), stop);
       fx.params = got.params;
       fx.keys = got.keys;
+      if (got.unread.length) fx.unread = got.unread;
       fx.exact = got.read === n && got.end === stop;
       end = Math.min(stop, b.length);
     }
@@ -213,9 +214,10 @@ function effectAt(r: Reader, b: Block, at: number, where: string): { fx: VegEffe
 /** OFX parameter value layouts: the value's bytes, a keyframe's bytes, how many numbers carry Bézier handles. */
 const PARAM_SHAPES: [number, number, number][] = [[4, 16, 0], [8, 52, 1], [16, 92, 2], [24, 132, 3], [24, 36, 0], [32, 44, 0]];
 
-function paramsAt(b: Block, at: number, n: number, stop: number): { params: [string, VegValue][]; keys: [string, VegParamKey[]][]; read: number; end: number } {
+function paramsAt(b: Block, at: number, n: number, stop: number): { params: [string, VegValue][]; keys: [string, VegParamKey[]][]; unread: [string, Uint8Array][]; read: number; end: number } {
   const params: [string, VegValue][] = [];
   const keys: [string, VegParamKey[]][] = [];
+  const unread: [string, Uint8Array][] = [];
   let read = 0;
   for (; read < n; read++) {
     if (!b.has(at, 8) || at >= stop) break;
@@ -228,9 +230,10 @@ function paramsAt(b: Block, at: number, n: number, stop: number): { params: [str
     const { value, keys: k } = paramBody(b, valueAt, size);
     if (k.length) keys.push([name, k]);
     if (value) params.push([name, value]);
+    else if (!k.length) unread.push([name, b.bytes(valueAt, size)]);
     at = valueAt + size;
   }
-  return { params, keys, read, end: at };
+  return { params, keys, unread, read, end: at };
 }
 
 function numbersAt(b: Block, at: number, bytes: number): number[] {
@@ -240,13 +243,48 @@ function numbersAt(b: Block, at: number, bytes: number): number[] {
   return out;
 }
 
-function paramBody(b: Block, at: number, size: number): { value: VegValue | null; keys: VegParamKey[] } {
+/**
+ * A text parameter with keyframes (0.2.6): the ordinary text, the count of keys, then per key its
+ * frame (f64), its interpolation (i32) and its text, each text as its byte count and its bytes
+ * with the terminator: the order every other OFX value has. Confirmed by both such records seen,
+ * the animated Color Curves of CoolVEGReplace.veg (three keys of different lengths) and THE
+ * EPICNESS OF FLIPPY, which it uses up exactly; anything it does not use up is kept as stored
+ * (`VegEffect.unread`).
+ */
+function keyedText(b: Block, at: number, size: number): { value: VegValue; keys: VegParamKey[] } | null {
+  const end = at + size;
+  const textAt = (p: number): { text: string; next: number } | null => {
+    if (p + 4 > end) return null;
+    const len = b.u32(p);
+    if (len < 2 || len % 2 || p + 4 + len > end || b.u16(p + 4 + len - 2) !== 0) return null;
+    return { text: b.utf16(p + 4, len), next: p + 4 + len };
+  };
+  const first = textAt(at);
+  if (!first || first.next + 4 > end) return null;
+  const n = b.u32(first.next);
+  if (n < 1 || n > MAX.keys || first.next + 4 + n * 18 > end) return null;
+  const keys: VegParamKey[] = [];
+  let p = first.next + 4;
+  for (let k = 0; k < n; k++) {
+    if (p + 12 > end) return null;
+    const frame = b.f64(p);
+    const t = textAt(p + 12);
+    if (!t || !Number.isFinite(frame) || (k && frame <= keys[k - 1].frame)) return null;
+    keys.push({ frame, interpolation: b.i32(p + 8), value: [], text: t.text });
+    p = t.next;
+  }
+  return p === end ? { value: { kind: 'text', value: first.text }, keys } : null;
+}
+
+export function paramBody(b: Block, at: number, size: number): { value: VegValue | null; keys: VegParamKey[] } {
   if (size < 4) return { value: null, keys: [] };
   // Text: its byte count, the text with its terminator, then a zero count of keys.
   const len = b.u32(at);
   if (len >= 2 && len % 2 === 0 && len + 8 === size && b.u16(at + 4 + len - 2) === 0 && b.u32(at + size - 4) === 0) {
     return { value: { kind: 'text', value: b.utf16(at + 4, len) }, keys: [] };
   }
+  const text = keyedText(b, at, size);
+  if (text) return text;
   let valueBytes: number | null = null;
   const keys: VegParamKey[] = [];
   for (const [value, key] of PARAM_SHAPES) {

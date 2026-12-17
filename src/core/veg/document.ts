@@ -15,6 +15,8 @@ export interface VegParamKey {
   frame: number;
   interpolation: number;
   value: number[];
+  /** A text parameter's value at the key (0.2.6; `value` is empty). */
+  text?: string;
 }
 
 /** A keyframe of a plug-in stored in the file's own (non-OFX) layout. */
@@ -41,6 +43,8 @@ export interface VegEffect {
   context: number;
   params: [string, VegValue][];
   keys: [string, VegParamKey[]][];
+  /** Parameters whose record fits no known layout: their bytes as stored (0.2.6). */
+  unread?: [string, Uint8Array][];
   /** Native layouts: the plug-in's private settings record and its keyframes. */
   data?: Uint8Array;
   nativeKeys: VegNativeKey[];

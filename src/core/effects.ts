@@ -26,12 +26,14 @@ import { newId } from './model.ts';
 import { type Channels, type ParamDef, type Params, animatable, animateParam, channelsFromGrouped, isAnimatedIn, keyAllAt, paramsAt, sanitizeParams, sanitizeValue, stopParam, writeParamsAt } from './params.ts';
 import type { KeyBase } from './anim.ts';
 import { AUDIO_EFFECT_INFO } from './audioEffects.ts';
-import { curveAt, curvePoints } from './curves.ts';
+import { curvePoints, curveTable } from './curves.ts';
 import { TICKS_PER_SECOND, type Ticks } from './time.ts';
 import { INFO_024, TIME_KINDS, isKind024, type Kind024 } from './effects024Info.ts';
 import { apply024 } from './effects024.ts';
 import { INFO_025, REVISED, RETIRED, TIME_KINDS_025, isKind025, upgradedParams, type Kind025 } from './effects025Info.ts';
 import { apply025 } from './effects025.ts';
+import { CLOCK_KINDS, INFO_026, REVISED_026, isKind026, upgraded026, type Kind026 } from './effects026Info.ts';
+import { apply026 } from './effects026.ts';
 
 export type HslParams = { hue: number; saturation: number; lightness: number };
 export type InvertParams = { amount: number };
@@ -92,7 +94,7 @@ export type Effect = Instance<'hsl', HslParams> | Instance<'invert', InvertParam
   | Instance<'color-curves', ColorCurvesParams> | Instance<'convolution', ConvolutionParams> | Instance<'mirror', MirrorParams>
   | Instance<'spherize', SpherizeParams> | Instance<'bump-map', BumpMapParams>
   | Instance<'gaussian-blur', GaussianBlurParams> | Instance<'linear-blur', LinearBlurParams> | Instance<'deform', DeformParams>
-  | Instance<Kind024, Params> | Instance<Kind025, Params>;
+  | Instance<Kind024, Params> | Instance<Kind025, Params> | Instance<Kind026, Params>;
 
 export type EffectKind = Effect['kind'];
 export type EffectParams = Effect['params'];
@@ -107,7 +109,7 @@ export interface EffectInfo {
 export const STRAIGHT_CURVE = [0, 0, -0.2, 0, 0.2, 0.2, 1, 1, -0.2, -0.2, 0.2, 0];
 
 /** The format version that introduced each video effect (0.2.1's five are format 7). */
-export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8, ...Object.fromEntries(Object.keys(INFO_024).map((k) => [k, 10])), ...Object.fromEntries(Object.keys(INFO_025).map((k) => [k, 11])) };
+export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8, ...Object.fromEntries(Object.keys(INFO_024).map((k) => [k, 10])), ...Object.fromEntries(Object.keys(INFO_025).map((k) => [k, 11])), ...Object.fromEntries(Object.keys(INFO_026).map((k) => [k, 12])) };
 
 export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   hsl: {
@@ -231,22 +233,28 @@ export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   },
   ...INFO_024,
   ...INFO_025,
+  ...INFO_026,
 };
 
 /**
- * Retired effects (0.2.5): kinds whose processing was replaced by one with VEGAS's controls. They
+ * Retired effects (0.2.5, 0.2.6): kinds whose processing was replaced by one with VEGAS's controls. They
  * render as they did in the projects that have them, and are not offered for new work.
  */
-export const isRetired = (kind: string): boolean => RETIRED.has(kind);
+export const isRetired = (kind: string): boolean => RETIRED.has(kind) || Object.hasOwn(REVISED_026, kind);
 /** The effect that replaced a retired one. */
-export const currentKind = (kind: string): EffectKind => (REVISED[kind] ?? kind) as EffectKind;
+export const currentKind = (kind: string): EffectKind => (REVISED_026[kind] ?? REVISED[kind] ?? kind) as EffectKind;
 
 /**
  * A retired effect as its current version, on the user's request: same id, place and bypass.
- * Deform keeps every setting and keyframe (the same controls); the others get the nearest values
- * of the new controls at animation time `t`, without keyframes.
+ * An effect whose controls are the same keeps every setting and keyframe; the others get the
+ * nearest values of the new controls at animation time `t`, without keyframes.
  */
 export function upgradeEffect(fx: Effect, t: Ticks): Effect {
+  const now = upgraded026(fx.kind, (fx.anim ? paramsAt(fx.params as Params, fx.anim, t) : fx.params) as Params);
+  if (now) {
+    const next = { ...createEffect(now.kind, now.keys ? (fx.params as Params) : now.params), id: fx.id, bypass: fx.bypass } as Effect;
+    return now.keys && fx.anim ? ({ ...next, anim: fx.anim } as Effect) : next;
+  }
   const up = upgradedParams(fx.kind, (fx.anim ? paramsAt(fx.params as Params, fx.anim, t) : fx.params) as Params);
   if (!up) return fx;
   const next = { ...createEffect(up.kind, up.params), id: fx.id, bypass: fx.bypass } as Effect;
@@ -356,12 +364,24 @@ export function effectParams<E extends Effect>(fx: E, t: Ticks): E['params'] {
 }
 
 /**
+ * What a moving effect goes by (0.2.6): the time since its event began, as VEGAS counts it (the
+ * project's for Track and Output FX, the media's for Media FX), the time on the ruler and the
+ * project's frame rate.
+ */
+export interface EffectClock { since: Ticks; ruler: Ticks; fps: number }
+
+/**
  * The effect as it renders at animation time `t`: static parameters, no keys. Effects whose
  * picture changes by itself (0.2.4: TV Simulator's static and roll, Film Effects' grain and
  * jitter) also get the time in seconds (`time`), so each frame is always the same picture.
  */
-export function effectAt(fx: Effect, t: Ticks): Effect {
+export function effectAt(fx: Effect, t: Ticks, clock?: EffectClock): Effect {
   const timed = TIME_KINDS.includes(fx.kind) || TIME_KINDS_025.includes(fx.kind);
+  if (CLOCK_KINDS.includes(fx.kind)) {
+    const c = clock ?? { since: t, ruler: t, fps: 30 };
+    const params = { ...((fx.anim ? effectParams(fx, t) : fx.params) as Params), time: c.since / TICKS_PER_SECOND, ruler: c.ruler / TICKS_PER_SECOND, fps: c.fps };
+    return { id: fx.id, kind: fx.kind, bypass: fx.bypass, params } as unknown as Effect;
+  }
   if (!fx.anim && !timed) return fx;
   const params = fx.anim ? effectParams(fx, t) : fx.params;
   return { id: fx.id, kind: fx.kind, bypass: fx.bypass, params: timed ? { ...params, time: t / TICKS_PER_SECOND } : params } as Effect;
@@ -515,6 +535,8 @@ export function applyChain(rgba: RGBA, effects: readonly Effect[], px: number, p
 /** Entries of each channel's lookup table (the GPU reads the same table). */
 export const CURVE_TABLE = 1024;
 const tableCache = new WeakMap<ColorCurvesParams, Float32Array>();
+/** One channel's table by its curve: while one channel animates, the others are not worked out again. */
+const channelCache = new WeakMap<readonly number[], Float32Array>();
 
 /** The four channels' tables, interleaved RGBA (entry i is input i / (CURVE_TABLE − 1)), clamped to 0..1. */
 export function curveTables(p: ColorCurvesParams): Float32Array {
@@ -522,8 +544,9 @@ export function curveTables(p: ColorCurvesParams): Float32Array {
   if (t) return t;
   t = new Float32Array(CURVE_TABLE * 4);
   (['red', 'green', 'blue', 'alpha'] as const).forEach((ch, c) => {
-    const pts = curvePoints(p[ch], 6);
-    for (let i = 0; i < CURVE_TABLE; i++) t![i * 4 + c] = clamp01(curveAt(pts, i / (CURVE_TABLE - 1), true));
+    let one = channelCache.get(p[ch]);
+    if (!one) { one = curveTable(curvePoints(p[ch], 6), true, 0, 1, CURVE_TABLE); channelCache.set(p[ch], one); }
+    for (let i = 0; i < CURVE_TABLE; i++) t![i * 4 + c] = clamp01(one[i]);
   });
   tableCache.set(p, t);
   return t;
@@ -820,6 +843,7 @@ export function applyImage(img: Picture, fx: Effect): Picture {
   }
   if (!fx.bypass && isKind024(fx.kind)) return apply024(img, fx.kind, fx.params as Params);
   if (!fx.bypass && isKind025(fx.kind)) return apply025(img, fx.kind, fx.params as Params);
+  if (!fx.bypass && isKind026(fx.kind)) return apply026(img, fx.kind, fx.params as Params);
   if (!fx.bypass && fx.kind === 'linear-blur') {
     const line = linearBlurLine(fx.params, w, h);
     return line ? blurPass(img, line.dir, line.sigma) : { w, h, px: img.px.slice() };

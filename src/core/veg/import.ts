@@ -8,7 +8,8 @@
  *   `NativeRecord`) and listed in the report with where it occurs.
  * - Times keep the file's precision. VEGAS counts 100 ns units; SandBox
  *   ticks are 14.112 of them. A time within one unit of a project frame
- *   boundary is that boundary exactly (VEGAS rounds frame times to its unit);
+ *   boundary is that boundary exactly (VEGAS rounds frame times to its unit),
+ *   and so is a picture's edge within 20 µs (`EDGE_UNITS`);
  *   any other time converts to the nearest tick. Imported times are never
  *   snapped to the editing grid.
  * - Media are descriptions of another computer's files: each distinct file
@@ -17,7 +18,8 @@
  */
 
 import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, PanKey, ProcessingCounts, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
-import { DEFAULT_SETTINGS, newId, sortEvents } from '../model.ts';
+import { DEFAULT_SETTINGS, MAX_OFX_NUMBERS, newId, sortEvents, type NativeEnvelope } from '../model.ts';
+import { MAX_VELOCITY_POINTS, VELOCITY_RANGE, type VelocityPoint } from '../velocity.ts';
 import { frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
 import { EFFECT_INFO, type Effect } from '../effects.ts';
 import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, neutralEffect, type AudioEffect } from '../audioEffects.ts';
@@ -34,9 +36,9 @@ import { mapNativeMask, maskFindings, maskShape } from './nativeMask.ts';
 import { MASTER_MAX_GAIN } from '../master.ts';
 import { DEFAULT_TRACK_AUDIO_FX, audioClassesIn, audioFxName, compositorIdentity, generatorIdentity, videoFxIdentity } from './catalog.ts';
 import { mapGenerator, ownSize } from './generated.ts';
-import { legacyKind } from './legacyFx.ts';
+import { COMPARED, legacyKind } from './legacyFx.ts';
 import { processingCounts, readingOf } from './summary.ts';
-import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
+import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_POINTS, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
 import { MAX_OFX_KEYS } from '../model.ts';
 import { audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx, type NativeParamKey, type NativeValue } from './nativeFx.ts';
 
@@ -99,15 +101,32 @@ const NATIVE_CHANNELS: Record<number, AudioEvent['channels']> = { 1001: 'right',
 
 export { unitsToTicks };
 
-/** A time that VEGAS stored for a frame boundary of `rate` (within one unit) as that boundary exactly; else the nearest tick. */
-export function frameAligned(u: bigint, rate: Rate): Ticks {
+/**
+ * How far from a frame boundary the edge of a picture may lie and still be on it (0.2.6), in VEGAS's
+ * 100 ns units: 20 µs, less than one audio sample. Events of one frame each, placed one after
+ * another, add up the rounding of their lengths (333,667 units for 333,666.67): in the owner's
+ * projects up to 11 µs. VEGAS shows such an event at the frame it stands for, although it starts just
+ * after that frame's time: in its render of TEOX the 55 one-frame events 0.1 to 0.4 µs late that can be
+ * told apart are on their frame 46 times, and one frame later only where neighbours look alike.
+ */
+export const EDGE_UNITS = 200n;
+
+/**
+ * Whether a project works at video levels: 8 bits (28), saved before VEGAS Pro 18, which brought
+ * "8-bit (full range)" and opens older projects as "Legacy 8-bit (video levels)". Where a Pro 18
+ * project says which it is, is not known: the two in the corpus render at full range.
+ */
+export const videoLevelsOf = (doc: Pick<VegDocument, 'version' | 'settings'>): boolean => doc.version < 0x120000 && doc.settings.pixelFormat === 28;
+
+/** A time that VEGAS stored for a frame boundary of `rate` (within `near` units) as that boundary exactly; else the nearest tick. */
+export function frameAligned(u: bigint, rate: Rate, near = 1n): Ticks {
   const num = BigInt(rate.num);
   const den = BigInt(rate.den);
   const scaled = u * num; // frames × (UNITS × den)
   const unit = UNITS * den;
   const k = scaled >= 0n ? (2n * scaled + unit) / (2n * unit) : -((-2n * scaled + unit) / (2n * unit));
   const err = k * unit - scaled;
-  if ((err < 0n ? -err : err) <= num) return frameStart(Number(k), rate);
+  if ((err < 0n ? -err : err) <= num * near) return frameStart(Number(k), rate);
   return unitsToTicks(u);
 }
 
@@ -176,6 +195,8 @@ interface Context {
   groups: Map<bigint, Id>;
   /** Media events without a native Pan/Crop: their default box is made once their asset's size is known. */
   defaults: Set<Id>;
+  /** Some event resamples its frames. */
+  smart?: boolean;
 }
 
 function noteOn(e: TimelineEvent, code: string): void {
@@ -224,12 +245,18 @@ function record(ctx: Context, fx: VegEffect, kind: string, name: string, positio
     for (const [n, keys] of fx.keys.slice(0, 512)) {
       const room = MAX_OFX_KEYS - total;
       if (room <= 0) { cut = true; break; }
-      const list = keys.slice(0, room).map((k) => ({ time: base + framesToTicks(k.frame, ctx.rate), frame: k.frame, interp: k.interpolation, value: k.value.slice(0, 16) }));
-      if (list.length < keys.length || keys.some((k) => k.value.length > 16)) cut = true;
+      const list = keys.slice(0, room).map((k) => ({ time: base + framesToTicks(k.frame, ctx.rate), frame: k.frame, interp: k.interpolation, value: k.value.slice(0, MAX_OFX_NUMBERS), ...(k.text !== undefined ? { text: k.text.slice(0, MAX_NATIVE_TEXT) } : {}) }));
+      if (list.length < keys.length || keys.some((k) => k.value.length > MAX_OFX_NUMBERS || (k.text?.length ?? 0) > MAX_NATIVE_TEXT)) cut = true;
       total += list.length;
       if (list.length) out[n.slice(0, 128)] = list;
     }
     if (Object.keys(out).length) { r.ofxKeys = out; r.rate = [ctx.rate.num, ctx.rate.den]; }
+  }
+  for (const [n, bytes] of fx.unread ?? []) {
+    const d = toBase64(bytes);
+    if (d.length <= MAX_NATIVE_DATA && Object.keys(r.ofxRaw ?? {}).length < 64) (r.ofxRaw ??= {})[n.slice(0, 128)] = d;
+    else cut = true;
+    ctx.report.add('fx-param-unread', 'partial', 'binary', 'Effect parameters whose stored form SandBox cannot read are kept as they are, not applied', where, { native: `${fx.plugin}: ${n}` });
   }
   if (cut) r.cut = true;
   if (cut) ctx.report.add('native-record-bounded', 'partial', 'binary', 'Part of a kept native effect was too large to keep (its settings, keyframes or parameters were shortened)', where, { native: fx.plugin });
@@ -241,7 +268,7 @@ function nativeOf(ctx: Context, fx: VegEffect, base: Ticks): NativeFx {
   const params: Record<string, NativeValue> = {};
   for (const [n, v] of fx.params) params[n] = v.value;
   const keys: Record<string, NativeParamKey[]> = {};
-  for (const [n, list] of fx.keys) keys[n] = list.map((k) => ({ time: base + framesToTicks(k.frame, ctx.rate), interp: k.interpolation, value: k.value }));
+  for (const [n, list] of fx.keys) keys[n] = list.map((k) => ({ time: base + framesToTicks(k.frame, ctx.rate), interp: k.interpolation, value: k.value, ...(k.text !== undefined ? { text: k.text } : {}) }));
   return { plugin: fx.plugin, layout: fx.layout, bypass: fx.bypass, preset: fx.preset, params, keys, data: fx.data, nativeKeys: fx.nativeKeys.map((k) => ({ time: base + unitsToTicks(k.time), curve: k.curve, data: k.data })) };
 }
 
@@ -257,7 +284,7 @@ function mapEffect(ctx: Context, fx: VegEffect, ident: ReturnType<typeof videoFx
   noteAll(ctx, notes, where);
   // An effect whose parameters have names SandBox cannot place is kept like any other; a record that does not fit its layout is unreadable.
   if (!e) return { e, mark: notes.some((n) => n.code === 'fx-names-unknown') ? {} : { read: 'unread' } };
-  const inferred = ident.source === 'inferred' || (e.kind === 'deform-2' ? deformCase(e) === 'combined' || !!e.anim : fx.layout !== 'ofx' && !!legacyKind(fx.plugin));
+  const inferred = ident.source === 'inferred' || (e.kind === 'deform-2' ? !!e.anim : fx.layout !== 'ofx' && !!legacyKind(fx.plugin) && !COMPARED.has(e.kind));
   const read = readingOf(notes, inferred);
   return { e, mark: { mapped: e.id, ...(read ? { read } : {}) } };
 }
@@ -280,8 +307,11 @@ function reportMapped(ctx: Context, ident: ReturnType<typeof videoFxIdentity>, f
     ctx.report.add(`deform-${kind}${scope === 'event' ? '' : `-${scope}`}`, status, 'processing', `${prefix}${ident.name}, ${what}`, where, native);
     if (e.anim) ctx.report.add('deform-animated', 'inferred', 'processing', 'Deform keyframes: times, curves and every setting read and followed (a VEGAS render of a moving shape was not available to compare)', where, native);
   } else if (ident.source === 'inferred') ctx.report.add(scope === 'event' ? 'fx-inferred' : code, 'inferred', 'processing', `${prefix}${ident.name} applied as SandBox's ${name} (identity inferred: ${ident.evidence})`, where, native);
-  else if (fx.layout !== 'ofx' && legacyKind(fx.plugin)) ctx.report.add(scope === 'event' ? 'fx-legacy-read' : code, 'inferred', 'processing', `${prefix}${ident.name} applied as SandBox's ${name}, its settings read from the record: ${ident.evidence}; not compared with VEGAS renders`, where, native);
-  else ctx.report.add(code, 'implemented', 'processing', `${prefix}${ident.name} (SandBox's own version; VEGAS parity not yet compared)`, where, native);
+  else if (fx.layout !== 'ofx' && legacyKind(fx.plugin)) {
+    const seen = COMPARED.has(e.kind);
+    ctx.report.add(scope === 'event' ? 'fx-legacy-read' : code, seen ? 'implemented' : 'inferred', 'processing', `${prefix}${ident.name} applied as SandBox's ${name}, its settings read from the record: ${ident.evidence}; ${seen ? 'compared with the owner\'s VEGAS renders of other events' : 'not compared with VEGAS renders'}`, where, native);
+  }
+  else ctx.report.add(code, 'implemented', 'processing', `${prefix}${ident.name} (SandBox's own version; ${COMPARED.has(e.kind) ? 'compared with the owner\'s VEGAS renders' : 'VEGAS parity not yet compared'})`, where, native);
 }
 
 /** Which kind of settings a Deform has: none that show, kinds the owner's reference render has, or others. */
@@ -301,7 +331,7 @@ export function deformCase(e: Effect): 'none' | 'compared' | 'combined' {
 const DEFORM_CASES: Record<ReturnType<typeof deformCase>, [CompatStatus, string]> = {
   none: ['implemented', 'set to change nothing (no amount or no shape): read and carried over'],
   compared: ['implemented', 'one shape setting or a pair of equal squeezes: read, and drawn like the controlled settings of that kind compared with a VEGAS Pro 18 render (this project\'s own frames not compared)'],
-  combined: ['inferred', 'several shape settings together, or a negative one: read, and drawn by the same rules; no VEGAS render of such a combination was available to compare'],
+  combined: ['implemented', 'several shape settings together, or a negative one: read, and drawn by the same rules, which the owner\'s VEGAS render of twelve such events bears out (0.2.6)'],
 };
 
 function audioRecord(a: VegAudioFx, position: number, mapped?: string, read?: NativeRecord['read']): NativeRecord {
@@ -359,11 +389,62 @@ function assetFor(ctx: Context, path: string, type: 'video' | 'audio'): Asset {
   return a;
 }
 
+/** Event envelope kinds (BananaV's numbers; 202 confirmed on the owner's VEGAS render of New MAD VEG 3 Remake). */
+export const NATIVE_VELOCITY = 202;
+const NATIVE_PROGRESS = 200;
+
+/**
+ * Where in its file a take's native offset is, in ticks. VEGAS counts a take in the time it plays
+ * at the event's rate: for every event of the corpus, VEGAS 8 to Pro 15, (offset + the rest of the
+ * take) × rate is the length of the media, and the owner's render shows the frames this gives. The
+ * result keeps its own precision: it is a place in the media, not a project frame.
+ */
+export function placeInFile(offset: bigint, rate: number): Ticks {
+  return rate === 1 ? unitsToTicks(offset) : Math.round((Number(offset) * rate * 1764) / 125);
+}
+
+/** A video event's velocity envelope at animation times from `base`, or undefined without one that changes anything. */
+export function velocityPoints(points: readonly { time: bigint; value: number; curve: number }[], base: Ticks): { points: VelocityPoint[]; limited: boolean } | null {
+  const out: VelocityPoint[] = [];
+  let limited = points.length > MAX_VELOCITY_POINTS;
+  for (const p of points.slice(0, MAX_VELOCITY_POINTS)) {
+    if (!Number.isFinite(p.value)) { limited = true; continue; }
+    const value = Math.min(VELOCITY_RANGE[1], Math.max(VELOCITY_RANGE[0], p.value));
+    if (value !== p.value) limited = true;
+    out.push({ time: base + unitsToTicks(p.time), interp: envelopeCurve(p.curve), value });
+  }
+  out.sort((a, b) => a.time - b.time);
+  const kept = out.filter((p, i) => i === out.length - 1 || out[i + 1].time !== p.time);
+  return kept.length ? { points: kept, limited } : null;
+}
+
+function velocityFrom(ctx: Context, v: VegEvent, base: Ticks, where: CompatLocation): VelocityPoint[] | undefined {
+  const env = v.envelopes.find((e) => e.kind === NATIVE_VELOCITY);
+  const r = env ? velocityPoints(env.points, base) : null;
+  if (!r) return undefined;
+  ctx.report.add('event-velocity', 'implemented', 'timing', 'Velocity envelopes: the source runs at the playback rate times the envelope (kind 202; its steady part compared with the owner\'s VEGAS render of New MAD VEG 3 Remake)', where, { native: `envelope kind ${NATIVE_VELOCITY}` });
+  if (r.limited) ctx.report.add('event-velocity-limited', 'partial', 'timing', `Velocity values outside ${VELOCITY_RANGE[0]}–${VELOCITY_RANGE[1]} (or unreadable points) were limited`, where);
+  return r.points;
+}
+
+/**
+ * How VEGAS resamples the event's frames, from its video flags (bit numbers as BananaV reads them):
+ * 0x200 Smart (or the project's mode, which newer releases call Smart), 0x400 Force, 0x80 frame
+ * blending, 0x800 optical flow, none of them Disable. The project takes Smart when any event has it
+ * and the events that differ say so themselves.
+ */
+function resampleOf(ctx: Context, e: VideoEvent, flags: number, where: CompatLocation): void {
+  if (!(flags & 0xe80)) { e.resample = 'disable'; return; }
+  ctx.smart = true;
+  if (flags & 0x800) ctx.report.add('resample-flow', 'partial', 'processing', 'Optical flow resampling is drawn as a mix of the two neighbouring frames', where);
+}
+
 /** One VEGAS event as a SandBox event (null when it cannot be represented at all). */
 function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex: number): TimelineEvent | null {
   const rate = ctx.rate;
-  const start = frameAligned(v.start, rate);
-  const end = frameAligned(v.start + v.length, rate);
+  const near = type === 'video' ? EDGE_UNITS : 1n;
+  const start = frameAligned(v.start, rate, near);
+  const end = frameAligned(v.start + v.length, rate, near);
   const where: CompatLocation = { track: trackIndex, time: start };
   if (end <= start) { ctx.report.add('event-empty', 'unreadable', 'structure', 'Events without length were skipped', where); return null; }
   const active = v.activeTake >= 0 && v.activeTake < v.takes.length ? v.activeTake : 0;
@@ -382,7 +463,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       ctx.report.add('rate-range', 'unsupported', 'timing', `Playback rates outside ${MIN_RATE}–${MAX_RATE} were limited`, where, { native: String(speed) });
       speed = Math.min(MAX_RATE, Math.max(MIN_RATE, speed));
     }
-    retime = { rate: speed, sourceStart: offset };
+    retime = { rate: speed, sourceStart: placeInFile(take.offset, v.rate) };
     ctx.report.add('rate', 'implemented', 'timing', 'Playback rates (source read faster or slower; audio keeps its pitch)', where);
   }
   let path = media.path;
@@ -391,20 +472,31 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
     const sc = media.subclip;
     path = sc.path;
     if (sc.reverse) {
-      const s = frameAligned(sc.start + sc.length - take.offset, rate);
+      const s = speed === 1 ? frameAligned(sc.start + sc.length - take.offset, rate) : unitsToTicks(sc.start + sc.length) - placeInFile(take.offset, v.rate);
       retime = { ...(retime ?? {}), reverse: true, sourceStart: s };
       ctx.report.add('reverse', 'implemented', 'timing', 'Reversed subclips play their file backward', where, { native: media.path });
     } else {
       offset = frameAligned(sc.start + take.offset, rate);
-      if (retime) retime.sourceStart = offset;
+      if (retime) retime.sourceStart = unitsToTicks(sc.start) + placeInFile(take.offset, v.rate);
       ctx.report.add('subclip', 'implemented', 'timing', 'Subclips read their file directly', where);
     }
   }
+  const velocity = type === 'video' ? velocityFrom(ctx, v, offset, where) : undefined;
+  if (velocity) retime ??= { sourceStart: offset };
   const base = {
     id, start, length: end - start, offset, groupId: ctx.groups.get(v.id) ?? null,
-    native: { id: v.id.toString(), ...(v.name ? { name: v.name } : {}) } as NonNullable<TimelineEvent['native']>,
+    native: {
+      id: v.id.toString(), ...(v.name ? { name: v.name } : {}),
+      take: { offset: take.offset.toString(), ...(v.rate !== 1 ? { rate: v.rate } : {}), start: retime?.sourceStart ?? offset },
+    } as NonNullable<TimelineEvent['native']>,
     ...(retime ?? {}),
   };
+  if (v.envelopes.length) base.native.envelopes = v.envelopes.slice(0, 64).map((env): NativeEnvelope => ({
+    kind: env.kind,
+    points: env.points.slice(0, MAX_NATIVE_POINTS).map((p) => [p.time.toString(), Number.isFinite(p.value) ? p.value : 0, p.curve]),
+    ...(env.kind === NATIVE_VELOCITY && velocity ? { mapped: 'velocity' } : {}),
+    ...(env.points.length > MAX_NATIVE_POINTS ? { cut: true } : {}),
+  }));
   if (v.takes.length > 1) {
     base.native.takes = v.takes.map((t) => ({ path: ctx.media.get(t.mediaId)?.path ?? `media ${t.mediaId}`, offset: unitsToTicks(t.offset), ...(t.name ? { name: t.name } : {}) }));
     base.native.activeTake = active;
@@ -412,11 +504,13 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   }
   if (v.flags & 0x10) noteOn(base as TimelineEvent, 'flag-0x10');
   for (const env of v.envelopes) {
-    ctx.report.add('event-envelope', 'unsupported', 'processing', 'Event envelopes (velocity, transition progress…) are not supported', where, { native: `envelope kind ${env.kind}` });
+    if (env.kind === NATIVE_VELOCITY && velocity) continue;
+    ctx.report.add('event-envelope', 'preserved', 'processing', `Event envelopes SandBox does not apply${env.kind === NATIVE_PROGRESS ? ' (transition progress)' : ''}: every point is kept with the event`, where, { native: `envelope kind ${env.kind}` });
     noteOn(base as TimelineEvent, `envelope-${env.kind}`);
   }
-  const fin = v.fadeIn > 1n ? frameAligned(v.fadeIn, rate) : 0;
-  const fout = v.fadeOut > 1n ? frameAligned(v.fadeOut, rate) : 0;
+  // A fade no longer than an edge may be off is none (0.2.6): rounding left neighbours overlapping by it, and at the event's first frame it would hide the picture.
+  const fin = v.fadeIn > near ? frameAligned(v.fadeIn, rate) : 0;
+  const fout = v.fadeOut > near ? frameAligned(v.fadeOut, rate) : 0;
   const records: NativeRecord[] = [];
 
   if (type === 'audio') {
@@ -458,7 +552,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       if (chainFx.length < v.audioFx.length) ctx.report.add('audio-event-fx-gaps', 'partial', 'processing', 'Some Audio Event FX chains mix plug-ins SandBox has with ones it does not: the ones it has run in their order, the others are skipped', where);
     }
     if (v.audioFxUnread) ctx.report.add('audio-event-fx-unread', 'unreadable', 'binary', 'An Audio Event FX chain could not be read', where);
-    if (retime?.rate && retime.rate !== 1) ctx.report.add('rate-audio-method', 'inferred', 'processing', 'Rated audio keeps its pitch (VEGAS stretch method field read as a pitch-preserving method; verify with a reference render)', where, { native: `method ${v.audio?.method}` });
+    if (retime?.rate && retime.rate !== 1) ctx.report.add('rate-audio-method', v.audio?.method === 2 ? 'implemented' : 'inferred', 'processing', v.audio?.method === 2 ? 'Rated audio keeps its pitch, as it does in VEGAS\'s render of such events; the stretch is SandBox\'s own, so it does not sound quite the same' : 'Rated audio keeps its pitch (VEGAS\'s stretch method field read as a pitch-preserving method; not compared with a render)', where, { native: `method ${v.audio?.method}` });
     if (records.length) e.native = { ...e.native!, records: records.slice(0, MAX_NATIVE_RECORDS) };
     return e;
   }
@@ -540,6 +634,8 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
     if (isBefore) position++; // Pan/Crop's place
   }
   const e: VideoEvent = { ...base, type: 'video', source, panCrop, effects, opacity: Math.max(0, Math.min(1, v.level)) };
+  if (velocity) e.velocity = velocity;
+  if (asset && asset.kind !== 'image' && v.video) resampleOf(ctx, e, v.video.flags, where);
   if (panCropIndex) e.panCropIndex = panCropIndex;
   if (fin) { e.fadeIn = fin; e.transition = { kind: 'dissolve', interp: fadeIn(v.curves[0]) as Interp, params: {} }; }
   if (fout) { e.fadeOut = fout; e.transitionOut = { kind: 'dissolve', interp: fadeOutVideo(v.curves[1]), params: {} }; }
@@ -895,12 +991,35 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
     t.events = t.events.map((e) => {
       if (e.type !== 'video' || e.source.kind !== 'media') return e;
       const v = assets[e.source.assetId].video!;
-      if (ctx.defaults.has(e.id)) return { ...e, panCrop: { keepAspect: e.panCrop.keepAspect, keys: [{ time: e.offset, interp: 'linear', ...defaultPanState([v.width, v.height], ctx.frame) }] } };
+      if (ctx.defaults.has(e.id)) {
+        const box = defaultPanState([v.width, v.height], ctx.frame);
+        // Stretched to the frame when the aspect is not maintained: the box is the picture's own.
+        const whole = e.panCrop.keepAspect ? box : { ...box, w: v.width, h: v.height };
+        return { ...e, panCrop: { keepAspect: e.panCrop.keepAspect, keys: [{ time: e.offset, interp: 'linear', ...whole }] } };
+      }
       if (!e.panCrop.ref) return e;
-      if (e.panCrop.ref[0] !== v.width || e.panCrop.ref[1] !== v.height) return e;
+      if (e.panCrop.ref[0] !== v.width || e.panCrop.ref[1] !== v.height) return e.panCrop.keepAspect ? e : { ...e, panCrop: { ...e.panCrop, fit: 'stretch' as const } };
       const { ref: _r, ...pc } = e.panCrop;
       return { ...e, panCrop: pc };
     });
+  }
+  if (videoLevelsOf(doc)) {
+    settings.videoLevels = 'studio';
+    report.add('video-levels', 'implemented', 'processing', 'Video levels: effects work on video whose black is 16 and white 235, as in VEGAS\'s legacy 8-bit projects (measured on thresholds and Color Curves in the owner\'s render of one); pictures without effects look the same', undefined, { native: `format ${versionLabel(doc.version)}, pixel format ${doc.settings.pixelFormat}` });
+  }
+  // Frames are resampled as VEGAS does unless every event has it off; then nothing needs saying.
+  let held = 0;
+  for (const t of tracks) t.events = t.events.map((e) => {
+    if (e.type !== 'video' || !e.resample) return e;
+    held++;
+    if (ctx.smart) return e;
+    const { resample: _m, ...rest } = e;
+    return rest;
+  });
+  if (ctx.smart) {
+    settings.resample = 'smart';
+    report.add('resample-smart', 'implemented', 'timing', 'Smart resample: frames that do not come as often as the project\'s are mixed from the two neighbouring ones by how far between them the time is (the weights measured on the owner\'s VEGAS render)');
+    if (held) report.add('resample-off', 'inferred', 'timing', 'Events with resampling off show each source frame until the next (the event\'s switch as BananaV reads it)', undefined, { native: `${held} events` });
   }
   const markers = doc.markers.slice(0, 10_000).map((m) => ({ id: newId(), time: Math.max(0, frameAligned(m.time, settings.rate)), name: m.label.slice(0, 500) })).sort((a, b) => a.time - b.time);
   const project: Project = { settings, assets, tracks: normalizeCompositing(tracks) };

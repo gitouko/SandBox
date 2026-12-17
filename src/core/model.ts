@@ -18,6 +18,7 @@ import type { CompositeMode } from './compositing.ts';
 import type { TrackCompositor } from './compositors.ts';
 import type { AudioEffect, PanMode } from './audioEffects.ts';
 import type { TrackEnvelope } from './envelopes.ts';
+import { velocityTravel, velocityTurns, type VelocityPoint } from './velocity.ts';
 
 export type { Interp, Span } from './anim.ts';
 import type { TrackMotion } from './motion.ts';
@@ -45,11 +46,24 @@ export interface ProjectSettings {
   grid?: GridSpacing;
   /** How sources whose frame rate is below the project's are resampled; absent: 'disable' (each frame held). */
   resample?: ResampleMode;
+  /**
+   * The values video is worked on in (0.2.6). 'studio': a video's 0 to 255 lies at 16 to 235 while
+   * effects, fades and compositing work on it, and is spread out again in the finished frame, as
+   * VEGAS's "Legacy 8-bit (video levels)" projects do; stills and generated pictures keep their
+   * values and are spread out with it. Absent: everything at full range.
+   */
+  videoLevels?: 'studio';
   /** Full-resolution rendering quality: 'best' also filters scaled-down sources over several texels; absent: 'good'. */
   quality?: RenderQuality;
 }
 
-export type ResampleMode = 'disable' | 'frame-blend';
+/**
+ * 'frame-blend': a source with fewer frames per second than the project shows, between two of its
+ * frames, both mixed. 'smart' (0.2.6): the same mix whenever the source's frames, at the speed the
+ * event plays them, do not come as often as the project's — VEGAS's Smart resample, whose weights
+ * were measured on the owner's render (a 23.976 fps clip in a 29.97 fps render).
+ */
+export type ResampleMode = 'disable' | 'frame-blend' | 'smart';
 export type RenderQuality = 'good' | 'best';
 
 /** How the ruler and typed times show positions (see `timing.ts`). */
@@ -101,12 +115,20 @@ export interface VideoInfo {
   fps: number;
   /** Clockwise rotation the container asks for; already reflected in width and height. */
   rotation: 0 | 90 | 180 | 270;
+  /** The picture stream's own length, the end of its last frame (0.2.6; absent in older projects). */
+  duration?: Ticks;
 }
 
 export interface AudioInfo {
   sampleRate: number;
   channels: number;
   codec: string;
+  /**
+   * Samples of the file skipped before its sound starts (0.2.6): the silence an AAC encoder puts
+   * first, where the file does not say so itself. Absent: none. Set when media is bound in a
+   * project imported from VEGAS (`VEGAS_AAC_LEAD`), and editable in Media Properties.
+   */
+  lead?: number;
 }
 
 /** A source file referenced by events. Never modified by SandBox. */
@@ -123,8 +145,8 @@ export interface Asset {
   video?: VideoInfo;
   audio?: AudioInfo;
   /**
-   * Media sampling repeats every `duration`: an event reading source time s
-   * reads the media at s mod duration, so events may run past the end of the
+   * Media sampling repeats every `loopPeriod`: an event reading source time s
+   * reads the media at s mod the period, so events may run past the end of the
    * file. Animation time does not wrap. Set when replacing media with a
    * shorter file.
    */
@@ -186,6 +208,13 @@ export interface PanKey {
 export interface PanCrop {
   /** Maintain aspect ratio: the box is fitted inside the frame instead of stretched to it. */
   keepAspect: boolean;
+  /**
+   * How keys made for `ref` land on the current source (0.2.6). 'stretch': across and down on
+   * their own, so the box over the whole old picture becomes the box over the whole new one, as
+   * VEGAS replaces media with Maintain aspect ratio off. Absent: the new picture is fitted inside
+   * the old one's area (every project before 0.2.6, and events that maintain the aspect).
+   */
+  fit?: 'stretch';
   /** Sorted by time; always at least one. A single key is a static transform. */
   keys: PanKey[];
   /**
@@ -375,9 +404,12 @@ export interface NativeRecord {
    * Named OFX parameters' keyframes (0.2.1): animation time (ticks, like
    * SandBox's keys), the native frame (counted from the effect's start at
    * `rate`), the native interpolation number and the value. Bounded: at most
-   * `MAX_OFX_KEYS` keys per record, 16 numbers per value.
+   * `MAX_OFX_KEYS` keys per record, `MAX_OFX_NUMBERS` numbers per value; a text parameter's keys
+   * hold their text (0.2.6).
    */
-  ofxKeys?: Record<string, { time: Ticks; frame: number; interp: number; value: number[] }[]>;
+  ofxKeys?: Record<string, { time: Ticks; frame: number; interp: number; value: number[]; text?: string }[]>;
+  /** Named parameters whose record SandBox could not read, as stored (base64, 0.2.6). */
+  ofxRaw?: Record<string, string>;
   /** The native project's frame rate the OFX keyframe frames count (0.2.1). */
   rate?: [number, number];
   /** The effect ran before Pan/Crop in the native chain (0.2.1; event chains). */
@@ -398,6 +430,8 @@ export interface NativeRecord {
   cut?: boolean;
 }
 
+/** Numbers one kept OFX keyframe may hold (16 before 0.2.6, which cut longer values). */
+export const MAX_OFX_NUMBERS = 512;
 /** At most this many OFX keyframes are kept per native record. */
 export const MAX_OFX_KEYS = 4096;
 
@@ -405,6 +439,10 @@ export interface NativeEventInfo {
   /** The native event id (decimal). */
   id: string;
   name?: string;
+  /** Where the native file says the active take starts, and what it became (0.2.6; `NativeTake`). */
+  take?: NativeTake;
+  /** The event's envelopes as the file holds them, every kind (0.2.6). */
+  envelopes?: NativeEnvelope[];
   /** Takes other than the one SandBox plays, and which one was active. */
   takes?: { path: string; offset: Ticks; name?: string }[];
   activeTake?: number;
@@ -418,6 +456,28 @@ export interface NativeEventInfo {
    * (`mapped` says when); this record stays as the native provenance.
    */
   mask?: NativeMask;
+}
+
+/**
+ * An active take's native clock (0.2.6). VEGAS counts a take's offset at the event's playback
+ * rate: offset × rate is the place in the file (measured on every event of the corpus). `start`
+ * is the source time the import gave the event.
+ */
+export interface NativeTake {
+  /** 100 ns units, decimal, as stored. */
+  offset: string;
+  rate?: number;
+  start: Ticks;
+}
+
+/** A native envelope, whether SandBox applies it (`mapped`) or only keeps it (0.2.6). */
+export interface NativeEnvelope {
+  kind: number;
+  /** Time (100 ns units from the event's start, decimal), value, native curve number. */
+  points: [string, number, number][];
+  mapped?: string;
+  /** More points than SandBox keeps were in the file. */
+  cut?: boolean;
 }
 
 export interface VideoEvent extends EventBase {
@@ -440,6 +500,10 @@ export interface VideoEvent extends EventBase {
   fadeIn?: Ticks;
   /** Exit fade, ending at the event's end. */
   fadeOut?: Ticks;
+  /** Velocity envelope (0.2.6; `velocity.ts`): the source's speed over time, on top of `rate`. Absent: none. */
+  velocity?: VelocityPoint[];
+  /** How this event's source frames are resampled (0.2.6); absent: as the project's setting says. */
+  resample?: ResampleMode;
 }
 
 export interface AudioEvent extends EventBase {
@@ -740,8 +804,11 @@ export const animTime = (e: TimelineEvent, t: Ticks): Ticks => e.offset + (t - e
 export const MIN_RATE = 1 / 64;
 export const MAX_RATE = 64;
 
-/** Whether the event reads its source at a playback rate other than 1 or backward. */
-export const isRetimed = (e: TimelineEvent): boolean => (e.rate !== undefined && e.rate !== 1) || !!e.reverse;
+/** The event's velocity envelope, if it has one. */
+export const velocityOf = (e: TimelineEvent): VelocityPoint[] | undefined => (e.type === 'video' && e.velocity?.length ? e.velocity : undefined);
+
+/** Whether the event reads its source at a playback rate other than 1, backward or through a velocity envelope. */
+export const isRetimed = (e: TimelineEvent): boolean => (e.rate !== undefined && e.rate !== 1) || !!e.reverse || !!velocityOf(e);
 
 /** Source time at the event's start (the source clock; see `sourceStart`). */
 export const sourceBase = (e: TimelineEvent): Ticks => e.sourceStart ?? e.offset;
@@ -749,7 +816,8 @@ export const sourceBase = (e: TimelineEvent): Ticks => e.sourceStart ?? e.offset
 /** Source ticks advanced over `d` timeline ticks (signed: negative for reversed events). */
 export function sourceDelta(e: TimelineEvent, d: Ticks): Ticks {
   if (!isRetimed(e)) return d;
-  const v = Math.round(d * (e.rate ?? 1));
+  const envelope = velocityOf(e);
+  const v = Math.round((envelope ? velocityTravel(envelope, e.offset, e.offset + d) : d) * (e.rate ?? 1));
   return e.reverse ? -v : v;
 }
 
@@ -773,7 +841,10 @@ export const REVERSE_FRAME_BIAS: Ticks = 282;
 export function sourceRange(e: TimelineEvent): [Ticks, Ticks] {
   const a = sourceBase(e);
   const b = a + sourceDelta(e, e.length);
-  return a <= b ? [a, b] : [b, a];
+  const envelope = velocityOf(e);
+  if (!envelope) return a <= b ? [a, b] : [b, a];
+  const at = velocityTurns(envelope, e.offset, e.offset + e.length).map((t) => a + sourceDelta(e, t - e.offset));
+  return [Math.min(a, b, ...at), Math.max(a, b, ...at)];
 }
 
 /**
@@ -811,12 +882,32 @@ export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
   return asset.duration;
 }
 
+/**
+ * How long one repeat of looping media is (0: it does not loop), for its picture and its sound
+ * alike: the picture's own length, as VEGAS repeats a file (measured: a file whose sound is 134 ms
+ * longer than its picture repeats both by the picture's length); the whole file's length for
+ * sound alone, and in projects from before 0.2.6, which did not record the picture's.
+ */
+export function loopPeriod(asset: Asset | undefined): Ticks {
+  if (!asset?.loop) return 0;
+  return asset.video?.duration && asset.kind === 'video' ? asset.video.duration : Math.max(0, asset.duration);
+}
+
 /** Where the media is read for source time `s`: wrapped into the file for looping assets. */
 export function mediaTime(asset: Asset | undefined, s: Ticks): Ticks {
-  if (!asset?.loop || asset.duration <= 0) return s;
-  const r = s % asset.duration;
-  return r < 0 ? r + asset.duration : r;
+  const period = loopPeriod(asset);
+  if (period <= 0) return s;
+  const r = s % period;
+  return r < 0 ? r + period : r;
 }
+
+/**
+ * The sound VEGAS leaves out at the start of an AAC stream whose file does not state its encoder's
+ * delay, in samples (measured: to the sample, on the owner's fredcrazy.mp4 in two projects).
+ */
+export const VEGAS_AAC_LEAD = 2112;
+/** Most samples of a file's start that can be skipped (`AudioInfo.lead`): ten seconds at 192 kHz. */
+export const MAX_LEAD = 1_920_000;
 
 /** The range a generated picture's own size may have. */
 export const GENERATED_SIZE: [number, number] = [16, 8192];
