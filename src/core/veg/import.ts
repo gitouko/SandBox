@@ -9,9 +9,9 @@
  * - Times keep the file's precision. VEGAS counts 100 ns units; SandBox
  *   ticks are 14.112 of them. A time within one unit of a project frame
  *   boundary is that boundary exactly (VEGAS rounds frame times to its unit),
- *   and so is a picture's edge within 20 µs (`EDGE_UNITS`);
- *   any other time converts to the nearest tick. Imported times are never
- *   snapped to the editing grid.
+ *   and so are a picture's edges and the place in its media it starts from
+ *   within 20 µs (`EDGE_UNITS`); any other time converts to the nearest tick.
+ *   Imported times are never snapped to the editing grid.
  * - Media are descriptions of another computer's files: each distinct file
  *   becomes one unresolved asset, located (or replaced) once for all its
  *   events. Nothing is opened from the paths the project names.
@@ -112,6 +112,14 @@ export { unitsToTicks };
  * projects up to 11 µs. VEGAS shows such an event at the frame it stands for, although it starts just
  * after that frame's time: in its render of TEOX the 55 one-frame events 0.1 to 0.4 µs late that can be
  * told apart are on their frame 46 times, and one frame later only where neighbours look alike.
+ *
+ * The place in its media a picture starts from (its take's offset) adds up the same rounding when
+ * events are split or slipped by frames (0.2.8): in the owner's projects 0.1 to 0.33 µs either side of
+ * a frame, never between 0.4 µs and a frame's middle. VEGAS reads such a place as the frame it stands
+ * for: with media of the project's own rate (a render of the project put back in, as in the TEOX²
+ * workflow) VEGAS's render shows the frame from that boundary on, where reading 0.17 µs before it
+ * showed the frame before (46 frames of TEOX² agree once the place is on its frame, none disagree).
+ * Sound keeps its place to the tick: there it is a fraction of a sample.
  */
 export const EDGE_UNITS = 200n;
 
@@ -468,7 +476,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   const id = newId();
   where.event = id;
   // Animation runs from the take's offset at the timeline's pace (VEGAS keys count from the event start).
-  let offset = frameAligned(take.offset, rate);
+  let offset = frameAligned(take.offset, rate, near);
   let retime: { rate?: number; reverse?: boolean; sourceStart: Ticks } | null = null;
   let speed = v.rate;
   if (speed !== 1) {
@@ -485,19 +493,21 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
     const sc = media.subclip;
     path = sc.path;
     if (sc.reverse) {
-      const s = speed === 1 ? frameAligned(sc.start + sc.length - take.offset, rate) : unitsToTicks(sc.start + sc.length) - placeInFile(take.offset, v.rate);
+      const s = speed === 1 ? frameAligned(sc.start + sc.length - take.offset, rate, near) : unitsToTicks(sc.start + sc.length) - placeInFile(take.offset, v.rate);
       retime = { ...(retime ?? {}), reverse: true, sourceStart: s };
-      ctx.report.add('reverse', 'implemented', 'timing', 'Reversed subclips play their file backward', where, { native: media.path });
+      ctx.report.add('reverse', 'implemented', 'timing', 'Reversed subclips play their file backward; looping media is not repeated for them, so past the end of a shorter file they show and play nothing, as in VEGAS', where, { native: media.path });
     } else {
-      offset = frameAligned(sc.start + take.offset, rate);
+      offset = frameAligned(sc.start + take.offset, rate, near);
       if (retime) retime.sourceStart = unitsToTicks(sc.start) + placeInFile(take.offset, v.rate);
-      ctx.report.add('subclip', 'implemented', 'timing', 'Subclips read their file directly', where);
+      ctx.report.add('subclip', 'implemented', 'timing', 'Subclips read their file directly; looping media is not repeated for them (as for reversed subclips in VEGAS; not compared for forward ones)', where);
     }
   }
   const velocity = type === 'video' ? velocityFrom(ctx, v, offset, where) : undefined;
   if (velocity) retime ??= { sourceStart: offset };
   const base = {
     id, start, length: end - start, offset, groupId: ctx.groups.get(v.id) ?? null,
+    // A subclip's file is not repeated for it (0.2.8, `EventBase.subclip`).
+    ...(media.subclip ? { subclip: true as const } : {}),
     native: {
       id: v.id.toString(), ...(v.name ? { name: v.name } : {}),
       take: { offset: take.offset.toString(), ...(v.rate !== 1 ? { rate: v.rate } : {}), start: retime?.sourceStart ?? offset },
@@ -517,7 +527,7 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       const m = ctx.media.get(t.mediaId);
       if (!m || m.generated || m.subclip) return [];
       const a = assetFor(ctx, m.path, type);
-      return [{ assetId: a.id, start: v.rate !== 1 ? placeInFile(t.offset, v.rate) : frameAligned(t.offset, rate), ...(t.name ? { name: t.name.slice(0, 200) } : {}) }];
+      return [{ assetId: a.id, start: v.rate !== 1 ? placeInFile(t.offset, v.rate) : frameAligned(t.offset, rate, near), ...(t.name ? { name: t.name.slice(0, 200) } : {}) }];
     }).slice(0, MAX_TAKES);
     if (takes.length) (base as { takes?: Take[] }).takes = takes;
     base.native.takes = v.takes.map((t) => ({ path: ctx.media.get(t.mediaId)?.path ?? `media ${t.mediaId}`, offset: unitsToTicks(t.offset), ...(t.name ? { name: t.name } : {}) }));

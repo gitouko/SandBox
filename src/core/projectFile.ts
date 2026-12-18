@@ -6,6 +6,10 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 14 (SandBox 0.2.8) adds events that play a VEGAS subclip (`event.subclip`, and
+ * `take.subclip` for a take that does): their media is not repeated for them. Older files have none
+ * and keep what they showed: such events read looping media round again.
+ *
  * Version 13 (SandBox 0.2.7) adds: 0.2.7's transitions with their settings and a drawn
  * progress (`transition.progress`); Noise Texture and Credit Roll, colors along a gradient
  * (`stops`), Titles & Text's outline, shadow, tracking, placement and animation settings (written
@@ -152,7 +156,7 @@ import { MASTER_MAX_GAIN } from './master.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 13;
+export const FORMAT_VERSION = 14;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -1007,6 +1011,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     groupId: e.groupId === null ? null : id(e.groupId, `${path}.groupId`),
   };
   if (version >= 5 && e.continues !== undefined && bool(e.continues, `${path}.continues`)) base.continues = true;
+  if (version >= 14 && e.subclip !== undefined && bool(e.subclip, `${path}.subclip`)) base.subclip = true;
   if (version >= 6) {
     const rate = e.rate === undefined ? 1 : num(e.rate, `${path}.rate`, MIN_RATE, MAX_RATE);
     const reverse = e.reverse !== undefined && bool(e.reverse, `${path}.reverse`);
@@ -1023,7 +1028,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
       const t = obj(x, `${path}.takes[${i}]`);
       const assetId = id(t.assetId, `${path}.takes[${i}].assetId`);
       if (!assets[assetId]) fail(`${path}.takes[${i}].assetId`, 'unknown media');
-      return { assetId, start: int(t.start, `${path}.takes[${i}].start`), ...(t.name !== undefined ? { name: str(t.name, `${path}.takes[${i}].name`, 200) } : {}) };
+      return { assetId, start: int(t.start, `${path}.takes[${i}].start`), ...(t.name !== undefined ? { name: str(t.name, `${path}.takes[${i}].name`, 200) } : {}), ...(version >= 14 && t.subclip !== undefined && bool(t.subclip, `${path}.takes[${i}].subclip`) ? { subclip: true as const } : {}) };
     });
     if (takes.length) base.takes = takes;
   }

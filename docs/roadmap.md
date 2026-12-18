@@ -166,7 +166,17 @@ Rotation and Dual Fish Eye Stitching (74 Video FX); regions, takes, the velocity
 window layouts; WAV 16/24/32-bit float; Re-evaluate's 0.2.7 parts; reference comparisons on all five
 owner projects; format 13. Evidence and limits: [status.md](status.md).
 
-## Proposed 0.2.8
+## 0.2.8: VEGAS source timing fidelity and final prototype stabilization (locally verified; awaiting the owner's acceptance)
+
+The owner's specification replaced the proposal below: no new features, one essential correction. A
+VEGAS project whose media is replaced by a render of itself, again and again (TEOX, TEOX², …), reads
+its media where VEGAS reads it: MP4 renders state where their AAC sound starts (2112 samples, an edit
+list), picture places a fraction of a microsecond before a frame show that frame, subclips do not repeat
+looping media; Re-evaluate offers the corrections to earlier imports; format 14. Evidence, the checks
+and what still needs the owner's VEGAS: [status.md](status.md). The items below were not taken up in
+0.2.8; where they go is the owner's decision.
+
+## Proposed 0.2.8 (not taken up)
 
 In order of value (details in [status.md](status.md), "Inventory for 0.2.8"). A proposal: each item needs
 the owner's specification.

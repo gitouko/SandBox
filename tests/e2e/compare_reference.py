@@ -186,7 +186,7 @@ def main():
             fx = manifest[name]
             rate, target = fx['rate'], os.path.join(DIR, fx['vegas'])
             t0 = time.time()
-            about = page.call('open', f"/tests/e2e/media/{fx['project']}", f"/tests/e2e/media/{fx['clip']}", fx.get('loop', True))
+            about = page.call('open', f"/tests/e2e/media/{fx['project']}", f"/tests/e2e/media/{fx['clip']}", fx.get('loop', True), fx.get('clipLead'))
             if opt('at'):
                 for s in opt('at').split(','):
                     n = round(float(s) * rate[0] / rate[1])

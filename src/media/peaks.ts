@@ -9,7 +9,7 @@
  */
 
 import type { Asset, TimelineEvent } from '../core/model.ts';
-import { loopPeriod, sourceTime } from '../core/model.ts';
+import { eventLoopPeriod, sourceTime } from '../core/model.ts';
 import { TICKS_PER_SECOND, type Ticks } from '../core/time.ts';
 import type { Peaks } from './library.ts';
 
@@ -71,7 +71,7 @@ export function waveRange(e: TimelineEvent, asset: Asset | undefined, p: Peaks, 
   let s0 = Math.min(a, b);
   let s1 = Math.max(a, b);
   if (s1 === s0) s1 = s0 + 1;
-  const period = loopPeriod(asset);
+  const period = eventLoopPeriod(asset, e);
   // The sound starts after the silence its encoder put first.
   const lead = asset?.audio?.lead ? Math.round((asset.audio.lead * TICKS_PER_SECOND) / asset.audio.sampleRate) : 0;
   if (period > 0) {

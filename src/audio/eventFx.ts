@@ -37,7 +37,7 @@
  * beyond a budget).
  */
 
-import { soundPeriod, type AudioEvent, type Id, type Project, type Track } from '../core/model.ts';
+import { eventSoundPeriod, type AudioEvent, type Id, type Project, type Track } from '../core/model.ts';
 import { activeChain, applyAudioChain, chainAhead, longHistory, type AudioEffect } from '../core/audioEffects.ts';
 import { gapFade, gapPos, gapReach, gapStage, graphAt, type GapStage } from '../core/audioFx025.ts';
 import { STRETCHES_026, isAudio026, stretchWindow } from '../core/audioFx026Info.ts';
@@ -218,7 +218,7 @@ export function unitOf(p: Project, track: Track, e: AudioEvent, generation: (id:
   const clock = Math.round((u0 * tps - first.start + first.offset) / tps);
   const content = members.map((m) => {
     const asset = p.assets[m.source.assetId];
-    return [m.source.assetId, generation(m.source.assetId), soundPeriod(asset), asset?.audio?.lead ?? 0, m.start - first.start, m.length, m.offset - first.offset, m.sourceStart ?? '', m.rate ?? 1, m.reverse ? 1 : 0, m.pitch, m.preservePitch === false ? 0 : 1, m.channels ?? ''].join(',');
+    return [m.source.assetId, generation(m.source.assetId), eventSoundPeriod(asset, m), asset?.audio?.lead ?? 0, m.start - first.start, m.length, m.offset - first.offset, m.sourceStart ?? '', m.rate ?? 1, m.reverse ? 1 : 0, m.pitch, m.preservePitch === false ? 0 : 1, m.channels ?? ''].join(',');
   }).join(';');
   const unit: FxUnit = { key: `${sr}|${u0 * tps - first.start}|${n}|${clock}|${content}|${fxKey}|${tempoOf(e.effects, p.settings)}`, track, members, u0, n, stages: stagesOf(withTempo(e.effects!, p.settings), sr), ...(readsWhole(e.effects!) ? { whole: true } : {}), clock };
   for (const m of members) map.set(m.id, unit);

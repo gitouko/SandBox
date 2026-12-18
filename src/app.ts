@@ -47,7 +47,7 @@ import { validSetups, type OutputSetup } from './core/output.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.7';
+export const APP_VERSION = '0.2.8';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -1042,7 +1042,8 @@ export class App {
     if (!this.edit(`Locate ${recorded.name}`, (p) => resolveAsset(p, recorded.id, found, probed.unstatedLead))) { discard(media); return false; }
     this.attachMedia(recorded.id, media);
     if (handle) void store.saveHandle(recorded.id, handle).catch(() => {});
-    const needs = Math.max(0, ...using.map((e) => sourceRange(e)[1]));
+    // A subclip's events do not loop (0.2.8): past the file's end they show nothing, as in VEGAS.
+    const needs = Math.max(0, ...using.filter((e) => !e.subclip).map((e) => sourceRange(e)[1]));
     const asset = this.project.assets[recorded.id];
     if (asset.kind !== 'image' && !asset.loop && needs > asset.duration + TICKS_PER_SECOND / 1000 && !quiet) {
       const notice = this.notify(`${asset.name} is ${(asset.duration / TICKS_PER_SECOND).toFixed(2)} s long, but its events read up to ${(needs / TICKS_PER_SECOND).toFixed(2)} s. Past its end a picture holds its last frame and sound is silent.`, 'warn', [

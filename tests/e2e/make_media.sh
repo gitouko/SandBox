@@ -33,4 +33,15 @@ ffmpeg -v error -y -f lavfi -i "aevalsrc='if(lt(t,0.005),0.8,0)|if(lt(t,0.005),0
 ffmpeg -v error -y -f lavfi -i "aevalsrc='0.5*sin(2*PI*440*t)|0':s=48000" -t 3 -c:a pcm_s16le left.wav
 # 0.2.6: bursts of a chord and noise at two levels, for dynamics, filters, modulation and restoration.
 ffmpeg -v error -y -f lavfi -i "aevalsrc='(0.03+0.5*lt(mod(t,0.5),0.25)*(0.4+0.6*lt(mod(t,1),0.5)))*(0.5*sin(2*PI*110*t)+0.35*sin(2*PI*660*t)+0.2*sin(2*PI*5200*t)+0.1*(random(0)*2-1))|(0.03+0.5*lt(mod(t,0.5),0.25)*(0.4+0.6*lt(mod(t,1),0.5)))*(0.5*sin(2*PI*110*t)+0.35*sin(2*PI*880*t)+0.2*sin(2*PI*5200*t)+0.1*(random(1)*2-1))':s=48000" -t 3 -c:a pcm_s16le bursts.wav
+# 0.2.8 timing oracle: 150 frames at 30000/1001 carrying their own index (10 blocks, LSB at the left) and a
+# chirp in each channel (never the same twice), as PCM and as AAC laid out three ways: with an edit list
+# stating the encoder's 1024 samples, as SandBox 0.2.8 renders it (2112 samples first, stated), and as
+# VEGAS renders it (2112 samples first, an edit list starting at 0).
+ffmpeg -v error -y -f lavfi -i "aevalsrc='0.5*sin(2*PI*(150*t+300*t*t))|0.5*sin(2*PI*(1200*t-100*t*t))':s=48000:d=5.005" -c:a pcm_s16le oracle.wav
+ffmpeg -v error -y -f lavfi -i "color=black:s=320x180:r=30000/1001,format=gray,geq=lum='255*mod(floor(N/pow(2\,floor(X/32)))\,2)'" -frames:v 150 -c:v libx264 -pix_fmt yuv420p -g 30 -crf 8 oracle-video.mp4
+ffmpeg -v error -y -i oracle-video.mp4 -i oracle.wav -map 0:v -map 1:a -c:v copy -c:a aac -b:a 256k oracle-stated.mp4
+ffmpeg -v error -y -i oracle-video.mp4 -i oracle.wav -map 0:v -map 1:a -c:v copy -af "adelay=delays=1088S:all=1" -c:a aac -b:a 256k oracle-028.mp4
+python3 ../elst.py oracle-028.mp4 2112 5.005
+cp oracle-028.mp4 oracle-vegas.mp4 && python3 ../elst.py oracle-vegas.mp4 0 stream
+rm oracle-video.mp4
 echo "Test media written to $(pwd)"

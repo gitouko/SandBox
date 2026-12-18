@@ -4,7 +4,7 @@
  * the preview and the export, and tells which events and settings make a frame. Driven by
  * `tests/e2e/compare_reference.py`; nothing here is part of the app.
  */
-import { resolveAsset, setAssetLoop } from '../../src/core/edit.ts';
+import { resolveAsset, setAssetLead, setAssetLoop } from '../../src/core/edit.ts';
 import { animTime, mediaTime, projectEnd, sourceSize, sourceTime, velocityOf, type Project, type VideoEvent } from '../../src/core/model.ts';
 import { velocityAt } from '../../src/core/velocity.ts';
 import { panAt, placement } from '../../src/core/pancrop.ts';
@@ -68,8 +68,11 @@ function variant(p: Project, v: Variant): Project {
 }
 
 const api = {
-  /** Opens a `.veg` or `.sbx` and binds every media entry to `clip` (looped, as VEGAS loops media). */
-  async open(file: string, clip: string, loop = true) {
+  /**
+   * Opens a `.veg` or `.sbx` and binds every media entry to `clip` (looped, as VEGAS loops media).
+   * `lead`, when given, overrides the samples skipped at the start of the clip's sound (Media Properties' field).
+   */
+  async open(file: string, clip: string, loop = true, lead?: number | null) {
     frames?.dispose();
     const data = await bytes(file);
     let native: unknown = null;
@@ -83,6 +86,7 @@ const api = {
       if (a.unresolved) project = resolveAsset(project, a.id, probed.asset, probed.unstatedLead);
       library.attach(a.id, probed.media);
       if (loop) project = setAssetLoop(project, a.id, true) ?? project;
+      if (typeof lead === 'number') project = setAssetLead(project, a.id, lead);
     }
     frames = new FrameProvider(library);
     return { settings: project.settings, seconds: ticksToSeconds(projectEnd(project)), tracks: project.tracks.map((t) => [t.type, t.events.length]), summary: native };

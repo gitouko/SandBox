@@ -220,7 +220,7 @@ def part_b(page):
     gone = page.evaluate(f"() => window.sandbox.app.project.tracks.flatMap((t) => t.events).find((x) => x.id === '{last}')?.transition?.progress ?? null")
     check('B undo takes the drawn progress away', gone is None, str(gone))
     saved = page.evaluate('() => window.sandbox.app.serialize()')
-    check('B saved as format 13 with the 0.2.7 kinds', json.loads(saved)['version'] == 13 and all(k in saved for k in KINDS), str(json.loads(saved)['version']))
+    check('B saved as format 13 or later with the 0.2.7 kinds', json.loads(saved)['version'] >= 13 and all(k in saved for k in KINDS), str(json.loads(saved)['version']))
 
 
 def part_c(page):

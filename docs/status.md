@@ -1,6 +1,65 @@
 # Status and continuation
 
-Updated: 2026-12-17, at the end of the Prototype 0.2.7 session ("Native Render Fidelity, Transitions & Generator Expansion"). The 0.2.6 status follows below it, unchanged.
+Updated: 2026-12-18, at the end of the Prototype 0.2.8 session ("VEGAS Source Timing Fidelity & Final Prototype Stabilization"). The 0.2.7 and 0.2.6 statuses follow below it, unchanged.
+
+## Where things stand (0.2.8)
+
+- **Version:** 0.2.8 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.8`). **Locally verified; not yet accepted by the owner.** 0.2.8 is concluded only by the owner's own test of the TEOX² workflow (below).
+- **Base:** 0.2.7 as published (commit `0a8cd492…`, tree `edfdff6…`; the evaluation's "tree" identity is this commit), continued on branch `0.2.8`; the commits are in `sandbox-history-0.2.8.bundle`. **Nothing was pushed, merged, published, deployed or released.**
+- **Project format 14** (one field: `event.subclip`, `take.subclip`). 0.2.8 opens formats 1–13 with the meaning they had and saves 14, which 0.2.7 refuses. **Re-evaluate Native Compatibility** offers two new parts.
+- **Dependencies:** none added or changed. **No new features**: every change below corrects where SandBox reads its media.
+
+## The TEOX² problem and what caused it
+
+The owner's workflow: import THE EPICNESS OF FLIPPY, replace its media by a clip, render (TEOX¹), replace the media by that render, render again (TEOX²), and so on. SandBox 0.2.7's TEOX² did not match VEGAS's. Measured with `compare_reference.py` (640 × 360, every frame, no alignment; sound against VEGAS's file with its own 2112 samples of AAC priming taken out):
+
+1. **The sound of SandBox's own renders was read 44 ms late in their content (the audio cause).** The owner's 0.2.7 TEOX¹ (Chrome on Windows) has no encoder silence at all: decoded, it matches the engine's own mix at lag 0 (correlation 0.989), and it carries no edit list. SandBox gives AAC that does not say where its sound starts VEGAS's 2112-sample skip (measured on VEGAS's own renders and on fredcrazy.mp4 in 0.2.6), so it skipped 44 ms of real sound, and did so again at every generation: 0.2.7's TEOX² lies 4,225 samples from VEGAS's (correlation 0.11). Read from its first sample, the same file lies where VEGAS's own render of TEOX¹ does (2112, VEGAS's file priming only; correlation 0.57, the rest being TEOX¹'s own processing differences). The file cannot be told from AAC that follows VEGAS's convention by anything standard, so the correction is in the renders: **0.2.8's AAC renders begin with exactly 2112 samples of silence and state them in an edit list** (`leadInFor`, `ExportPlan.leadIn`): what the browser's encoder puts first itself is measured as Mediabunny measures it (`encoderPriming`) and only the rest added, so the stream holds 2112 whatever the platform's encoder. SandBox reads such a file from its first sample; VEGAS's fixed reading lands on the same sample (to be confirmed with the owner's render).
+2. **Places a fraction of a microsecond before a frame (video).** 117 of TEOX's 671 picture events store the place in their media they start from 0.1 to 0.33 µs off a frame boundary (rounding added up by splits), 51 of them before it. With media of the project's own rate (any render put back in), SandBox showed the frame before; VEGAS shows the frame from the boundary on. Aligning the places onto their frames, as 0.2.6 did for event edges (`EDGE_UNITS`), improves 46 frames of TEOX² by more than 1 dB (5.2 → 28.7 dB and the like) and makes none worse. Reading every position at the nearest frame instead makes the first generation worse (mean 28.30 → 26.95 dB), so only the boundary rounding is VEGAS's, not a rounding rule.
+3. **A reversed subclip past the end of a shorter file (picture and sound).** The reversed subclip of TEOX's Flippin' Burgers is read 49.4 s into the file; a 34.1 s render (or the 30.9 s clip) is shorter. VEGAS shows black and plays nothing there (0.83–1.67 s, both generations); SandBox went round the file. Events of a subclip are now marked (`subclip`) and looping media is not repeated for them.
+
+What was **not** wrong: with VEGAS's own TEOX¹ as the media, 0.2.7's engine already matched VEGAS's TEOX² about as well as the first generation (picture median 32.6 dB; sound at VEGAS's 2112 exactly, as in generation 1); loop periods, whole-sample loops, the 0.82 playback rate, the four linked pairs whose sound and picture start differently (kept: 5.2, 28.7, 33.4, 40.6 ms), the render's frame timestamps and its levels were all right. The rest of the picture difference in the owner's chain is TEOX¹'s own (effects SandBox draws differently, NewBlue, 720p): SandBox's and VEGAS's TEOX¹ differ by 30.3 dB median, and the same engine fed one or the other gives TEOX² 28.6 dB apart.
+
+## Compared with VEGAS's renders
+
+| Comparison | Frames | Mean dB (0.2.7 → 0.2.8) | Median dB | Under 15 dB | Over 30 dB | Sound (correlation, lag) |
+|---|---|---|---|---|---|---|
+| TEOX¹: fredcrazy.mp4 as the media | 1,022 | 28.30 → **30.60** | 31.48 → **31.80** | 103 → **78** | 595 → **625** | 0.712 → 0.712 (seconds 0 and 1: 0.912/0.951 → **0.996/0.965**) |
+| TEOX², VEGAS's TEOX¹ as the media | 1,022 | 31.03 → **33.92** | 32.59 → **33.75** | 149 → **93** | 560 → **604** | 0.766 → **0.776**, lag 2112 (VEGAS's priming) both |
+| TEOX², SandBox 0.2.7's TEOX¹ as the media | 1,022 | 22.29 → **24.98** | 19.67 → **21.45** | 235 → **177** | 323 → **354** | 0.11 at 4,225 (unchanged: that file states nothing); **0.571 at 2112** with Sound starts at sample 0 |
+| X Goes Crazy, New MAD VEG 3 Remake, CoolVEGReplace, scan (fredcrazy.mp4) | 372 / 384 / 488 / 1,232 | unchanged (39.98, 34.19, 31.19, 38.41) | unchanged | unchanged | unchanged | unchanged |
+
+The owner's 0.2.7 TEOX² file itself measures 19.71 dB median against VEGAS's.
+
+## Verified here (Linux VM, headless Chrome 158 with software WebGL)
+
+- `npm test`: **517 pass, 0 fail, 1 skipped** (518; the private fixtures present; the skipped one needs projects saved by 0.2.5's importer). 0.2.7 on the same fixtures: 502 pass, 1 skipped (503). New: `tests/v028.test.ts` (15). No unit test was changed. `npm run check` and `npm run build` clean.
+- `check_v028.py` (new, ffmpeg-made oracle: frames that carry their own index, a chirp per channel): **105 of 105**. A controlled VEGAS project reads PCM, AAC whose edit list states 1024, AAC laid out as 0.2.8 renders it and AAC laid out as VEGAS renders it: every sound event at lag 0 (correlation ≥ 0.9999), every picture event on its expected frame (a place 0.2 µs before frame 40 shows 40; one past the end goes round to frame 10; one in mid-frame shows the frame it is in), a subclip past the file black and silent. Five generations of renders put back in, through the real export, halves swapped each time: frames exactly n × 75 ahead and sound n × 2.5025 s ahead at lag 0, read by SandBox and, independently, by ffmpeg (correlation 0.9996 at the fifth). The stated lead-in adds exactly what it should to the render's edit list (312 → 2424 here: Opus's own 312, this encoder measured at 0 samples first). **This Chrome has no AAC encoder**, so the chain ran with Opus and the lead-in forced on; on an AAC browser the same check requires 2112 in the edit list. The AAC path itself awaits the owner's Windows render.
+- `compare_reference.py`: the table above, from this build and a worktree of 0.2.7 on the same fixtures.
+- Earlier suites on this build: `check_export.py` pass; `check_v027.py` 58/58 (its format assertion now reads "13 or later", as does `check_v026.py` F's "12 or later": the format number moved, not what they check); `check_v026.py` G 9/9 (Replace Media), `check_v022.py` R 13/13 (Re-evaluate on TEOX through the interface) and N 9/9, `check_v021.py` 48/48.
+- **Independent review** (a separate session given the diff and the rules, not this one's conclusions) found no blocker and eight points; all were fixed and tested: Re-evaluate's timing part had read 0.2.8's 20 µs alignment of a rated or velocity event's animation clock as an edit; Places could separate the halves of a split made off the frame grid (pieces of a split now move alike, by the shift the event's own take says); the lead-in did not allow for an encoder that puts silence first itself (now measured); the browser check's lead-in variants were not explicit; other takes' starts; the Pan/Crop window read its frame on the animation clock (it reads the source clock now, as the preview does, and shows none for a subclip past its file); two notices about looping now leave subclips out; the oracle's edit lists now end with their sound.
+- **Performance:** the mixer's cost is unchanged (`tests/bench/mixcost.ts`, ten events, 4 runs each side by side: 1.906 against 0.2.7's 1.902 ms a 2048-sample block). Nothing else on a hot path changed.
+
+## Saved projects
+
+- Opening a project saved by 0.2.7 or earlier changes nothing. Re-evaluate Native Compatibility offers **Places in the media a fraction of a microsecond off their frame** (from the project itself: only the source clock moves, keyframes stay) and **Subclips past the end of shorter media** (needs the `.veg`). Each is counted, previewed, one undo step, and offered once.
+- **A render made by SandBox 0.2.7 (or earlier) put back in** cannot be recognized: its sound starts at sample 0 and says nothing, like any AAC file. Set *Sound starts at sample* to 0 in its Media Properties, or render it again with 0.2.8. VEGAS's renders and other AAC files are read as before.
+
+## For the owner: acceptance and what is still missing
+
+1. Render THE EPICNESS OF FLIPPY with fredcrazy.mp4 (all five entries, looping) as before: **TEOX¹ (0.2.8)**.
+2. Replace the media with that render, render **TEOX² (0.2.8)**; compare with VEGAS's TEOX² at 0.83–1.67 s (black, silent), at events that start reading from a frame boundary, and the sound's alignment overall. Further powers (TEOX³…⁵) the same way.
+3. Save, reopen, Re-evaluate a project saved by 0.2.7 (Places, Subclips with the `.veg`).
+4. **Missing VEGAS evidence**, in order of use: (a) VEGAS's render of the TEOX `.veg` with its media replaced by your **0.2.8 TEOX¹** (does VEGAS read the stated start the way it reads its own files?); (b) a WAV that VEGAS renders of the three files in `v0.2.8 VEGAS oracle kit` (instructions there), which settles how VEGAS reads AAC edit lists; (c) VEGAS's TEOX³ from its TEOX², if you have it, for a third common-source generation.
+
+## Not done in 0.2.8
+
+- Everything 0.2.7 carried forward (below) except the timing items, deliberately: 0.2.8 adds nothing.
+- Forward subclips are treated like the reversed one measured (inferred; no project has one past the end).
+- Event looping *within* a subclip (an event longer than its subclip) is not modelled; no project has one.
+
+---
+
+# 0.2.7 (as written at the end of that session)
 
 ## Where things stand (0.2.7)
 

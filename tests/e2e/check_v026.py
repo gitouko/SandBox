@@ -605,7 +605,7 @@ def part_f(page):
         close_dialogs(page)
         saved = page.evaluate('() => window.sandbox.app.serialize()')
         open_text(page, saved, f'{name} 2.sbx')
-        check(f'F {name}: saved as format 12 and reopened the same', json.loads(saved)['version'] == 12 and page.evaluate(STATE) == changed)
+        check(f'F {name}: saved as format 12 or later and reopened the same', json.loads(saved)['version'] >= 12 and page.evaluate(STATE) == changed)
     # Another .veg is refused; an event edited by hand is left alone.
     path = os.path.join(folder, 'New MAD VEG 3 Remake.sbx')
     if not os.path.exists(path):

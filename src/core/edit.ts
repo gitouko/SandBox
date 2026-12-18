@@ -1252,7 +1252,8 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
   if (videos && nv?.rotation) notes.push(`${found.name} is turned ${nv.rotation}° by its metadata; Pan/Crop works on the upright picture.`);
   let tooShort: string | null = null;
   if (found.kind !== 'image' && using.length) {
-    const needs = Math.max(...using.map((e) => sourceRange(e)[1]));
+    // A subclip's events never loop (0.2.8): past the file's end they show nothing, as in VEGAS.
+    const needs = Math.max(0, ...using.filter((e) => !e.subclip).map((e) => sourceRange(e)[1]));
     // Container durations may differ from the stream ends by parser rounding; allow a millisecond.
     if (needs > found.duration + TICKS_PER_SECOND / 1000) {
       tooShort = `The events read the source up to ${seconds(needs)}, but ${found.name} is ${seconds(found.duration)} long. It can replace this media only by looping: each repeat lasts as long as its ${found.kind === 'video' ? 'picture' : 'sound'}${found.video?.duration && Math.abs(found.video.duration - found.duration) > TICKS_PER_SECOND / 1000 ? ` (${seconds(found.video.duration)})` : ''}.`;
@@ -1553,12 +1554,13 @@ export function setAssetEffects(p: Project, assetId: Id, effects: Effect[]): Pro
 // Takes (0.2.7)
 
 /** The take an event plays, as a take. */
-const ownTake = (e: TimelineEvent, name?: string): Take | null => (e.source.kind === 'media' ? { assetId: e.source.assetId, start: sourceBase(e), ...(name ? { name } : {}) } : null);
+const ownTake = (e: TimelineEvent, name?: string): Take | null => (e.source.kind === 'media' ? { assetId: e.source.assetId, start: sourceBase(e), ...(name ? { name } : {}), ...(e.subclip ? { subclip: true as const } : {}) } : null);
 
-/** An event playing take `t` instead: its media and its source position change; its keys, effects and timing do not. */
+/** An event playing take `t` instead: its media, its source position and whether that is a subclip change; its keys, effects and timing do not. */
 function playing<E extends TimelineEvent>(e: E, t: Take): E {
   if (e.source.kind !== 'media') return e;
-  return { ...e, source: { ...e.source, assetId: t.assetId }, sourceStart: t.start };
+  const { subclip: _s, ...rest } = e;
+  return { ...rest, source: { ...e.source, assetId: t.assetId }, sourceStart: t.start, ...(t.subclip ? { subclip: true } : {}) } as E;
 }
 
 /** Adds media as a take of each event (where its type fits), read from `start` (the event's own place when absent); `activate` plays it. */

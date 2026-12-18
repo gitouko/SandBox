@@ -1,4 +1,4 @@
-# Reference comparisons (0.2.7)
+# Reference comparisons (0.2.7, 0.2.8)
 
 `tests/e2e/compare_reference.py` measures how close SandBox's own frames and sound are to VEGAS
 renders of the same native projects. It is a measuring tool, not a test: it prints and writes
@@ -34,6 +34,18 @@ never committed, built into the app or redistributed.
   This is how the comparison lines the two up. It is **not** a correction SandBox applies to the
   project's audio: no event is moved by 44 ms, globally or otherwise.
 - `renders`: earlier SandBox renders, measured with `--old=NAME` beside the current engine.
+- `clipLead` (0.2.8, optional): the samples skipped at the start of the clip's sound, in place of what
+  binding it gives (Media Properties' *Sound starts at sample*). Used to read a render made by
+  SandBox 0.2.7 from its first sample, which nothing in that file says.
+
+## Generations (0.2.8)
+
+A fixture's `clip` may be a render of the project itself (TEOX¹ in place of TEOX's media, compared
+with VEGAS's TEOX²). Give both editors the **same** clip before comparing: with VEGAS's own TEOX¹ as
+the clip, SandBox's TEOX² and VEGAS's differ only in how each reads and draws; with SandBox's
+TEOX¹, also in what the first generation already made differently. The 0.2.8 fixtures were `teox1`
+(fredcrazy.mp4), `teox2v` (VEGAS's TEOX¹), `teox2s` (SandBox 0.2.7's TEOX¹) and `teox2s-lead0` (the
+same with `clipLead: 0`); their figures are in [status.md](status.md).
 
 ## How it measures
 

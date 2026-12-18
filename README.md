@@ -2,7 +2,14 @@
 
 SandBox is a free, open-source video editor that runs in your browser. It is made for YouTube Poops, YTPMVs and any other creative editing. You don't install anything or create an account. Your media is never uploaded: SandBox reads files straight from your computer and renders on your own machine.
 
-**Status: prototype (0.2.7).** It is a working editor, but some areas are still unfinished; see [Known limitations](#known-limitations).
+**Status: prototype (0.2.8).** It is a working editor, but some areas are still unfinished; see [Known limitations](#known-limitations).
+
+**New in 0.2.8:** a stabilization release, with no new features. A VEGAS project whose media you replace with a render of that same project, again and again, now reads its pictures and sound where VEGAS reads them:
+
+- MP4 renders state where their sound starts, so a render put back in as media is read from its first sample. Renders made by 0.2.7 do not say so: set *Sound starts at sample* to 0 in their Media Properties, or render them again.
+- Pictures whose place in their media lies a fraction of a microsecond before a frame show that frame, as in VEGAS.
+- Subclips don't loop: past the end of a shorter replacement they show and play nothing, as in VEGAS.
+- Re-evaluate Native Compatibility offers the first two corrections, and the subclip one with the project's `.veg`, for projects that earlier versions imported. Projects are saved in format 14.
 
 **New in 0.2.7:**
 
@@ -101,7 +108,7 @@ With `npm run dev` running, open `/tests/browser/effects.html` to compare your G
 ## Known limitations
 
 - The prototype targets desktop Chrome and Edge. Touch and mobile layouts are not designed yet.
-- Projects saved by 0.2.7 use project format 13, which older versions refuse to open (they say so); 0.2.7 opens older projects as they were and asks before saving over them.
+- Projects saved by 0.2.8 use project format 14, which older versions refuse to open (they say so); 0.2.8 opens older projects as they were and asks before saving over them.
 - VEGAS import is partial. The report says per item what was carried, what it rests on and what was kept without being processed: NewBlue's plug-ins, three unidentified ones, 3D motion, Master FX and automation. 0.2.7's transitions are drawn SandBox's way: no VEGAS render with them was available to compare. Projects from VEGAS 8 to Pro 15 and two from Pro 18 have been examined. About twenty effects, the timing, looping, framing and video levels were compared with VEGAS Pro 18's renders; the other effects follow published measurements or were built for VEGAS's controls, and say so. NewBlue's effects are not imitated.
 - MP3 renders need an encoder extension that is not installed; FLAC needs a browser that encodes it (headless Chrome here does not); WMV and AVI cannot be written in the browser.
 - Pitch shifting uses a phase vocoder: very short or percussive sounds smear somewhat, sounds lose up to about 1–2 dB, and very low notes shifted far can be up to about 10 cents off. Pitched events longer than 8 s are processed in 8 s pieces starting where you play, so a deep seek waits about as long as a short event does; the pieces are joined with 30 ms crossfades (export always waits for every piece). Pitch is per event (no pitch automation or formant control yet).

@@ -415,6 +415,14 @@ interface EventBase {
    * `start` on at the event's start.
    */
   takes?: Take[];
+  /**
+   * The event plays a VEGAS subclip (0.2.8): its file is never repeated for it, so where it reads
+   * before the file or past the end of the media now bound (as after Replace Media by a shorter
+   * file) it shows and plays nothing. Measured on a reversed subclip read 15 s past the end of a
+   * shorter replacement: black and silent in VEGAS's renders of two generations of a project, where
+   * looping media repeats for every other event. Forward subclips are read the same way (inferred).
+   */
+  subclip?: true;
   /** What an imported native project held for this event that SandBox keeps but does not interpret. */
   native?: NativeEventInfo;
 }
@@ -480,7 +488,7 @@ export const MAX_OFX_NUMBERS = 512;
 export const MAX_OFX_KEYS = 4096;
 
 /** An alternative take of an event (0.2.7). */
-export interface Take { assetId: Id; start: Ticks; name?: string }
+export interface Take { assetId: Id; start: Ticks; name?: string; /** The take plays a VEGAS subclip (`EventBase.subclip`). */ subclip?: true }
 export const MAX_TAKES = 64;
 
 export interface NativeEventInfo {
@@ -966,6 +974,22 @@ export function mediaTime(asset: Asset | undefined, s: Ticks): Ticks {
   if (period <= 0) return s;
   const r = s % period;
   return r < 0 ? r + period : r;
+}
+
+/** How long one repeat of the media is for event `e`: none for a subclip (0.2.8, `EventBase.subclip`). */
+export const eventLoopPeriod = (asset: Asset | undefined, e: TimelineEvent): Ticks => (e.subclip ? 0 : loopPeriod(asset));
+
+/** How long one repeat of the media's sound is for event `e`: none for a subclip. */
+export const eventSoundPeriod = (asset: Asset | undefined, e: TimelineEvent): Ticks => (e.subclip ? 0 : soundPeriod(asset));
+
+/**
+ * Where event `e` reads its media's picture at source time `s` (`mediaTime`), or null where it shows
+ * nothing: a subclip reads its file as it is, so before it or past its picture's end there is none.
+ */
+export function eventPictureTime(asset: Asset | undefined, e: TimelineEvent, s: Ticks): Ticks | null {
+  if (!e.subclip) return mediaTime(asset, s);
+  const end = asset?.video?.duration ?? asset?.duration ?? 0;
+  return s >= 0 && (end <= 0 || s < end) ? s : null;
 }
 
 /**

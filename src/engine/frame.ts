@@ -12,7 +12,7 @@
 
 import type { VideoSample } from 'mediabunny';
 import type { GeneratedSource, Project, TextStyle, VideoEvent } from '../core/model.ts';
-import { REVERSE_FRAME_BIAS, animTime, mediaTime, sourceSize, sourceTime, velocityOf } from '../core/model.ts';
+import { REVERSE_FRAME_BIAS, animTime, eventPictureTime, sourceSize, sourceTime, velocityOf } from '../core/model.ts';
 import { velocityAt } from '../core/velocity.ts';
 import { effectAt, type Effect, type EffectClock } from '../core/effects.ts';
 import { flickerFrames } from '../core/effects026.ts';
@@ -144,7 +144,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const asset = p.assets[e.source.assetId];
     // Media FX (0.2.1): the entry's own chain, at the media time this event reads, before the event's chain and Pan/Crop.
     if (asset?.effects?.length) {
-      const mt = mediaTime(asset, sourceTime(e, now));
+      const mt = eventPictureTime(asset, e, sourceTime(e, now)) ?? sourceTime(e, now);
       base.pre = [...asset.effects.map((fx) => effectAt(fx, mt, clock(mt, now))), ...base.pre];
     }
     const media = library.get(e.source.assetId);
@@ -164,7 +164,10 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
       if (strict) throw new RenderError(`${name}: this browser cannot decode its video (needed at ${at()}).`);
       return null;
     }
-    const seconds = ticksToSeconds(mediaTime(asset, sourceTime(e, now) - (e.reverse ? REVERSE_FRAME_BIAS : 0)));
+    const read = eventPictureTime(asset, e, sourceTime(e, now) - (e.reverse ? REVERSE_FRAME_BIAS : 0));
+    // A subclip past the end of its file shows nothing there (`EventBase.subclip`).
+    if (read === null) return null;
+    const seconds = ticksToSeconds(read);
     let sample: VideoSample | null;
     try {
       const got = until !== null ? await frames.exact(asset.id, seconds, `${channel}${lane}`, batch) : mode === 'exact' ? await frames.exact(asset.id, seconds, channel, batch) : await frames.sequential(e.id, asset.id, seconds);

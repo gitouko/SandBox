@@ -16,7 +16,7 @@ import type { App } from '../app.ts';
 import type { Id, Project, TextStyle, VideoEvent } from '../core/model.ts';
 import { generatePixel, generatorParamsAt, type GeneratorKind } from '../core/generators.ts';
 import type { Params } from '../core/params.ts';
-import { findEvent, mediaTime, sourceSize } from '../core/model.ts';
+import { REVERSE_FRAME_BIAS, eventPictureTime, findEvent, sourceSize, sourceTime } from '../core/model.ts';
 import { updateEvent } from '../core/edit.ts';
 import { withPivot, defaultPanCrop, panAt, writePanAt, type PanState } from '../core/pancrop.ts';
 import { ticksToSeconds } from '../core/time.ts';
@@ -416,7 +416,15 @@ export class PanCropEditor {
     const assetId = e.source.assetId;
     const media = this.app.library.get(assetId);
     if (!media?.video) return;
-    const seconds = ticksToSeconds(mediaTime(this.app.project.assets[assetId], at));
+    // `at` is animation time; the picture is read on the source clock, as the preview reads it.
+    const read = eventPictureTime(this.app.project.assets[assetId], e, sourceTime(e, e.start + at - e.offset) - (e.reverse ? REVERSE_FRAME_BIAS : 0));
+    if (read === null) {
+      // A subclip past the end of its file shows no picture there.
+      this.frameRequest = '';
+      if (this.frame) { this.frame.bmp.close(); this.frame = null; this.requestDraw(); }
+      return;
+    }
+    const seconds = ticksToSeconds(read);
     const key = `${assetId}#${this.app.library.generation(assetId)}@${seconds}`;
     if (key === this.frameRequest) return;
     this.frameRequest = key;

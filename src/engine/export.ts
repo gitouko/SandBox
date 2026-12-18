@@ -23,7 +23,7 @@
 
 import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, FlacOutputFormat, Mp4OutputFormat, Output, StreamTarget, WavOutputFormat, WebMOutputFormat, canEncodeAudio, canEncodeVideo, type StreamTargetChunk, type Target } from 'mediabunny';
 import type { Project } from '../core/model.ts';
-import { projectEnd } from '../core/model.ts';
+import { VEGAS_AAC_LEAD, projectEnd } from '../core/model.ts';
 import { audibleTracks, videoLayers } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, ceilToFrame, frameAt, frameStart, nominalFrameTicks, rateToFps, type Rate, type Ticks } from '../core/time.ts';
 import { outputBox, outputFrames, outputProblem, type OutputPicture } from '../core/output.ts';
@@ -72,6 +72,83 @@ export interface ExportPlan {
   picture?: OutputPicture;
   /** Render only this range of the timeline [start, end) in ticks (see `renderRange`). */
   range?: [Ticks, Ticks];
+  /**
+   * Silent samples the file's sound starts with, before the project's first (0.2.8, `leadInFor`); the
+   * container states them (an edit list), so players and SandBox start at the project's first sample.
+   */
+  leadIn?: number;
+}
+
+/**
+ * The silence a rendered sound in `codec` starts with (0.2.8): for AAC, as much as makes VEGAS's own
+ * (`VEGAS_AAC_LEAD`) together with what the browser's encoder puts first itself (`priming`, see
+ * `encoderPriming`). VEGAS reads AAC from that sample on wherever a file does not say where its sound
+ * starts, its own renders carry exactly that much, and the file's edit list says so to every reader that
+ * looks (SandBox, players). Some browsers' encoders put nothing first (the owner's 0.2.7 render, from
+ * Chrome on Windows, starts its sound at sample 0 and states nothing), which put such a render 44 ms
+ * early each time it was used again as media. Other codecs state their own start already.
+ */
+export const leadInFor = (codec: ExportPlan['audioCodec'], priming = 0): number => (codec === 'aac' ? Math.max(0, VEGAS_AAC_LEAD - Math.max(0, priming)) : 0);
+
+const primings = new Map<string, Promise<number>>();
+/**
+ * Samples the browser's encoder puts before what it is given, measured as Mediabunny 1.66.5 measures
+ * it before it states it in the file (an impulse at sample 4096 of 8192, mono at 48 kHz, through the
+ * encoder and its decoder: where the peak comes out, plus the first packet's own timestamp). Kept per
+ * codec for the session; a failed measurement is not kept.
+ */
+export function encoderPriming(codec: 'aac' | 'opus'): Promise<number> {
+  let p = primings.get(codec);
+  if (!p) {
+    p = measurePriming(codec);
+    primings.set(codec, p);
+    p.catch(() => primings.delete(codec));
+  }
+  return p;
+}
+
+async function measurePriming(codec: 'aac' | 'opus'): Promise<number> {
+  const sampleRate = 48000;
+  const impulse = 4096;
+  const config: AudioEncoderConfig = codec === 'aac'
+    ? { codec: 'mp4a.40.2', numberOfChannels: 1, sampleRate, aac: { format: 'aac' } } as AudioEncoderConfig
+    : { codec: 'opus', numberOfChannels: 1, sampleRate, opus: { format: 'opus' } } as AudioEncoderConfig;
+  const chunks: EncodedAudioChunk[] = [];
+  let described: AudioDecoderConfig | null = null;
+  let failed: unknown = null;
+  let peak = -Infinity;
+  let at = -1;
+  let decoded = 0;
+  const encoder = new AudioEncoder({ output: (c, meta) => { if (meta?.decoderConfig) described ??= meta.decoderConfig; chunks.push(c); }, error: (e) => { failed ??= e; } });
+  const decoder = new AudioDecoder({
+    output: (d) => {
+      const v = new Float32Array(d.numberOfFrames);
+      d.copyTo(v, { planeIndex: 0, format: 'f32-planar' });
+      d.close();
+      for (let i = 0; i < v.length; i++) if (v[i] > peak) { peak = v[i]; at = decoded + i; }
+      decoded += v.length;
+    },
+    error: (e) => { failed ??= e; },
+  });
+  try {
+    encoder.configure(config);
+    const data = new Float32Array(2 * impulse);
+    data[impulse] = 1;
+    const input = new AudioData({ data, format: 'f32-planar', numberOfChannels: 1, numberOfFrames: data.length, sampleRate, timestamp: 0 });
+    encoder.encode(input);
+    input.close();
+    await encoder.flush();
+    if (!described || !chunks.length) throw new Error('the encoder gave nothing back');
+    decoder.configure(described);
+    for (const c of chunks) decoder.decode(c);
+    await decoder.flush();
+  } finally {
+    if (encoder.state !== 'closed') encoder.close();
+    if (decoder.state !== 'closed') decoder.close();
+  }
+  if (failed) throw failed;
+  if (at < 0) throw new Error('no impulse came back');
+  return at - impulse + Math.round((chunks[0].timestamp / 1e6) * sampleRate);
 }
 
 export interface RenderRange {
@@ -152,7 +229,9 @@ export async function planExport(p: Project, container: Container, picture?: Out
     audioCodec = 'opus';
     if (container === 'mp4') notes.push('This browser has no AAC encoder, so the MP4 uses Opus audio. Most modern players accept it; some older ones (and QuickTime) do not.');
   } else notes.push('This browser cannot encode AAC or Opus audio; the file will have no sound.');
-  return { container, videoCodec, audioCodec, videoBitrate, audioBitrate, notes, ...(picture ? { picture } : {}) };
+  // Measured where it is needed only; without a measurement the encoder is taken to put nothing first.
+  const leadIn = audioCodec === 'aac' ? leadInFor(audioCodec, await encoderPriming('aac').catch(() => 0)) : 0;
+  return { container, videoCodec, audioCodec, videoBitrate, audioBitrate, notes, ...(picture ? { picture } : {}), ...(leadIn ? { leadIn } : {}) };
 }
 
 export interface ExportProgress {
@@ -319,6 +398,15 @@ export async function runExport(
     const aborted = () => { if (signal.aborted) throw new DOMException('Export canceled', 'AbortError'); };
     aborted();
     await output.start();
+    // The stated silence before the first sample (`leadIn`): timestamps before zero, which the edit list cuts off.
+    if (audio && plan.leadIn) {
+      const silence = new AudioSample({ data: new Float32Array(plan.leadIn * 2), format: 'f32-planar', numberOfChannels: 2, sampleRate, timestamp: -plan.leadIn / sampleRate });
+      try {
+        await audio.add(silence);
+      } finally {
+        silence.close();
+      }
+    }
     if (!video || !compositor || !frames) {
       // Audio only: a second at a time, progress counted in frames of the same range.
       for (let t = r.start; t < r.end; t += TICKS_PER_SECOND) {

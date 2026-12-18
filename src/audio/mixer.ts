@@ -34,7 +34,7 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
-import { isRetimed, soundPeriod, sourceTime } from '../core/model.ts';
+import { eventSoundPeriod, isRetimed, sourceTime } from '../core/model.ts';
 import { audibleTracks, audioFadeGain, audioFadeWindows, audioParts, eventFades, eventsInRange, type Fades } from '../core/timeline.ts';
 import { withTempo } from '../core/tempo.ts';
 import { activeChain, applyAudioChain, chainAhead, chainHistory, panCenterIsIdentity, panInto, statefulChain, type AudioEffect } from '../core/audioEffects.ts';
@@ -180,7 +180,7 @@ export function neededAudio(p: Project, pcm: PcmCache, t0: Ticks, t1: Ticks): Ne
     const b = sourceTime(e, Math.min(r1 + past, e.start + e.length + past));
     let [s0, s1] = a <= b ? [a, b] : [b, a + 1];
     const asset = p.assets[e.source.assetId];
-    const d = soundPeriod(asset);
+    const d = eventSoundPeriod(asset, e);
     if (d > 0) {
       const w0 = ((s0 % d) + d) % d;
       // Within one pass through the file: that part; across a wrap: the whole file.
@@ -326,7 +326,7 @@ function mixEvent(p: Project, pcm: PcmCache, pitch: PitchCache | null, fx: Event
   const cut = sameRate && speed === 1 ? 0.5 : (CUTOFF * Math.min(1, sr / rate)) / speed;
   const table = kernel(cut);
   const asset = p.assets[assetId];
-  const loop = run ? 0 : soundPeriod(asset);
+  const loop = run ? 0 : eventSoundPeriod(asset, e);
   // A run starts at its own first sample; the file's sound starts after its encoder's silence.
   const shift = run ? run.i0 : -(asset?.audio?.lead ?? 0);
   let cached: ReturnType<PcmCache['chunkAt']> = null;

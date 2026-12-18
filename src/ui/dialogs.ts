@@ -766,7 +766,7 @@ export function eventPropertiesDialog(app: App): void {
     offset.set(ticksToFrames(e.offset, rate()));
     const limit = sourceLimit(app.viewProject, e);
     timingNote.textContent = single
-      ? `${group.size > 1 ? `Linked: ${group.size} events change together. ` : ''}${Number.isFinite(limit) ? `Source length ${formatTimecode(limit, rate())}.` : e.source.kind === 'media' && app.project.assets[e.source.assetId]?.loop ? 'The source loops, so the event may run past its end.' : ''}`
+      ? `${group.size > 1 ? `Linked: ${group.size} events change together. ` : ''}${Number.isFinite(limit) ? `Source length ${formatTimecode(limit, rate())}.` : e.source.kind === 'media' && app.project.assets[e.source.assetId]?.loop ? (e.subclip ? 'The source loops, but not for this subclip: past the end of its file it shows and plays nothing, as in VEGAS.' : 'The source loops, so the event may run past its end.') : ''}`
       : 'Timing applies to one event (and its group) at a time; select a single event to edit it.';
     const videos = sel.filter((x): x is VideoEvent => x.type === 'video');
     const audios = sel.filter((x): x is AudioEvent => x.type === 'audio');

@@ -25,22 +25,25 @@
  * Composite point, transitions SandBox now draws (with their progress envelopes), regions'
  * lengths, alternative takes, and generated media SandBox now makes. The Missing plug-ins policy
  * is never changed here: it stays the person's choice in Project Properties.
+ *
+ * 0.2.8 adds: places in the media pictures start from that lie a fraction of a microsecond before
+ * the frame they stand for (from the project itself), and events that play a subclip (from the file).
  */
 
-import { VEGAS_AAC_LEAD, sourceTime, type Asset, type Marker, type Take, type AudioEvent, type Id, type NativeRecord, type Project, type TimelineEvent, type Track, type VideoEvent } from '../model.ts';
+import { VEGAS_AAC_LEAD, isRetimed, sourceBase, sourceTime, withClock, type Asset, type Marker, type Take, type AudioEvent, type Id, type NativeRecord, type Project, type TimelineEvent, type Track, type VideoEvent } from '../model.ts';
 import { currentKind, isRetired } from '../effects.ts';
 import { REVISED_AUDIO, isRevisedAudio, type AudioEffect } from '../audioEffects.ts';
 import type { Channels, Params, ParamValue } from '../params.ts';
 import { TICKS_PER_SECOND, snapToFrame, type Ticks } from '../time.ts';
 import { videoFxIdentity } from './catalog.ts';
-import { EDGE_UNITS, unitsToTicks } from './import.ts';
+import { EDGE_UNITS, frameAligned, unitsToTicks } from './import.ts';
 import { fromRecord, mapAudioFx, mapVideoFx, type MapNote } from './nativeFx.ts';
 import { readingOf } from './summary.ts';
 import { TRANSITION_INFO } from '../transitions.ts';
 
 const TRANSITION_NAMES: Record<string, string> = Object.fromEntries(Object.entries(TRANSITION_INFO).map(([k, v]) => [k, v.name]));
 
-export type RevisionPart = 'effects' | 'levels' | 'framing' | 'edges' | 'sound' | 'timing' | 'velocity' | 'resample' | 'curves'
+export type RevisionPart = 'effects' | 'levels' | 'framing' | 'edges' | 'places' | 'sound' | 'subclips' | 'timing' | 'velocity' | 'resample' | 'curves'
   | 'placement' | 'pancrop' | 'trackfx' | 'transitions' | 'regions' | 'takes' | 'generators';
 export const REVISION_PARTS: readonly { id: RevisionPart; label: string; help: string; file?: boolean }[] = [
   { id: 'effects', label: 'Corrected effects', help: 'TV Simulator, Newsprint, Film Effects, Pitch Shift and the other effects whose processing was corrected, with the settings the native project gives them' },
@@ -48,7 +51,9 @@ export const REVISION_PARTS: readonly { id: RevisionPart; label: string; help: s
   { id: 'framing', label: 'Framing of replaced media', help: 'Pan/Crop follows the shape of the media now in its place, as VEGAS\'s does, with Maintain aspect ratio and without' },
   { id: 'placement', label: 'How pictures get into the frame', help: 'Edges on the pixels VEGAS\'s scaler puts them on, nearly matching media filling the frame (Adjust source media), effects after Pan/Crop on its box\'s area. A setting in Project Properties' },
   { id: 'edges', label: 'Pictures a few microseconds off their frame', help: 'Events placed one after another add up the rounding of their lengths; VEGAS shows them on the frame they stand for, earlier versions one frame later' },
+  { id: 'places', label: 'Places in the media a fraction of a microsecond off their frame', help: 'Where a picture starts reading its media, stored a little before a frame after splits and slips: VEGAS reads the frame from that boundary on, earlier versions the frame before it (seen with media of the project\'s own frame rate, such as a render of the project put back in)' },
   { id: 'sound', label: 'Loops and the start of AAC sound', help: 'Looping media repeats by its picture\'s length (its sound by whole samples, as VEGAS repeats it), and AAC sound starts as far into its file as VEGAS starts it' },
+  { id: 'subclips', label: 'Subclips past the end of shorter media', help: 'Events that play a subclip do not repeat looping media: past the end of a shorter replacement they show and play nothing, as in VEGAS, where earlier versions went round the file again', file: true },
   { id: 'timing', label: 'Source positions of events with a playback rate', help: 'The place in the media where VEGAS starts them', file: true },
   { id: 'velocity', label: 'Velocity envelopes', help: 'Events whose speed follows an envelope', file: true },
   { id: 'resample', label: 'Smart resample', help: 'Frames mixed as VEGAS mixes them, with each event\'s own switch; events that did not come from the file stay as they are', file: true },
@@ -215,7 +220,33 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     return (q.sourceStart ?? q.offset) + Math.round(unitsToTicks(BigInt(q.native.take.offset)) * (rate - 1));
   };
 
-  const reviseEvent = (e: TimelineEvent): TimelineEvent => {
+  /**
+   * How far 0.2.8's import moves a picture's take offset onto its frame (`EDGE_UNITS`) beyond what
+   * earlier imports did (one unit): its animation clock moves so much, and an event's source at normal
+   * speed with it. Null where the project does not keep the take (imports before 0.2.6).
+   */
+  const placeShift = (e: TimelineEvent): Ticks | null => {
+    const raw = e.type === 'video' ? e.native?.take?.offset : undefined;
+    if (raw === undefined) return null;
+    const u = BigInt(raw);
+    return frameAligned(u, p.settings.rate, EDGE_UNITS) - frameAligned(u, p.settings.rate);
+  };
+  /**
+   * The shift the `places` part still owes this event's source clock: a picture at rate 1, forward, that
+   * an earlier version imported (the source start its import recorded is the one-unit reading), whose
+   * source clock is still the one the import made (the animation clock; with a velocity envelope, equal
+   * to it as imported). Every piece of a split gets the same shift, so a split chain stays one; an event
+   * that 0.2.8 imported owes nothing.
+   */
+  const sourceShift = (e: TimelineEvent): Ticks => {
+    if (e.type !== 'video' || e.source.kind !== 'media' || (e.rate ?? 1) !== 1 || e.reverse) return 0;
+    if (e.sourceStart !== undefined && !(e.velocity?.length && e.sourceStart === e.offset)) return 0;
+    const d = placeShift(e);
+    if (!d) return 0;
+    return e.native!.take!.start === frameAligned(BigInt(e.native!.take!.offset), p.settings.rate) ? d : 0;
+  };
+
+  const reviseEvent = (e: TimelineEvent, track: Track): TimelineEvent => {
     let out = e;
     const q = e.native?.id ? natives.get(e.native.id) : undefined;
     if (opts.original && e.native?.id) { if (q) matched.events++; else if (q === null) matched.ambiguous++; else matched.missing++; }
@@ -238,6 +269,30 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
         out = { ...rest, start, length: end - start, ...(fadeIn === undefined || tiny(fadeIn) ? {} : { fadeIn }), ...(fadeOut === undefined || tiny(fadeOut) ? {} : { fadeOut }) } as VideoEvent;
       }
     }
+    // 0.2.8: the place a picture starts from, as the import now reads it (`EDGE_UNITS`). Only the source
+    // clock moves, so keyframes stay exactly where they were.
+    if (out.type === 'video' && out.native?.id && out.source.kind === 'media' && on('places')) {
+      const shift = sourceShift(out);
+      // Projects that do not keep the take (before 0.2.6): by the place itself, for an event no split joins.
+      const unkept = placeShift(out) === null && !isRetimed(out) && out.sourceStart === undefined && !out.continues && !track.events.some((x) => x.continues && x.start === out.start + out.length);
+      const s = sourceBase(out);
+      const f = snapToFrame(s, p.settings.rate);
+      const to = shift ? s + shift : unkept && f !== s && Math.abs(f - s) <= EDGE ? f : s;
+      // Other takes of an event at normal speed are read from their own places the same way.
+      const takes = !isRetimed(out) && out.takes?.some((t) => { const g = snapToFrame(t.start, p.settings.rate); return g !== t.start && Math.abs(g - t.start) <= EDGE; })
+        ? out.takes.map((t) => { const g = snapToFrame(t.start, p.settings.rate); return g !== t.start && Math.abs(g - t.start) <= EDGE ? { ...t, start: g } : t; }) : null;
+      if (to !== s || takes) {
+        did('places', 'Events');
+        out = withClock({ ...out, ...(to !== s ? { sourceStart: to } : {}), ...(takes ? { takes } : {}) });
+      }
+    }
+    // 0.2.8: events that play a subclip, from the file (the project does not say which they are), where
+    // the event still plays what it was imported with (no take was switched).
+    if (q?.subclip && !out.subclip && on('subclips') && out.source.kind === 'media' && q.source.kind === 'media' && !!out.reverse === !!q.reverse && !out.takes?.length
+      && p.assets[out.source.assetId]?.origin !== undefined && p.assets[out.source.assetId]?.origin === opts.original?.assets[q.source.assetId]?.origin) {
+      did('subclips', 'Events');
+      out = { ...out, subclip: true };
+    }
     if (out.type === 'video' && on('framing')) {
       const pc = out.panCrop;
       if (pc.ref && !pc.fit && out.native?.id) {
@@ -254,16 +309,25 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     const has = e.type === 'video' ? e.velocity : undefined;
     let out = e;
     if (moves || curve) {
-      const at = e.offset - q.offset;
       const { velocity: _v, ...flat } = q as VideoEvent;
       const first = { ...flat, sourceStart: firstStart(q) } as TimelineEvent;
-      const was = sourceTime(first, q.start + at);
       const want = (curve || has ? q : { ...flat, sourceStart: q.sourceStart }) as TimelineEvent;
-      // Without the timing part an envelope starts where the event is read now.
-      const now = sourceTime(moves || (q.rate ?? 1) === 1 ? want : ({ ...want, sourceStart: firstStart(q) } as TimelineEvent), q.start + at);
       const own = sourceTime(e, e.start);
+      // The source the shift of the places part (0.2.8) brings this event to, which is that part's to make.
+      const shift = sourceShift(e);
+      const reading = (at: Ticks) => {
+        // Without the timing part an envelope starts where the event is read now.
+        const now = sourceTime(moves || (q.rate ?? 1) === 1 ? want : ({ ...want, sourceStart: firstStart(q) } as TimelineEvent), q.start + at);
+        return { at, now, off: Math.min(Math.abs(own - now), shift ? Math.abs(own + shift - now) : Infinity) };
+      };
+      // 0.2.8's import may put a picture's animation clock up to 20 µs from where an earlier one did: the
+      // event lies at the place of whichever of the two imports made it.
+      const a = reading(e.offset - q.offset);
+      const d = placeShift(e) ?? 0;
+      const { at, now, off } = d ? [a, reading(e.offset + d - q.offset)].reduce((x, y) => (y.off < x.off ? y : x)) : a;
+      const was = sourceTime(first, q.start + at);
       const alike = (e.rate ?? 1) === (q.rate ?? 1) && !!e.reverse === !!q.reverse && (!has || same(has.map((k) => [k.time, k.value]), q.type === 'video' ? q.velocity?.map((k) => [k.time, k.value]) : undefined));
-      const placed = Math.abs(own - now) <= 2 && (!curve || !!has);
+      const placed = off <= 2 && (!curve || !!has);
       if (!placed) {
         if (!alike || Math.abs(own - was) > frame) left(curve && !has ? 'velocity' : 'timing');
         else {
@@ -347,7 +411,7 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
 
   const mapList = <T>(list: T[], f: (x: T) => T): T[] => { const next = list.map(f); return next.some((x, i) => x !== list[i]) ? next : list; };
   let tracks = mapList(p.tracks, (t): Track => {
-    const events = mapList(t.events, reviseEvent);
+    const events = mapList(t.events, (e) => reviseEvent(e, t));
     let out = events === t.events ? t : { ...t, events };
     const chain = t.type === 'video' ? t.videoEffects : t.audioEffects;
     if (chain?.length && t.native?.records?.length) {

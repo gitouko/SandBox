@@ -6,7 +6,7 @@
 
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, animTime, entryName, eventEnd, findEvent, loopPeriod, markerEnd, minEventLength, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
+import { AUDIO_CHANNELS, animTime, entryName, eventEnd, findEvent, eventLoopPeriod, markerEnd, minEventLength, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
 import { waveRange } from '../media/peaks.ts';
 import { isNeutralMotion } from '../core/motion.ts';
 import { rippleMove, rippleTrim } from '../core/ripple.ts';
@@ -2348,7 +2348,7 @@ export class TimelineView {
     }
     // Loop boundaries of looping media: where the source wraps to the file's start.
     // Placed through the source clock, so retimed and reversed events mark where they really wrap.
-    const period = loopPeriod(asset ?? undefined);
+    const period = eventLoopPeriod(asset ?? undefined, e);
     if (period > 0) {
       g.fillStyle = 'rgba(229,231,234,0.55)';
       const [lo, hi] = sourceRange(e);
