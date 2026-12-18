@@ -35,7 +35,7 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
-import { eventEnd, isRetimed, loopPeriod, sourceBase } from '../core/model.ts';
+import { eventEnd, isRetimed, soundPeriod, sourceBase } from '../core/model.ts';
 import { audioParts } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, type Ticks } from '../core/time.ts';
 import type { MediaLibrary } from '../media/library.ts';
@@ -254,7 +254,7 @@ export class PitchCache {
     const nt = TICKS_PER_SECOND / rate;
     const i0 = Math.ceil(spec.s0 / nt);
     const n = Math.max(0, Math.ceil(spec.s1 / nt) - i0);
-    const loop = loopPeriod(asset);
+    const loop = soundPeriod(asset);
     const lead = asset?.audio?.lead ?? 0;
     const generation = this.library.generation(spec.assetId);
     const speed = spec.speed ?? 1;

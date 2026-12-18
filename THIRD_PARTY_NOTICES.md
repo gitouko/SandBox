@@ -48,6 +48,19 @@ SandBox is GPL-3.0-or-later too, so this code may be part of it under the same l
 | `crates/timeline/src/audio_fx.rs` | controls, ranges, 375 factory presets | Names and values (VEGAS's own, as BananaV lists them) | — | every preset in range |
 | `crates/timeline/src/veg/audio.rs` | reading their records in `.veg` files | Layouts | — | no project here has one: reported as inferred |
 
+### BananaV in 0.2.7
+
+Same source, revision and license as above (`b90f41337eba58b8db03ee62f15e49c3faadf15e`, GPL-3.0-or-later, the BananaV authors). Rewritten in TypeScript and GLSL; no file was copied whole. Not used, as before: its editor, its GL Transitions shaders, its fonts, its lens list, ACES, and its noise tables (`PERM`, `GRADIENTS`, which are VEGAS's own data): Noise Texture draws with SandBox's own hash noise.
+
+| BananaV (upstream path) | Destination in SandBox | What was taken | Adaptations | Independent verification here |
+|---|---|---|---|---|
+| `crates/effects/src/scene_rotation.rs`, `stabilization_360.rs` (`turn_of`, `direction`, `place`, `eye`) | `src/core/effects026.ts` (`sphereTurn`), `src/render/shaders026.ts` | The order of the turns (`(Rx · Ry) · Rz`, y's angle reversed), the equirectangular directions, stereoscopic halves | Sampling at pixel centres through SandBox's sampler | `check_effects.py`: GPU against CPU (3 rows); `tests/v027.test.ts` (no turn is no pass; half a turn shows the edges in the middle) |
+| `crates/effects/src/stitching.rs` (`Settings::make`, `card_table`, `project`, `read`, `mixed`, `stitched`, `presets`) | `src/core/effects026.ts` (`stitch`), `src/render/shaders026.ts`, `src/core/effects026Info.ts`, `src/core/components026.ts` | The lens projection, the overlap's reach and Y′UV mix, the vignetting power, the orientation order, the five cameras' presets (VEGAS's values as BananaV lists them) | Top-down rows; the seam at exactly 180° is read from the back lens in any precision | `check_effects.py` (7 rows, every preset); no VEGAS render of it exists here |
+| `crates/mixer/src/fx/modulation.rs` (chorus stages, wah all-pass) | `src/core/audioFx027.ts` (`applyChorus2`, `applyFlange2`) | Further chorus stages in series and their period ratios; the flanger's wah-wah all-pass | The first stage's delay, depth, levels and the oscillators' start were measured on the owner's VEGAS render of CoolVEGReplace and replace BananaV's where they differ | Correlation with VEGAS's render: Flange seconds 16–19 0.08 → 0.76–0.87; ExpressFX Chorus onset 28.0 ms measured |
+| `crates/ui-egui/src/veg_ui.rs`, `crates/effects/src/transitions/*.rs` (parameter tables only) | `src/core/transitions027.ts` (`INFO_027`), `src/core/transitionPresets027.ts`, `src/core/veg/nativeTransitions.ts` | Names, ranges and factory presets of VEGAS's transitions; the order of their choices in `.veg` records | The drawing is SandBox's own (CPU reference and GLSL); Flash, Cross Effect and Gradient Wipe's presets are SandBox's | Every preset in range (`tests/v027.test.ts`); 119 GPU-against-CPU rows; each kind in a rendered MP4 (`check_v027.py`); not compared with VEGAS's frames (no render with them here) |
+| `crates/effects/src/generators.rs`, `noise_texture.rs`, `color_gradient.rs`, `credit_roll.rs` (parameter tables only; not `noise_tables.rs`) | `src/core/generators027.ts`, `src/core/veg/generated.ts` | Names, ranges and presets; native parameter names | The noise itself is SandBox's (see above) | Presets in range; GPU against CPU; rendered in `check_v027.py` |
+| `crates/timeline/src/pancrop.rs`, `model.rs` (Adjust source media's 3 % `adjust_factor`, the smoothness spline) | `src/core/pancrop.ts` | The 3 % tolerance and the path spline | The tolerance's crop was fitted on X Goes Crazy's render (624 × 352 in 16:9: its first 351 rows) | XGC 480 × 270: fitted mapping 38.3 dB against 32.6 cropped centrally |
+
 ## Engineering references (no code included)
 
 ### BananaV

@@ -51,7 +51,14 @@ test('Sizes and rates an encoder cannot take are refused with a reason', () => {
   assert.match(outputProblem({ width: 1281, height: 720, rate: NTSC, fit: 'letterbox' })!, /even/);
   assert.match(outputProblem({ width: 4, height: 720, rate: NTSC, fit: 'letterbox' })!, /Width must be between/);
   assert.match(outputProblem({ width: 1280, height: 720, rate: { num: 0, den: 1 }, fit: 'letterbox' })!, /rate/);
-  for (const b of BUILT_IN_OUTPUTS) assert.equal(outputProblem(b.picture!), null, b.name);
+  for (const b of BUILT_IN_OUTPUTS.filter((x) => x.container === 'mp4')) assert.equal(outputProblem(b.picture!), null, b.name);
+  // 0.2.7: VEGAS's WAV templates, audio only, by their bits a sample.
+  assert.deepEqual(BUILT_IN_OUTPUTS.filter((x) => x.container === 'wav').map((x) => [x.picture, x.wavBits ?? 16]), [[undefined, 16], [undefined, 24], [undefined, 32]]);
+});
+
+test('Kept WAV setups keep 24 and 32 bits; anything else is 16', () => {
+  assert.deepEqual(validSetups([{ name: 'W24', container: 'wav', wavBits: 24 }, { name: 'W32', container: 'wav', wavBits: 32 }, { name: 'W8', container: 'wav', wavBits: 8 }, { name: 'Wx', container: 'wav', wavBits: '24' }]),
+    [{ name: 'W24', container: 'wav', wavBits: 24 }, { name: 'W32', container: 'wav', wavBits: 32 }, { name: 'W8', container: 'wav' }, { name: 'Wx', container: 'wav' }]);
 });
 
 test('Kept setups are read as untrusted data', () => {

@@ -63,6 +63,7 @@ export interface MapNote {
 export type SandboxVideoKind = Extract<EffectKind, 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize-2' | 'bump-map-2' | 'gaussian-blur' | 'linear-blur'
   | 'cookie-cutter-2' | 'radial-pixelate' | 'unsharp-mask-2' | 'pixelate' | 'glow' | 'color-corrector-secondary' | 'sepia' | 'lens-flare-2' | 'border-2'
   | 'picture-in-picture' | 'starburst-2' | 'newsprint-2' | 'crop' | 'levels-2' | 'brightness-contrast' | 'chroma-keyer-2' | 'channel-blend' | 'black-white' | 'chroma-blur' | 'sharpen-2' | 'radial-blur' | 'color-corrector-2'
+  | 'scene-rotation' | 'stitching'
   | 'add-noise' | 'black-bar-fill' | 'black-restore' | 'broadcast-colors' | 'color-balance' | 'defocus' | 'fill-light' | 'lab-adjust' | 'mask-generator' | 'median' | 'min-max' | 'quick-blur' | 'saturation-adjust' | 'timecode' | 'white-balance'
   | LegacyKind>;
 
@@ -221,6 +222,10 @@ const NAMED: Partial<Record<SandboxVideoKind, Record<string, Rule>>> = {
   'add-noise': { noiselevel: scalar('level'), monochromatic: flag('monochromatic'), gaussiannoise: flag('gaussian'), animate: flag('animate') },
   'black-bar-fill': { foregroundlocation: point('location'), foregroundscale: scalar('scale'), shadowblur: scalar('shadow'), backgroundlocation: point('backLocation'), backgroundscale: scalar('backScale'), backgroundblur: scalar('blur') },
   'black-restore': { threshold: scalar('threshold') },
+  // 0.2.7, by the names BananaV gives VEGAS's settings.
+  'scene-rotation': { xangle: scalar('xAngle'), yangle: scalar('yAngle'), zangle: scalar('zAngle'), stereo: choice('stereo', ['none', 'top-bottom', 'side-by-side']) },
+  stitching: { fov: scalar('fov'), orientleft: choice('orientLeft', ['0', '-90', '180', '90']), orientright: choice('orientRight', ['0', '-90', '180', '90']), falloffuse: flag('falloffUse'),
+    fallofffactor: scalar('falloffFactor'), falloffrange: scalar('falloffRange'), center: scalar('center'), narrowing: scalar('narrowing'), rotation: scalar('rotation') },
   'broadcast-colors': { lumamin: scalar('lumaMin'), lumaminsmoothness: scalar('lumaMinSmooth'), lumamax: scalar('lumaMax'), lumamaxsmoothness: scalar('lumaMaxSmooth'), chromamax: scalar('chromaMax'), chromasmoothness: scalar('chromaSmooth'), chromamaxsmoothness: scalar('chromaSmooth'),
     compositemin: scalar('compositeMin'), compositeminsmoothness: scalar('compositeMinSmooth'), compositemax: scalar('compositeMax'), compositemaxsmoothness: scalar('compositeMaxSmooth'), setup: flag('setup'), '75iresetup': flag('setup'), ire75setup: flag('setup'), studiorgb: flag('studio'), studiorgb16to235: flag('studio') },
   'color-balance': { red: scalar('red'), green: scalar('green'), blue: scalar('blue'), type: choice('type', ['highlights', 'midtones', 'shadow']), preserveluminosity: flag('preserve') },
@@ -337,8 +342,8 @@ export function mapVideoFx(fx: NativeFx, kind: SandboxVideoKind, notes: MapNote[
 /**
  * Color Curves' keyframes (0.2.6): each key holds the whole record, so its four curves become four
  * channels on the same times; a curve that is the same at every key stays an ordinary value. How
- * VEGAS moves between curves with different numbers of points is not known from a render, so this
- * is reported as inferred; keys that do not decode leave the ordinary curves, and the record keeps
+ * VEGAS moves between curves of different numbers of points was measured for one pair (`mixCurves`),
+ * so this is reported as inferred; keys that do not decode leave the ordinary curves, and the record keeps
  * them.
  */
 function animateCurves(fx: NativeFx, params: Params, anim: Channels, notes: MapNote[]): void {
@@ -356,10 +361,10 @@ function animateCurves(fx: NativeFx, params: Params, anim: Channels, notes: MapN
     params[id] = values[0];
     if (values.every((v) => JSON.stringify(v) === JSON.stringify(values[0]))) return;
     moving = true;
-    anim[id] = keys.map((k, i) => ({ time: k.time, interp: ofxInterp(k.interp).interp, value: values[i] }));
+    anim[id] = keys.map((k, i) => ({ time: k.time, interp: ofxInterp(k.interp).interp, value: values[i], handles: 'share' }));
   });
   if (keys.some((k) => ofxInterp(k.interp).bezier)) notes.push({ code: 'fx-bezier', status: 'partial', title: 'Bézier keyframes became linear', native: fx.plugin });
-  if (moving) notes.push({ code: 'curves-animated', status: 'inferred', title: 'Animated Color Curves carried over, each key with its whole curves (the keys are read exactly; how VEGAS moves between curves with different points is inferred, not compared with a render)', native: fx.plugin });
+  if (moving) notes.push({ code: 'curves-animated', status: 'inferred', title: 'Animated Color Curves carried over, each key with its whole curves (the keys are read exactly; the way between them follows VEGAS\'s as measured on one curve of the owner\'s render, not yet for handles that stand straight up)', native: fx.plugin });
 }
 
 /**
@@ -492,10 +497,10 @@ export function audioFxKind(plugin: string): AudioEffect['kind'] | null {
   const g = plugin.toUpperCase();
   const now = audioKind026(g);
   if (now) return now;
-  return g === DISTORTION ? 'distortion' : g === EXPRESS_DISTORTION ? 'express-distortion' : g === PITCH_SHIFT ? 'pitch-shift-2'
+  return g === DISTORTION ? 'distortion' : g === EXPRESS_DISTORTION ? 'express-distortion-2' : g === PITCH_SHIFT ? 'pitch-shift-2'
     : g === TRACK_NOISE_GATE ? 'track-gate' : g === TRACK_EQ ? 'track-eq' : g === TRACK_COMPRESSOR ? 'track-compressor'
-    : g === REVERB ? 'reverb' : g === SMOOTH_ENHANCE ? 'smooth-enhance' : g === CHORUS ? 'chorus' : g === VIBRATO ? 'vibrato'
-    : g === EXPRESS_DELAY ? 'express-delay' : g === EXPRESS_CHORUS ? 'express-chorus' : g === EXPRESS_FLANGE ? 'express-flange'
+    : g === REVERB ? 'reverb' : g === SMOOTH_ENHANCE ? 'smooth-enhance' : g === CHORUS ? 'chorus-2' : g === VIBRATO ? 'vibrato'
+    : g === EXPRESS_DELAY ? 'express-delay' : g === EXPRESS_CHORUS ? 'express-chorus-2' : g === EXPRESS_FLANGE ? 'express-flange-2'
     : g === AMPLITUDE_MODULATION ? 'amplitude-modulation' : g === SIMPLE_DELAY ? 'simple-delay' : g === PARAMETRIC_EQ ? 'parametric-eq' : g === GAPPER_SNIPPER ? 'gapper-snipper' : null;
 }
 
@@ -574,7 +579,7 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     if (words < 1) return null;
     fx = createAudioEffect(kind, { operation: r(0)! });
     if (words >= 3 && (r(1) ?? 0) > 0) fx.bypass = true;
-  } else if (kind === 'chorus') {
+  } else if (kind === 'chorus-2') {
     // Input, dry, chorus out (tenths of dB), size, feedback (%), invert, delay (tenths of ms), rate (mHz),
     // depth (%), attenuate, its frequency, invert feedback, bypass word, then tempo sync's period,
     // multiplier (thousandths) and switch.
@@ -627,15 +632,15 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     // Mix (thousandths), delay (tenths of ms), decay (thousandths).
     if (words < 3) return null;
     fx = createAudioEffect(kind, { mix: r(0)! / 1000, delay: r(1)! / 10, decay: r(2)! / 1000 });
-  } else if (kind === 'express-chorus') {
+  } else if (kind === 'express-chorus-2') {
     // Size, rate (mHz), depth (%), mix (thousandths).
     if (words < 4) return null;
     fx = createAudioEffect(kind, { size: r(0)!, rate: r(1)! / 1000, depth: r(2)! / 100, mix: r(3)! / 1000 });
-  } else if (kind === 'express-flange') {
+  } else if (kind === 'express-flange-2') {
     // Effect (0 flange, 2 wah-wah), rate (mHz, word 3), depth (%, word 4), mix (thousandths, word 7).
     if (words < 8) return null;
     fx = createAudioEffect(kind, { effect: r(0)! / 2 >= 0.5 ? 'wah' : 'flange', rate: r(3)! / 1000, depth: r(4)! / 100, mix: r(7)! / 1000 });
-  } else if (kind === 'express-distortion') {
+  } else if (kind === 'express-distortion-2') {
     const [d, s, h, m] = [r(0), r(1), r(2), r(3)];
     if (d === undefined || s === undefined || h === undefined || m === undefined) return null;
     fx = createAudioEffect(kind, { distortion: d / 1000, slew: s / 1000, hard: h !== 0, mix: m / 1000 });

@@ -210,7 +210,7 @@ export class EffectEditor {
       const s = this.app.project.settings;
       const until = own ? this.app.project.tracks.find((t) => t.events.some((e) => e.id === this.eventId)) : undefined;
       // The picture as it enters this effect: its event alone, with only the effects before this one.
-      const p = until ? { ...this.app.project, outputEffects: [], tracks: [{ ...until, mute: false, videoEffects: [], events: until.events.filter((e) => e.id === this.eventId).map((e) => (e.type === 'video' ? { ...e, effects: e.effects.slice(0, e.effects.findIndex((f) => f.id === this.fxId)) } : e)) }] } as typeof this.app.project : this.app.project;
+      const p = until ? { ...this.app.project, outputEffects: [], tracks: [{ ...until, mute: false, videoEffects: [], postEffects: [], events: until.events.filter((e) => e.id === this.eventId).map((e) => (e.type === 'video' ? { ...e, effects: e.effects.slice(0, e.effects.findIndex((f) => f.id === this.fxId)) } : e)) }] } as typeof this.app.project : this.app.project;
       try {
         const d = await this.app.captureFrame(Math.min(1, 640 / Math.max(s.width, s.height)), own, p);
         keep(which, own ? 'this picture at the cursor' : 'the Video Preview\'s frame', d.data);
@@ -373,7 +373,8 @@ export class GeneratorEditor {
   private controls = new Map<string, ParamControl>();
   private animate: { el: HTMLElement; set(v: boolean): void };
 
-  constructor(app: App, keys: KeyframeView, eventId: Id, edit: Edit, cancel: () => void) {
+  /** `only`: these settings alone, without the closing hint (the text panel shows the others itself). */
+  constructor(app: App, keys: KeyframeView, eventId: Id, edit: Edit, cancel: () => void, only?: readonly string[]) {
     this.app = app;
     this.keys = keys;
     this.eventId = eventId;
@@ -381,11 +382,11 @@ export class GeneratorEditor {
     const src = this.source()!;
     const info = GENERATOR_INFO[src.generator];
     const defaults = generatorDefaults(src.generator);
-    const rows = info.params.map((d) => {
+    const rows = info.params.filter((d) => !only || only.includes(d.id)).map((d) => {
       const c = paramControl(d, (v, final) => this.edit(d.label, (s, at) => {
         const r = writeParamsAt(s.params, s.anim, at, { [d.id]: v });
         return { ...s, params: r.params, ...(r.anim ? { anim: r.anim } : {}) };
-      }, final), cancel, defaults[d.id]);
+      }, final), cancel, defaults[d.id], () => this.source()?.params ?? defaults);
       this.controls.set(d.id, c);
       return c.el;
     });
@@ -395,10 +396,10 @@ export class GeneratorEditor {
         h('div', { class: 'button-row wrap' },
           this.animate.el,
           h('span', { class: 'spacer' }),
-          h('button', { type: 'button', title: 'Default values (at the cursor when animated)', onclick: () => this.edit(`Reset ${info.name}`, (s, at) => { const r = writeParamsAt(s.params, s.anim, at, generatorDefaults(s.generator)); return { ...s, params: r.params, ...(r.anim ? { anim: r.anim } : {}) }; }, true) }, icon('reset', 14), 'Reset'),
+          h('button', { type: 'button', title: 'Default values (at the cursor when animated)', onclick: () => this.edit(`Reset ${info.name}`, (s, at) => { const all = generatorDefaults(s.generator); const r = writeParamsAt(s.params, s.anim, at, only ? Object.fromEntries(only.map((id) => [id, all[id]])) : all); return { ...s, params: r.params, ...(r.anim ? { anim: r.anim } : {}) }; }, true) }, icon('reset', 14), 'Reset'),
         ),
         ...rows,
-        h('p', { class: 'hint' }, `${info.name} is drawn at ${src.size ? `its own size, ${src.size[0]}×${src.size[1]} (kept from the project it came from)` : 'the project\'s frame size'}; place it with Pan/Crop and process it with effects like any picture.`),
+        only ? h('span') : h('p', { class: 'hint' }, `${info.name} is drawn at ${src.size ? `its own size, ${src.size[0]}×${src.size[1]} (kept from the project it came from)` : 'the project\'s frame size'}; place it with Pan/Crop and process it with effects like any picture.`),
       ),
     );
     this.update();

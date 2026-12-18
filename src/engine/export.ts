@@ -41,6 +41,16 @@ export type Container = 'mp4' | 'webm' | 'wav' | 'flac';
 /** Audio-only containers: no picture is rendered. */
 export const AUDIO_ONLY: ReadonlySet<Container> = new Set(['wav', 'flac']);
 
+/**
+ * WAV's sample formats (0.2.7), as VEGAS's WAV templates offer them: 16- and 24-bit integers
+ * (rounded, clipped at full scale) and 32-bit floating point (nothing clipped).
+ */
+export const WAV_DEPTHS = [[16, 'pcm-s16', '16-bit'], [24, 'pcm-s24', '24-bit'], [32, 'pcm-f32', '32-bit floating point']] as const;
+export type WavBits = (typeof WAV_DEPTHS)[number][0];
+export type WavCodec = (typeof WAV_DEPTHS)[number][1];
+export const isWavBits = (v: unknown): v is WavBits => WAV_DEPTHS.some(([b]) => b === v);
+export const wavCodec = (bits: WavBits | undefined): WavCodec => (WAV_DEPTHS.find(([b]) => b === bits) ?? WAV_DEPTHS[0])[1];
+
 const FILE_TYPES: Record<Container, { description: string; mime: string; ext: string }> = {
   mp4: { description: 'MP4 video', mime: 'video/mp4', ext: '.mp4' },
   webm: { description: 'WebM video', mime: 'video/webm', ext: '.webm' },
@@ -52,7 +62,7 @@ export interface ExportPlan {
   container: Container;
   /** Null for audio-only formats. */
   videoCodec: 'avc' | 'vp9' | 'vp8' | null;
-  audioCodec: 'aac' | 'opus' | 'pcm-s16' | 'flac' | null;
+  audioCodec: 'aac' | 'opus' | WavCodec | 'flac' | null;
   videoBitrate: number;
   audioBitrate: number;
   notes: string[];
@@ -116,7 +126,7 @@ function projectRange(p: Project, range: [Ticks, Ticks] | null | undefined): Ren
 export class ExportError extends RenderError {}
 
 /** Picks codecs the browser can actually encode at the project's size, or explains why it cannot. */
-export async function planExport(p: Project, container: Container, picture?: OutputPicture, bitrate?: number): Promise<ExportPlan> {
+export async function planExport(p: Project, container: Container, picture?: OutputPicture, bitrate?: number, wavBits?: WavBits): Promise<ExportPlan> {
   const { sampleRate } = p.settings;
   const { width, height, rate } = picture ?? p.settings;
   const problem = picture && !AUDIO_ONLY.has(container) ? outputProblem(picture) : null;
@@ -127,7 +137,7 @@ export async function planExport(p: Project, container: Container, picture?: Out
   const notes: string[] = [];
   const video = { width, height, bitrate: videoBitrate };
   const audio = { numberOfChannels: 2, sampleRate, bitrate: audioBitrate };
-  if (container === 'wav') return { container, videoCodec: null, audioCodec: 'pcm-s16', videoBitrate: 0, audioBitrate: 0, notes };
+  if (container === 'wav') return { container, videoCodec: null, audioCodec: wavCodec(wavBits), videoBitrate: 0, audioBitrate: 0, notes };
   if (container === 'flac') {
     if (!(await canEncodeAudio('flac', { numberOfChannels: 2, sampleRate }))) throw new ExportError('This browser cannot encode FLAC audio. Render as WAV instead.');
     return { container, videoCodec: null, audioCodec: 'flac', videoBitrate: 0, audioBitrate: 0, notes };

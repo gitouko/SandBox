@@ -17,12 +17,15 @@
  *   events. Nothing is opened from the paths the project names.
  */
 
-import type { Asset, AudioEvent, FadeCurve, Id, Interp, NativeRecord, PanCrop, PanKey, ProcessingCounts, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
+import type { Asset, AudioEvent, FadeCurve, Id, Interp, Marker, NativeRecord, PanCrop, PanKey, ProcessingCounts, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
+import { MAX_TAKES, type Take } from '../model.ts';
 import { DEFAULT_SETTINGS, MAX_OFX_NUMBERS, newId, sortEvents, type NativeEnvelope } from '../model.ts';
 import { MAX_VELOCITY_POINTS, VELOCITY_RANGE, type VelocityPoint } from '../velocity.ts';
 import { frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
 import { EFFECT_INFO, type Effect } from '../effects.ts';
 import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, neutralEffect, type AudioEffect } from '../audioEffects.ts';
+import { TRANSITION_INFO } from '../transitions.ts';
+import { mapTransition, progressOf } from './nativeTransitions.ts';
 import { COMPOSITE_LABELS, normalizeCompositing, type CompositeMode } from '../compositing.ts';
 import { COMPOSITOR_INFO } from '../compositors.ts';
 import { defaultPanState } from '../pancrop.ts';
@@ -36,6 +39,7 @@ import { mapNativeMask, maskFindings, maskShape } from './nativeMask.ts';
 import { MASTER_MAX_GAIN } from '../master.ts';
 import { DEFAULT_TRACK_AUDIO_FX, audioClassesIn, audioFxName, compositorIdentity, generatorIdentity, videoFxIdentity } from './catalog.ts';
 import { mapGenerator, ownSize } from './generated.ts';
+import { mapCompositor } from './compositorFx.ts';
 import { COMPARED, legacyKind } from './legacyFx.ts';
 import { processingCounts, readingOf } from './summary.ts';
 import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_POINTS, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
@@ -346,10 +350,17 @@ function audioRecord(a: VegAudioFx, position: number, mapped?: string, read?: Na
 }
 
 
-/** VEGAS Pan/Crop keys as SandBox's (source pixels, clockwise degrees, flips as flags). */
+/**
+ * VEGAS Pan/Crop keys as SandBox's (source pixels, clockwise degrees, flips as flags). A pivot and a
+ * smoothness are kept where they have a say: the pivot where the box turns or is turned, the
+ * smoothness between keyframes.
+ */
 function mapPanCrop(ctx: Context, pc: VegPanCrop | undefined, keepAspect: boolean, src: [number, number], base: Ticks, where: CompatLocation): PanCrop {
-  if (!pc || !pc.keys.length) return { keepAspect, keys: [{ time: base, interp: 'linear', ...defaultPanState(src, ctx.frame) }] };
+  const off = pc && !pc.fill ? { fill: false as const } : {};
+  if (off.fill === false) ctx.report.add('pan-no-fill', 'implemented', 'processing', 'Pan/Crop with "Stretch to fill frame" off: the picture stays where it is and the box crops it (as the manual describes and BananaV measured it; not compared with a render here)', where);
+  if (!pc || !pc.keys.length) return { keepAspect, ...off, keys: [{ time: base, interp: 'linear', ...defaultPanState(src, ctx.frame) }] };
   const keys: PanKey[] = [];
+  const turning = pc.keys.some((k) => k.angle !== pc.keys[0].angle);
   let signs = '';
   for (const k of [...pc.keys].sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0))) {
     const time = base + unitsToTicks(k.time);
@@ -358,16 +369,18 @@ function mapPanCrop(ctx: Context, pc: VegPanCrop | undefined, keepAspect: boolea
       time, interp: nativeInterp(k.curve), x: k.cx, y: k.cy,
       w: Math.max(1e-3, Math.abs(k.width)), h: Math.max(1e-3, Math.abs(k.height)),
       rotation: (k.angle * 180) / Math.PI, flipH: k.width < 0, flipV: k.height < 0, crop: [0, 0, 0, 0],
+      ...(pc.keys.length > 1 && (Math.abs(k.px - k.cx) > 1e-6 || Math.abs(k.py - k.cy) > 1e-6) && [k.px, k.py].every((v) => Number.isFinite(v) && Math.abs(v) <= 1e7) ? { px: k.px, py: k.py } : {}),
+      ...(pc.keys.length > 1 && k.smoothness > 0 ? { smoothness: Math.min(1, k.smoothness) } : {}),
     });
     signs += `${k.width < 0 ? 1 : 0}${k.height < 0 ? 1 : 0}`;
-    if (k.smoothness !== 0) ctx.report.add('pan-smoothness', 'partial', 'processing', 'Pan/Crop path smoothness is not supported (straight paths used)', where);
   }
   if (keys.length > 1) {
     if (new Set(signs.match(/../g)).size > 1) ctx.report.add('pan-flip-animated', 'inferred', 'processing', 'Pan/Crop flips that animate: the size is interpolated signed (as the native keys store it), so the picture flips where it passes through zero (not yet compared with a VEGAS render)', where);
-    if (pc.keys.some((k) => Math.abs(k.px - k.cx) > 1e-6 || Math.abs(k.py - k.cy) > 1e-6) && new Set(pc.keys.map((k) => k.angle)).size > 1) ctx.report.add('pan-pivot', 'partial', 'processing', 'Pan/Crop rotation about a pivot other than the box center is interpolated about the center', where);
+    if (turning && keys.some((k) => k.px !== undefined)) ctx.report.add('pan-pivot', 'implemented', 'processing', 'Pan/Crop turning about a rotation center other than the middle of the box', where);
+    if (keys.some((k) => k.smoothness)) ctx.report.add('pan-smoothness', 'implemented', 'processing', 'Pan/Crop paths smoothed through their keyframes (the spline as BananaV measured it; not compared with a render here)', where);
   }
-  if (!pc.fill) ctx.report.add('pan-no-fill', 'unsupported', 'processing', 'Pan/Crop with "Stretch to fill frame" off is shown filling the frame', where);
-  const out: PanCrop = { keepAspect, keys };
+  // The box follows the shape of whatever media is read (measured: X Goes Crazy, events with and without Maintain aspect ratio).
+  const out: PanCrop = { keepAspect, fit: 'stretch', ...off, keys };
   if (pc.size[0] > 0 && pc.size[1] > 0 && (pc.size[0] !== src[0] || pc.size[1] !== src[1])) out.ref = [pc.size[0], pc.size[1]];
   return out;
 }
@@ -498,13 +511,23 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
     ...(env.points.length > MAX_NATIVE_POINTS ? { cut: true } : {}),
   }));
   if (v.takes.length > 1) {
+    // 0.2.7: the others are takes the event can switch to, each its own media entry.
+    const takes = v.takes.flatMap((t, i): Take[] => {
+      if (i === active) return [];
+      const m = ctx.media.get(t.mediaId);
+      if (!m || m.generated || m.subclip) return [];
+      const a = assetFor(ctx, m.path, type);
+      return [{ assetId: a.id, start: v.rate !== 1 ? placeInFile(t.offset, v.rate) : frameAligned(t.offset, rate), ...(t.name ? { name: t.name.slice(0, 200) } : {}) }];
+    }).slice(0, MAX_TAKES);
+    if (takes.length) (base as { takes?: Take[] }).takes = takes;
     base.native.takes = v.takes.map((t) => ({ path: ctx.media.get(t.mediaId)?.path ?? `media ${t.mediaId}`, offset: unitsToTicks(t.offset), ...(t.name ? { name: t.name } : {}) }));
     base.native.activeTake = active;
-    ctx.report.add('takes', 'preserved', 'structure', 'Alternative takes are kept (the active take plays)', where);
+    ctx.report.add('takes', 'implemented', 'structure', 'Alternative takes: the active take plays, the others can be chosen (Takes in the event\'s menu)', where);
   }
   if (v.flags & 0x10) noteOn(base as TimelineEvent, 'flag-0x10');
   for (const env of v.envelopes) {
     if (env.kind === NATIVE_VELOCITY && velocity) continue;
+    if (env.kind === NATIVE_PROGRESS && type === 'video' && (env.exit ? v.fadeOut : v.fadeIn) > 0n) continue;
     ctx.report.add('event-envelope', 'preserved', 'processing', `Event envelopes SandBox does not apply${env.kind === NATIVE_PROGRESS ? ' (transition progress)' : ''}: every point is kept with the event`, where, { native: `envelope kind ${env.kind}` });
     noteOn(base as TimelineEvent, `envelope-${env.kind}`);
   }
@@ -640,8 +663,29 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   if (fin) { e.fadeIn = fin; e.transition = { kind: 'dissolve', interp: fadeIn(v.curves[0]) as Interp, params: {} }; }
   if (fout) { e.fadeOut = fout; e.transitionOut = { kind: 'dissolve', interp: fadeOutVideo(v.curves[1]), params: {} }; }
   if (fin || fout) ctx.report.add('fades', 'implemented', 'processing', 'Event fades and crossfades (each event\'s own fade over the overlap)', where);
-  if (v.video?.transitionIn || v.video?.transitionOut) {
-    for (const t of [v.video.transitionIn, v.video.transitionOut]) if (t) { records.push(record(ctx, t, 'transition', t.plugin, undefined, offset, where)); ctx.report.add('transition', 'preserved', 'processing', 'Transition plug-ins are kept; the fade plays as a dissolve', where, { native: t.plugin }); }
+  for (const exit of [false, true]) {
+    const key = exit ? 'transitionOut' : 'transition';
+    const t = exit ? v.video?.transitionOut : v.video?.transitionIn;
+    if (t) {
+      // 0.2.7: the transitions SandBox has, with the settings whose names it knows.
+      const m = e[key] && !t.bypass ? mapTransition(t, e[key]!.interp) : null;
+      records.push(record(ctx, t, 'transition', m ? TRANSITION_INFO[m.spec.kind].name : t.plugin, undefined, offset, where, { layout: exit ? 'out' : 'in', ...(m ? { mapped: m.spec.kind, read: m.left.length || m.by !== 'names' ? 'partial' : 'inferred' } : {}) }));
+      if (m) {
+        e[key] = m.spec;
+        const name = TRANSITION_INFO[m.spec.kind].name;
+        ctx.report.add(`transition-${m.spec.kind}`, m.by === 'defaults' || m.left.length ? 'partial' : 'inferred', 'processing', `${name} transition: ${m.by === 'names' ? 'its settings by their names' : m.by === 'preset' ? `the factory preset it names (its record is VEGAS's own)` : 'with SandBox\'s defaults, since its record is VEGAS\'s own and names no factory preset'}; SandBox\'s drawing, not compared with VEGAS`, where, { native: t.plugin, ...(m.left.length ? { detail: `kept, not used: ${m.left.slice(0, 12).join(', ')}` } : {}) });
+      } else ctx.report.add('transition', 'preserved', 'processing', t.bypass ? 'Bypassed transitions are kept; the fade plays as a dissolve' : 'Transition plug-ins SandBox does not have are kept; the fade plays as a dissolve', where, { native: t.plugin });
+    }
+    const progress = e[key] ? progressOf(v.envelopes.find((x) => x.kind === NATIVE_PROGRESS && !!x.exit === exit), envelopeCurve) : undefined;
+    if (progress) {
+      e[key] = { ...e[key]!, progress };
+      ctx.report.add('transition-progress', 'inferred', 'processing', 'Transition progress envelopes, as the transition\'s drawn progress (points counted in millionths of the fade, as BananaV reads them)', where, { native: `envelope kind ${NATIVE_PROGRESS}, ${progress.length} points` });
+    }
+  }
+  // An edge can hold more than one record; every one is kept.
+  for (const x of v.video?.moreTransitions ?? []) {
+    records.push(record(ctx, x.fx, 'transition', x.fx.plugin, undefined, offset, where, { layout: x.exit ? 'out' : 'in' }));
+    ctx.report.add('transition-more', 'preserved', 'structure', 'More than one transition on one edge: the first is used, the others are kept', where, { native: x.fx.plugin });
   }
   if (v.video && v.video.undersample < 1) ctx.report.add('undersample', 'unsupported', 'processing', 'Undersample rates are not supported', where, { native: String(v.video.undersample) });
   if (records.length) e.native = { ...e.native!, records: records.slice(0, MAX_NATIVE_RECORDS) };
@@ -749,7 +793,7 @@ function motionFromNative(ctx: Context, vm: VegMotion, index: number, label: str
         blur: clamp(k.blur ?? look.blur, 0, 1), intensity: clamp(k.intensity ?? look.intensity, 0, 1),
       };
     })).slice(0, MAX_MOTION_KEYS);
-    return { on, keys: hk };
+    return { on, law: 'edge', keys: hk };
   };
   const shadowOn = (vm.flags & 0x08) !== 0;
   const glowOn = (vm.flags & 0x10) !== 0;
@@ -760,7 +804,8 @@ function motionFromNative(ctx: Context, vm: VegMotion, index: number, label: str
   if (glow) m.glow = glow;
   const moving = !keys.every(isIdentityBox);
   ctx.report.add('track-motion', 'inferred', 'processing', `${label} carried over: position, size, flips, rotation and its center, keyframes and their curves (units and directions read from the file layout; not yet compared with VEGAS renders)`, where, { native: `${moves.length} position key${moves.length === 1 ? '' : 's'}${moving ? '' : ', the picture where it is'}` });
-  if (shadowOn || glowOn) ctx.report.add('track-motion-halo', 'inferred', 'processing', '2D Shadow and 2D Glow carried over: offset, scale, color, blur and intensity (SandBox\'s own blur; not yet compared with VEGAS renders)', where, { native: [shadowOn ? '2D Shadow' : '', glowOn ? '2D Glow' : ''].filter(Boolean).join(', ') });
+  const hard = [shadowOn ? shadows : [], glowOn ? glows : []].flat().some((k) => (k.intensity ?? 0) !== 0);
+  if (shadowOn || glowOn) ctx.report.add('track-motion-halo', hard ? 'inferred' : 'implemented', 'processing', `2D Shadow and 2D Glow carried over: offset, scale, color, blur and intensity (compared with the owner's VEGAS render of scan: an opaque shape with a Gaussian edge, on what is below before the track's own compositing${hard ? '; an Intensity above 0 was not in it' : ''})`, where, { native: [shadowOn ? '2D Shadow' : '', glowOn ? '2D Glow' : ''].filter(Boolean).join(', ') });
   if (keys.some((k) => k.smoothness)) ctx.report.add('track-motion-smoothness', 'partial', 'processing', `${label} smoothness is kept but not applied (motion follows the keyframe curves)`, where);
   if (others) ctx.report.add('track-motion-3d', 'partial', 'processing', `${label} values SandBox does not interpret (depth, 3D angles or orientation) are kept, not applied`, where);
   if (vm.flags & ~0x19) ctx.report.add('track-motion-flags', 'preserved', 'structure', `${label} switches SandBox does not interpret were kept`, where, { native: `0x${vm.flags.toString(16)}` });
@@ -857,14 +902,30 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
     }
     if (t.compositeLevel !== undefined) track.volume = t.compositeLevel;
     if (t.compositeDepth) track.compositeDepth = t.compositeDepth;
-    t.effects.forEach((fx, i) => {
+    // Positions count the Composite point between the two lists, as an event's count Pan/Crop.
+    const chain = [...t.effects.map((fx, i) => ({ fx, i, after: false })), ...t.postEffects.map((fx, i) => ({ fx, i: t.effects.length + 1 + i, after: true }))];
+    chain.forEach(({ fx, i, after }) => {
       const ident = videoFxIdentity(fx.layout, fx.plugin);
-      let mark: Partial<NativeRecord> = {};
+      let mark: Partial<NativeRecord> = after ? { afterComposite: true } : {};
+      const two = after ? compositorIdentity(fx.plugin)?.compositor : undefined;
+      if (two && !track.compositor) {
+        const notes: MapNote[] = [];
+        const c = mapCompositor(two, nativeOf(ctx, fx, 0), notes);
+        if (c) {
+          const { anim, ...made } = c;
+          track.compositor = { id: newId(), bypass: fx.bypass, ...made, ...(anim ? { anim } : {}) };
+          records.push(mappedRecord(ctx, fx, ident.name, i, 0, { track: index }, { ...mark, mapped: track.compositor.id }));
+          for (const n of notes) ctx.report.add(n.code, n.status, 'processing', n.title, { track: index }, { native: fx.preset ? `${fx.plugin} — preset "${fx.preset}"` : fx.plugin });
+          return;
+        }
+      }
       if (ident.sandbox) {
-        const { e, mark: m } = mapEffect(ctx, fx, ident, 0, { track: index });
+        const { e, mark: own } = mapEffect(ctx, fx, ident, 0, { track: index });
+        const m = { ...own, ...mark };
         mark = m;
         if (e) {
-          (track.videoEffects ??= []).push(e);
+          (after ? (track.postEffects ??= []) : (track.videoEffects ??= [])).push(e);
+          if (after) ctx.report.add('track-fx-after', 'inferred', 'processing', 'Video Track FX after the Composite point work on the picture the track and everything below it make (the file\'s second list of Track FX; a plain effect there has not been compared with a render)', { track: index }, { native: fx.plugin });
           records.push(mappedRecord(ctx, fx, ident.name, i, 0, { track: index }, m));
           reportMapped(ctx, ident, fx, e, { track: index }, 'track');
           return;
@@ -874,7 +935,7 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       // 0.2.4: a compositor plug-in class in a Track FX chain stays where it is (never moved into compositing).
       const asCompositor = compositorIdentity(fx.plugin);
       ctx.report.add('track-fx-unsupported', 'preserved', 'processing', asCompositor?.compositor
-        ? `Video Track FX ${ident.name}: a compositor plug-in found in the Track FX chain; kept in its place, not rendered and not moved into the track's compositing (its settings layout is not established)`
+        ? `Video Track FX ${ident.name}: a compositor plug-in${after ? ' after the Composite point' : ' found before the Composite point'}; kept in its place, not rendered (${after ? 'its switches are a combination no render has shown, or it is a second one' : 'it takes two pictures, which are not there yet'})`
         : `Video Track FX ${ident.name}: kept, not rendered`, { track: index }, { native: fx.preset ? `${fx.plugin} — preset "${fx.preset}"` : fx.plugin });
     });
     for (const [vm, parent] of [[t.motion, false], [t.parentMotion, true]] as const) {
@@ -993,12 +1054,10 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
       const v = assets[e.source.assetId].video!;
       if (ctx.defaults.has(e.id)) {
         const box = defaultPanState([v.width, v.height], ctx.frame);
-        // Stretched to the frame when the aspect is not maintained: the box is the picture's own.
-        const whole = e.panCrop.keepAspect ? box : { ...box, w: v.width, h: v.height };
-        return { ...e, panCrop: { keepAspect: e.panCrop.keepAspect, keys: [{ time: e.offset, interp: 'linear', ...whole }] } };
+        // VEGAS's own default box is the picture's, not the frame's shape: replaced media show whole again.
+        return { ...e, panCrop: { keepAspect: e.panCrop.keepAspect, fit: 'stretch' as const, ...(e.panCrop.fill === false ? { fill: false as const } : {}), keys: [{ time: e.offset, interp: 'linear', ...box, w: v.width, h: v.height }] } };
       }
-      if (!e.panCrop.ref) return e;
-      if (e.panCrop.ref[0] !== v.width || e.panCrop.ref[1] !== v.height) return e.panCrop.keepAspect ? e : { ...e, panCrop: { ...e.panCrop, fit: 'stretch' as const } };
+      if (!e.panCrop.ref || e.panCrop.ref[0] !== v.width || e.panCrop.ref[1] !== v.height) return e;
       const { ref: _r, ...pc } = e.panCrop;
       return { ...e, panCrop: pc };
     });
@@ -1007,6 +1066,7 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
     settings.videoLevels = 'studio';
     report.add('video-levels', 'implemented', 'processing', 'Video levels: effects work on video whose black is 16 and white 235, as in VEGAS\'s legacy 8-bit projects (measured on thresholds and Color Curves in the owner\'s render of one); pictures without effects look the same', undefined, { native: `format ${versionLabel(doc.version)}, pixel format ${doc.settings.pixelFormat}` });
   }
+  settings.placement = 'vegas';
   // Frames are resampled as VEGAS does unless every event has it off; then nothing needs saying.
   let held = 0;
   for (const t of tracks) t.events = t.events.map((e) => {
@@ -1021,13 +1081,17 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
     report.add('resample-smart', 'implemented', 'timing', 'Smart resample: frames that do not come as often as the project\'s are mixed from the two neighbouring ones by how far between them the time is (the weights measured on the owner\'s VEGAS render)');
     if (held) report.add('resample-off', 'inferred', 'timing', 'Events with resampling off show each source frame until the next (the event\'s switch as BananaV reads it)', undefined, { native: `${held} events` });
   }
-  const markers = doc.markers.slice(0, 10_000).map((m) => ({ id: newId(), time: Math.max(0, frameAligned(m.time, settings.rate)), name: m.label.slice(0, 500) })).sort((a, b) => a.time - b.time);
+  const markers = doc.markers.slice(0, 10_000).map((m): Marker => {
+    const time = Math.max(0, frameAligned(m.time, settings.rate));
+    const length = m.region ? Math.max(0, frameAligned(m.time + m.length, settings.rate) - time) : 0;
+    return { id: newId(), time, name: m.label.slice(0, 500), ...(length ? { length } : {}) };
+  }).sort((a, b) => a.time - b.time);
   const project: Project = { settings, assets, tracks: normalizeCompositing(tracks) };
   if (markers.length) project.markers = markers;
   const outputRecords: NativeRecord[] = [];
   for (const m of doc.markers) {
     if (!m.region) continue;
-    report.add('region', 'partial', 'structure', 'Regions became markers at their start (SandBox has no regions yet); their lengths are kept with the project');
+    report.add('region', 'implemented', 'structure', 'Regions, with their names and lengths');
     if (outputRecords.length < MAX_NATIVE_RECORDS / 2) outputRecords.push({ kind: 'region', plugin: 'region', name: m.label.slice(0, 256) || 'Region', layout: 'marker', params: { start: Number(unitsToTicks(m.time)), length: Number(unitsToTicks(m.length)) } });
   }
   doc.outputFx.forEach((fx, i) => {

@@ -81,9 +81,19 @@ test('Pan/Crop of another picture size: 480×360 to 624×352 with Maintain aspec
   assert.equal(e.panCrop.fit, 'stretch');
   const box = boxOf(off, e);
   assert.deepEqual([box.x, box.y, box.w, box.h].map((v) => Math.round(v * 1e6) / 1e6), [312, 176, 624, 352]);
+  // 0.2.7: a box showing the whole old picture shows the whole new one, as in VEGAS (its default box, in the frame's shape).
   const on = replaceAsset(set(true), 'm', found, false);
   const kept = boxOf(on, video(on));
-  assert.deepEqual([kept.w, kept.h].map(Math.round), [624, 468], 'kept aspect ratio: the old area, as before');
+  assert.equal(video(on).panCrop.ref, undefined);
+  assert.deepEqual([kept.w, kept.h].map(Math.round), [626, 352], 'the whole new picture');
+  // A box of its own with the aspect ratio kept: the new picture fitted inside the old area, as before.
+  const own = { ...set(true), tracks: set(true).tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.type === 'video' ? { ...e, panCrop: { ...e.panCrop, keys: [{ ...e.panCrop.keys[0], w: 400, h: 300 }] } } : e)) })) } as Project;
+  const fitted = replaceAsset(own, 'm', found, false);
+  assert.deepEqual(video(fitted).panCrop.ref, [480, 360]);
+  assert.equal(video(fitted).panCrop.fit, undefined);
+  const mk = refMapping([480, 360], [624, 352]);
+  const ownBox = boxOf(fitted, video(fitted));
+  assert.deepEqual([ownBox.w, ownBox.h].map((v) => Math.round(v * 1e3) / 1e3), [400 / mk.kx, 300 / mk.ky].map((v) => Math.round(v * 1e3) / 1e3), 'the old area');
   // A second replacement keeps the mapping; the original size drops it.
   const back = replaceAsset(off, 'm', asset('o', 'video', 10, { video: { width: 480, height: 360, codec: 'avc', fps: 30, rotation: 0 } }), false);
   assert.equal(video(back).panCrop.ref, undefined);

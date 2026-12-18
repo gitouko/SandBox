@@ -51,7 +51,7 @@ export function processingCounts(p: Project): ProcessingCounts & { removed: numb
   const outputs = has([...(p.outputEffects ?? []), ...(p.master?.effects ?? [])]);
   add(p.native?.records, (r) => (r.kind === 'master-bus' ? !!p.master?.gain || !!p.master?.mute : outputs(r)));
   for (const t of p.tracks) {
-    const track = has([...(t.videoEffects ?? []), ...(t.audioEffects ?? [])]);
+    const track = has([...(t.videoEffects ?? []), ...(t.postEffects ?? []), ...(t.compositor ? [t.compositor] : []), ...(t.audioEffects ?? [])]);
     add(t.native?.records, (r) => (r.kind === 'compositor' ? (t.compositeMode ?? 'source-alpha') === r.mapped && !!compositorIdentity(r.plugin) : track(r)));
     for (const e of t.events) {
       const own = has(e.type === 'video' ? e.effects : e.effects);

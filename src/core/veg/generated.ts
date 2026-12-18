@@ -7,8 +7,9 @@
 
 import type { GeneratedSource } from '../model.ts';
 import { GENERATED_SIZE } from '../model.ts';
-import { TEST_PATTERNS, generatorDefaults } from '../generators.ts';
-import type { ParamKey } from '../params.ts';
+import { TEST_PATTERNS, generatorDefaults, sanitizeGeneratorParams } from '../generators.ts';
+import { NOISE_STYLES } from '../generators027.ts';
+import type { ParamKey, Params } from '../params.ts';
 import { generatorIdentity, testPatternOf } from './catalog.ts';
 import { curveInterp } from './curves.ts';
 import { ofxInterp, type MapNote, type NativeFx } from './nativeFx.ts';
@@ -60,9 +61,46 @@ export function mapGenerator(fx: NativeFx, name: string, notes: MapNote[]): Gene
   if (ident.sandbox === 'test-pattern') {
     const tp = fx.layout === 'ofx' ? null : testPatternOf(fx.nativeKeys[0]?.data ?? fx.data);
     if (!tp) return null;
-    notes.push({ code: 'gen-test-pattern', status: 'inferred', title: `Test Pattern generated media: pattern number ${tp.value} read as ${TEST_PATTERNS.find(([v]) => v === tp.pattern)![1]} (the number VEGAS stores with its preset of that name in this corpus); SandBox draws the pattern its own way, not compared with VEGAS renders`, native: ident.name });
+    notes.push({ code: 'gen-test-pattern', status: 'inferred', title: `Test Pattern generated media: pattern number ${tp.value} read as ${TEST_PATTERNS.find(([v]) => v === tp.pattern)![1]} (the number VEGAS stores with its preset of that name in this corpus), drawn as BananaV measured VEGAS\'s; its gradient agrees with the tiles it makes as a displacement map in the owner\'s render`, native: ident.name });
     if (fx.nativeKeys.length > 1) notes.push({ code: 'gen-animated', status: 'partial', title: 'Animated generator settings were taken from their first keyframe', native: ident.name });
     return { kind: 'generated', generator: 'test-pattern', params: { ...generatorDefaults('test-pattern'), pattern: tp.pattern } };
   }
+  if (fx.layout === 'ofx' && (ident.sandbox === 'noise-texture' || ident.sandbox === 'color-gradient' || ident.sandbox === 'checkerboard')) return byNames(fx, ident.sandbox, ident.name, notes);
   return null;
+}
+
+/** 0.2.7's OpenFX generators: settings found by their native names (as BananaV lists them), the rest of the record kept. Null when none of them fits. */
+function byNames(fx: NativeFx, kind: 'noise-texture' | 'color-gradient' | 'checkerboard', name: string, notes: MapNote[]): GeneratedSource | null {
+  const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const given = new Map(Object.entries(fx.params).map(([k, v]) => [plain(k), v]));
+  const list = (k: string): number[] | null => { const v = given.get(plain(k)); return typeof v === 'number' ? [v] : Array.isArray(v) && v.every((x) => Number.isFinite(x)) ? v : null; };
+  const one = (k: string, d: number): number => list(k)?.[0] ?? d;
+  const color = (k: string, d: number[]): number[] => { const v = list(k); return v && v.length >= 3 ? [v[0], v[1], v[2], v[3] ?? 1] : d; };
+  let params: Params;
+  if (kind === 'noise-texture') {
+    if (!list('noiseStyle') && !list('frequencyX')) return null;
+    params = {
+      style: NOISE_STYLES[Math.round(one('noiseStyle', 0))]?.[0] ?? 'smooth', layers: one('numberOfLayers', 1), swap: one('swapcolors', 0) !== 0, color1: color('color1', [0, 0, 0, 1]), color2: color('color2', [1, 1, 1, 1]),
+      frequency: [one('frequencyX', 10), one('frequencyY', 10)], offset: [one('offsetX', 0), one('offsetY', 0)], progress: one('offsetprogressinDegrees', 0) * 36, min: one('noiseParametersMin', 0), max: one('noiseParametersMax', 1),
+      bias: one('noiseParametersBias', 0), amplitude: one('noiseParametersAmplitude', 1), grain: one('noiseParametersGrainAmplitudeFalloff', 0.5),
+    };
+    notes.push({ code: 'gen-noise', status: 'partial', title: 'Noise Texture generated media: its settings carried over; the noise is SandBox\'s own, so the pattern is like VEGAS\'s but not the same', native: name });
+  } else if (kind === 'color-gradient') {
+    const count = Math.min(9, Math.max(0, Math.round(one('controlPoints', 0))));
+    const c = list('center');
+    if (count < 1) return null;
+    const type = Math.round(one('gradientType', 0));
+    const stops = Array.from({ length: count }, (_, i) => [type === 0 ? one(`distance${i + 1}`, 0) + 0.5 : Math.abs(one(`distance${i + 1}`, 0)) * 2, ...color(`color${i + 1}`, [1, 1, 1, 1])]).sort((a, b) => a[0] - b[0]);
+    if (stops.length === 1) stops.push([...stops[0]]);
+    // OpenFX counts up, and turns the other way.
+    params = { mode: (['linear', 'elliptical', 'rectangular'] as const)[type] ?? 'linear', stops: stops.flat(), angle: (360 - (one('aspectRatioAngle', 0) % 360)) % 360, center: c && c.length >= 2 ? [c[0], 1 - c[1]] : [0.5, 0.5], size: 1 };
+    notes.push({ code: 'gen-gradient', status: 'inferred', title: 'Color Gradient generated media: type, points, colors, angle and center by their names (no project here has one to compare with)', native: name });
+  } else {
+    if (!list('width') && !list('color1')) return null;
+    params = { color1: color('color1', [1, 1, 1, 1]), color2: color('color2', [0, 0, 0, 1]) };
+    notes.push({ code: 'gen-checkerboard', status: 'partial', title: 'Checkerboard generated media: its colors carried over; tile sizes, blending and offset are kept, not used', native: name });
+  }
+  const animated = Object.values(fx.keys).some((k) => k.length > 1);
+  if (animated) notes.push({ code: 'gen-animated', status: 'partial', title: 'Animated generator settings were taken from their ordinary values', native: name });
+  return { kind: 'generated', generator: kind, params: sanitizeGeneratorParams(kind, { ...generatorDefaults(kind), ...params }) };
 }

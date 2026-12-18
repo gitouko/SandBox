@@ -542,6 +542,49 @@ float knee(float a, float b, float limit, float x) {
   vec4 c = own(u_in0), d = own(u_in1), s = c + (c - d) * u_p[0];
   s = mix(clamp(s, 0.0, 1.0), c, step(abs(s - d), vec4(u_p[1])));
   o = vec4(min(s.rgb, s.a), s.a);`),
+  sphereTurn: MAIN(`
+  vec2 eye = u_p[9] > 1.5 ? vec2(W * 0.5, H) : u_p[9] > 0.5 ? vec2(W, H * 0.5) : vec2(W, H);
+  vec2 off = vec2(p.x >= eye.x ? eye.x : 0.0, p.y >= eye.y ? eye.y : 0.0);
+  float lon = ((p.x - off.x) / eye.x - 0.5) * 2.0 * PI, lat = (0.5 - (p.y - off.y) / eye.y) * PI;
+  vec3 d = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+  vec3 q = vec3(dot(vec3(u_p[0], u_p[1], u_p[2]), d), dot(vec3(u_p[3], u_p[4], u_p[5]), d), dot(vec3(u_p[6], u_p[7], u_p[8]), d));
+  float u = mod(atan(q.x, q.z) / (2.0 * PI) + 0.5, 1.0), v = 0.5 - asin(clamp(q.y, -1.0, 1.0)) / PI;
+  o = tap(u_in0, off + vec2(u, v) * eye);`),
+  stitch: MAIN(`
+  float used = min(H, floor(W * 0.5));
+  float lon = (2.0 * (p.x - 0.5) / max(1.0, W - 1.0) - 1.0) * PI, lat = (1.0 - 2.0 * (p.y - 0.5) / max(1.0, H - 1.0)) * (PI * 0.5);
+  vec3 d = vec3(cos(lon) * cos(lat), sin(lat), sin(lon) * cos(lat));
+  if (abs(d.x) < 1e-6) d.x = 0.0;
+  float t = u_p[1];
+  if (t <= abs(d.x)) {
+    bool front = d.x > -t;
+    o = vec4(stitchRead(front ? d : vec3(abs(d.x), d.y, -d.z), front, used), 1.0);
+    return;
+  }
+  vec3 a = stitchRead(d, true, used), b = stitchRead(vec3(-d.x, d.y, -d.z), false, used);
+  float k = d.x > 0.0 ? (abs(d.x) / t + 1.0) * 0.5 : d.x < 0.0 ? (1.0 - abs(d.x) / t) * 0.5 : 0.5;
+  float ya = a.g * 0.587 + a.r * 0.299 + a.b * 0.114, yb = b.g * 0.587 + b.r * 0.299 + b.b * 0.114;
+  float yy = yb * (1.0 - k) + ya * k;
+  float vv = (b.r - yb) / 0.701 * 0.615 * (1.0 - k) + (a.r - ya) / 0.701 * 0.615 * k;
+  float uu = (b.b - yb) / 0.886 * 0.436 * (1.0 - k) + (a.b - ya) / 0.886 * 0.436 * k;
+  o = vec4(clamp(vec3(vv * 1.14 + yy, yy - uu * 0.395 - vv * 0.581, uu * 2.033 + yy), 0.0, 1.0), 1.0);`, `
+vec3 stitchRead(vec3 v, bool front, float used) {
+  float rho = length(v.zy);
+  float r = 2.0 * atan(rho, v.x) / u_p[0];
+  float shift = r * u_p[4], rr = (r - shift) * u_p[5];
+  vec2 q = rho > 0.0 ? vec2(v.z, v.y) / rho * rr : vec2(rr, 0.0);
+  vec2 cs = front ? vec2(u_p[8], u_p[9]) : vec2(u_p[6], u_p[7]);
+  float u = cs.x * q.x - cs.y * q.y;
+  vec2 at = vec2((front ? u + 1.0 + shift : u - 1.0 - shift) * 0.5, cs.x * q.y + cs.y * q.x);
+  vec2 W2 = vec2(u_frame.x, used);
+  vec3 c = tap(u_in0, 0.5 + vec2((W2.x - 1.0) * (clamp(at.x, -1.0, 1.0) + 1.0), (W2.y - 1.0) * (1.0 - clamp(at.y, -1.0, 1.0))) * 0.5).rgb;
+  float radius = abs(rr);
+  if (u_p[2] > 0.0 && u_p[3] != 0.0 && 1.0 - u_p[3] <= radius) {
+    float f = (radius - (1.0 - u_p[3])) / u_p[3], e = 1.0 - f * u_p[2] * f;
+    c = vec3(c.r > 0.0 ? min(1.0, pow(c.r, e)) : e == 0.0 ? 1.0 : 0.0, c.g > 0.0 ? min(1.0, pow(c.g, e)) : e == 0.0 ? 1.0 : 0.0, c.b > 0.0 ? min(1.0, pow(c.b, e)) : e == 0.0 ? 1.0 : 0.0);
+  }
+  return c;
+}`),
   planet: MAIN(`
   vec2 d = vec2(p.x - W * 0.5, H * 0.5 - p.y);
   float r = length(d), t = r * u_p[3];

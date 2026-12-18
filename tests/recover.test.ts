@@ -186,7 +186,8 @@ test('audio records become Audio Event FX; Pitch Shift stays a record on tracks'
   const r = reevaluateNative(p);
   const track = r.project.tracks.find((t) => t.type === 'audio')!;
   const e = track.events[0] as AudioEvent;
-  assert.deepEqual(e.effects?.map((f) => f.kind), ['pitch-shift-2', 'express-distortion']);
+  // 0.2.7: records become the corrected ExpressFX Distortion, as a new import makes them.
+  assert.deepEqual(e.effects?.map((f) => f.kind), ['pitch-shift-2', 'express-distortion-2']);
   assert.equal(track.audioEffects, undefined, 'no Pitch Shift on a track');
   assert.ok(!track.native!.records![0].mapped);
 });

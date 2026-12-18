@@ -28,6 +28,9 @@ uniform float u_alpha;
 uniform sampler2D u_tex2;   // Frame Blend: the next source frame
 uniform float u_mix;        // its weight; 0 samples u_tex alone
 uniform int u_studio;       // 1: the picture's 0-255 put at 16-235 (video in a project at video levels)
+uniform int u_windowed;     // 1: a turned box crops the picture (Stretch to fill frame off)
+uniform mat2 u_box;         // frame px -> the box's place, 0 to 1 (linear part)
+uniform vec2 u_boxo;
 out vec4 o;
 void main() {
   vec2 p = gl_FragCoord.xy / u_scale;
@@ -35,6 +38,12 @@ void main() {
   float dc = min(min(p.x - u_clip.x, u_clip.z - p.x), min(p.y - u_clip.y, u_clip.w - p.y)) * u_scale;
   float ds = min(min(q.x - u_limits.x, u_limits.z - q.x), min(q.y - u_limits.y, u_limits.w - q.y)) / u_srcPerPx;
   float cov = clamp(dc + 0.5, 0.0, 1.0) * clamp(ds + 0.5, 0.0, 1.0);
+  if (u_windowed == 1) {
+    vec2 b = u_box * p + u_boxo;
+    vec2 px = vec2(length(vec2(u_box[0][0], u_box[1][0])), length(vec2(u_box[0][1], u_box[1][1]))) / u_scale;
+    vec2 d = min(b, 1.0 - b) / px;
+    cov *= clamp(d.x + 0.5, 0.0, 1.0) * clamp(d.y + 0.5, 0.0, 1.0);
+  }
   if (cov <= 0.0) { o = vec4(0.0); return; }
   vec2 uv = q / u_src;
   if (u_orient == 1) uv = vec2(uv.y, 1.0 - uv.x);
@@ -280,13 +289,16 @@ void main() {
  */
 export const GENERATE = `#version 300 es
 precision highp float;
-uniform int u_kind;         // 0 solid color, 1 gradient, 2 checkerboard, 3 shape, 4 test pattern (u_a.x pattern, u_a.y level)
+uniform int u_kind;         // 0 solid color, 1 gradient, 2 checkerboard, 3 shape, 4 test pattern as first drawn (u_a.x pattern, u_a.y level), 5 as VEGAS draws it
 uniform vec2 u_frame;
 uniform vec2 u_scale;
 uniform vec4 u_c1;          // straight RGBA
 uniform vec4 u_c2;
 uniform vec4 u_a;           // gradient: mode, angle (rad), size, extent | checker: cell w, h, offset x, y | shape: w, h, cx, cy
-uniform vec4 u_b;           // gradient: cx, cy, half diagonal | checker: rotation (rad) | shape: kind, opacity
+uniform vec4 u_b;           // gradient: cx, cy, half diagonal, points | checker: rotation (rad) | shape: kind, opacity
+uniform vec4 u_c;           // noise: depth, min, max, bias
+uniform float u_d;          // noise: amplitude
+uniform float u_stops[80];  // gradient: place and color per point
 out vec4 o;
 vec4 premul(vec4 c, float k) { float a = clamp(c.a, 0.0, 1.0) * k; return vec4(clamp(c.rgb, 0.0, 1.0) * a, a); }
 // Test Pattern (generators.ts testPatternPixel).
@@ -327,17 +339,109 @@ vec4 testPattern(int pat, float L, vec2 p) {
   if (pat == 7) return vec4(vec3(clamp(u, 0.0, 1.0)), 1.0);
   return vec4(hueRgb(u) * (1.0 - v), 1.0);
 }
+// VEGAS's Test Pattern (generators.ts vegasPattern).
+vec4 vegasPattern(int pat, vec2 at) {
+  vec2 p = floor(at);
+  float w = u_frame.x, h = u_frame.y, up = h - 1.0 - p.y;
+  vec4 c = vec4(0.0, 0.0, 0.0, 255.0);
+  if (pat >= 4 && pat <= 7 && (p.x < w / 10.0 || p.x > w - w / 10.0 || up < h / 10.0 || up > h - h / 10.0)) c.rgb = vec3(7.0);
+  else {
+    int i = min(6, int(floor(p.x / max(1.0, floor(w / 7.0)))));
+    vec3 bars = i == 0 ? vec3(pat == 1 || pat == 3 ? 235.0 : 180.0) : i == 1 ? vec3(180.0, 180.0, 16.0) : i == 2 ? vec3(16.0, 180.0, 180.0) : i == 3 ? vec3(16.0, 180.0, 16.0) : i == 4 ? vec3(180.0, 16.0, 180.0) : i == 5 ? vec3(180.0, 16.0, 16.0) : vec3(16.0, 16.0, 180.0);
+    float porch = p.x < 0.3 * w ? 235.0 : p.x < 0.5 * w ? 180.0 : p.x < 0.7 * w ? 125.0 : 70.0;
+    if (pat <= 1) {
+      float q = floor(w / 21.0), hw = floor(w / 2.0);
+      if (up >= floor(h / 3.0)) c.rgb = bars;
+      else if (up >= floor(h / 4.0)) c.rgb = i == 0 ? vec3(7.0, 7.0, 235.0) : i == 2 ? vec3(180.0, 7.0, 180.0) : i == 4 ? vec3(7.0, 180.0, 180.0) : i == 6 ? vec3(180.0) : vec3(16.0);
+      else if (pat == 1 && p.x < hw) c.rgb = vec3(16.0);
+      else if (p.x < floor(w / 6.0)) c.rgb = vec3(7.0, 40.0, 113.0);
+      else if (p.x < floor(w / 3.0)) c.rgb = vec3(235.0);
+      else if (p.x < hw) c.rgb = vec3(70.0, 7.0, 165.0);
+      else c.rgb = vec3(p.x < 15.0 * q ? 16.0 : p.x < 16.0 * q ? 7.0 : p.x < 17.0 * q ? 16.0 : p.x < 18.0 * q ? 25.0 : 16.0);
+    } else if (pat <= 3) c.rgb = bars;
+    else if (pat == 4) c.rgb = vec3(porch);
+    else if (pat == 5) c.rgb = vec3(porch, porch, 7.0);
+    else if (pat == 6) c.rgb = vec3(p.x < 0.5 * w ? (p.x < 0.2 * w ? 7.0 : p.x < 0.3 * w ? 16.0 : p.x < 0.4 * w ? 25.0 : 16.0) : up > 0.7 * h ? 235.0 : up > 0.5 * h ? 180.0 : up > 0.3 * h ? 125.0 : 70.0);
+    else if (pat == 7) c.rgb = vec3(floor(255.0 / w * p.x));
+    else c.rgb = vec3(floor(255.0 - 255.0 / w * p.x), floor(255.0 / w * p.x), floor(255.0 - 255.0 / h * up));
+  }
+  return c / 255.0;
+}
+
+// Noise Texture (generators027.ts noisePixel).
+float fade5(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+float corner(ivec3 i, vec3 f, int seed) {
+  uint h = (uint(i.x) * 0x27d4eb2du) ^ (uint(i.y) * 0x165667b1u) ^ (uint(i.z) * 0x9e3779b1u) ^ (uint(seed) * 0x85ebca77u);
+  h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+  h = (h ^ (h >> 12)) * 0x297a2d39u;
+  uint k = (h ^ (h >> 15)) & 15u;
+  float u = k < 8u ? f.x : f.y;
+  float v = k < 4u ? f.y : k == 12u || k == 14u ? f.x : f.z;
+  return ((k & 1u) == 1u ? -u : u) + ((k & 2u) == 2u ? -v : v);
+}
+float noise3(vec3 p, int seed) {
+  vec3 fl = floor(p);
+  ivec3 i = ivec3(fl);
+  vec3 f = p - fl;
+  vec3 s = vec3(fade5(f.x), fade5(f.y), fade5(f.z));
+  float a = mix(corner(i, f, seed), corner(i + ivec3(1, 0, 0), f - vec3(1, 0, 0), seed), s.x);
+  float b = mix(corner(i + ivec3(0, 1, 0), f - vec3(0, 1, 0), seed), corner(i + ivec3(1, 1, 0), f - vec3(1, 1, 0), seed), s.x);
+  float c = mix(corner(i + ivec3(0, 0, 1), f - vec3(0, 0, 1), seed), corner(i + ivec3(1, 0, 1), f - vec3(1, 0, 1), seed), s.x);
+  float d = mix(corner(i + ivec3(0, 1, 1), f - vec3(0, 1, 1), seed), corner(i + ivec3(1, 1, 1), f - vec3(1, 1, 1), seed), s.x);
+  return mix(mix(a, b, s.y), mix(c, d, s.y), s.z);
+}
+vec4 noiseTexture(vec2 x) {
+  int style = int(u_a.x + 0.5);
+  vec2 p = (x / u_frame - 0.5 + u_b.zw) * u_b.xy;
+  bool folded = style >= 1 && style <= 3;
+  float sum = 0.0, total = 0.0, amp = 1.0;
+  for (int i = 0; i < 5; i++) {
+    float part = clamp(u_a.y - float(i), 0.0, 1.0);
+    if (part <= 0.0) break;
+    float k = exp2(float(i));
+    float v = noise3(vec3(p.x * k + float(i) * 17.3, p.y * k + float(i) * 9.1, u_c.x * k + float(i) * 3.7), int(u_a.z + 0.5));
+    sum += (folded ? abs(v) : v) * amp * part;
+    total += amp * part;
+    amp *= u_a.w;
+  }
+  float t = sum / total;
+  float v;
+  if (style == 0) v = 0.5 + 0.75 * t;
+  else if (style == 1) v = t * 1.6;
+  else if (style == 2) v = 0.5 + 0.5 * sin(p.x * 2.0 + t * 6.0);
+  else if (style == 3) v = 0.5 + 0.5 * sin(p.x * 2.0 + t * 18.0);
+  else if (style == 4) { float q = 1.0 - min(1.0, abs(t) * 2.5); v = q * q; }
+  else if (style == 5) v = fract((0.5 + 0.75 * t) * 8.0);
+  else v = 0.5 + 0.5 * sin((length(p) + t * 1.5) * 6.283185307179586);
+  float k = clamp(u_c.z > u_c.y ? ((v - u_c.y) / (u_c.z - u_c.y)) * u_d + u_c.w : (u_c.y + u_c.z) * 0.5 * u_d + u_c.w, 0.0, 1.0);
+  return mix(vec4(u_c1.rgb * u_c1.a, u_c1.a), vec4(u_c2.rgb * u_c2.a, u_c2.a), k);
+}
+vec4 stopAt(int i) { return vec4(u_stops[i * 5 + 1], u_stops[i * 5 + 2], u_stops[i * 5 + 3], u_stops[i * 5 + 4]); }
+vec4 stopColor(int count, float t) {
+  int i = 0;
+  while (i < count && u_stops[i * 5] <= t) i++;
+  if (i == 0) return stopAt(0);
+  if (i == count) return stopAt(count - 1);
+  float a = u_stops[(i - 1) * 5], b = u_stops[i * 5];
+  return mix(stopAt(i - 1), stopAt(i), b > a ? (t - a) / (b - a) : 1.0);
+}
 
 void main() {
   vec2 p = gl_FragCoord.xy / u_scale;
+  if (u_kind == 6) { o = noiseTexture(p); return; }
+  if (u_kind == 5) { o = vegasPattern(int(u_a.x), p); return; }
   if (u_kind == 0) { o = premul(u_c1, 1.0); return; }
   if (u_kind == 4) { o = premul(testPattern(int(u_a.x), u_a.y, p), 1.0); return; }
   if (u_kind == 1) {
     vec2 d = p - u_b.xy * u_frame;
     float t;
-    if (u_a.x > 0.5) t = length(d) / (u_a.z * u_b.z);
+    if (u_a.x > 1.5) {
+      float cs = cos(-u_a.y), sn = sin(-u_a.y);
+      vec2 q = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) / (u_frame * 0.5);
+      t = (u_a.x < 2.5 ? length(q) : max(abs(q.x), abs(q.y))) / u_a.z;
+    } else if (u_a.x > 0.5) t = length(d) / (u_a.z * u_b.z);
     else t = dot(d, vec2(cos(u_a.y), sin(u_a.y))) / (u_a.z * u_a.w) + 0.5;
-    o = premul(mix(u_c1, u_c2, clamp(t, 0.0, 1.0)), 1.0);
+    o = premul(u_b.w > 0.5 ? stopColor(int(u_b.w + 0.5), t) : mix(u_c1, u_c2, clamp(t, 0.0, 1.0)), 1.0);
     return;
   }
   if (u_kind == 2) {
@@ -704,7 +808,7 @@ uniform sampler2D u_tex;
 uniform vec4 u_color;     // premultiplied
 uniform float u_amount;
 out vec4 o;
-void main() { o = u_color * (texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0).a * u_amount); }`;
+void main() { o = u_color * min(1.0, texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0).a * u_amount); }`;
 
 /**
  * 0.2.4's video effects (`core/effects024.ts` is the CPU reference this mirrors line by line).

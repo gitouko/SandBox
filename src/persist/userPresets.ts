@@ -21,9 +21,11 @@ import { isAudioEffectKind, sanitizeAudioEffectParams } from '../core/audioEffec
 import type { Params } from '../core/params.ts';
 import { compositorKindOf, sanitizeCompositorParams } from '../core/compositors.ts';
 import { newId } from '../core/model.ts';
+import { createTransition, isTransitionKind } from '../core/transitions.ts';
+import { isGeneratorKind, sanitizeGeneratorParams } from '../core/generators.ts';
 import { store } from './store.ts';
 
-export type PresetType = 'video-fx' | 'audio-fx' | 'track-motion' | 'compositor';
+export type PresetType = 'video-fx' | 'audio-fx' | 'track-motion' | 'compositor' | 'transition' | 'generator';
 /** Track Motion presets: what part of the motion they hold. */
 export type MotionPresetPart = 'position' | 'shadow' | 'glow';
 
@@ -75,6 +77,8 @@ export function validatePreset(v: unknown): UserPreset | null {
   try {
     if (type === 'video-fx' && isEffectKind(component)) return { id, type, component, name, params: sanitizeEffectParams(component, o.params) as unknown as Params, version };
     if (type === 'audio-fx' && isAudioEffectKind(component)) return { id, type, component, name, params: sanitizeAudioEffectParams(component, o.params), version };
+    if (type === 'transition' && isTransitionKind(component)) return { id, type, component, name, params: createTransition(component, o.params as Params).params, version };
+    if (type === 'generator' && isGeneratorKind(component)) return { id, type, component, name, params: sanitizeGeneratorParams(component, o.params), version };
     const ck = type === 'compositor' ? compositorKindOf(component) : null;
     if (ck) return { id, type: 'compositor', component, name, params: sanitizeCompositorParams(ck, o.params), version };
     if (type === 'track-motion' && (component === 'position' || component === 'shadow' || component === 'glow')) {

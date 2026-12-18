@@ -420,7 +420,8 @@ export interface TrackLayers {
  * (`playingVideoTracks`), bottom first, each with its active layers and its
  * compositing children. A track with nothing to show is left out unless it
  * is a parent whose children show something: its group still composites
- * through it (its own picture is then transparent). A track at Level 0 shows
+ * through it (its own picture is then transparent), or has effects after its
+ * Composite point, which work on what is below it. A track at Level 0 shows
  * nothing of its own in any mode.
  */
 export function videoTree(p: Project, t: Ticks): TrackLayers[] {
@@ -435,7 +436,7 @@ export function videoTree(p: Project, t: Ticks): TrackLayers[] {
       const children = build(n.children);
       const layers: VideoLayer[] = [];
       if (trackLevelAt(track, t) > 0) for (const e of activeEvents(track, t)) layers.push(videoLayer(track, e as VideoEvent, t));
-      if (layers.length || children.length) out.push({ track, layers, children });
+      if (layers.length || children.length || track.postEffects?.some((fx) => !fx.bypass)) out.push({ track, layers, children });
     }
     return out;
   };

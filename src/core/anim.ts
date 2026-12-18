@@ -24,7 +24,7 @@
  * the inserted key joins them again. Linear segments never need a span.
  */
 
-import { matchCurves } from './curves.ts';
+import { isCurve, matchCurves, mixCurves } from './curves.ts';
 import type { Ticks } from './time.ts';
 
 export type Interp = 'linear' | 'fast' | 'slow' | 'smooth' | 'sharp' | 'hold';
@@ -42,6 +42,11 @@ export interface KeyBase {
   time: Ticks;
   interp: Interp;
   span?: Span;
+  /**
+   * How the handles of a Bézier curve value travel to the next key (0.2.7). 'share': as VEGAS's do
+   * (`mixCurves`); absent: across and up and down on their own.
+   */
+  handles?: 'share';
 }
 
 /**
@@ -124,7 +129,10 @@ export function evaluate<K extends KeyBase, V>(keys: readonly K[], t: Ticks, val
   if (i >= keys.length - 1) return value(keys[keys.length - 1]);
   const a = keys[i];
   const b = keys[i + 1];
-  return mix(value(a), value(b), progress(a, (t - a.time) / (b.time - a.time)));
+  const p = progress(a, (t - a.time) / (b.time - a.time));
+  const [x, y] = [value(a), value(b)];
+  if (a.handles === 'share' && p > 0 && Array.isArray(x) && Array.isArray(y) && isCurve(x as number[]) && isCurve(y as number[])) return mixCurves(x as number[], y as number[], p) as V;
+  return mix(x, y, p);
 }
 
 const sameSpan = (s: Span | undefined): Span => s ?? [0, 1];

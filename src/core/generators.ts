@@ -13,15 +13,16 @@
 
 import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeParams, sanitizeValue } from './params.ts';
 import type { Ticks } from './time.ts';
+import { CREDIT_INFO, NOISE_INFO, TEXT_MORE, TEXT_MORE_DEFAULTS, noisePixel, stopColor } from './generators027.ts';
 
-export type GeneratorKind = 'text' | 'solid-color' | 'color-gradient' | 'checkerboard' | 'shapes' | 'test-pattern';
+export type GeneratorKind = 'text' | 'solid-color' | 'color-gradient' | 'checkerboard' | 'shapes' | 'test-pattern' | 'noise-texture' | 'credit-roll';
 
 /**
  * Test Pattern's patterns (0.2.4), named as VEGAS's presets are. Color bars follow their
  * published layouts (SMPTE EG 1 for the NTSC bars: seven bars, the reversed blue row, then −I,
- * white, +Q, black and the PLUGE; EBU's eight bars for PAL), in full-range RGB. VEGAS's own
- * layouts of the porch patterns, the ramp and the gradient are not established: those are
- * SandBox's reading of their names.
+ * white, +Q, black and the PLUGE; EBU's eight bars for PAL), in full-range RGB. Since 0.2.7 they
+ * are drawn as VEGAS draws them (`vegasPattern`, the `layout` parameter); the first drawing, whose
+ * porches, ramp and gradient were SandBox's reading of their names, stays for projects that have it.
  */
 export const TEST_PATTERNS: [string, string][] = [['smpte-ntsc', 'SMPTE Bars (NTSC)'], ['smpte-pal', 'SMPTE Bars (PAL)'], ['bars-ntsc', 'Color Bars (NTSC)'], ['bars-pal', 'Color Bars (PAL)'],
   ['white-porches', 'White Porches'], ['yellow-porches', 'Yellow Porches'], ['pluge-porches', 'Pluge and Porches'], ['ramp', 'Ramp'], ['gradient', 'Gradient']];
@@ -40,13 +41,14 @@ export const GENERATOR_INFO: Record<GeneratorKind, GeneratorInfo> = {
     params: [
       { id: 'text', label: 'Text', type: 'text', maxLength: 10_000, multiline: true },
       { id: 'font', label: 'Font', type: 'text', maxLength: 200 },
-      { id: 'size', label: 'Size', type: 'number', min: 1, max: 2000, step: 1, digits: 0, unit: 'px' },
+      { id: 'size', label: 'Size', type: 'number', fixed: true, min: 1, max: 2000, step: 1, digits: 0, unit: 'px' },
       { id: 'color', label: 'Color', type: 'text', maxLength: 7 },
-      { id: 'bold', label: 'Bold', type: 'bool' },
-      { id: 'italic', label: 'Italic', type: 'bool' },
-      { id: 'align', label: 'Align', type: 'choice', options: [{ value: 'left', label: 'Left' }, { value: 'center', label: 'Center' }, { value: 'right', label: 'Right' }] },
+      { id: 'bold', label: 'Bold', type: 'bool', fixed: true },
+      { id: 'italic', label: 'Italic', type: 'bool', fixed: true },
+      { id: 'align', label: 'Align', type: 'choice', fixed: true, options: [{ value: 'left', label: 'Left' }, { value: 'center', label: 'Center' }, { value: 'right', label: 'Right' }] },
+      ...TEXT_MORE,
     ],
-    defaults: { text: 'Sample Text', font: 'sans-serif', size: 96, color: '#ffffff', bold: true, italic: false, align: 'center' },
+    defaults: { text: 'Sample Text', font: 'sans-serif', size: 96, color: '#ffffff', bold: true, italic: false, align: 'center', ...TEXT_MORE_DEFAULTS },
   },
   'solid-color': {
     name: 'Solid Color',
@@ -56,14 +58,15 @@ export const GENERATOR_INFO: Record<GeneratorKind, GeneratorInfo> = {
   'color-gradient': {
     name: 'Color Gradient',
     params: [
-      { id: 'mode', label: 'Type', type: 'choice', options: [{ value: 'linear', label: 'Linear' }, { value: 'radial', label: 'Radial' }] },
+      { id: 'mode', label: 'Type', type: 'choice', options: [{ value: 'linear', label: 'Linear' }, { value: 'radial', label: 'Radial' }, { value: 'elliptical', label: 'Elliptical' }, { value: 'rectangular', label: 'Rectangular' }] },
       { id: 'color1', label: 'Start color', type: 'color' },
       { id: 'color2', label: 'End color', type: 'color' },
+      { id: 'stops', label: 'Color points', type: 'stops', help: 'Colors of your own along the gradient, up to sixteen; without any it goes from the start color to the end color' },
       { id: 'angle', label: 'Angle', type: 'number', min: 0, max: 360, step: 1, digits: 1, unit: '°', cyclic: true, help: 'Linear: direction from the start color to the end color, 0 left to right, 90 top to bottom' },
       { ...point('Center', 'Middle of a linear gradient, or the start of a radial one, as fractions of the frame'), id: 'center' },
       { id: 'size', label: 'Size', type: 'number', min: 0.01, max: 4, step: 0.01, digits: 2, help: 'Linear: the transition length as a share of the frame along the angle. Radial: the radius as a share of the distance from the middle to a corner' },
     ],
-    defaults: { mode: 'linear', color1: [0, 0, 0, 1], color2: [1, 1, 1, 1], angle: 0, center: [0.5, 0.5], size: 1 },
+    defaults: { mode: 'linear', color1: [0, 0, 0, 1], color2: [1, 1, 1, 1], stops: [], angle: 0, center: [0.5, 0.5], size: 1 },
   },
   checkerboard: {
     name: 'Checkerboard',
@@ -91,13 +94,58 @@ export const GENERATOR_INFO: Record<GeneratorKind, GeneratorInfo> = {
     name: 'Test Pattern',
     params: [
       { id: 'pattern', label: 'Pattern', type: 'choice', options: TEST_PATTERNS.map(([value, label]) => ({ value, label })) },
-      { id: 'level', label: 'Bar level', type: 'number', min: 0.5, max: 1, step: 0.01, digits: 1, unit: '%', scale: 100, help: 'The color bars\' amplitude (75 % is the usual; white in the PAL patterns is always 100 %)' },
+      { id: 'level', label: 'Bar level', type: 'number', min: 0.5, max: 1, step: 0.01, digits: 1, unit: '%', scale: 100, help: 'The color bars\' amplitude in SandBox\'s first drawing (75 % is the usual; white in the PAL patterns is always 100 %); VEGAS\'s bars have their own' },
+      { id: 'layout', label: 'Drawn as', type: 'choice', options: [{ value: 'vegas', label: 'VEGAS draws them' }, { value: 'first', label: 'SandBox first drew them (0.2.4 to 0.2.6)' }], help: 'VEGAS\'s patterns have black at 16 and white at 235, as video has' },
     ],
-    defaults: { pattern: 'smpte-ntsc', level: 0.75 },
+    defaults: { pattern: 'smpte-ntsc', level: 0.75, layout: 'vegas' },
   },
+  'noise-texture': NOISE_INFO,
+  'credit-roll': CREDIT_INFO,
 };
 
-/** Test Pattern at (x, y) of a w×h frame (straight RGBA): the CPU reference of the GENERATE shader's kind 4. */
+/**
+ * VEGAS's Test Pattern at pixel (x, y), whole numbers from the top left of a w×h picture, as its
+ * 8-bit picture has it: video's 16 to 235 for black and white, positions in whole pixels. After
+ * BananaV's measurements of VEGAS's patterns (`test_pattern.rs`, see THIRD_PARTY_NOTICES.md); the
+ * gradient's red (falling across) and blue (rising downward) agree with the seams it makes as a
+ * displacement map in the owner's render of CoolVEGReplace. `pattern` indexes `TEST_PATTERNS`.
+ * The CPU reference of the GENERATE shader's kind 5.
+ */
+export function vegasPattern(pattern: number, x: number, y: number, w: number, h: number): RGBA {
+  const rgb = (r: number, g: number, b: number): RGBA => [r / 255, g / 255, b / 255, 1];
+  const gray = (v: number) => rgb(v, v, v);
+  const up = h - 1 - y;
+  // The ramp, the porches and the PLUGE have a border a tenth of the picture wide.
+  if (pattern >= 4 && pattern <= 7 && (x < w / 10 || x > w - w / 10 || up < h / 10 || up > h - h / 10)) return gray(7);
+  const BARS = [[180, 180, 180], [180, 180, 16], [16, 180, 180], [16, 180, 16], [180, 16, 180], [180, 16, 16], [16, 16, 180]];
+  const i = Math.min(6, Math.floor(x / Math.max(1, Math.floor(w / 7))));
+  const bar = (pal: boolean) => (pal && i === 0 ? gray(235) : rgb(BARS[i][0], BARS[i][1], BARS[i][2]));
+  const porch = x < 0.3 * w ? 235 : x < 0.5 * w ? 180 : x < 0.7 * w ? 125 : 70;
+  switch (pattern) {
+    case 0: case 1: {
+      const pal = pattern === 1;
+      if (up >= Math.floor(h / 3)) return bar(pal);
+      if (up >= Math.floor(h / 4)) return i === 0 ? rgb(7, 7, 235) : i === 2 ? rgb(180, 7, 180) : i === 4 ? rgb(7, 180, 180) : i === 6 ? gray(180) : gray(16);
+      const half = Math.floor(w / 2);
+      if (pal && x < half) return gray(16);
+      if (x < Math.floor(w / 6)) return rgb(7, 40, 113);
+      if (x < Math.floor(w / 3)) return gray(235);
+      if (x < half) return rgb(70, 7, 165);
+      const q = Math.floor(w / 21);
+      return gray(x < 15 * q ? 16 : x < 16 * q ? 7 : x < 17 * q ? 16 : x < 18 * q ? 25 : 16);
+    }
+    case 2: case 3: return bar(pattern === 3);
+    case 4: return gray(porch);
+    case 5: return rgb(porch, porch, 7);
+    case 6:
+      if (x < 0.5 * w) return gray(x < 0.2 * w ? 7 : x < 0.3 * w ? 16 : x < 0.4 * w ? 25 : 16);
+      return gray(up > 0.7 * h ? 235 : up > 0.5 * h ? 180 : up > 0.3 * h ? 125 : 70);
+    case 7: return gray(Math.floor((255 / w) * x));
+    default: return rgb(Math.floor(255 - (255 / w) * x), Math.floor((255 / w) * x), Math.floor(255 - (255 / h) * up));
+  }
+}
+
+/** Test Pattern as SandBox first drew it (0.2.4 to 0.2.6), at (x, y) of a w×h frame (straight RGBA): the CPU reference of the GENERATE shader's kind 4. */
 export function testPatternPixel(pattern: number, level: number, x: number, y: number, w: number, h: number): RGBA {
   const u = x / w;
   const v = y / h;
@@ -149,9 +197,6 @@ function hueRgb(t: number): [number, number, number] {
 export const GENERATOR_KINDS = Object.keys(GENERATOR_INFO) as GeneratorKind[];
 export const isGeneratorKind = (k: unknown): k is GeneratorKind => typeof k === 'string' && Object.hasOwn(GENERATOR_INFO, k);
 
-/** Text styles are typed as before; generators other than text have animatable parameters. */
-export const isAnimatableGenerator = (k: GeneratorKind): boolean => k !== 'text';
-
 export function generatorDefaults(kind: GeneratorKind): Params {
   return structuredClone(GENERATOR_INFO[kind].defaults);
 }
@@ -160,11 +205,12 @@ export function sanitizeGeneratorParams(kind: GeneratorKind, input: unknown): Pa
   const info = GENERATOR_INFO[kind];
   const out = sanitizeParams(info.params, info.defaults, input);
   if (kind === 'text' && !/^#[0-9a-fA-F]{6}$/.test(String(out.color))) out.color = info.defaults.color;
+  // 0.2.7's text settings are written only where they were given: text of earlier projects reads as it was saved.
+  if (kind === 'text') for (const d of TEXT_MORE) if (!(input && typeof input === 'object' && d.id in input)) delete out[d.id];
   return out;
 }
 
 export function sanitizeGeneratorChannels(kind: GeneratorKind, anim: Channels): Channels | undefined {
-  if (!isAnimatableGenerator(kind)) return undefined;
   const info = GENERATOR_INFO[kind];
   const out: Channels = {};
   for (const d of info.params) {
@@ -193,6 +239,13 @@ export function gradientT(q: Params, x: number, y: number, w: number, h: number)
   const dy = y - c[1] * h;
   const size = Number(q.size);
   if (q.mode === 'radial') return Math.hypot(dx, dy) / (size * 0.5 * Math.hypot(w, h));
+  if (q.mode === 'elliptical' || q.mode === 'rectangular') {
+    // An ellipse or a rectangle of the frame's own shape, turned by the angle.
+    const a = -Number(q.angle) * DEG;
+    const u = (dx * Math.cos(a) - dy * Math.sin(a)) / (w / 2);
+    const v = (dx * Math.sin(a) + dy * Math.cos(a)) / (h / 2);
+    return (q.mode === 'elliptical' ? Math.hypot(u, v) : Math.max(Math.abs(u), Math.abs(v))) / size;
+  }
   const nx = Math.cos(Number(q.angle) * DEG);
   const ny = Math.sin(Number(q.angle) * DEG);
   const extent = Math.abs(nx) * w + Math.abs(ny) * h;
@@ -205,9 +258,14 @@ export function generatePixel(kind: GeneratorKind, q: Params, x: number, y: numb
     case 'solid-color':
       return premul(q.color as number[]);
     case 'test-pattern':
-      return premul(testPatternPixel(Math.max(0, TEST_PATTERNS.findIndex(([v]) => v === q.pattern)), Number(q.level), x, y, w, h));
+    {
+      const pattern = Math.max(0, TEST_PATTERNS.findIndex(([v]) => v === q.pattern));
+      return premul(q.layout === 'first' ? testPatternPixel(pattern, Number(q.level), x, y, w, h) : vegasPattern(pattern, Math.floor(x), Math.floor(y), w, h));
+    }
     case 'color-gradient':
-      return premul(mixStraight(q.color1 as number[], q.color2 as number[], clamp01(gradientT(q, x, y, w, h))));
+      return premul((q.stops as number[] | undefined)?.length ? stopColor(q.stops as number[], gradientT(q, x, y, w, h)) : mixStraight(q.color1 as number[], q.color2 as number[], clamp01(gradientT(q, x, y, w, h))));
+    case 'noise-texture':
+      return noisePixel(q, x, y, w, h);
     case 'checkerboard': {
       const cell = q.cell as number[];
       const off = q.offset as number[];

@@ -30,7 +30,18 @@
  *
  * Shadow and glow: the moved picture's alpha, moved again by the halo's own
  * offset, scale and angle about the box's center, blurred, filled with its
- * color at its intensity, under the picture. Their keys are separate lanes.
+ * color, under the picture. Their keys are separate lanes.
+ *
+ * What Intensity means depends on the halo's `law`. 'edge' (0.2.7, VEGAS's): at 0
+ * the blurred shape as it is, fully opaque inside; more makes the soft edge
+ * opaque further out. Measured on scan.veg's render, whose shadow (Blur 5 %,
+ * Intensity 0) is opaque black with a Gaussian edge of `edgeSigma`; only 0 was
+ * seen, so how the edge hardens above it is SandBox's reading of the manual
+ * ("the transparency of the shadow's blurred edge"). Such a halo lies on what is
+ * below whatever the track's compositing mode, and the picture is then
+ * composited by its mode (measured: Add over the shadowed background). Without
+ * a law (0.2.2 to 0.2.6) it is the halo's opacity, and picture and halo are
+ * composited as one.
  *
  * Keys use the shared interpolation (`anim.ts`). VEGAS's per-key Smoothness
  * is kept and edited but not applied: its curve is not established (see
@@ -72,17 +83,22 @@ export interface HaloLook {
   rotation: number;
   /** Straight RGBA, 0–1. */
   color: Rgba;
-  /** Edge softness, 0 (hard) – 1; see `haloSigma`. */
+  /** Edge softness, 0 (hard) – 1; see `haloSigma` and `edgeSigma`. */
   blur: number;
-  /** Opacity, 0–1. */
+  /** 0–1: see `Halo.law`. */
   intensity: number;
 }
+
+/** A halo's look at a time, with what its Intensity means. */
+export interface HaloDrawn extends HaloLook { law?: 'edge' }
 
 export interface HaloKey extends KeyBase, HaloLook {}
 
 export interface Halo {
   /** Drawn only while on (the lane's check box); its keys are kept either way. */
   on: boolean;
+  /** What Intensity does (see the module comment): 'edge' hardens the soft edge; absent, it is the opacity. */
+  law?: 'edge';
   /** Sorted by time, at least one; a single key is static. Project time. */
   keys: HaloKey[];
 }
@@ -96,10 +112,10 @@ export interface TrackMotion {
 
 export const IDENTITY_BOX: MotionBox = { x: 0, y: 0, w: 1, h: 1, orientation: 0, rotation: 0, px: 0, py: 0 };
 
-/** A new 2D Shadow: black, a little down and to the right, soft. */
-export const DEFAULT_SHADOW: HaloLook = { x: 0.012, y: -0.02, sx: 1, sy: 1, rotation: 0, color: [0, 0, 0, 1], blur: 0.3, intensity: 0.7 };
-/** A new 2D Glow: white, all around, soft. */
-export const DEFAULT_GLOW: HaloLook = { x: 0, y: 0, sx: 1.05, sy: 1.05, rotation: 0, color: [1, 1, 1, 1], blur: 0.4, intensity: 0.8 };
+/** A new 2D Shadow, as VEGAS's untouched one is stored (scan.veg; its offsets are parts of half the frame's height, here for 16:9). */
+export const DEFAULT_SHADOW: HaloLook = { x: 0.0140625, y: -0.025, sx: 1, sy: 1, rotation: 0, color: [0, 0, 0, 1], blur: 0.05, intensity: 0 };
+/** A new 2D Glow, as VEGAS's untouched one is stored: yellow, 5 % larger all around. */
+export const DEFAULT_GLOW: HaloLook = { x: 0, y: 0, sx: 1.05, sy: 1.05, rotation: 0, color: [1, 1, 0, 1], blur: 0.05, intensity: 0 };
 
 export const BOX_FIELDS = ['x', 'y', 'w', 'h', 'orientation', 'rotation', 'px', 'py'] as const;
 export const HALO_FIELDS = ['x', 'y', 'sx', 'sy', 'rotation', 'color', 'blur', 'intensity'] as const;
@@ -132,24 +148,32 @@ export function boxAt(m: TrackMotion, t: Ticks): MotionBox {
 }
 
 /** A halo's look at project time `t`. */
-export function haloAt(h: Halo, t: Ticks): HaloLook {
-  return evaluate(h.keys, t, lookOf);
+export function haloAt(h: Halo, t: Ticks): HaloDrawn {
+  const look = evaluate(h.keys, t, lookOf);
+  return h.law ? { ...look, law: h.law } : look;
 }
+
+/** The share of the blurred shape's alpha a halo draws (clamped to 1 where it shows). */
+export const haloGain = (l: HaloDrawn): number => {
+  const i = Math.min(1, Math.max(0, l.intensity));
+  return l.law === 'edge' ? 1 / Math.max(1e-3, 1 - i) : i;
+};
+/** Whether a halo draws anything. */
+export const haloShows = (l: HaloDrawn): boolean => haloGain(l) > 0 && l.color[3] > 0;
 
 /** What a track's motion does at `t`; null when nothing (the fast path). */
 export interface MotionAt {
   box: MotionBox;
-  shadow?: HaloLook;
-  glow?: HaloLook;
+  shadow?: HaloDrawn;
+  glow?: HaloDrawn;
 }
 
 export function motionAt(m: TrackMotion | undefined, t: Ticks): MotionAt | null {
   if (!m || isNeutralMotion(m)) return null;
   const out: MotionAt = { box: boxAt(m, t) };
   // A halo at no intensity or no opacity draws nothing: left out, so the identity box keeps the direct path.
-  const visible = (l: HaloLook) => l.intensity > 0 && l.color[3] > 0;
-  if (m.shadow?.on) { const l = haloAt(m.shadow, t); if (visible(l)) out.shadow = l; }
-  if (m.glow?.on) { const l = haloAt(m.glow, t); if (visible(l)) out.glow = l; }
+  if (m.shadow?.on) { const l = haloAt(m.shadow, t); if (haloShows(l)) out.shadow = l; }
+  if (m.glow?.on) { const l = haloAt(m.glow, t); if (haloShows(l)) out.glow = l; }
   return out.shadow || out.glow || !isIdentityBox(out.box) ? out : null;
 }
 
@@ -237,6 +261,16 @@ export function haloSigma(blur: number, width: number): number {
 }
 
 /**
+ * The same of a halo with the 'edge' law: VEGAS's Gaussian Blur of a range of `blur` of the width
+ * (a radius r has sigma (r + 1.5) / √(2 ln 255)). Measured: Blur 5 % at 1280 pixels has 19.7 ± 0.5.
+ */
+export function edgeSigma(blur: number, width: number): number {
+  return blur <= 0 ? 0 : (Math.min(1, blur) * width + 1.5) / Math.sqrt(2 * Math.log(255));
+}
+/** The sigma a halo is blurred with, in frame pixels. */
+export const haloBlur = (l: HaloDrawn, width: number): number => (l.law === 'edge' ? edgeSigma(l.blur, width) : haloSigma(l.blur, width));
+
+/**
  * Writes `box` at project time `t`: the key at `t` (or the only key, a static
  * motion) takes it; elsewhere a key is created there, splitting its segment
  * exactly. Smoothness of a new key follows the key it splits.
@@ -264,7 +298,7 @@ export { removeKeys as removeMotionKeys };
 
 /** A static halo of `look`, off until turned on. */
 export function createHalo(look: HaloLook): Halo {
-  return { on: false, keys: [{ time: 0, interp: 'linear', ...lookOf(look) }] };
+  return { on: false, law: 'edge', keys: [{ time: 0, interp: 'linear', ...lookOf(look) }] };
 }
 
 /** Index of the segment containing `t` and its progress (for drawing paths). */

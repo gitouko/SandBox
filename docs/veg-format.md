@@ -144,6 +144,97 @@ The video track settings item holds the compositing mode at `0x64` and the level
 
 **0.2.2 research outcome:** the four track blocks are `0xB4` bytes each: mode −1, level 1.0, the class at `0x6C`, nothing else non-zero; no other chunk of the file names the class or holds compositor parameters. BananaV `b90f413` reads compositing modes 1, 2, 3 and 12 and treats every other number, −1 included, as Source Alpha; its compositor implementations (Displacement Map, Height Map, Bump Map) carry OFX-style identities, not this class. A web search for the GUID found nothing. The compositor stays unidentified: preserved and disclosed, never guessed.
 
+## Research notes (0.2.7)
+
+All five owner projects now have a VEGAS render (CoolVEGReplace 1280 × 720 at 24000/1001; New MAD
+VEG 3 Remake 1920 × 1080, scan 1280 × 720, THE EPICNESS OF FLIPPY ("TEOX") 1920 × 1080 and X Goes
+Crazy 1280 × 720, all at 30000/1001). Every figure below comes from `compare_reference.py`
+([reference-comparisons.md](reference-comparisons.md)); none is fitted to one project's names,
+event numbers or positions, and each rule was checked on a controlled project and on an unrelated one.
+
+### Framing
+
+- **Adjust source media.** VEGAS fills the frame with media whose shape is within 3 % of the
+  project's by cropping them, not letterboxing: X Goes Crazy's 624 × 352 clip in a 16:9 frame uses
+  its first 351 rows (fitted mapping 38.3 dB against 32.6 cropped centrally and 30.9 stretched).
+  Events without Maintain aspect ratio use the whole picture. SandBox: `settings.placement:
+  'vegas'` for projects from VEGAS (`pancrop.ts`, `adjustedSource`).
+- **Replaced media.** The Pan/Crop box follows the shape of the media read, with Maintain aspect
+  ratio on or off (X Goes Crazy, both kinds of event): imported events carry `panCrop.fit: 'stretch'`.
+- **Pixel edges.** An upright picture's first and last pixels lie on the first and last it
+  covers, as VEGAS's scaler puts them (an untouched frame of scan's render: 48 dB so, 41 dB edges on edges).
+- **Pan/Crop:** the rotation centre (`px`, `py`), Smoothness and Stretch to fill frame are read;
+  the spline is BananaV's reading, not compared with a render here.
+
+### Track FX after the Composite point
+
+A track's chain has two lists: `1AF0E4E5-6E7F-11D2-8705-00C04F8EDB8A` (before the Composite point,
+on the track's own picture) and `20E4E6B9-4EEE-4D5A-9EDF-2E7AAC9672F4` (after it, on the picture the
+track and everything below it make). Positions count the Composite point between them. SandBox keeps
+the second as `track.postEffects`. A compositor plug-in in the second list (Displacement Map) is the
+track's compositing.
+
+### Transitions
+
+- An edge's transition records are in the event's video header; an edge can hold more than one
+  record: all are kept, the first is drawn.
+- OpenFX transitions are named `com.vegascreativesoftware:<name>` (older: `sonycreativesoftware`);
+  seven older ones by class: Portals `5856937C-3603-4378-83CF-889423820F39`, Venetian Blinds
+  `BF8EF6DA-4ED5-4F9C-B549-919490F88B2F`, 3D Cascade `F4D82040-D40F-44AD-BB24-6AAB29DC21F1`, 3D Fly
+  In/Out `573FA5A1-F314-4539-9BB1-77FA92D4E7CD`, 3D Shuffle `E38B2B4A-BA99-4F67-B533-1997297850DD`,
+  3D Blinds `C843A552-AAEB-411C-8481-CF4C52A336E3`, Gradient Wipe `E97A8331-D099-440D-AAC5-9B7CC856AE9F`.
+  Settings by their names; a record of VEGAS's own with no names uses the factory preset it names.
+- **Progress envelope** (kind 200): points in millionths of the fade. The fade-in's are in the
+  event's envelope lists (`eventEnvelopes` and `3277F926-B5D3-40A1-8203-0EE5FA443F4A`), the
+  fade-out's in `EF72046C-3A19-40E8-B7E1-56BA79A825ED`. SandBox: `transition.progress`.
+- No project here has a transition with a VEGAS render to compare its drawing with: the drawings
+  are SandBox's own and reported as inferred.
+
+### Sound
+
+- **Loops repeat by whole samples.** VEGAS repeats a looping file's sound every
+  round(period × rate) samples: scan's 30.8641667 s at 44.1 kHz is 1,361,110 samples, 23 samples
+  late after 89 repeats otherwise. Seconds 0–1 of scan: correlation 0.516 → 0.999 (`audio.wholeLoop`).
+- **ExpressFX Distortion:** hard clipping cuts at max(10⁻⁵, 1 − slew) and divides by it, so slew 1 is
+  the sign function (CoolVEGReplace seconds 8–10: −11 dB → +0.6 dB of VEGAS's level).
+- **ExpressFX Chorus:** the first voice starts 1,345 samples (28.0 ms) after the dry sound: base
+  20 ms, depth × 20 ms. Further voices are BananaV's cascade, not confirmed.
+- **Flange:** 1 ms × (1 + depth × sin), both channels in phase, fed back by half, levels 0.81 and
+  0.855; the oscillator starts with the event, not with the project (seconds 16–19 of
+  CoolVEGReplace: 0.08 → 0.76–0.87).
+- **A fade-out after pitch shifting** in scan behaves as if about 1.3 times longer than its length
+  (cost 0.08 against 0.34 for the stated length). Found, not implemented: one place only, and no
+  controlled project yet separates it from the shifter's own latency.
+- **AAC encoder priming.** VEGAS's AAC files start with 2112 samples of priming at 48 kHz (44 ms);
+  comparisons remove it from VEGAS's file. It is not a property of the project, and no event is moved for it.
+- Time-stretched sections (élastique) keep spectrum and level but not wave form.
+
+### Missing plug-ins
+
+On renders of two projects (CoolVEGReplace and THE EPICNESS OF FLIPPY) VEGAS applies an event's
+effects up to a plug-in it does not have and none after it. SandBox's default (policy A) leaves the
+missing one out and applies the rest; policy B (`settings.chainStop`) ends the chain there, for the
+plug-ins the person names in Project Properties. It is never switched on by an import or by
+Re-evaluate. Media, track and output chains are not affected (no render shows them stopping).
+
+### NewBlue and the remaining unidentified classes
+
+NewBlue's legacy plug-ins (Motion Blur, Dream Glow, Zoom Blur, Wiggle, Earthquake …) store private
+settings records with no names. Their layouts are not established in 0.2.7: TEOX holds them, but
+its render alone does not show whether the VEGAS that made it had them installed, no controlled
+project with one exists here, and SandBox does not execute their binaries. They stay kept and
+reported, and Project Properties lists them among the missing plug-ins. The same
+holds for `{4F0EAA90-82B6-11D8-9DB5-000000000000}` (CoolVEGReplace), `{2246E033-7543-42B7-AE6C-AF60237216FA}`
+and `{8EFD2490-1362-4EE2-90F1-158ED2EA24AC}` (TEOX): in no plug-in list known here; VEGAS's render
+treats them as missing (the chain ends there).
+
+### Master FX, tempo, automation, interpolation, undersampling
+
+The reader finds no Master FX chain, master automation or undersampling (every event's undersample
+value is 1, none) in the seven projects here. The tempo is read (New MAD VEG 3 Remake: 150 bpm, the
+others 120) and goes to the ruler and to tempo-synced effects since 0.2.5. Master FX, automation and
+undersampling could not be established without a sample; they stay in the 0.2.8 inventory.
+
 ## Research notes (0.2.6)
 
 Evidence of this round: the owner's VEGAS Pro 18 renders of New MAD VEG 3 Remake and THE EPICNESS OF FLIPPY ("TEOX"), both with `fredcrazy.mp4` (624 × 352, 23.976 fps, AAC) in place of every media file and looped; lossless frames of TV Simulator Research at 59.94 fps; the owner's controlled Deform project. With the same clip SandBox draws the same moments, so TEOX, 636 of whose events last one frame, became a test of nearly every legacy effect. BananaV (`b90f413…`) gave the arithmetic of many effects; what the renders confirm or correct is said per item.

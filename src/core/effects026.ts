@@ -472,6 +472,23 @@ export function plan026(kind: Kind026, q: Params, w: number, h: number): Pass026
       if (q.show === true) return one('lensgrid', [...p.slice(0, 6), scale, 0]);
       return k1 === 0 && k2 === 0 && k3 === 0 && scale === 1 ? [] : one('lens', p);
     }
+    case 'scene-rotation': {
+      // Turns about x, then y (its angle the other way, as VEGAS reads it), then z: (Rx · Ry) · Rz.
+      const [a, b, c] = [rad(num(q.xAngle)), -rad(num(q.yAngle)), rad(num(q.zAngle))];
+      const mul = (m: number[][], n: number[][]) => m.map((r) => [0, 1, 2].map((j) => r[0] * n[0][j] + r[1] * n[1][j] + r[2] * n[2][j]));
+      const R = mul(mul([[1, 0, 0], [0, Math.cos(a), -Math.sin(a)], [0, Math.sin(a), Math.cos(a)]], [[Math.cos(b), 0, Math.sin(b)], [0, 1, 0], [-Math.sin(b), 0, Math.cos(b)]]), [[Math.cos(c), Math.sin(c), 0], [-Math.sin(c), Math.cos(c), 0], [0, 0, 1]]);
+      return R.flat().every((v, i) => Math.abs(v - (i % 4 === 0 ? 1 : 0)) < 1e-12) ? [] : one('sphereTurn', [...R.flat(), q.stereo === 'top-bottom' ? 1 : q.stereo === 'side-by-side' ? 2 : 0]);
+    }
+    case 'stitching': {
+      // After BananaV's reading of VEGAS's stitcher (stitching.rs): the field of view, how far along the
+      // lenses' axis both see a direction, the vignetting, Center and Radius as parts, each lens's turn.
+      const fov = rad(num(q.fov, 180));
+      const rot = rad(num(q.rotation) / 100);
+      const quarter: Record<string, number> = { '-90': -Math.PI / 2, '180': Math.PI, '90': Math.PI / 2 };
+      const turn = (o: unknown) => { const a = rot + (quarter[String(o)] ?? 0); return [Math.cos(a), Math.sin(a)]; };
+      const on = q.falloffUse !== false;
+      return one('stitch', [fov, Math.abs(Math.sin((fov - Math.PI) / 2)), on ? num(q.falloffFactor, 20) / 100 : 0, on ? num(q.falloffRange, 40) / 100 : 0, num(q.center) / 100, num(q.narrowing, 100) / 100, ...turn(q.orientLeft), ...turn(q.orientRight)]);
+    }
     case 'tiny-planet': { const a = rad(num(q.latitude)) - Math.PI / 2; return one('planet', [Math.sin(a), Math.cos(a), mod(rad(num(q.longitude)), 2 * Math.PI), num(q.z, 20) / (2 * w)]); }
     case 'add-noise': {
       const level = num(q.level);
@@ -1050,6 +1067,66 @@ const RUN: Record<string, Fn> = {
     const [o, d] = [own(c, x, y), own(c, x, y, 1)];
     const s = [0, 1, 2, 3].map((i) => { const v = o[i] + (o[i] - d[i]) * c.p[0]; return Math.abs(v - d[i]) <= c.p[1] ? o[i] : clamp01(v); });
     return [Math.min(s[0], s[3]), Math.min(s[1], s[3]), Math.min(s[2], s[3]), s[3]];
+  },
+  sphereTurn: (c, x, y) => {
+    const { p, w, h } = c;
+    // Each eye's half on its own in a stereoscopic frame.
+    const [hw, hh] = p[9] === 2 ? [w / 2, h] : p[9] === 1 ? [w, h / 2] : [w, h];
+    const [ox, oy] = [x >= hw ? hw : 0, y >= hh ? hh : 0];
+    const lon = ((x - ox) / hw - 0.5) * 2 * Math.PI;
+    const lat = (0.5 - (y - oy) / hh) * Math.PI;
+    const d = [Math.cos(lat) * Math.sin(lon), Math.sin(lat), Math.cos(lat) * Math.cos(lon)];
+    const q = [0, 1, 2].map((i) => p[i * 3] * d[0] + p[i * 3 + 1] * d[1] + p[i * 3 + 2] * d[2]);
+    const u = mod(Math.atan2(q[0], q[2]) / (2 * Math.PI) + 0.5, 1);
+    const v = 0.5 - Math.asin(Math.max(-1, Math.min(1, q[1]))) / Math.PI;
+    return sampleImage(c.in[0], ox + u * hw, oy + v * hh);
+  },
+  stitch: (c, x, y) => {
+    const { p, w, h } = c;
+    // The frame read: at most half as high as wide, its top rows. Columns span −180° to 180° and rows
+    // 90° to −90° from the first pixel's middle to the last's, as VEGAS works them out.
+    const used = Math.min(h, Math.floor(w / 2));
+    const lon = ((2 * (x - 0.5)) / Math.max(1, w - 1) - 1) * Math.PI;
+    const lat = (1 - (2 * (y - 0.5)) / Math.max(1, h - 1)) * (Math.PI / 2);
+    const d = [Math.cos(lon) * Math.cos(lat), Math.sin(lat), Math.sin(lon) * Math.cos(lat)];
+    // Straight across the lenses' axis (the seams at 180°, the poles) the back lens is read, in any precision.
+    if (Math.abs(d[0]) < 1e-6) d[0] = 0;
+    const project = (v: number[], front: boolean): [number, number, number] => {
+      const rho = Math.hypot(v[2], v[1]);
+      const r = (2 * Math.atan2(rho, v[0])) / p[0];
+      const shift = r * p[4];
+      const rr = (r - shift) * p[5];
+      const [px, py] = rho > 0 ? [(v[2] / rho) * rr, (v[1] / rho) * rr] : [rr, 0];
+      const [ca, sa] = front ? [p[8], p[9]] : [p[6], p[7]];
+      const u = ca * px - sa * py;
+      return [(front ? u + 1 + shift : u - 1 - shift) * 0.5, ca * py + sa * px, Math.abs(rr)];
+    };
+    const read = ([u, v, radius]: [number, number, number]): number[] => {
+      const s = sampleImage(c.in[0], 0.5 + ((w - 1) * (clamp(u, -1, 1) + 1)) / 2, 0.5 + ((used - 1) * (1 - clamp(v, -1, 1))) / 2);
+      let o = [s[0], s[1], s[2]];
+      if (p[2] > 0 && p[3] !== 0 && 1 - p[3] <= radius) {
+        const f = (radius - (1 - p[3])) / p[3];
+        const e = 1 - f * p[2] * f;
+        o = o.map((k) => (k > 0 ? Math.min(1, Math.pow(k, e)) : e === 0 ? 1 : 0));
+      }
+      return o;
+    };
+    const t = p[1];
+    let o: number[];
+    if (t <= Math.abs(d[0])) {
+      const front = d[0] > -t;
+      o = read(project(front ? d : [Math.abs(d[0]), d[1], -d[2]], front));
+    } else {
+      const a = read(project(d, true)), b = read(project([-d[0], d[1], -d[2]], false));
+      const k = d[0] > 0 ? (Math.abs(d[0]) / t + 1) * 0.5 : d[0] < 0 ? (1 - Math.abs(d[0]) / t) * 0.5 : 0.5;
+      // Mixed in Y′UV, as VEGAS mixes them.
+      const ya = a[1] * 0.587 + a[0] * 0.299 + a[2] * 0.114, yb = b[1] * 0.587 + b[0] * 0.299 + b[2] * 0.114;
+      const yy = yb * (1 - k) + ya * k;
+      const vv = ((b[0] - yb) / 0.701) * 0.615 * (1 - k) + ((a[0] - ya) / 0.701) * 0.615 * k;
+      const uu = ((b[2] - yb) / 0.886) * 0.436 * (1 - k) + ((a[2] - ya) / 0.886) * 0.436 * k;
+      o = [clamp01(vv * 1.14 + yy), clamp01(yy - uu * 0.395 - vv * 0.581), clamp01(uu * 2.033 + yy)];
+    }
+    return [o[0], o[1], o[2], 1];
   },
   planet: (c, x, y) => {
     const { p, w, h } = c;

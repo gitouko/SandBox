@@ -6,6 +6,19 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 13 (SandBox 0.2.7) adds: 0.2.7's transitions with their settings and a drawn
+ * progress (`transition.progress`); Noise Texture and Credit Roll, colors along a gradient
+ * (`stops`), Titles & Text's outline, shadow, tracking, placement and animation settings (written
+ * only where given); Scene Rotation and Dual Fish Eye Stitching; the corrected ExpressFX
+ * Distortion, Chorus, ExpressFX Chorus and Flange (`-2` kinds); regions (`marker.length`); takes
+ * (`event.takes`, each reading media of the project); Track FX after the Composite point
+ * (`track.postEffects`); Pan/Crop rotation centers, smoothness and Stretch to fill frame off
+ * (`px`, `py`, `smoothness`, `panCrop.fill`); how pictures get into the frame
+ * (`settings.placement`); the Missing plug-ins policy (`settings.chainStop`, at most 64 names);
+ * loops whose sound repeats by whole samples (`audio.wholeLoop`). Older files have none of it
+ * and keep what they showed: their fades are dissolves, their missing plug-ins are left out,
+ * their loops repeat by the exact picture length.
+ *
  * Version 12 (SandBox 0.2.6) adds: velocity envelopes and a resampling mode
  * per event (`velocity`, `resample`) and the Smart resample mode; video
  * levels (`settings.videoLevels`); the picture's own length and the skipped
@@ -107,7 +120,7 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 12,
+ * version 2. They are never rewritten by opening. Saving writes version 13,
  * which older SandBox versions refuse rather than misread.
  */
 
@@ -116,6 +129,10 @@ import type { NativeEnvelope } from './model.ts';
 import { LUT_PREFIX, MAX_LUT_TEXT } from './lut.ts';
 import { MAX_VELOCITY_POINTS, VELOCITY_RANGE } from './velocity.ts';
 import { GENERATED_SIZE, MAX_LEAD, MAX_OFX_KEYS, MAX_OFX_NUMBERS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
+import { MAX_TAKES, type Take } from './model.ts';
+import { isKind027 } from './transitions027.ts';
+import { MAX_CHAIN_STOPS } from './missingPlugins.ts';
+import { AUDIO_KINDS_027 } from './audioFx027.ts';
 import { AUDIO_KINDS_026 } from './audioFx026Info.ts';
 import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
@@ -135,7 +152,7 @@ import { MASTER_MAX_GAIN } from './master.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 12;
+export const FORMAT_VERSION = 13;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -291,6 +308,13 @@ function validateSettings(v: unknown, version: number): ProjectSettings {
   if (s.resample !== undefined) out.resample = oneOf(s.resample, 'settings.resample', resampleModes(version));
   if (s.quality !== undefined) out.quality = oneOf(s.quality, 'settings.quality', ['good', 'best'] as const);
   if (s.videoLevels !== undefined && version >= 12) out.videoLevels = oneOf(s.videoLevels, 'settings.videoLevels', ['studio'] as const);
+  if (s.chainStop !== undefined && version >= 13) {
+    const stops = arr(s.chainStop, 'settings.chainStop');
+    if (stops.length > MAX_CHAIN_STOPS) fail('settings.chainStop', 'too many plug-ins');
+    const names = [...new Set(stops.map((x, i) => str(x, `settings.chainStop[${i}]`, 1024)))].filter(Boolean);
+    if (names.length) out.chainStop = names;
+  }
+  if (s.placement !== undefined && version >= 13) out.placement = oneOf(s.placement, 'settings.placement', ['vegas'] as const);
   return out;
 }
 
@@ -346,6 +370,7 @@ function validateAsset(v: unknown, path: string, version: number): Asset {
       codec: str(au.codec, `${path}.audio.codec`, 64),
     };
     if (version >= 12 && au.lead !== undefined) { const lead = int(au.lead, `${path}.audio.lead`, 0, MAX_LEAD); if (lead) asset.audio.lead = lead; }
+    if (version >= 13 && au.wholeLoop === true) asset.audio.wholeLoop = true;
   }
   if (asset.kind !== 'audio' && !asset.video) fail(path, 'visual asset without picture information');
   if (asset.kind === 'audio' && !asset.audio) fail(path, 'audio asset without sound information');
@@ -407,6 +432,9 @@ function validatePanKey(v: unknown, path: string, version: number): PanKey {
     flipH: bool(k.flipH, `${path}.flipH`),
     flipV: bool(k.flipV, `${path}.flipV`),
     crop: crop.map((c, i) => num(c, `${path}.crop[${i}]`, 0, 1)) as Crop,
+    ...(version >= 13 && k.px !== undefined ? { px: num(k.px, `${path}.px`, -1e7, 1e7) } : {}),
+    ...(version >= 13 && k.py !== undefined ? { py: num(k.py, `${path}.py`, -1e7, 1e7) } : {}),
+    ...(version >= 13 && k.smoothness !== undefined ? { smoothness: num(k.smoothness, `${path}.smoothness`, 0, 1) } : {}),
   };
 }
 
@@ -451,7 +479,7 @@ function validateHalo(v: unknown, path: string, version: number): Halo {
       intensity: num(k.intensity, `${q}.intensity`, 0, 1),
     };
   }), `${path}.keys`);
-  return { on: bool(o.on, `${path}.on`), keys };
+  return { on: bool(o.on, `${path}.on`), ...(version >= 13 && o.law !== undefined ? { law: oneOf(o.law, `${path}.law`, ['edge'] as const) } : {}), keys };
 }
 
 function validateMotion(v: unknown, path: string, version: number): TrackMotion {
@@ -477,9 +505,9 @@ function validateSource(v: unknown, path: string, assets: Record<string, Asset>,
     return { kind: 'generated', generator: 'text', params: validateTextStyle(s, path) };
   }
   if (s.kind !== 'generated') fail(`${path}.kind`, 'expected media or generated');
-  const generator = isGeneratorKind(s.generator) && (s.generator !== 'test-pattern' || version >= 10) ? s.generator : fail(`${path}.generator`, 'unknown generator');
+  const generator = isGeneratorKind(s.generator) && (s.generator !== 'test-pattern' || version >= 10) && ((s.generator !== 'noise-texture' && s.generator !== 'credit-roll') || version >= 13) ? s.generator : fail(`${path}.generator`, 'unknown generator');
   const raw = obj(s.params, `${path}.params`);
-  const params = generator === 'text' ? validateTextStyle(raw, `${path}.params`) : sanitizeGeneratorParams(generator, raw);
+  const params = generator === 'text' ? { ...(version >= 13 ? sanitizeGeneratorParams('text', raw) : {}), ...validateTextStyle(raw, `${path}.params`) } : sanitizeGeneratorParams(generator, version < 13 && generator === 'test-pattern' ? { ...obj(raw, `${path}.params`), layout: 'first' } : raw);
   const out: GeneratedSource = { kind: 'generated', generator, params };
   if (s.anim !== undefined) {
     const anim = sanitizeGeneratorChannels(generator, validateChannels(s.anim, `${path}.anim`, version));
@@ -518,7 +546,7 @@ function validateChannels(v: unknown, path: string, version: number): Channels {
       const value = ko.value;
       if (!(typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string' || (Array.isArray(value) && value.length <= (version >= 12 ? 2048 : 16) && value.every((x) => typeof x === 'number')))) fail(`${path}.${name}[${i}].value`, 'expected a number, a list of numbers, true/false or text');
       if (typeof value === 'string' && value.length > 1000) fail(`${path}.${name}[${i}].value`, 'text too long');
-      return { ...validateKeyBase(ko, `${path}.${name}[${i}]`, version), value };
+      return { ...validateKeyBase(ko, `${path}.${name}[${i}]`, version), value, ...(version >= 13 && ko.handles !== undefined ? { handles: oneOf(ko.handles, `${path}.${name}[${i}].handles`, ['share'] as const) } : {}) };
     });
     out[name] = sortedKeys(keys, `${path}.${name}`);
   }
@@ -565,7 +593,7 @@ function validateCompositor(v: unknown, path: string, version: number): TrackCom
 }
 
 /** The format version that introduced each audio effect. */
-const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7, reverb: 10, 'smooth-enhance': 10, chorus: 10, vibrato: 10, 'express-delay': 10, 'express-chorus': 10, 'express-flange': 10, 'amplitude-modulation': 11, 'simple-delay': 11, 'parametric-eq': 11, 'gapper-snipper': 11, ...Object.fromEntries(AUDIO_KINDS_026.map((k) => [k, 12])) };
+const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 'express-distortion': 7, 'pitch-shift-fx': 7, reverb: 10, 'smooth-enhance': 10, chorus: 10, vibrato: 10, 'express-delay': 10, 'express-chorus': 10, 'express-flange': 10, 'amplitude-modulation': 11, 'simple-delay': 11, 'parametric-eq': 11, 'gapper-snipper': 11, ...Object.fromEntries(AUDIO_KINDS_026.map((k) => [k, 12])), ...Object.fromEntries(AUDIO_KINDS_027.map((k) => [k, 13])) };
 
 function validateAudioEffect(v: unknown, path: string, version: number, scope: 'track' | 'event' | 'master' = 'track'): AudioEffect {
   const f = obj(v, path);
@@ -586,7 +614,7 @@ function chain<T>(v: unknown, path: string, item: (x: unknown, p: string) => T):
   return list.map((x, i) => item(x, `${path}[${i}]`));
 }
 
-function validateMarkers(v: unknown): Marker[] {
+function validateMarkers(v: unknown, version: number): Marker[] {
   const list = arr(v, 'markers');
   if (list.length > MAX_MARKERS) fail('markers', 'too many markers');
   const seen = new Set<string>();
@@ -595,7 +623,8 @@ function validateMarkers(v: unknown): Marker[] {
     const mid = id(m.id, `markers[${i}].id`);
     if (seen.has(mid)) fail(`markers[${i}].id`, 'duplicate identifier');
     seen.add(mid);
-    return { id: mid, time: int(m.time, `markers[${i}].time`, 0), name: str(m.name, `markers[${i}].name`, 500) };
+    const length = version >= 13 && m.length !== undefined ? int(m.length, `markers[${i}].length`, 0) : 0;
+    return { id: mid, time: int(m.time, `markers[${i}].time`, 0), name: str(m.name, `markers[${i}].name`, 500), ...(length ? { length } : {}) };
   });
   // Stable: markers at the same time keep their order.
   return out.sort((a, b) => a.time - b.time);
@@ -603,11 +632,11 @@ function validateMarkers(v: unknown): Marker[] {
 
 const FADE_CURVES: readonly FadeCurve[] = ['linear', 'fast', 'slow', 'smooth', 'sharp'];
 
-function validateTransition(v: unknown, path: string): TransitionSpec {
+function validateTransition(v: unknown, path: string, version: number): TransitionSpec {
   const o = obj(v, path);
-  if (!isTransitionKind(o.kind)) fail(`${path}.kind`, 'unknown transition');
+  if (!isTransitionKind(o.kind) || (version < 13 && isKind027(o.kind))) fail(`${path}.kind`, 'unknown transition');
   const interp = oneOf(o.interp, `${path}.interp`, INTERPS);
-  return sanitizeTransition(o.kind, interp, o.params === undefined ? {} : obj(o.params, `${path}.params`));
+  return sanitizeTransition(o.kind, interp, o.params === undefined ? {} : obj(o.params, `${path}.params`), version >= 13 ? o.progress : undefined);
 }
 
 function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
@@ -619,7 +648,8 @@ function validatePanCrop(v: unknown, path: string, version: number): PanCrop {
     if (r.length !== 2) fail(`${path}.ref`, 'expected a width and a height');
     out.ref = [num(r[0], `${path}.ref[0]`, 1, 1e5), num(r[1], `${path}.ref[1]`, 1, 1e5)];
   }
-  if (version >= 12 && pc.fit !== undefined && out.ref) out.fit = oneOf(pc.fit, `${path}.fit`, ['stretch'] as const);
+  if (version >= 12 && pc.fit !== undefined && (out.ref || version >= 13)) out.fit = oneOf(pc.fit, `${path}.fit`, ['stretch'] as const);
+  if (version >= 13 && pc.fill !== undefined && !bool(pc.fill, `${path}.fill`)) out.fill = false;
   if (version >= 9 && pc.mask !== undefined) out.mask = validatePanMask(pc.mask, `${path}.mask`, version);
   return out;
 }
@@ -765,6 +795,7 @@ function validateNativeRecord(v: unknown, path: string): NativeRecord {
     r.rate = [int(rr[0], `${path}.rate[0]`, 1, 1e9), int(rr[1], `${path}.rate[1]`, 1, 1e9)];
   }
   if (o.beforePanCrop !== undefined && bool(o.beforePanCrop, `${path}.beforePanCrop`)) r.beforePanCrop = true;
+  if (o.afterComposite !== undefined && bool(o.afterComposite, `${path}.afterComposite`)) r.afterComposite = true;
   if (o.instance !== undefined) r.instance = int(o.instance, `${path}.instance`, -0x80000000, 0xffffffff);
   if (o.mapped !== undefined) r.mapped = id(o.mapped, `${path}.mapped`);
   if (o.recovered !== undefined && bool(o.recovered, `${path}.recovered`)) r.recovered = true;
@@ -985,6 +1016,17 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     if (reverse) base.reverse = true;
     if (e.native !== undefined) base.native = validateNativeEvent(e.native, `${path}.native`, version);
   }
+  if (version >= 13 && e.takes !== undefined) {
+    const list = arr(e.takes, `${path}.takes`);
+    if (list.length > MAX_TAKES) fail(`${path}.takes`, 'too many takes');
+    const takes = list.map((x, i): Take => {
+      const t = obj(x, `${path}.takes[${i}]`);
+      const assetId = id(t.assetId, `${path}.takes[${i}].assetId`);
+      if (!assets[assetId]) fail(`${path}.takes[${i}].assetId`, 'unknown media');
+      return { assetId, start: int(t.start, `${path}.takes[${i}].start`), ...(t.name !== undefined ? { name: str(t.name, `${path}.takes[${i}].name`, 200) } : {}) };
+    });
+    if (takes.length) base.takes = takes;
+  }
   // Fades of split-chain members may reach past their own event (version 5); before, they were limited to it.
   const fadeLength = (x: unknown, q: string) => (version >= 5 ? int(x, q, 0) : Math.min(base.length, int(x, q, 0)));
   if (version < 3) {
@@ -1036,8 +1078,8 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
       const i = int(e.panCropIndex, `${path}.panCropIndex`, 0, effects.length);
       if (i) out.panCropIndex = i;
     }
-    if (e.transition !== undefined) out.transition = validateTransition(e.transition, `${path}.transition`);
-    if (e.transitionOut !== undefined) out.transitionOut = validateTransition(e.transitionOut, `${path}.transitionOut`);
+    if (e.transition !== undefined) out.transition = validateTransition(e.transition, `${path}.transition`, version);
+    if (e.transitionOut !== undefined) out.transitionOut = validateTransition(e.transitionOut, `${path}.transitionOut`, version);
     for (const key of ['fadeIn', 'fadeOut'] as const) {
       if (e[key] === undefined) continue;
       const len = fadeLength(e[key], `${path}.${key}`);
@@ -1134,6 +1176,10 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
           const fx = chain(o.videoEffects, `${path}.videoEffects`, (x, q) => validateEffect(x, q, version));
           if (fx.length) track.videoEffects = fx;
         }
+        if (version >= 13 && o.postEffects !== undefined) {
+          const fx = chain(o.postEffects, `${path}.postEffects`, (x, q) => validateEffect(x, q, version));
+          if (fx.length) track.postEffects = fx;
+        }
         if (o.compositor !== undefined) {
           if (version < 10) fail(`${path}.compositor`, 'custom compositors need format 10');
           track.compositor = validateCompositor(o.compositor, `${path}.compositor`, version);
@@ -1179,7 +1225,7 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
       if (fx.length) project.outputEffects = fx;
     }
     if (p.markers !== undefined) {
-      const markers = validateMarkers(p.markers);
+      const markers = validateMarkers(p.markers, version);
       if (markers.length) project.markers = markers;
     }
   }

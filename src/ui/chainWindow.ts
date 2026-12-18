@@ -58,6 +58,9 @@ const HOST_ID = 'chain';
 
 type AnyFx = Effect | AudioEffect;
 
+/** Composite's id in the chain bar. */
+const COMPOSITE = 'composite';
+
 export class ChainWindow {
   readonly el: HTMLElement;
   private readonly app: App;
@@ -151,10 +154,17 @@ export class ChainWindow {
     if (o.kind === 'media') return this.asset(p)?.effects ?? [];
     const t = p.tracks.find((x) => x.id === o.trackId);
     if (o.kind === 'compositor') return compositorChain(t?.compositor);
-    return (t?.type === 'audio' ? t.audioEffects : t?.videoEffects) ?? [];
+    return t?.type === 'audio' ? t.audioEffects ?? [] : [...(t?.videoEffects ?? []), ...(t?.postEffects ?? [])];
   }
 
-  private writeChain(p: Project, chain: readonly AnyFx[]): Project {
+  /** Where Composite sits in a video track's chain (how many effects run before it); null for chains without it. */
+  private compositeAt(p: Project = this.app.project): number | null {
+    const t = this.owner?.kind === 'track' ? this.track(p) : null;
+    return t?.type === 'video' ? t.videoEffects?.length ?? 0 : null;
+  }
+
+  /** Writes a chain; `before` says how many of a video track's effects run before Composite (kept as it is when absent: new effects go where the chain ends). */
+  private writeChain(p: Project, chain: readonly AnyFx[], before?: number): Project {
     const o = this.owner;
     if (!o) return p;
     if (o.kind === 'output') return setOutputEffects(p, chain as Effect[]);
@@ -164,7 +174,10 @@ export class ChainWindow {
     const t = p.tracks.find((x) => x.id === o.trackId);
     if (!t) return p;
     if (o.kind === 'compositor') return setTrack(p, t.id, { compositor: compositorOf(chain[chain.length - 1]) });
-    return setTrack(p, t.id, t.type === 'audio' ? { audioEffects: chain as AudioEffect[] } : { videoEffects: chain as Effect[] });
+    if (t.type === 'audio') return setTrack(p, t.id, { audioEffects: chain as AudioEffect[] });
+    const after = new Set(t.postEffects?.map((fx) => fx.id));
+    const at = before ?? (after.size ? chain.findIndex((fx) => after.has(fx.id)) : chain.length);
+    return setTrack(p, t.id, { videoEffects: chain.slice(0, at < 0 ? chain.length : at) as Effect[], postEffects: chain.slice(at < 0 ? chain.length : at) as Effect[] });
   }
 
   /**
@@ -187,8 +200,10 @@ export class ChainWindow {
       if (!a || a.kind !== 'video') return null;
       length = Math.max(60 * TICKS_PER_SECOND, a.duration);
     }
-    const chain = this.chainOf(p);
+    const now = this.chainOf(p);
     const c = this.cached;
+    // A video track's chain is put together from its two lists: the same effects are the same chain.
+    const chain = c && c.chain.length === now.length && c.chain.every((fx, i) => fx === now[i]) ? c.chain : now;
     if (c && c.chain === chain && c.start === start && c.offset === offset && c.length === length) return c.ev;
     const ev: VideoEvent = {
       id: HOST_ID, type: 'video', start, length, offset, groupId: null,
@@ -267,7 +282,7 @@ export class ChainWindow {
     const chain = ev.effects;
     if (this.tab && !chain.some((f) => f.id === this.tab)) this.tab = null;
     if (!this.tab && chain.length) this.tab = chain[0].id;
-    const structure = `${JSON.stringify(this.owner)}|${this.tab}|${chain.map((f) => `${f.id}:${f.kind}:${f.bypass ? 1 : 0}`).join()}`;
+    const structure = `${JSON.stringify(this.owner)}|${this.tab}|${this.compositeAt()}|${chain.map((f) => `${f.id}:${f.kind}:${f.bypass ? 1 : 0}`).join()}`;
     if (structure !== this.structure && idle) {
       this.structure = structure;
       this.titleText.textContent = this.ownerName();
@@ -285,7 +300,8 @@ export class ChainWindow {
             : this.owner?.kind === 'master' ? 'on the project\'s whole sound (the Master Bus), before or after its faders, in project time'
             : this.owner?.kind === 'event' ? 'on this event\'s sound before its gain and fades, in the event\'s own time'
               : this.owner?.kind === 'media' ? 'on every event of this media, before its Event FX and Pan/Crop, in media time'
-                : this.audio() ? 'on the track\'s sound before its volume, in project time' : 'on the track\'s picture before its level and compositing mode, in project time',
+                : this.audio() ? 'on the track\'s sound before its volume, in project time'
+                  : chain.findIndex((f) => f.id === this.tab) < (this.compositeAt() ?? chain.length) ? 'on the track\'s picture before its level and compositing mode, in project time' : 'after Composite: on the picture this track and everything below it make, in project time',
         };
         const fxId = this.tab;
         this.editor = new EffectEditor(this.app, this.keys, HOST_ID, fxId, (l, f, fin) => this.edit(l, f, fin), () => this.cancelEdit(), (dir) => this.move(fxId, dir), host);
@@ -299,7 +315,7 @@ export class ChainWindow {
           : this.owner?.kind === 'event' ? 'Audio Event FX process this event\'s sound, in order, before its gain and fades (and before Audio Track FX). Split parts with the same chain sound as one. Add an effect to begin.'
             : this.owner?.kind === 'media' ? 'Media FX process the picture of this media entry wherever it is used, before each event\'s Event FX and Pan/Crop. Their keyframes follow the media\'s own time. Add an effect to begin.'
               : this.audio() ? 'Audio Track FX process the sum of this track\'s events before its volume. Add an effect to begin.'
-                : 'Video Track FX process everything this track shows, before its level and compositing mode. Add an effect to begin.'));
+                : 'Video Track FX process everything this track shows, before its level and compositing mode; moved past Composite, they process the picture the track and everything below it make. Add an effect to begin.'));
       }
       this.keys.el.hidden = !chain.length;
       this.keys.setRows(this.rows(chain), this.tab ? `fx:${this.tab}` : '');
@@ -325,7 +341,8 @@ export class ChainWindow {
   }
 
   private renderChain(chain: readonly Effect[]): void {
-    const items = chain.map((fx, i) => {
+    const at = chain.length ? this.compositeAt() : null;
+    const items: HTMLElement[] = chain.map((fx, i) => {
       const b = h('button', { class: `chain-item${this.tab === fx.id ? ' on' : ''}${fx.bypass ? ' bypassed' : ''}`, role: 'tab', type: 'button', 'aria-selected': String(this.tab === fx.id), 'data-id': fx.id, title: `${effectInfo(fx.kind).name}: Alt+Left/Right moves it in the chain; right-click for more` }, effectInfo(fx.kind).name);
       b.addEventListener('click', () => { if (this.busy) return; this.tab = fx.id; this.structure = ''; this.render(); });
       b.addEventListener('keydown', (ev) => {
@@ -338,8 +355,8 @@ export class ChainWindow {
       b.addEventListener('contextmenu', (ev) => {
         ev.preventDefault();
         showMenu(ev.clientX, ev.clientY, [
-          { label: 'Move Earlier', key: 'Alt+Left', run: () => this.move(fx.id, -1), disabled: i === 0 },
-          { label: 'Move Later', key: 'Alt+Right', run: () => this.move(fx.id, 1), disabled: i === chain.length - 1 },
+          { label: 'Move Earlier', key: 'Alt+Left', run: () => this.move(fx.id, -1), disabled: i === 0 && at !== 0 },
+          { label: 'Move Later', key: 'Alt+Right', run: () => this.move(fx.id, 1), disabled: i === chain.length - 1 && at !== chain.length },
           null,
           { label: fx.bypass ? 'Enable' : 'Bypass', run: () => this.commit(fx.bypass ? 'Enable effect' : 'Bypass effect', this.chainOf(this.app.project).map((f) => (f.id === fx.id ? { ...f, bypass: !f.bypass } : f))) },
           { label: 'Remove', run: () => this.commit(`Remove ${effectInfo(fx.kind).name}`, this.chainOf(this.app.project).filter((f) => f.id !== fx.id)) },
@@ -347,6 +364,27 @@ export class ChainWindow {
       });
       return b;
     });
+    if (at !== null) {
+      // Composite, where the track's picture meets what is below it: moved like an effect (VEGAS's Composite button).
+      const b = h('button', { class: 'chain-item fixed', type: 'button', 'data-id': COMPOSITE, title: 'Composite: effects before it work on this track\'s picture, effects after it on the picture this track and everything below it make. Alt+Left/Right moves it.' }, 'Composite');
+      b.addEventListener('keydown', (ev) => {
+        if (!ev.altKey || (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight')) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.moveComposite(ev.key === 'ArrowLeft' ? -1 : 1);
+        requestAnimationFrame(() => (this.chainBar.querySelector(`[data-id="${COMPOSITE}"]`) as HTMLElement | null)?.focus());
+      });
+      const menu = (x: number, y: number) => showMenu(x, y, [
+        { label: 'Move Composite Earlier', key: 'Alt+Left', run: () => this.moveComposite(-1), disabled: at === 0 },
+        { label: 'Move Composite Later', key: 'Alt+Right', run: () => this.moveComposite(1), disabled: at === chain.length },
+        null,
+        { label: 'All Effects Before Composite', run: () => this.moveComposite(chain.length - at), disabled: at === chain.length },
+        { label: 'All Effects After Composite', run: () => this.moveComposite(-at), disabled: at === 0 },
+      ], b);
+      b.addEventListener('click', () => { const r = b.getBoundingClientRect(); menu(r.left, r.bottom + 2); });
+      b.addEventListener('contextmenu', (ev) => { ev.preventDefault(); menu(ev.clientX, ev.clientY); });
+      items.splice(at, 0, b);
+    }
     const add = h('button', { class: 'chain-add', type: 'button', title: 'Add an effect to the end of the chain' }, icon('plus', 14), 'Add');
     add.addEventListener('click', () => {
       const r = add.getBoundingClientRect();
@@ -400,8 +438,19 @@ export class ChainWindow {
     if (this.busy) return;
     const chain = [...this.chainOf(this.app.project)];
     const i = chain.findIndex((f) => f.id === id);
+    const at = this.compositeAt();
+    // The step over Composite changes which side the effect is on, not the order.
+    if (i >= 0 && at !== null && (dir > 0 ? i === at - 1 : i === at)) { this.moveComposite(dir > 0 ? -1 : 1); return; }
     if (i < 0 || i + dir < 0 || i + dir >= chain.length) return;
     [chain[i], chain[i + dir]] = [chain[i + dir], chain[i]];
     this.commit('Reorder effects', chain);
+  }
+
+  /** Moves Composite over `by` effects of a video track's chain. */
+  private moveComposite(by: number): void {
+    const at = this.compositeAt();
+    const chain = this.chainOf(this.app.project);
+    if (this.busy || at === null || at + by < 0 || at + by > chain.length) return;
+    this.app.edit('Move Composite', (p) => this.writeChain(p, this.chainOf(p), at + by));
   }
 }

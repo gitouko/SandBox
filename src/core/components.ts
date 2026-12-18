@@ -27,6 +27,8 @@ import { GENERATOR_INFO, TEST_PATTERNS, type GeneratorKind } from './generators.
 import { COMPOSITOR_INFO, compositorComponentId, type CompositorKind } from './compositors.ts';
 import type { ParamDef, Params } from './params.ts';
 import { TRANSITION_INFO, type TransitionKind } from './transitions.ts';
+import { KINDS_027 } from './transitions027.ts';
+import { TRANSITION_PRESETS_027 } from './transitionPresets027.ts';
 
 export type ComponentType = 'video-fx' | 'audio-fx' | 'transition' | 'generator' | 'compositor';
 
@@ -460,7 +462,7 @@ const BASE: readonly Component[] = [
     dist('Tube 1', [-84, -84, -71, -60, -54, -38, -30, -24, 0, -12], { dry: -5, wet: -1 }),
     dist('Boost positive signal', [-84, -84, -29, -29, -29, -10, 0, 0], { wet: -5 }),
   ]),
-  afx('express-distortion', 'Distortion', 'A quick distortion: drive, how hard the peaks bend, optional hard clipping and a mix with the untouched sound. VEGAS\'s ExpressFX Distortion settings; SandBox\'s own processing. A separate effect from Distortion.', [
+  afx('express-distortion-2', 'Distortion', 'A quick distortion: drive, how hard the peaks bend, optional hard clipping and a mix with the untouched sound. VEGAS\'s ExpressFX Distortion settings; hard clipping as measured from VEGAS, the soft curve SandBox\'s own. A separate effect from Distortion.', [
     { name: 'Mangle', params: { distortion: 0, slew: 1, hard: true, mix: 1 } },
     { name: 'Fuzz', params: { distortion: 1, slew: 0.75, hard: false, mix: 0.5 } },
     { name: 'Gristle', params: { distortion: 0.75, slew: 0.25, hard: true, mix: 0.5 } },
@@ -482,7 +484,7 @@ const BASE: readonly Component[] = [
   afx('smooth-enhance', 'EQ', 'Softens the highs (Smooth, below 0) or brings them out (Enhance, above 0), with one first-order filter per channel. VEGAS\'s Smooth/Enhance setting; SandBox\'s own filters (not compared with VEGAS).', [
     { name: 'Boost high frequencies', params: { operation: 3 } },
   ]),
-  afx('chorus', 'Modulation', 'One to three voices of the sound, each delayed by a time that swings around the chorus delay, with feedback, high attenuation and phase inversion; dry and chorus levels. VEGAS\'s Chorus settings and factory presets (its rate can follow the project\'s tempo); SandBox\'s own processing (not compared with VEGAS).', [
+  afx('chorus-2', 'Modulation', 'One to three voices of the sound, each delayed by a time that swings around the chorus delay, with feedback, high attenuation and phase inversion; dry and chorus levels. VEGAS\'s Chorus settings and factory presets (its rate can follow the project\'s tempo); its stages as BananaV\'s, the delay\'s swing as measured from VEGAS.', [
     cho('Fast flange 1', [0, -3.4, -3.4, 0, 0, 1, 0.7, 1, 0.32, 1.2, 0, 5000]),
     cho('Fast flange 2', [0, -5.7, -5.7, 0, 0, 1, 2.3, 0.16, 0.7, 5, 0, 5000]),
     cho('Slow flange 1', [0, -4.9, -5.7, 0, 0, 1, 0.5, 0.75, 0.5, 0.8, 0, 5000]),
@@ -523,7 +525,7 @@ const BASE: readonly Component[] = [
     { name: 'Grand canyon', params: { delay: 1000, decay: 0.25, mix: 0.25 } },
     { name: 'Dreamscape', params: { delay: 100, decay: 0.7, mix: 0.4 } },
   ]),
-  afx('express-chorus', 'Modulation', 'One to three swinging voices of the sound mixed with it. VEGAS\'s ExpressFX Chorus settings and factory presets; SandBox\'s own processing. A separate effect from Chorus.', [
+  afx('express-chorus-2', 'Modulation', 'One to three swinging voices of the sound mixed with it. VEGAS\'s ExpressFX Chorus settings and factory presets; the delay\'s swing as measured from VEGAS. A separate effect from Chorus.', [
     { name: 'Wacky 1', params: { size: 1, rate: 4, depth: 0.5, mix: 1 } },
     { name: 'Wacky 2', params: { size: 1, rate: 1, depth: 0.5, mix: 1 } },
     { name: 'Wacky 3', params: { size: 3, rate: 5, depth: 0.1, mix: 0.75 } },
@@ -536,7 +538,7 @@ const BASE: readonly Component[] = [
     { name: 'Fast heavy chorus', params: { size: 3, rate: 4, depth: 0.07, mix: 0.75 } },
     { name: 'Guitar', params: { size: 3, rate: 4, depth: 0.01, mix: 1 } },
   ]),
-  afx('express-flange', 'Modulation', 'A flange (a short swinging delay fed back) or a wah-wah (a swept band-pass) mixed with the sound. VEGAS\'s ExpressFX Flange/Wah-Wah settings and factory presets; SandBox\'s own processing.', [
+  afx('express-flange-2', 'Modulation', 'A flange (a short swinging delay fed back) or a wah-wah (a swept band-pass) mixed with the sound. VEGAS\'s ExpressFX Flange/Wah-Wah settings and factory presets; the flange as measured from VEGAS.', [
     { name: 'Bouncing flange', params: { effect: 'flange', rate: 1, depth: 0.5, mix: 0.5 } },
     { name: 'Slow flange', params: { effect: 'flange', rate: 0.2, depth: 0.8, mix: 0.5 } },
     { name: 'Mad flange', params: { effect: 'flange', rate: 20, depth: 1, mix: 1 } },
@@ -603,11 +605,31 @@ const BASE: readonly Component[] = [
     { name: 'Out to the left', params: { direction: 'left', mode: 'out' } },
     { name: 'Out to the bottom', params: { direction: 'down', mode: 'out' } },
   ]),
+  ...KINDS_027.map((k) => tr(k, TRANSITION_PRESETS_027[k].category, TRANSITION_PRESETS_027[k].description, TRANSITION_PRESETS_027[k].presets)),
   gen('text', 'Text', 'Lines of text in a system font, placed and animated with Pan/Crop.', [
     { name: 'Default', params: {} },
     { name: 'Big title', params: { text: 'TITLE', size: 200, bold: true } },
     { name: 'Subtitle', params: { text: 'Subtitle', size: 56, bold: false } },
     { name: 'Red italic', params: { text: 'TEXT', color: '#f20707', bold: true, italic: true } },
+    { name: 'Outlined', params: { text: 'OUTLINE', size: 160, outlineWidth: 8, outlineColor: [0, 0, 0, 1] } },
+    { name: 'Shadowed', params: { text: 'Shadow', size: 160, shadow: true, shadowOffset: [10, 10], shadowBlur: 10 } },
+    { name: 'Wide capitals on black', params: { text: 'THE END', size: 90, bold: false, tracking: 0.4, background: [0, 0, 0, 1] } },
+  ]),
+  gen('noise-texture', 'Patterns', 'Clouds, smoke, marble, lines, contours or rings from a moving noise between two colors. VEGAS\'s Noise Texture settings; the noise is SandBox\'s own, the same on every machine, so a pattern is like VEGAS\'s but not the same.', [
+    { name: 'Clouds', params: { frequency: [4, 3], layers: 5, color1: [0.15, 0.35, 0.75, 1], color2: [1, 1, 1, 1], min: 0.25, max: 0.85 } },
+    { name: 'Smoke', params: { style: 'turbulent', frequency: [5, 4], layers: 5, color2: [0.8, 0.8, 0.8, 1] } },
+    { name: 'White marble', params: { style: 'marble-light', frequency: [6, 4], layers: 4, color1: [0.95, 0.94, 0.92, 1], color2: [0.45, 0.45, 0.5, 1], amplitude: 0.9 } },
+    { name: 'Lightning', params: { style: 'jagged', frequency: [4, 4], layers: 4, color1: [0, 0, 0.1, 1], color2: [0.7, 0.85, 1, 1] } },
+    { name: 'Contour map', params: { style: 'contours', frequency: [4, 3], layers: 2 } },
+    { name: 'Wood', params: { style: 'rings', frequency: [1, 8], layers: 3, color1: [0.35, 0.2, 0.08, 1], color2: [0.7, 0.45, 0.2, 1] } },
+    { name: 'Static', params: { frequency: [30, 30], layers: 5, grain: 1, amplitude: 2, bias: -0.5 } },
+  ]),
+  gen('credit-roll', 'Text', 'Credits typed as plain lines: headers, single lines and two columns, scrolling past or shown one group after another, each kind of line in its own font. VEGAS\'s Credit Roll settings.', [
+    { name: 'Scrolling on black', params: { background: [0, 0, 0, 1] } },
+    { name: 'Scrolling, transparent', params: {} },
+    { name: 'Timed sequence, fading', params: { effect: 'sequence', background: [0, 0, 0, 1] } },
+    { name: 'One line at a time, sliding', params: { effect: 'sequence', display: 'one', wayIn: 'right', wayOut: 'left' } },
+    { name: 'Dotted columns', params: { connector: 'dots', gap: 0.3, background: [0, 0, 0, 1] } },
   ]),
   gen('solid-color', 'Color', 'A frame filled with one color, transparent or not.', [
     { name: 'Black', params: { color: [0, 0, 0, 1] } },
@@ -617,11 +639,16 @@ const BASE: readonly Component[] = [
     { name: 'Blue', params: { color: [0, 0.2, 1, 1] } },
     { name: '50% black', params: { color: [0, 0, 0, 0.5] } },
   ]),
-  gen('color-gradient', 'Color', 'A linear or radial blend between two colors.', [
+  gen('color-gradient', 'Color', 'A blend along a line, round a point, in ellipses or in rectangles, between two colors or through up to sixteen.', [
     { name: 'Black to white', params: {} },
     { name: 'Top to bottom', params: { angle: 90, color1: [0.1, 0.2, 0.6, 1], color2: [0.9, 0.5, 0.2, 1] } },
     { name: 'Radial glow', params: { mode: 'radial', color1: [1, 1, 1, 1], color2: [0, 0, 0, 1] } },
     { name: 'Fade to transparent', params: { color1: [0, 0, 0, 1], color2: [0, 0, 0, 0] } },
+    { name: 'Rainbow', params: { stops: [0, 1, 0, 0, 1, 0.17, 1, 1, 0, 1, 0.33, 0, 1, 0, 1, 0.5, 0, 1, 1, 1, 0.67, 0, 0, 1, 1, 0.83, 1, 0, 1, 1, 1, 1, 0, 0, 1] } },
+    { name: 'Sunset', params: { angle: 90, stops: [0, 0.07, 0.08, 0.25, 1, 0.45, 0.6, 0.2, 0.4, 1, 0.7, 0.98, 0.45, 0.25, 1, 1, 1, 0.85, 0.45, 1] } },
+    { name: 'Chrome', params: { angle: 90, stops: [0, 0.9, 0.95, 1, 1, 0.48, 0.35, 0.45, 0.6, 1, 0.5, 0.1, 0.1, 0.12, 1, 0.75, 0.6, 0.55, 0.5, 1, 1, 1, 0.98, 0.9, 1] } },
+    { name: 'Elliptical vignette', params: { mode: 'elliptical', stops: [0, 0, 0, 0, 0, 0.6, 0, 0, 0, 0, 1.3, 0, 0, 0, 1] } },
+    { name: 'Rectangular frame', params: { mode: 'rectangular', stops: [0, 0.1, 0.1, 0.1, 1, 0.8, 0.1, 0.1, 0.1, 1, 0.82, 0.9, 0.7, 0.2, 1, 1, 0.4, 0.25, 0.05, 1] } },
   ]),
   gen('checkerboard', 'Patterns', 'Alternating cells of two colors.', [
     { name: 'Black and white', params: {} },

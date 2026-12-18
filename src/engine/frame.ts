@@ -19,15 +19,18 @@ import { flickerFrames } from '../core/effects026.ts';
 import { TEST_PATTERNS, generatorParamsAt } from '../core/generators.ts';
 import { compositorParams } from '../core/compositors.ts';
 import type { Params } from '../core/params.ts';
-import { panAt, placement } from '../core/pancrop.ts';
+import { adjustedSource, panAt, placement, scaledState } from '../core/pancrop.ts';
 import { maskAt } from '../core/mask.ts';
 import { motionAt } from '../core/motion.ts';
+import { TICKS_PER_SECOND } from '../core/time.ts';
 import { chainOf, trackLevelAt, videoTree, type TrackLayers, type VideoLayer } from '../core/timeline.ts';
 import { formatTimecode, frameAt, frameStart, nominalFrameTicks, rateToFps, ticksToSeconds, type Rate, type Ticks } from '../core/time.ts';
 import { SUPERSEDED, newFrameBatch, type FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import type { Generated, LayerInput, TrackInput } from '../render/compositor.ts';
-import { rasterizeText, textKey } from '../render/text.ts';
+import { drawCredits, rasterizeText, textKey } from '../render/text.ts';
+import { STOP, noiseNumbers } from '../core/generators027.ts';
+import { shownChain } from '../core/missingPlugins.ts';
 
 type Color = [number, number, number, number];
 
@@ -39,12 +42,18 @@ export function generatedUniforms(kind: GeneratedSource['generator'], q: Params,
     case 'color-gradient': {
       const a = (Number(q.angle) * Math.PI) / 180;
       const extent = Math.abs(Math.cos(a)) * w + Math.abs(Math.sin(a)) * h;
-      return { kind: 1, c1: v('color1') as Color, c2: v('color2') as Color, a: [q.mode === 'radial' ? 1 : 0, a, Number(q.size), extent], b: [v('center')[0], v('center')[1], 0.5 * Math.hypot(w, h), 0] };
+      const mode = Math.max(0, ['linear', 'radial', 'elliptical', 'rectangular'].indexOf(String(q.mode)));
+      const stops = (v('stops') ?? []) as number[];
+      return { kind: 1, c1: v('color1') as Color, c2: v('color2') as Color, a: [mode, a, Number(q.size), extent], b: [v('center')[0], v('center')[1], 0.5 * Math.hypot(w, h), stops.length / STOP], ...(stops.length ? { stops } : {}) };
     }
     case 'checkerboard':
       return { kind: 2, c1: v('color1') as Color, c2: v('color2') as Color, a: [v('cell')[0], v('cell')[1], v('offset')[0], v('offset')[1]], b: [(Number(q.rotation) * Math.PI) / 180, 0, 0, 0] };
     case 'test-pattern':
-      return { kind: 4, c1: [0, 0, 0, 1], c2: [0, 0, 0, 0], a: [Math.max(0, TEST_PATTERNS.findIndex(([v]) => v === q.pattern)), Number(q.level), 0, 0], b: [0, 0, 0, 0] };
+      return { kind: q.layout === 'first' ? 4 : 5, c1: [0, 0, 0, 1], c2: [0, 0, 0, 0], a: [Math.max(0, TEST_PATTERNS.findIndex(([v]) => v === q.pattern)), Number(q.level), 0, 0], b: [0, 0, 0, 0] };
+    case 'noise-texture': {
+      const s = noiseNumbers(q);
+      return { kind: 6, c1: s.c1, c2: s.c2, a: s.a, b: s.b, c: s.c, d: s.amplitude };
+    }
     case 'shapes':
       return { kind: 3, c1: v('color') as Color, c2: [0, 0, 0, 0], a: [v('size')[0], v('size')[1], v('center')[0], v('center')[1]], b: [q.shape === 'ellipse' ? 1 : 0, Number(q.opacity), 0, 0] };
     default:
@@ -94,14 +103,18 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     // Animation time never wraps; only reading looping media does.
     const local = animTime(e, now);
     const own = clock(now - began(e), now);
-    const stop = until === null ? e.effects.length : e.effects.findIndex((fx) => fx.id === until);
-    const effects = e.effects.slice(0, stop).map((fx) => effectAt(fx, local, own));
-    const split = Math.min(effects.length, e.panCropIndex ?? 0);
+    const chain = shownChain(p, e);
+    const stop = until === null ? chain.effects.length : chain.effects.findIndex((fx) => fx.id === until);
+    const effects = chain.effects.slice(0, stop).map((fx) => effectAt(fx, local, own));
+    const split = Math.min(effects.length, chain.panCropIndex);
     // Masks (0.2.3) at animation time, like the box; none when they change nothing (the plain path stays).
     const mask = maskAt(e.panCrop, local, src);
+    // A nearly matching video fills the frame in projects placed as VEGAS's (0.2.7).
+    const adjusted = p.settings.placement === 'vegas' && e.panCrop.keepAspect && e.source.kind === 'media' && p.assets[e.source.assetId]?.kind === 'video' ? adjustedSource(src, frame) : null;
     const base = {
       srcSize: src,
-      placement: placement(panAt(e.panCrop, local, src), src, frame, e.panCrop.keepAspect),
+      placement: adjusted ? placement(scaledState(panAt(e.panCrop, local, src), adjusted[0] / src[0], adjusted[1] / src[1]), adjusted, frame, true, e.panCrop.fill) : placement(panAt(e.panCrop, local, src), src, frame, e.panCrop.keepAspect, e.panCrop.fill),
+      ...(p.settings.placement === 'vegas' ? { vegas: true } : {}),
       pre: effects.slice(0, split),
       effects: effects.slice(split),
       opacity: e.opacity,
@@ -113,10 +126,17 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     if (e.source.kind === 'generated') {
       const gen = e.source;
       if (gen.generator === 'text') {
-        const style = gen.params as unknown as TextStyle;
-        return { ...base, key: textKey(style, src[0], src[1]), version: 'static', orientation: 0, source: () => rasterizeText(style, src[0], src[1]) };
+        const style = (gen.anim ? generatorParamsAt(gen.params, gen.anim, local) : gen.params) as unknown as TextStyle;
+        return { ...base, ...(gen.anim ? { key: `text:${e.id}${lane}`, version: textKey(style, src[0], src[1]) } : { key: textKey(style, src[0], src[1]), version: 'static' }), orientation: 0, source: () => rasterizeText(style, src[0], src[1]) };
       }
       const q = generatorParamsAt(gen.params, gen.anim, local);
+      if (gen.generator === 'credit-roll') {
+        // Drawn anew for every place it scrolls through; a timed sequence stands still between its ways in and out.
+        const chain = p.tracks.find((x) => x.events.includes(e));
+        const span = (chain && chainOf(chain, e.id)) || { start: e.start, end: e.start + e.length };
+        const u = Math.min(1, Math.max(0, (now - span.start) / Math.max(1, span.end - span.start)));
+        return { ...base, key: `credits:${e.id}${lane}`, version: `${u}|${src.join('x')}|${JSON.stringify(q)}`, orientation: 0, source: () => drawCredits(q, u, (span.end - span.start) / TICKS_PER_SECOND, src[0], src[1]) };
+      }
       const sig = JSON.stringify(q);
       // Static generators with equal parameters (and size) share one texture; animated ones redraw theirs.
       return { ...base, key: gen.anim ? `gen:${e.id}` : `gen:${gen.generator}:${sig}${gen.size ? `@${gen.size.join('x')}` : ''}`, version: sig, orientation: 0, source: () => null, generate: generatedUniforms(gen.generator, q, src) };
@@ -213,7 +233,8 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const e = layer.event as VideoEvent;
     for (const [i, fx] of e.effects.entries()) {
       if (fx.kind !== 'flicker-control' || fx.bypass || (fx.params as Params).mode !== 'reduction') continue;
-      const shown = [...input.pre, ...input.effects].find((x) => x.id === fx.id)!;
+      const shown = [...input.pre, ...input.effects].find((x) => x.id === fx.id);
+      if (!shown) continue;
       const q = shown.params as Params;
       const want = flickerFrames(Number(q.window), Number(q.sensitivity));
       const layers: LayerInput[] = [];
@@ -254,6 +275,7 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     if (kids.length) { out.children = kids; if (track.parentMode) out.parentMode = track.parentMode; }
     // Track FX are animated in project time: moving events does not move them.
     if (track.videoEffects?.length) out.effects = track.videoEffects.map((fx) => effectAt(fx, t, clock(t, t)));
+    if (track.postEffects?.length) out.after = track.postEffects.map((fx) => effectAt(fx, t, clock(t, t)));
     // Track and Parent Motion too; neutral motion is left out (the direct path stays).
     const motion = motionAt(track.motion, t);
     if (motion) out.motion = motion;

@@ -341,7 +341,8 @@ def part_d(page):
     org = organizer(page, 'Video FX', 'video-fx')
     org.locator('.org-search').fill('')
     total = org.locator('.org-item').count()
-    check('D the organizer lists 72 Video FX', total == 72, str(total))
+    # 0.2.7 adds Scene Rotation and Dual Fish Eye Stitching (check_v027.py E).
+    check('D the organizer lists 74 Video FX (72 of 0.2.6 and 0.2.7\'s two)', total == 74, str(total))
     wrong = []
     errors = []
     for name, kind, preset in VIDEO_026:

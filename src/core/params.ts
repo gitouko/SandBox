@@ -17,6 +17,7 @@
  */
 
 import { evaluate, insertKey, type KeyBase } from './anim.ts';
+import { isCurve } from './curves.ts';
 import { MAX_LUT_TEXT, lutOf } from './lut.ts';
 import type { Ticks } from './time.ts';
 
@@ -88,6 +89,10 @@ export interface CurveDef extends Base {
 
 /** A color look-up table kept in the project (0.2.6, `lut.ts`): the empty text for none. Never animated. */
 export interface LutDef extends Base { type: 'lut' }
+/** A gray picture that says when each place of a Gradient Wipe changes (0.2.7): `name|base64` of 128 × 128 bytes, or the empty text for none. Never animated. */
+export interface GradientDef extends Base { type: 'gradient' }
+/** Colors along a gradient (0.2.7): five numbers a point, its place (0 to 1) and its color, in order. Never animated. */
+export interface StopsDef extends Base { type: 'stops' }
 /** Mesh Warp's points (0.2.6): each one's place, x and y, row by row from the top left, as fractions of the frame. */
 export interface MeshDef extends Base { type: 'mesh' }
 /** A closed curve in its mask's own box (0.2.6): per point x, y and the in and out handles as offsets, −0.5 to 0.5 across and down. Empty: not drawn yet. */
@@ -97,10 +102,10 @@ export interface PathDef extends Base { type: 'path' }
 export const MAX_MESH_NUMBERS = 1250;
 export const MAX_PATH_POINTS = 64;
 
-export type ParamDef = NumberDef | VectorDef | ColorDef | BoolDef | ChoiceDef | TextDef | CurveDef | LutDef | MeshDef | PathDef;
+export type ParamDef = NumberDef | VectorDef | ColorDef | BoolDef | ChoiceDef | TextDef | CurveDef | LutDef | GradientDef | StopsDef | MeshDef | PathDef;
 
 /** Whether a parameter can have keyframes. Text and tables never; everything else can unless it is marked fixed. */
-export const animatable = (d: ParamDef): boolean => d.type !== 'text' && d.type !== 'lut' && !d.fixed;
+export const animatable = (d: ParamDef): boolean => d.type !== 'text' && d.type !== 'lut' && d.type !== 'gradient' && d.type !== 'stops' && !d.fixed;
 
 /**
  * How far a handle may reach up or down, in heights of the curve's graph (1 before 0.2.6, which
@@ -129,6 +134,21 @@ export function sanitizeCurve(d: CurveDef, v: unknown): number[] | null {
   }
   return pts.flat();
 }
+
+/** Most points a gradient may have. */
+export const MAX_STOPS = 16;
+/** A gradient's points in order, in range; null for what is not a list of them. One alone is none. */
+export function sanitizeStops(v: unknown): number[] | null {
+  if (!Array.isArray(v) || v.length % 5 || v.length > MAX_STOPS * 5 || !v.every((x) => typeof x === 'number' && Number.isFinite(x))) return null;
+  if (v.length < 10) return [];
+  const rows = Array.from({ length: v.length / 5 }, (_, i) => v.slice(i * 5, i * 5 + 5).map((x: number, k) => clamp(x, k ? 0 : -1, k ? 1 : 2)));
+  return rows.sort((a, b) => a[0] - b[0]).flat();
+}
+
+/** A gradient's side in samples, and the longest name kept with it. */
+export const GRADIENT_SIZE = 128;
+const GRADIENT_TEXT = /^[^|]{0,200}\|[A-Za-z0-9+/]{21846}==$/;
+export const isGradientText = (v: string): boolean => v.length <= 22060 && GRADIENT_TEXT.test(v);
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -159,6 +179,10 @@ export function sanitizeValue(d: ParamDef, v: unknown, fallback: ParamValue): Pa
       return sanitizeCurve(d, v) ?? fallback;
     case 'lut':
       return typeof v === 'string' && (v === '' || (v.length <= MAX_LUT_TEXT && lutOf(v) !== null)) ? v : fallback;
+    case 'gradient':
+      return typeof v === 'string' && (v === '' || isGradientText(v)) ? v : fallback;
+    case 'stops':
+      return sanitizeStops(v) ?? fallback;
     case 'mesh':
       return Array.isArray(v) && v.length >= 8 && v.length % 2 === 0 && v.length <= MAX_MESH_NUMBERS && v.every((x) => typeof x === 'number' && Number.isFinite(x)) ? v.map((x: number) => clamp(x, -4, 5)) : fallback;
     case 'path':
@@ -228,7 +252,8 @@ export function writeParamsAt<P extends Params>(params: P, anim: Channels | unde
 /** Starts animating parameter `id` with one key at `t` holding its current value. */
 export function animateParam(params: Params, anim: Channels | undefined, id: string, t: Ticks): Channels {
   if (anim?.[id]?.length) return anim;
-  return { ...anim, [id]: [{ time: t, interp: 'linear', value: structuredClone(paramsAt(params, anim, t)[id]) }] };
+  const value = structuredClone(paramsAt(params, anim, t)[id]);
+  return { ...anim, [id]: [{ time: t, interp: 'linear', value, ...(Array.isArray(value) && isCurve(value) ? { handles: 'share' as const } : {}) }] };
 }
 
 /** Stops animating parameter `id`, keeping its value at `t` as the static value. */

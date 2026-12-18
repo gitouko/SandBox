@@ -1,6 +1,116 @@
 # Status and continuation
 
-Updated: 2026-12-17, at the end of the Prototype 0.2.6 session ("VEGAS Processing Completion & Native Render Fidelity Corrections").
+Updated: 2026-12-17, at the end of the Prototype 0.2.7 session ("Native Render Fidelity, Transitions & Generator Expansion"). The 0.2.6 status follows below it, unchanged.
+
+## Where things stand (0.2.7)
+
+- **Version:** 0.2.7 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.7`).
+- **Base:** 0.2.6 (`e0ced41`), continued in place on branch `0.2.7`; the commits are in `sandbox-history-0.2.7.bundle`. **Nothing was pushed, merged, published, deployed or released.** The owner's projects, renders and clips stay private in the git-ignored `tests/e2e/media/`; only measurements from them are in the docs.
+- **Project format 13.** 0.2.7 opens formats 1–12 with the meaning they had (fades stay dissolves, missing plug-ins stay left out, loops repeat by the picture's exact length, text keeps the settings it was saved with) and saves 13, which 0.2.6 refuses. **Re-evaluate Native Compatibility** offers 0.2.7's corrections in seven new parts and two widened ones.
+- **Dependencies:** none added. MP3 remains a proposal only (`@mediabunny/mp3-encoder`, not installed). BananaV code reused in 0.2.7 is inventoried row by row in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+
+## What 0.2.7 changed
+
+| Area | 0.2.6 | 0.2.7 |
+|---|---|---|
+| Framing (projects from VEGAS) | Edges on edges; media of nearly the frame's shape letterboxed | VEGAS's pixel edges; **Adjust source media** (within 3 %, cropped as VEGAS crops); effects after Pan/Crop on the box's area (`settings.placement`) |
+| Replaced media, Maintain aspect ratio on | Fitted inside the old area | The box follows the new shape, as in VEGAS (measured on X Goes Crazy) |
+| Pan/Crop | Pivot, smoothness and fill reported, not used | Rotation centre, smoothness and Stretch to fill frame read, drawn and editable (typed fields) |
+| Track FX | One list | **After the Composite point** too (`track.postEffects`), with its compositor (Displacement Map) |
+| Missing plug-ins | Left out | Left out (policy A, default) or **the chain ends there** (policy B), per project in Project Properties: Live Preview, Apply, Cancel, undo, saved; never switched on automatically |
+| Loops | Sound by the picture's exact length | Sound by **whole samples**, as VEGAS (`audio.wholeLoop`) |
+| Audio FX | — | **Corrected** ExpressFX Distortion, Chorus, ExpressFX Chorus, Flange (`-2` kinds); oscillators start with the event |
+| Transitions | 6 | **25**: 19 new, factory and user presets, typed fields, Live Preview, a **drawn progress curve**; native ones mapped with every record of an edge kept and their progress envelopes (kind 200) |
+| Generators | 4 + text | **8**: Noise Texture, Credit Roll, Color Gradient with up to 16 colour stops and elliptical/rectangular modes; Titles & Text with tracking, line spacing, placement, scale, rotation, opacity, reveal, background, outline and shadow |
+| Video FX | 72 | **74**: Scene Rotation, Dual Fish Eye Stitching |
+| Workflows | — | **Regions** (R; menus; ripple moves both ends), **takes** (Takes submenu, Alt+T), the **velocity line** on events (same state as the Event FX window), **window layouts** (Default Editing, FX Editing, Audio Editing, up to 10 of your own; Ctrl+Alt+D, Alt+1…) |
+| Render As | WAV 16-bit | WAV **16-bit, 24-bit or 32-bit float**, kept in setups |
+| Re-evaluate | 9 parts | 16: placement, Pan/Crop centres, Track FX after Composite, transitions, regions, takes, generators; framing and sound widened |
+
+## Compared with VEGAS's renders (all five projects)
+
+`compare_reference.py` ([reference-comparisons.md](reference-comparisons.md)), 480 × 270, every frame, no alignment. 0.2.6 measured the same way from its own worktree.
+
+| Project | Frames | Mean dB (0.2.6 → 0.2.7) | Median dB | Frames over 30 dB |
+|---|---|---|---|---|
+| X Goes Crazy | 372 | 10.62 → **37.51** | 9.78 → **41.56** | 296 |
+| New MAD VEG 3 Remake | 384 | 25.48 → **34.20** | 26.49 → **35.59** | 303 |
+| THE EPICNESS OF FLIPPY | 1,022 | 25.78 → **28.69** | 28.19 → **32.03** | 610 |
+| CoolVEGReplace | 488 | 21.40 → **30.85** | 15.07 → **30.50** | 246 |
+| scan | 1,232 | 18.69 → **36.30** | 15.60 → **35.77** | 1,231 |
+
+Sound, VEGAS's 2112 samples of AAC priming removed from its file (SandBox's audio is not moved), correlation per second and level:
+
+| Project | Whole file (0.2.6 → 0.2.7) | Median second | Seconds ≥ 0.9 | Notes |
+|---|---|---|---|---|
+| X Goes Crazy | 0.41 → 0.41 | 0.39 → 0.39 | 5 → 5 of 12 | Level within 0.1 dB; time-stretched seconds |
+| New MAD VEG 3 Remake | 0.85 → 0.88 | 0.92 → 0.96 | 7 → 7 of 12 | Level within 0.1 dB |
+| THE EPICNESS OF FLIPPY | 0.69 → 0.71 | 0.79 → 0.85 | 12 → 16 of 34 | |
+| CoolVEGReplace | 0.38 → 0.36 | 0.61 → 0.84 | 8 → 8 of 20 | Seconds 8–10 (ExpressFX Distortion) −11 dB → +0.6 dB of VEGAS's level; 15–19 (Flange) 0.08–0.25 → 0.50–0.87. The whole-file figure falls because the now loud distortion, noise-like, dominates it; seconds 0–1 0.58/0.83 → 0.57/0.80 |
+| scan | 0.07 → 0.18/0.25 | 0.01 → 0.07 | 0 → 2 of 41 | Seconds 0–1: 0.52 → 0.999 (whole-sample loops); the rest is pitch-shifted, about 1.8 dB quiet |
+
+### What still differs, and why
+
+- **scan's pitch-shifted sound** (most of the file): SandBox's phase vocoder against VEGAS's élastique; about 1.8 dB quieter. A fade-out after pitch shifting behaves as if about 1.3 times longer in VEGAS: found on one place, not implemented (no controlled project yet).
+- **TEOX** (frames 8.7–10.4 s, 16.4–17.7 s, 0.8–1.7 s): NewBlue plug-ins and the three unidentified ones, whose layouts are unknown; localized fixes not done.
+- **CoolVEGReplace 8.3–11.0 s** (66 frames, median 7.7 dB; the same seconds as the sound's ExpressFX Distortion): the picture there was not localized this session.
+- **MAD 12.3–12.8 s:** 15 frames near 13 dB, not localized.
+- **Transitions:** no render here has 0.2.7's transitions in it; their drawings are SandBox's, from VEGAS's names and settings.
+
+## Verified here (Linux VM, headless Chrome with software WebGL)
+
+- `npm test`: **502 pass, 0 fail, 1 skipped** (with the private fixtures present); new: `tests/v027.test.ts` (13), `tests/revise027.test.ts` (4); 0.2.6 tests updated only where 0.2.7 deliberately changed what they asserted (corrected kinds, the whole-picture replacement rule, 74 Video FX, WAV setups), each keeping an assertion of the old behaviour where it still applies. `npm run check` and `npm run build` clean.
+- `check_effects.py`: **PASS**, every row, including 119 transition rows (every preset of all 19), 7 noise styles, 4 gradient modes with stops, Scene Rotation (3) and Stitching (7).
+- `check_v027.py`: **58 of 58**: WAV at 16, 24 and 32-bit float read back by an independent parser (same sound within each format's step); FLAC: this headless Chrome has no FLAC encoder and the dialog says so; MP3 shown as not installed; all 19 transitions in one rendered MP4 (each overlap shows both colours; 17 distinct frames); the Transition window (presets, drawn progress, OK, undo); Noise Texture, Credit Roll, a three-point gradient, outlined text rendered and reopened; regions, takes (menu and Alt+T), the velocity line, saved and reopened; window layouts across a reload; Scene Rotation and Stitching; the Missing plug-ins policy on CoolVEGReplace (Live Preview, Cancel, Apply, undo, save).
+- Earlier suites re-run on 0.2.7: v026 52 of 53 in a first run (B skipped for want of the render under its old name; the one failure, D's organizer count, was 74 against 72), then B and D 18/18 (B: New MAD VEG 3 Remake rendered through the dialog against VEGAS's render; F's 0.2.5-made projects are absent here and skipped), v025 71/71 (A and E skipped: fixtures absent), v024 75 + 3 re-run (F and G updated: the organizer applies the corrected kinds; a new Test Pattern is VEGAS's drawing, the bar level belongs to the first drawing; H's playback check failed once while a reference comparison ran beside it and passed alone), v023 44/44, v022 87/87, v021 48/48, v020 67/67, pancrop, export, integrity, timeline, features, owner project (15) and lifecycle (16) with the owner's 0.1.x projects staged from `Sandbox scope ref & misc\tests`. Not run this session: v012–v015, format1, legacy, rotation, sync/scale (they need the 0.1.x builds beside this one or were not touched by 0.2.7).
+- **Reports:** `<project>.veg REPORT 0.2.7.txt/.json` for the seven owner projects, in `Sandbox scope ref & misc\my veg file tests\`.
+
+## Performance
+
+`measure_v027.py` on this VM (llvmpipe software WebGL, 2 CPU cores: these say little about a real GPU), paused redraw of a 1920 × 1080 project, median of 10, Auto preview size / Full:
+
+- Halfway through a crossfade: dissolve 25.5 / 135 ms; the 19 new transitions 35–65 / 157–354 ms, Portals 120 / 668 ms (its many shapes). The wipes cost about twice a dissolve here: each draws through the shared 0.2.7 program with its table and a copy of the picture behind; not optimized this session.
+- One 1280 × 720 clip with Scene Rotation 28.6 / 162 ms, Stitching 28.5 / 161 ms.
+- Generators alone: Noise Texture with 5 layers 16.3 / 88 ms, Credit Roll 15.7 / 89 ms, a 5-point Color Gradient 16.4 / 87 ms, Titles & Text with outline and shadow 17.1 / 87 ms.
+
+A real-GPU run (RTX 4070) is still to do: `SANDBOX_GPU=1 python3 tests/e2e/measure_v027.py`.
+
+## Decisions made without the owner's guidance
+
+- **Policy A stays the default** for missing plug-ins; policy B lists the unidentified plug-ins first (VEGAS most likely lacked those too) and is never set by an import or Re-evaluate.
+- **Noise Texture's noise is SandBox's own** (a hashed gradient noise): BananaV's tables are VEGAS's data and were not copied.
+- **Transitions are drawn SandBox's way**, from VEGAS's names, settings and presets; to be checked against a VEGAS render.
+- **Takes of media not in the project** come in as media entries (offline until located), as the import makes them.
+- **FLAC** stays dependent on the browser's encoder (no FFmpeg.wasm).
+- **The fade after pitch shifting** (scan) was recorded, not implemented.
+
+## For the owner
+
+- To check the transitions: a short VEGAS project with each transition between two colours, rendered, would let `compare_reference.py` measure them.
+- NewBlue: one VEGAS project per NewBlue plug-in at a few settings, with VEGAS's render, would let their layouts be established.
+- The MP3 encoder (`@mediabunny/mp3-encoder`) needs your approval before it is installed.
+
+## Not done in 0.2.7 (carried to 0.2.8)
+
+- Starburst as a corrected kind (VEGAS's star-kernel convolution), Radial Pixelate's mapping, TV Simulator's Bad Sync, MAD and TEOX localized fixes, scan's 214 legacy Linear Blurs verified against the render, Film Effects' particles against a render, effect keyframes on the frame VEGAS rounds to (CoolVEGReplace frame 339).
+- Animated TV Simulator in MAD and animated Color Curves were not re-measured beyond 0.2.6's work.
+- NewBlue layouts, the three unidentified classes, Master FX, master automation, undersampling: no sample to establish them.
+- A real-GPU performance run.
+
+## Inventory for 0.2.8 (prioritized)
+
+1. The fidelity items above, each with a controlled project and an unrelated one.
+2. Transitions against one VEGAS render per kind.
+3. NewBlue's legacy plug-ins from controlled projects.
+4. Master FX, automation and undersampling once a sample has them.
+5. MP3 (after approval), a render queue.
+6. Busses and a mixing console, 3D Track Motion, Smart Zoom, Video Stabilization's analysis.
+7. Real-hardware performance (RTX 4070).
+8. The logo checkpoint before any launch.
+
+---
+
+# 0.2.6 (as written at the end of that session)
 
 ## Where things stand
 

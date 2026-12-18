@@ -606,7 +606,8 @@ def part_e(page):
     check('E an MP4 frame (ffmpeg) matches the preview of the chain, whole and better than the frames beside it', db[1] > 23 and db[1] == max(db), f'{db} dB')
 
 
-AUDIO_FX = [('Reverb', 'reverb'), ('Smooth/Enhance', 'smooth-enhance'), ('Chorus', 'chorus'), ('Vibrato', 'vibrato'), ('ExpressFX Delay', 'express-delay'), ('ExpressFX Chorus', 'express-chorus'), ('ExpressFX Flange/Wah-Wah', 'express-flange')]
+# Since 0.2.7 the organizer applies the corrected Chorus, ExpressFX Chorus and Flange (`-2` kinds).
+AUDIO_FX = [('Reverb', 'reverb'), ('Smooth/Enhance', 'smooth-enhance'), ('Chorus', 'chorus-2'), ('Vibrato', 'vibrato'), ('ExpressFX Delay', 'express-delay'), ('ExpressFX Chorus', 'express-chorus-2'), ('ExpressFX Flange/Wah-Wah', 'express-flange-2')]
 
 
 def part_f(page):
@@ -668,6 +669,16 @@ def part_g(page):
     gen = page.evaluate("() => window.sandbox.app.project.tracks.flatMap((t) => t.events).find((e) => e.source?.kind === 'generated')")
     check('G Test Pattern (SMPTE Bars NTSC) from the Media Generators organizer', gen and gen['source']['generator'] == 'test-pattern' and gen['source']['params']['pattern'] == 'smpte-ntsc', json.dumps(gen and gen['source']))
     win = page.locator('.floating-window:not([hidden])').last
+    # 0.2.7: new Test Patterns are drawn as VEGAS draws them (75 % bars, 16–235); the bar level belongs
+    # to SandBox's first drawing, chosen here in the window's "Drawn as".
+    page.evaluate("(q) => window.sandbox.app.seek(q)", round(0.5 * 141120000))
+    settle(page)
+    vegas_bars = page.evaluate(PIXEL, [1 / 14, 0.3])
+    check('G a new Test Pattern is drawn as VEGAS draws it: the first bar at 180 (75 % of 16–235)', all(abs(v - 180) <= 3 for v in vegas_bars), str(vegas_bars))
+    drawn = win.locator('select[aria-label="Drawn as"]').first
+    if drawn.count():
+        drawn.select_option('first')
+        page.wait_for_timeout(150)
     f = win.locator('input[type="text"][aria-label="Bar level"]').first
     if f.count():
         f.fill('100'); f.press('Enter')

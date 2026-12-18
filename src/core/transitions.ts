@@ -23,8 +23,14 @@
 
 import { ease, INTERPS, type Interp } from './anim.ts';
 import { type ParamDef, type Params, sanitizeParams } from './params.ts';
+import { INFO_027, isKind027, pixel027, plan027, type Kind027 } from './transitions027.ts';
 
-export type TransitionKind = 'dissolve' | 'linear-wipe' | 'clock-wipe' | 'iris' | 'push' | 'slide';
+export type TransitionKind = 'dissolve' | 'linear-wipe' | 'clock-wipe' | 'iris' | 'push' | 'slide' | Kind027;
+
+/** A point of a transition's drawn progress (0.2.7): how far along its window (0 to 1), how far it has gone there (0 to 1), and the curve to the next point. */
+export interface ProgressPoint { u: number; v: number; interp: Interp }
+/** At most this many points are drawn. */
+export const MAX_PROGRESS_POINTS = 256;
 
 export interface TransitionSpec {
   /** The component's stable identifier. */
@@ -32,6 +38,12 @@ export interface TransitionSpec {
   /** Curve of the progress over the transition's window. */
   interp: Interp;
   params: Params;
+  /**
+   * The progress drawn point by point (0.2.7), as VEGAS's transition progress envelope; it replaces
+   * the curve. Before the first point and after the last the progress stays at theirs: it need not
+   * begin at 0 or end at 1.
+   */
+  progress?: ProgressPoint[];
 }
 
 export interface TransitionInfo {
@@ -44,7 +56,7 @@ const DIRECTIONS = [
   { value: 'left', label: 'Left' }, { value: 'right', label: 'Right' }, { value: 'up', label: 'Up' }, { value: 'down', label: 'Down' },
 ];
 
-export const TRANSITION_INFO: Record<TransitionKind, TransitionInfo> = {
+const FIRST: Record<Exclude<TransitionKind, Kind027>, TransitionInfo> = {
   dissolve: { name: 'Dissolve', params: [], defaults: {} },
   'linear-wipe': {
     name: 'Linear Wipe',
@@ -90,6 +102,8 @@ export const TRANSITION_INFO: Record<TransitionKind, TransitionInfo> = {
   },
 };
 
+export const TRANSITION_INFO = { ...FIRST, ...INFO_027 } as Record<TransitionKind, TransitionInfo>;
+
 export const TRANSITION_KINDS = Object.keys(TRANSITION_INFO) as TransitionKind[];
 export const isTransitionKind = (k: unknown): k is TransitionKind => typeof k === 'string' && Object.hasOwn(TRANSITION_INFO, k);
 
@@ -98,16 +112,37 @@ export function createTransition(kind: TransitionKind, params?: Params, interp: 
   return { kind, interp, params: sanitizeParams(info.params, info.defaults, { ...structuredClone(info.defaults), ...structuredClone(params ?? {}) }) };
 }
 
-export function sanitizeTransition(kind: TransitionKind, interp: unknown, params: unknown): TransitionSpec {
+export function sanitizeTransition(kind: TransitionKind, interp: unknown, params: unknown, progress?: unknown): TransitionSpec {
   const info = TRANSITION_INFO[kind];
-  return { kind, interp: INTERPS.includes(interp as Interp) ? (interp as Interp) : 'linear', params: sanitizeParams(info.params, info.defaults, params) };
+  const drawn = sanitizeProgress(progress);
+  return { kind, interp: INTERPS.includes(interp as Interp) ? (interp as Interp) : 'linear', params: sanitizeParams(info.params, info.defaults, params), ...(drawn ? { progress: drawn } : {}) };
+}
+
+/** Drawn progress in order and in range; undefined without two points. */
+export function sanitizeProgress(v: unknown): ProgressPoint[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const ok = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+  const out = v.slice(0, MAX_PROGRESS_POINTS).filter((k): k is ProgressPoint => !!k && ok((k as ProgressPoint).u) && ok((k as ProgressPoint).v))
+    .map((k) => ({ u: clamp01(k.u), v: clamp01(k.v), interp: INTERPS.includes(k.interp) ? k.interp : ('linear' as Interp) })).sort((a, b) => a.u - b.u);
+  return out.length >= 2 ? out : undefined;
+}
+
+/** Drawn progress at `u`: each point's curve leads to the next; of two points at one place the later counts. */
+export function drawnProgress(list: readonly ProgressPoint[], u: number): number {
+  let i = list.length - 1;
+  while (i > 0 && list[i].u > u) i--;
+  const a = list[i];
+  const b = list[i + 1];
+  if (u <= a.u || !b || b.u <= a.u) return a.v;
+  return a.v + (b.v - a.v) * ease(a.interp, (u - a.u) / (b.u - a.u));
 }
 
 /** Whether `spec` renders as the legacy constant-weight dissolve (the exact 0.1.2 path). */
-export const isDissolve = (spec: TransitionSpec | undefined): boolean => !spec || spec.kind === 'dissolve';
+export const isDissolve = (spec: TransitionSpec | undefined): boolean => !spec || (spec.kind === 'dissolve' && !spec.progress);
 
 /** Progress at normalized time u through the window, through the transition's curve. */
 export function transitionProgress(spec: TransitionSpec | undefined, u: number): number {
+  if (spec?.progress) return drawnProgress(spec.progress, clamp01(u));
   if (u <= 0) return 0;
   if (u >= 1) return 1;
   return ease(spec?.interp ?? 'linear', u);
@@ -223,6 +258,7 @@ export function applyTransition(spec: TransitionSpec, p: number, x: number, y: n
   if (p <= 0) return a(x, y);
   if (p >= 1 && spec.kind !== 'slide') return b(x, y);
   const pp = Math.min(1, p);
+  if (isKind027(spec.kind)) return pixel027(plan027(spec.kind, spec.params, pp, w, h), x, y, w, h, a, b);
   if (spec.kind === 'push') {
     const [vx, vy] = directionVector(spec.params.direction);
     const d = vx ? w : h;

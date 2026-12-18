@@ -14,6 +14,8 @@ import { createEffect } from './core/effects.ts';
 import { recoverableCount } from './core/veg/recover.ts';
 import { settingsDialog } from './ui/dialogs.ts';
 import { loadUserPresets, allUserPresets } from './persist/userPresets.ts';
+import { createTransition } from './core/transitions.ts';
+import { addTake, setOverlap, setTransition } from './core/edit.ts';
 import { currentCompatibility } from './core/veg/current.ts';
 
 function missingCapabilities(): string[] {
@@ -45,7 +47,7 @@ function boot(): void {
   app.player.requestRender();
   void workspace.offerRecovery();
   // Exposed for automated end-to-end checks; not an API.
-  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace, mixer: { mixInto, neededAudio }, edit: { addTrack, moveEvents, replaceAsset, setAssetEffects, setMaster, setMasterEffects, setRate, setReverse, setTrack, setTrackMotion, updateTrackEnvelope }, mask: { addMaskKey, affineAbout, createMask, ellipsePath, evalMask, maskAt, maskCoverage, rectanglePath, transformPath, writeMaskAt }, motion: { createHalo, createMotion, setBoxAt, DEFAULT_GLOW, DEFAULT_SHADOW }, effects: { createEffect }, audio: { createAudioEffect }, compositors: { createCompositor }, recover: { recoverableCount }, presets: { allUserPresets }, reports: { current: currentCompatibility }, dialogs: { settingsDialog: () => settingsDialog(app) } };
+  (window as unknown as { sandbox: unknown }).sandbox = { app, workspace, mixer: { mixInto, neededAudio }, edit: { addTrack, moveEvents, replaceAsset, setAssetEffects, setMaster, setMasterEffects, setRate, setReverse, setTrack, setTrackMotion, updateTrackEnvelope }, mask: { addMaskKey, affineAbout, createMask, ellipsePath, evalMask, maskAt, maskCoverage, rectanglePath, transformPath, writeMaskAt }, motion: { createHalo, createMotion, setBoxAt, DEFAULT_GLOW, DEFAULT_SHADOW }, effects: { createEffect }, audio: { createAudioEffect }, compositors: { createCompositor }, recover: { recoverableCount }, presets: { allUserPresets }, reports: { current: currentCompatibility }, dialogs: { settingsDialog: () => settingsDialog(app) }, transitions: { createTransition, setTransition, setOverlap }, takes: { addTake } };
 }
 
 boot();

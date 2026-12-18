@@ -53,6 +53,22 @@ export interface ProjectSettings {
    * values and are spread out with it. Absent: everything at full range.
    */
   videoLevels?: 'studio';
+  /**
+   * How events' pictures get into the frame (0.2.7). 'vegas', which projects from VEGAS have:
+   * - an upright picture's first and last pixels lie on the first and last it covers, as VEGAS's
+   *   scaler puts them (an untouched frame of scan.veg's render agrees at 48 dB so, at 41 dB with the
+   *   edges on the edges; the two differ by at most half a source pixel);
+   * - effects after Pan/Crop work on the part of the frame its box covers, not on the bars beside it
+   *   (X Goes Crazy's render: a letterboxed event's Swirl is as flat as its picture).
+   * Absent: edges on edges, effects on the whole frame.
+   */
+  placement?: 'vegas';
+  /**
+   * Plug-ins (as the native file names them) at which an event's chain ends, as VEGAS's does at an
+   * effect it does not have (0.2.7, `missingPlugins.ts`). Absent: missing effects are left out and
+   * the others work.
+   */
+  chainStop?: string[];
   /** Full-resolution rendering quality: 'best' also filters scaled-down sources over several texels; absent: 'good'. */
   quality?: RenderQuality;
 }
@@ -129,6 +145,13 @@ export interface AudioInfo {
    * project imported from VEGAS (`VEGAS_AAC_LEAD`), and editable in Media Properties.
    */
   lead?: number;
+  /**
+   * Looping sound repeats by whole samples (0.2.7), as VEGAS repeats it (measured on scan.veg: after
+   * 89 repeats of a 30.8641667 s file its sound is 23 samples of 44.1 kHz later than by the exact
+   * length, a quarter of a sample a time). Set when media is bound in an imported project; absent:
+   * by the exact length, as earlier versions did.
+   */
+  wholeLoop?: true;
 }
 
 /** A source file referenced by events. Never modified by SandBox. */
@@ -203,6 +226,11 @@ export interface PanKey {
   flipH: boolean;
   flipV: boolean;
   crop: Crop;
+  /** Where the box turns, in source pixels (0.2.7; VEGAS's Rotation center); absent: its center. */
+  px?: number;
+  py?: number;
+  /** How much the pivot's way curves through this keyframe, 0–1 (0.2.7; VEGAS's Smoothness); absent: straight. */
+  smoothness?: number;
 }
 
 export interface PanCrop {
@@ -211,10 +239,16 @@ export interface PanCrop {
   /**
    * How keys made for `ref` land on the current source (0.2.6). 'stretch': across and down on
    * their own, so the box over the whole old picture becomes the box over the whole new one, as
-   * VEGAS replaces media with Maintain aspect ratio off. Absent: the new picture is fitted inside
-   * the old one's area (every project before 0.2.6, and events that maintain the aspect).
+   * VEGAS replaces media (since 0.2.7 every event from VEGAS has it, from its import on: with
+   * Maintain aspect ratio that box, in its new shape, is fitted inside the frame). Absent: the new
+   * picture is fitted inside the old one's area.
    */
   fit?: 'stretch';
+  /**
+   * Stretch to fill frame off (0.2.7): the picture stays where the whole source lies in the frame,
+   * and the box only says what of it shows. Absent: the box fills the frame.
+   */
+  fill?: false;
   /** Sorted by time; always at least one. A single key is a static transform. */
   keys: PanKey[];
   /**
@@ -305,6 +339,8 @@ export interface TextStyle {
   bold: boolean;
   italic: boolean;
   align: 'left' | 'center' | 'right';
+  /** Its further settings (0.2.7, `TEXT_MORE` in generators027.ts): absent, as they were before. */
+  [more: string]: string | number | boolean | number[];
 }
 
 /**
@@ -373,6 +409,12 @@ interface EventBase {
    * (0.2.1; format 6 kept it only while a rate or reverse was set).
    */
   sourceStart?: Ticks;
+  /**
+   * Alternative takes (0.2.7): other media, or other places in it, the event can play instead of
+   * its own, which it keeps among them when another is chosen (`switchTake`). A take is read from
+   * `start` on at the event's start.
+   */
+  takes?: Take[];
   /** What an imported native project held for this event that SandBox keeps but does not interpret. */
   native?: NativeEventInfo;
 }
@@ -414,6 +456,8 @@ export interface NativeRecord {
   rate?: [number, number];
   /** The effect ran before Pan/Crop in the native chain (0.2.1; event chains). */
   beforePanCrop?: boolean;
+  /** The effect came after the Composite point of its track's chain (0.2.7; the file's second list of Track FX). */
+  afterComposite?: boolean;
   /** The native plug-in instance number, as the file states it (0.2.1). */
   instance?: number;
   /** SandBox carries this effect as a component: the id of that effect (0.2.1). Recovery skips mapped records. */
@@ -434,6 +478,10 @@ export interface NativeRecord {
 export const MAX_OFX_NUMBERS = 512;
 /** At most this many OFX keyframes are kept per native record. */
 export const MAX_OFX_KEYS = 4096;
+
+/** An alternative take of an event (0.2.7). */
+export interface Take { assetId: Id; start: Ticks; name?: string }
+export const MAX_TAKES = 64;
 
 export interface NativeEventInfo {
   /** The native event id (decimal). */
@@ -578,6 +626,13 @@ export interface Track {
   compositeDepth?: number;
   /** Video Track FX: effects on the track's picture before it composites, animated in project time. */
   videoEffects?: Effect[];
+  /**
+   * Video Track FX after the Composite point (0.2.7; VEGAS's post-compositing track effects, its
+   * second list of them): effects on the picture that the track and everything below it make, at
+   * every time, also where the track has no event. On a compositing parent, or a track inside a
+   * group, that is the group's picture.
+   */
+  postEffects?: Effect[];
   /** Audio Track FX: effects on the track's sound before its volume, animated in project time. */
   audioEffects?: AudioEffect[];
   /** Native records kept from an imported project (unsupported track FX and plug-ins). */
@@ -612,7 +667,12 @@ export interface Marker {
   id: Id;
   time: Ticks;
   name: string;
+  /** A region (0.2.7): the time it spans from `time` on. Absent: a marker at one time. */
+  length?: Ticks;
 }
+
+export const isRegion = (m: Marker): m is Marker & { length: Ticks } => !!m.length;
+export const markerEnd = (m: Marker): Ticks => m.time + (m.length ?? 0);
 
 /** Tracks are listed top to bottom; upper video tracks draw in front of lower ones. */
 export interface Project {
@@ -891,6 +951,13 @@ export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
 export function loopPeriod(asset: Asset | undefined): Ticks {
   if (!asset?.loop) return 0;
   return asset.video?.duration && asset.kind === 'video' ? asset.video.duration : Math.max(0, asset.duration);
+}
+
+/** How long one repeat of looping media's sound is (0: it does not loop). */
+export function soundPeriod(asset: Asset | undefined): Ticks {
+  const period = loopPeriod(asset);
+  const audio = asset?.audio;
+  return period && audio?.wholeLoop ? Math.max(1, Math.round((period * audio.sampleRate) / TICKS_PER_SECOND)) * (TICKS_PER_SECOND / audio.sampleRate) : period;
 }
 
 /** Where the media is read for source time `s`: wrapped into the file for looping assets. */

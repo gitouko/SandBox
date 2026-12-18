@@ -17,9 +17,17 @@
  *   versions could not read, and the native values behind them. Its events are matched by their native
  *   numbers; a number that two events share is not used, and a file that is not this project's
  *   is refused.
+ *
+ * 0.2.7 adds: how pictures get into the frame (Project Properties' Placement), framing of replaced
+ * media with Maintain aspect ratio too, loops whose sound repeats by whole samples, the corrected
+ * ExpressFX Distortion, Chorus, ExpressFX Chorus and Flange (under Corrected effects), and from the
+ * file: Pan/Crop rotation centers, smoothness and Stretch to fill frame, Track FX after the
+ * Composite point, transitions SandBox now draws (with their progress envelopes), regions'
+ * lengths, alternative takes, and generated media SandBox now makes. The Missing plug-ins policy
+ * is never changed here: it stays the person's choice in Project Properties.
  */
 
-import { VEGAS_AAC_LEAD, sourceTime, type Asset, type AudioEvent, type Id, type NativeRecord, type Project, type TimelineEvent, type Track, type VideoEvent } from '../model.ts';
+import { VEGAS_AAC_LEAD, sourceTime, type Asset, type Marker, type Take, type AudioEvent, type Id, type NativeRecord, type Project, type TimelineEvent, type Track, type VideoEvent } from '../model.ts';
 import { currentKind, isRetired } from '../effects.ts';
 import { REVISED_AUDIO, isRevisedAudio, type AudioEffect } from '../audioEffects.ts';
 import type { Channels, Params, ParamValue } from '../params.ts';
@@ -28,18 +36,29 @@ import { videoFxIdentity } from './catalog.ts';
 import { EDGE_UNITS, unitsToTicks } from './import.ts';
 import { fromRecord, mapAudioFx, mapVideoFx, type MapNote } from './nativeFx.ts';
 import { readingOf } from './summary.ts';
+import { TRANSITION_INFO } from '../transitions.ts';
 
-export type RevisionPart = 'effects' | 'levels' | 'framing' | 'edges' | 'sound' | 'timing' | 'velocity' | 'resample' | 'curves';
+const TRANSITION_NAMES: Record<string, string> = Object.fromEntries(Object.entries(TRANSITION_INFO).map(([k, v]) => [k, v.name]));
+
+export type RevisionPart = 'effects' | 'levels' | 'framing' | 'edges' | 'sound' | 'timing' | 'velocity' | 'resample' | 'curves'
+  | 'placement' | 'pancrop' | 'trackfx' | 'transitions' | 'regions' | 'takes' | 'generators';
 export const REVISION_PARTS: readonly { id: RevisionPart; label: string; help: string; file?: boolean }[] = [
   { id: 'effects', label: 'Corrected effects', help: 'TV Simulator, Newsprint, Film Effects, Pitch Shift and the other effects whose processing was corrected, with the settings the native project gives them' },
   { id: 'levels', label: 'Video levels', help: 'Effects work on video whose black is 16 and white 235, as in VEGAS\'s legacy 8-bit projects; pictures without effects look the same. A setting in Project Properties', file: true },
-  { id: 'framing', label: 'Framing of replaced media', help: 'Pan/Crop without Maintain aspect ratio follows the shape of the media now in its place, as VEGAS\'s does' },
+  { id: 'framing', label: 'Framing of replaced media', help: 'Pan/Crop follows the shape of the media now in its place, as VEGAS\'s does, with Maintain aspect ratio and without' },
+  { id: 'placement', label: 'How pictures get into the frame', help: 'Edges on the pixels VEGAS\'s scaler puts them on, nearly matching media filling the frame (Adjust source media), effects after Pan/Crop on its box\'s area. A setting in Project Properties' },
   { id: 'edges', label: 'Pictures a few microseconds off their frame', help: 'Events placed one after another add up the rounding of their lengths; VEGAS shows them on the frame they stand for, earlier versions one frame later' },
-  { id: 'sound', label: 'Loops and the start of AAC sound', help: 'Looping media repeats by its picture\'s length, and AAC sound starts as far into its file as VEGAS starts it' },
+  { id: 'sound', label: 'Loops and the start of AAC sound', help: 'Looping media repeats by its picture\'s length (its sound by whole samples, as VEGAS repeats it), and AAC sound starts as far into its file as VEGAS starts it' },
   { id: 'timing', label: 'Source positions of events with a playback rate', help: 'The place in the media where VEGAS starts them', file: true },
   { id: 'velocity', label: 'Velocity envelopes', help: 'Events whose speed follows an envelope', file: true },
   { id: 'resample', label: 'Smart resample', help: 'Frames mixed as VEGAS mixes them, with each event\'s own switch; events that did not come from the file stay as they are', file: true },
   { id: 'curves', label: 'Color Curves', help: 'Steep handles, which earlier versions shortened; with the .veg file also their keyframes, which they could not read' },
+  { id: 'pancrop', label: 'Pan/Crop centers, smoothness and fill', help: 'Rotation centers, smooth paths and Stretch to fill frame off, which earlier versions read as the box\'s middle, straight lines and on', file: true },
+  { id: 'trackfx', label: 'Track FX after the Composite point', help: 'Effects on the picture a track and everything below it make, which earlier versions did not read', file: true },
+  { id: 'transitions', label: 'Transitions', help: 'The transitions SandBox now draws, with their settings and progress envelopes, where earlier versions played a dissolve', file: true },
+  { id: 'regions', label: 'Regions', help: 'Lengths of regions, which earlier versions made markers at their start', file: true },
+  { id: 'takes', label: 'Alternative takes', help: 'The takes an event can switch to, which earlier versions only kept', file: true },
+  { id: 'generators', label: 'Generated media', help: 'Noise Texture, Color Gradient and Checkerboard generated media, which earlier versions showed as nothing', file: true },
 ];
 
 export interface RevisionOptions {
@@ -201,6 +220,7 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     const q = e.native?.id ? natives.get(e.native.id) : undefined;
     if (opts.original && e.native?.id) { if (q) matched.events++; else if (q === null) matched.ambiguous++; else matched.missing++; }
     if (q && q.type === e.type) out = reviseTiming(out, q);
+    if (q && q.type === e.type) out = reviseFromFile(out, q);
     const records = out.native?.records;
     const chain = out.type === 'video' ? out.effects : (out as AudioEvent).effects;
     if (records?.length && chain?.length) {
@@ -220,7 +240,7 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     }
     if (out.type === 'video' && on('framing')) {
       const pc = out.panCrop;
-      if (pc.ref && !pc.keepAspect && !pc.fit && out.native?.id) {
+      if (pc.ref && !pc.fit && out.native?.id) {
         const v = out.source.kind === 'media' ? p.assets[out.source.assetId]?.video : undefined;
         if (v && Math.abs(v.width / v.height - pc.ref[0] / pc.ref[1]) > 1e-3) { did('framing', out.source.kind === 'media' ? p.assets[out.source.assetId].name : 'Events'); out = { ...out, panCrop: { ...pc, fit: 'stretch' } }; }
       }
@@ -258,6 +278,73 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     return { ...out, native: { ...out.native!, ...(q.native?.take ? { take: q.native.take } : {}), ...(q.native?.envelopes ? { envelopes: q.native.envelopes } : {}), ...(curve && out.native?.notes ? { notes: out.native.notes.filter((n) => n !== 'envelope-202') } : {}) } };
   }
 
+  /** Asset entries the original's takes need, by their original id: this project's own entry for the same file, or a copy of the original's. */
+  const takeAssets = new Map<Id, Asset>();
+  const assetFor = (id: Id): Id | null => {
+    const a = opts.original?.assets[id];
+    if (!a) return null;
+    const own = Object.values(p.assets).find((x) => a.origin ? x.origin === a.origin : x.name === a.name && x.kind === a.kind);
+    if (own) return own.id;
+    if (!takeAssets.has(id)) takeAssets.set(id, a);
+    return id;
+  };
+  const kept = (x: unknown): string => JSON.stringify(x ?? null);
+
+  /** The 0.2.7 parts read from the file, each only where the event still has what an earlier import made. */
+  function reviseFromFile(e: TimelineEvent, q: TimelineEvent): TimelineEvent {
+    let out = e;
+    if (out.type === 'video' && q.type === 'video') {
+      // Pan/Crop: the file's centers, smoothness and fill, where the keys are the file's without them.
+      if (on('pancrop')) {
+        // Keys in animation time, which splitting and trimming leave as they are.
+        const fields = (k: VideoEvent['panCrop']['keys'][number]) => [k.time, k.x, k.y, k.w, k.h, k.rotation, k.flipH ? 1 : 0, k.flipV ? 1 : 0, ...k.crop, k.interp];
+        const want = q.panCrop;
+        const extra = want.fill === false || want.keys.some((k) => k.px !== undefined || k.smoothness);
+        const has = out.panCrop.fill === false || out.panCrop.keys.some((k) => k.px !== undefined || k.smoothness);
+        if (extra && !has) {
+          const own = out.panCrop.keys;
+          if (own.length === want.keys.length && own.every((k, i) => same(fields(k), fields(want.keys[i])))) {
+            did('pancrop', 'Events');
+            out = { ...out, panCrop: { ...out.panCrop, ...(want.fill === false ? { fill: false as const } : {}), keys: own.map((k, i) => ({ ...k, ...(want.keys[i].px !== undefined ? { px: want.keys[i].px, py: want.keys[i].py } : {}), ...(want.keys[i].smoothness ? { smoothness: want.keys[i].smoothness } : {}) })) } };
+          } else left('pancrop');
+        }
+      }
+      // Transitions: where an earlier version played a dissolve over the same fade.
+      if (on('transitions')) {
+        for (const key of ['transition', 'transitionOut'] as const) {
+          const want = q[key];
+          const have = out[key];
+          if (!want || !have || kept(want) === kept(have)) continue;
+          // An earlier version's fade: a dissolve with no settings of its own.
+          const plainFade = have.kind === 'dissolve' && !Object.keys(have.params ?? {}).length && !have.progress;
+          if (!plainFade || (want.kind === 'dissolve' && !want.progress)) { if (!plainFade) left('transitions'); continue; }
+          if (have.interp !== want.interp) { left('transitions'); continue; }
+          did('transitions', TRANSITION_NAMES[want.kind] ?? want.kind);
+          out = { ...out, [key]: want } as VideoEvent;
+        }
+        // The file's transition records, now marked with what they became.
+        if (out !== e && (out as VideoEvent).transition !== (e as VideoEvent).transition || (out as VideoEvent).transitionOut !== (e as VideoEvent).transitionOut) {
+          const theirs = q.native?.records?.filter((r) => r.kind === 'transition') ?? [];
+          if (theirs.length && out.native) out = { ...out, native: { ...out.native, records: [...(out.native.records ?? []).filter((r) => r.kind !== 'transition'), ...theirs] } };
+        }
+      }
+      // Generated media an earlier version could not make.
+      if (on('generators') && out.native?.notes?.includes('generator-unsupported') && out.source.kind === 'generated' && q.source.kind === 'generated' && !q.native?.notes?.includes('generator-unsupported')) {
+        const was = out.source;
+        if (was.generator === 'solid-color' && kept(was.params) === kept({ color: [0, 0, 0, 0] })) {
+          did('generators', q.source.generator);
+          out = { ...out, source: { ...q.source, ...(was.size ? { size: was.size } : {}) }, native: { ...out.native, notes: out.native.notes.filter((n) => n !== 'generator-unsupported'), ...(q.native?.records ? { records: q.native.records } : {}) } } as VideoEvent;
+        } else left('generators');
+      }
+    }
+    // Takes: an event with none gets the file's, each with its media entry.
+    if (on('takes') && q.takes?.length && !out.takes?.length && out.source.kind === 'media' && q.source.kind === 'media') {
+      const takes = q.takes.flatMap((t): Take[] => { const id = assetFor(t.assetId); return id ? [{ ...t, assetId: id }] : []; });
+      if (takes.length) { did('takes', 'Events'); out = { ...out, takes } as TimelineEvent; }
+    }
+    return out;
+  }
+
   const mapList = <T>(list: T[], f: (x: T) => T): T[] => { const next = list.map(f); return next.some((x, i) => x !== list[i]) ? next : list; };
   let tracks = mapList(p.tracks, (t): Track => {
     const events = mapList(t.events, reviseEvent);
@@ -270,6 +357,38 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     return out;
   });
   let project: Project = p;
+
+  // Track FX after the Composite point: a track whose events are an original track's gets that track's, if it has none.
+  if (on('trackfx') && opts.original) {
+    const owner = new Map<string, Track>();
+    for (const t of opts.original.tracks) for (const e of t.events) if (e.native?.id) owner.set(e.native.id, t);
+    tracks = mapList(tracks, (t) => {
+      if (t.type !== 'video') return t;
+      const found = new Set(t.events.map((e) => (e.native?.id ? owner.get(e.native.id) : undefined)));
+      const [q] = [...found];
+      if (found.size !== 1 || !q || q.type !== 'video' || !q.postEffects?.length) return t;
+      if (t.postEffects?.length) return t;
+      did('trackfx', t.name || 'Tracks', q.postEffects.length);
+      const records = q.native?.records?.filter((r) => r.afterComposite) ?? [];
+      return { ...t, postEffects: q.postEffects, ...(records.length ? { native: { ...t.native, records: [...(t.native?.records ?? []), ...records] } } : {}) };
+    });
+  }
+
+  // Regions: a marker at a region's start, with its name and no length, gets the region's length.
+  if (on('regions') && opts.original?.markers?.some((m) => m.length)) {
+    const regions = opts.original.markers.filter((m) => m.length);
+    let n = 0;
+    const markers = (p.markers ?? []).map((m): Marker => {
+      if (m.length) return m;
+      const r = regions.find((x) => x.time === m.time && x.name === m.name);
+      if (!r) return m;
+      n++;
+      return { ...m, length: r.length };
+    });
+    if (n) { did('regions', 'Regions', n); project = { ...project, markers }; }
+  }
+
+  if (on('placement') && !p.settings.placement && p.tracks.some((t) => t.events.some((e) => e.native?.id))) { did('placement', 'Project'); project = { ...project, settings: { ...project.settings, placement: 'vegas' } }; }
 
   if (on('levels') && opts.original?.settings.videoLevels && !p.settings.videoLevels) { did('levels', 'Project'); project = { ...project, settings: { ...project.settings, videoLevels: opts.original.settings.videoLevels } }; }
 
@@ -302,11 +421,13 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
       let next = a;
       if (a.loop && a.kind === 'video' && a.video && !a.video.duration && m.videoDuration && Math.abs(m.videoDuration - a.duration) > 2) next = { ...next, video: { ...a.video, duration: m.videoDuration } };
       if (a.audio && a.audio.lead === undefined && m.unstatedLead) next = { ...next, audio: { ...a.audio, lead: VEGAS_AAC_LEAD } };
+      if (a.loop && next.audio && !next.audio.wholeLoop) next = { ...next, audio: { ...next.audio, wholeLoop: true } };
       if (next !== a) { assets[id] = next; did('sound', a.name); }
     }
     if (Object.keys(assets).length) project = { ...project, assets: { ...project.assets, ...assets } };
   }
   if (tracks !== p.tracks) project = { ...project, tracks };
+  if (takeAssets.size) project = { ...project, assets: { ...project.assets, ...Object.fromEntries(takeAssets) } };
   return { project, changed, edited, notes, ...(opts.original ? { matched } : {}) };
 }
 

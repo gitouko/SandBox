@@ -46,6 +46,7 @@ import { TICKS_PER_SECOND, type Ticks } from './time.ts';
 import { AUDIO_INFO_025, applyAmplitudeModulation, applyLinearEq, applySimpleDelay, drawnFilter, peqAhead, peqFilter, simpleDelayHistory, type AmplitudeModulationParams, type GapperParams, type ParametricEqParams, type SimpleDelayParams } from './audioFx025.ts';
 import { AUDIO_INFO_026, AUDIO_KINDS_026, STRETCHES_026, isAudio026, type AudioKind026 } from './audioFx026Info.ts';
 import { NEUTRAL_026, ahead026, graphicTarget, history026, isGraphicEq, run026 } from './audioFx026.ts';
+import { AUDIO_KINDS_027, CORRECTS_027, STAGE_PERIODS, applyChorus2, applyDistortion2, applyFlange2, history027, isAudio027, type AudioKind027, type Chorus2 } from './audioFx027.ts';
 import { syncDefaults, syncDefs } from './tempo.ts';
 import { REVERB_MODES, REVERB_STYLES, applyChorus, applyExpressDelay, applyExpressFlange, applyReverb, applySmoothEnhance, chorusHistory, dbShare, expressDelayHistory, reverbHistory, type ChorusSettings, type Stepper } from './delayFx.ts';
 
@@ -85,7 +86,8 @@ export type AudioEffect = Instance<'gain', GainParams> | Instance<'pan', PanPara
   | Instance<'amplitude-modulation', AmplitudeModulationParams> | Instance<'simple-delay', SimpleDelayParams> | Instance<'parametric-eq', ParametricEqParams> | Instance<'gapper-snipper', GapperParams>
   | Instance<'distortion', DistortionParams> | Instance<'express-distortion', ExpressDistortionParams> | Instance<'pitch-shift-fx', PitchShiftParams>
   | Instance<'track-gate', GateParams> | Instance<'track-compressor', CompressorParams> | Instance<'track-eq', TrackEqParams>
-  | { [K in AudioKind026]: Instance<K, Params> }[AudioKind026];
+  | { [K in AudioKind026]: Instance<K, Params> }[AudioKind026]
+  | Instance<'express-distortion-2', ExpressDistortionParams> | Instance<'chorus-2', ChorusParams> | Instance<'express-chorus-2', ExpressChorusParams> | Instance<'express-flange-2', ExpressFlangeParams>;
 export type AudioEffectKind = AudioEffect['kind'];
 
 export interface AudioEffectInfo { name: string; params: ParamDef[]; defaults: Params }
@@ -117,7 +119,7 @@ const SHARE = (id: string, label: string, help: string) => ({ id, label, type: '
 const RATE = (def: string) => ({ id: 'rate', label: 'Rate', type: 'number' as const, min: 0.001, max: 20, step: 0.01, digits: 3, unit: 'Hz', help: def });
 const DEPTH = { id: 'depth', label: 'Depth', type: 'number' as const, min: 0.01, max: 1, step: 0.001, digits: 1, unit: '%', scale: 100 };
 
-export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
+const BASE_INFO: Record<Exclude<AudioEffectKind, AudioKind027>, AudioEffectInfo> = {
   gain: {
     name: 'Gain',
     params: [{ id: 'gain', label: 'Gain', type: 'number', min: -96, max: 24, step: 0.1, digits: 2, unit: 'dB', help: 'Amplification in decibels; −96 dB is effectively silence' }],
@@ -309,8 +311,14 @@ export const AUDIO_EFFECT_INFO: Record<AudioEffectKind, AudioEffectInfo> = {
   ...(AUDIO_INFO_026 as Record<AudioKind026, AudioEffectInfo>),
 };
 
+/** Every audio effect; a corrected one has the controls of the one it replaces, which says which version it is from. */
+export const AUDIO_EFFECT_INFO = Object.fromEntries(Object.entries(BASE_INFO).flatMap(([k, info]) => {
+  const now = AUDIO_KINDS_027.find((n) => CORRECTS_027[n] === k);
+  return now ? [[now, info], [k, { ...info, name: `${info.name} (0.2.6)` }]] : [[k, info]];
+})) as Record<AudioEffectKind, AudioEffectInfo>;
+
 /** Effects a corrected one replaced: they still open and sound as they did, and are changed only on request. */
-export const REVISED_AUDIO: Partial<Record<AudioEffectKind, AudioEffectKind>> = { 'pitch-shift-fx': 'pitch-shift-2' };
+export const REVISED_AUDIO: Partial<Record<AudioEffectKind, AudioEffectKind>> = { 'pitch-shift-fx': 'pitch-shift-2', ...(Object.fromEntries(AUDIO_KINDS_027.map((k) => [CORRECTS_027[k], k])) as Partial<Record<AudioEffectKind, AudioEffectKind>>) };
 export const isRevisedAudio = (kind: string): boolean => Object.hasOwn(REVISED_AUDIO, kind);
 /** A replaced effect as the current one, with its settings (the same controls). */
 export function upgradeAudioEffect(fx: AudioEffect): AudioEffect {
@@ -449,7 +457,7 @@ export function neutralEffect(fx: AudioEffect): boolean {
   if (fx.kind === 'track-eq') return [1, 2, 3, 4].every((n) => !fx.params[`b${n}on` as 'b1on'] || fx.params[`b${n}gain` as 'b1gain'] === 0) && !animated([1, 2, 3, 4].flatMap((n) => [`b${n}on`, `b${n}gain`]));
   // 0.2.4: Smooth/Enhance at 0; the ExpressFX mixes at 0 % of the effect; a Reverb with only the dry sound at 0 dB.
   if (fx.kind === 'smooth-enhance') return Math.round(fx.params.operation) === 0 && !animated(['operation']);
-  if (fx.kind === 'express-delay' || fx.kind === 'express-chorus' || fx.kind === 'express-flange') return fx.params.mix === 0 && !animated(['mix']);
+  if (fx.kind === 'express-delay' || fx.kind === 'express-chorus' || fx.kind === 'express-flange' || fx.kind === 'express-chorus-2' || fx.kind === 'express-flange-2') return fx.params.mix === 0 && !animated(['mix']);
   // 0.2.5: an equalizer that changes nothing, a delay or a modulation whose own sound is off.
   if (fx.kind === 'parametric-eq') return fx.params.amount === 0 && fx.params.output === 0 && !animated(['amount', 'output']);
   if (fx.kind === 'simple-delay' || fx.kind === 'amplitude-modulation') return fx.params.dry === 0 && fx.params.wet <= -80 && !animated(['dry', 'wet']);
@@ -463,7 +471,7 @@ const hasMemory = (fx: AudioEffect): boolean => LEGACY_MEMORY.has(fx.kind) || LO
 /** The effects with memory before 0.2.4: a fixed pre-roll of `LEGACY_HISTORY` seconds settles them (as it always did). */
 const LEGACY_MEMORY = new Set<AudioEffectKind>(['eq', 'distortion', 'track-gate', 'track-compressor', 'track-eq']);
 /** 0.2.4's effects with memory: each states how long its memory lasts (`effectHistory`). */
-const LONG_MEMORY = new Set<AudioEffectKind>(['reverb', 'smooth-enhance', 'chorus', 'express-delay', 'express-chorus', 'express-flange', 'amplitude-modulation', 'simple-delay', 'parametric-eq',
+const LONG_MEMORY = new Set<AudioEffectKind>(['chorus-2', 'express-chorus-2', 'express-flange-2', 'reverb', 'smooth-enhance', 'chorus', 'express-delay', 'express-chorus', 'express-flange', 'amplitude-modulation', 'simple-delay', 'parametric-eq',
   // 0.2.6: all but the two that only follow the clock.
   ...AUDIO_KINDS_026.filter((k) => k !== 'express-stutter' && k !== 'express-amplitude-modulation' && !STRETCHES_026.includes(k))]);
 export const LEGACY_HISTORY = 1;
@@ -483,7 +491,7 @@ function historyOf(fx: AudioEffect, q: Params): number {
     case 'simple-delay': return simpleDelayHistory(q);
     // Half of its filter, at the lowest sample rate a project has (8 kHz).
     case 'parametric-eq': case 'graphic-eq': case 'express-graphic-eq': return peqAhead(q.accuracy) / 8000;
-    default: return isAudio026(fx.kind) ? history026(fx.kind, q) : 0;
+    default: return isAudio027(fx.kind) ? history027(fx.kind, q) : isAudio026(fx.kind) ? history026(fx.kind, q) : 0;
   }
 }
 
@@ -553,22 +561,25 @@ export const EXPRESS_CHORUS_MS = 20;
 const frac = (x: number) => x - Math.floor(x);
 /** Automation steps between cached oscillator phases (about 5.5 s at 48 kHz). */
 const PHASE_MARK = 4096;
-const phaseMarks = new WeakMap<AudioEffect, { sr: number; id: string; marks: number[] }>();
+const phaseMarks = new WeakMap<AudioEffect, Map<string, { sr: number; marks: number[] }>>();
 
 /**
  * An oscillator's phase (turns) at sample `s` of its clock: the integral of its rate parameter
  * `id` (Hz) from sample 0, the rate held over each automation step as the processing holds it,
- * so it never restarts at a segment, a seek or a loop. Before 0 the first value holds.
+ * so it never restarts at a segment, a seek or a loop. Before 0 the first value holds. `name`
+ * tells an effect's several oscillators apart.
  */
-export function lfoPhase(fx: AudioEffect, id: string, s: number, tps: number, rate: (q: Params) => number = (q) => Number(q[id])): number {
+export function lfoPhase(fx: AudioEffect, id: string, s: number, tps: number, rate: (q: Params) => number = (q) => Number(q[id]), name = id): number {
   const sr = Math.round(TICKS_PER_SECOND / tps);
   const q = fx.params as Params;
   // (An id of '' stands for a rate that several settings make, 0.2.6.)
   if (id ? !fx.anim?.[id]?.length : !fx.anim) return frac((rate(q) * s) / sr);
   const rateAt = (point: number) => rate(paramsAt(q, fx.anim, Math.max(0, point) * tps));
   if (s < 0) return frac((rateAt(0) * s) / sr);
-  let entry = phaseMarks.get(fx);
-  if (!entry || entry.sr !== sr || entry.id !== id) { entry = { sr, id, marks: [0] }; phaseMarks.set(fx, entry); }
+  let own = phaseMarks.get(fx);
+  if (!own) phaseMarks.set(fx, (own = new Map()));
+  let entry = own.get(name);
+  if (!entry || entry.sr !== sr) { entry = { sr, marks: [0] }; own.set(name, entry); }
   const stepIdx = Math.floor(s / AUTOMATION_STEP);
   const k = Math.floor(stepIdx / PHASE_MARK);
   const marks = entry.marks;
@@ -592,10 +603,21 @@ const expressChorusSettings = (q: Params): ChorusSettings => ({
   input: 1, dry: 1, wet: Math.max(0, Math.min(1, Number(q.mix))), voices: Number(q.size), rate: Number(q.rate), depth: Number(q.depth), feedback: 0, delayMs: EXPRESS_CHORUS_MS, cutoff: null,
 });
 
+const chorus2Settings = (q: Params): Chorus2 => {
+  const s = chorusSettings(q);
+  return { input: s.input, dry: s.dry, wet: s.wet, stages: s.voices, rate: s.rate, depth: s.depth, feedback: s.feedback, delayMs: s.delayMs, cutoff: s.cutoff, mix: 1 };
+};
+/** Wet only, its share set by the mix: measured (`audioFx027.ts`). */
+const expressChorus2Settings = (q: Params): Chorus2 => ({
+  input: 1, dry: 0, wet: 1, stages: Number(q.size), rate: Number(q.rate), depth: Number(q.depth), feedback: 0, delayMs: EXPRESS_CHORUS_MS, cutoff: null, mix: Math.max(0, Math.min(1, Number(q.mix))),
+});
+
 /** Runs one of 0.2.4's effects with memory over the call (from silence at `start`). */
-function applyLong(fx: AudioEffect, start: number, frames: number, tps: number, l: Float32Array, r: Float32Array): void {
+function applyLong(fx: AudioEffect, start: number, frames: number, tps: number, l: Float32Array, r: Float32Array, origin = 0): void {
   const sr = Math.round(TICKS_PER_SECOND / tps);
   const step: Stepper = (each) => stepParams(fx, start, tps, each, frames);
+  /** 0.2.7's oscillators start with the event (`origin`), as VEGAS's do. */
+  const phaseFrom = (phase: (s: number) => number) => frac(phase(start) - phase(origin));
   const at = (s: number): Params => (fx.anim ? paramsAt(fx.params as Params, fx.anim, s * tps) : (fx.params as Params));
   switch (fx.kind) {
     case 'reverb': applyReverb(step, sr, l, r, fx.anim ? paramsAt(fx.params as Params, fx.anim, start * tps) : (fx.params as Params)); return;
@@ -603,6 +625,12 @@ function applyLong(fx: AudioEffect, start: number, frames: number, tps: number, 
     case 'chorus': applyChorus(step, sr, l, r, chorusSettings, lfoPhase(fx, 'rate', start, tps)); return;
     case 'express-chorus': applyChorus(step, sr, l, r, expressChorusSettings, lfoPhase(fx, 'rate', start, tps), true); return;
     case 'express-delay': applyExpressDelay(step, sr, l, r); return;
+    case 'chorus-2': case 'express-chorus-2': {
+      const phases = STAGE_PERIODS.map((k) => phaseFrom((s) => lfoPhase(fx, 'rate', s, tps, (q) => Number(q.rate) / k, `rate/${k}`)));
+      applyChorus2(step, sr, l, r, fx.kind === 'chorus-2' ? chorus2Settings : expressChorus2Settings, phases);
+      return;
+    }
+    case 'express-flange-2': applyFlange2(step, sr, l, r, phaseFrom((s) => lfoPhase(fx, 'rate', s, tps))); return;
     case 'express-flange': applyExpressFlange(step, sr, l, r, lfoPhase(fx, 'rate', start, tps)); return;
     case 'amplitude-modulation': applyAmplitudeModulation(step, sr, l, r, lfoPhase(fx, 'frequency', start, tps)); return;
     case 'simple-delay': applySimpleDelay(step, sr, l, r); return;
@@ -629,7 +657,7 @@ export const statefulChain = (chain: readonly AudioEffect[] | undefined): boolea
  * between points; each Parametric EQ as filters starting from silence at
  * `start`.
  */
-export function applyAudioChain(chain: readonly AudioEffect[], start: number, frames: number, tps: number, l: Float32Array, r: Float32Array): void {
+export function applyAudioChain(chain: readonly AudioEffect[], start: number, frames: number, tps: number, l: Float32Array, r: Float32Array, origin = 0): void {
   if (chain.every((fx) => fx.bypass || fx.kind === 'gain' || fx.kind === 'pan')) { applyMatrices(chain, start, frames, tps, l, r); return; }
   let run: AudioEffect[] = [];
   for (const fx of chain) {
@@ -643,7 +671,8 @@ export function applyAudioChain(chain: readonly AudioEffect[], start: number, fr
     else if (fx.kind === 'track-gate' || fx.kind === 'track-compressor') applyDynamics(fx, start, frames, tps, l, r);
     else if (fx.kind === 'distortion') applyDistortion(fx, start, frames, tps, l, r);
     else if (fx.kind === 'express-distortion') applyExpressDistortion(fx, start, frames, tps, l, r);
-    else if (LONG_MEMORY.has(fx.kind) || fx.kind === 'express-stutter' || fx.kind === 'express-amplitude-modulation') applyLong(fx, start, frames, tps, l, r);
+    else if (fx.kind === 'express-distortion-2') applyDistortion2((each) => stepParams(fx, start, tps, each, frames), l, r);
+    else if (LONG_MEMORY.has(fx.kind) || fx.kind === 'express-stutter' || fx.kind === 'express-amplitude-modulation') applyLong(fx, start, frames, tps, l, r, origin);
     // Pitch Shift changes the sound's timing: the event renderer runs it (`audio/eventFx.ts`).
   }
   if (run.length) applyMatrices(run, start, frames, tps, l, r);

@@ -61,6 +61,8 @@ export interface OutputSetup {
   picture?: OutputPicture;
   /** Video bit rate in Mb/s; absent: chosen by size and rate. */
   bitrate?: number;
+  /** WAV's bits a sample (0.2.7): 16, 24 or 32 (floating point); absent: 16. */
+  wavBits?: 16 | 24 | 32;
 }
 export const MAX_OUTPUT_SETUPS = 100;
 
@@ -81,6 +83,7 @@ export function validSetups(v: unknown): OutputSetup[] {
       setup.picture = picture;
     }
     if (typeof o.bitrate === 'number' && o.bitrate >= OUTPUT_BITRATE[0] && o.bitrate <= OUTPUT_BITRATE[1]) setup.bitrate = o.bitrate;
+    if (o.wavBits === 24 || o.wavBits === 32) setup.wavBits = o.wavBits;
     out.push(setup);
   }
   return out;
@@ -90,4 +93,6 @@ export function validSetups(v: unknown): OutputSetup[] {
 export const BUILT_IN_OUTPUTS: readonly OutputSetup[] = [
   ['1080p 29.97', 1920, 1080, { num: 30000, den: 1001 }], ['1080p 59.94', 1920, 1080, { num: 60000, den: 1001 }], ['1080p 30', 1920, 1080, { num: 30, den: 1 }], ['1080p 60', 1920, 1080, { num: 60, den: 1 }],
   ['720p 29.97', 1280, 720, { num: 30000, den: 1001 }], ['720p 59.94', 1280, 720, { num: 60000, den: 1001 }], ['480p 29.97 (4:3)', 640, 480, { num: 30000, den: 1001 }], ['360p 29.97', 640, 360, { num: 30000, den: 1001 }],
-].map(([name, width, height, rate]) => ({ name: name as string, container: 'mp4', picture: { width: width as number, height: height as number, rate: rate as Rate, fit: 'letterbox' as const } }));
+].map(([name, width, height, rate]): OutputSetup => ({ name: name as string, container: 'mp4', picture: { width: width as number, height: height as number, rate: rate as Rate, fit: 'letterbox' as const } })).concat(
+  // 0.2.7: VEGAS's WAV templates.
+  { name: 'WAV 16-bit PCM', container: 'wav' }, { name: 'WAV 24-bit PCM', container: 'wav', wavBits: 24 }, { name: 'WAV 32-bit float', container: 'wav', wavBits: 32 });

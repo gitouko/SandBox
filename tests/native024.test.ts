@@ -110,7 +110,7 @@ test('Legacy Border: type, size, angle and color from the record and its keyfram
 const dx = (words: number[]) => { const b = new Uint8Array(16 + words.length * 4); const dv = new DataView(b.buffer); words.forEach((w, i) => dv.setInt32(16 + i * 4, w, true)); return b; };
 
 test('DirectX audio layouts (BananaV\'s tables, checked against the corpus\'s defaults)', () => {
-  for (const [g, k] of [[REVERB, 'reverb'], [SMOOTH_ENHANCE, 'smooth-enhance'], [CHORUS, 'chorus'], [VIBRATO, 'vibrato'], [EXPRESS_DELAY, 'express-delay'], [EXPRESS_CHORUS, 'express-chorus'], [EXPRESS_FLANGE, 'express-flange']] as const) assert.equal(audioFxKind(g), k);
+  for (const [g, k] of [[REVERB, 'reverb'], [SMOOTH_ENHANCE, 'smooth-enhance'], [CHORUS, 'chorus-2'], [VIBRATO, 'vibrato'], [EXPRESS_DELAY, 'express-delay'], [EXPRESS_CHORUS, 'express-chorus-2'], [EXPRESS_FLANGE, 'express-flange-2']] as const) assert.equal(audioFxKind(g), k, '0.2.7: Chorus, ExpressFX Chorus and Flange as measured against VEGAS');
   const rv = ma(REVERB, dx([0, -350, -200, 0, 3, 25, 30, 1, 20, 1, 12000, 0, -1]), []);
   assert.deepEqual(rv.params, { mode: '0', dry: 0, wet: -35, early: -20, style: '3', decay: 2.5, predelay: 30, bassCut: true, bassFreq: 20, highCut: true, highFreq: 12000 });
   assert.equal(ma(REVERB, dx([0, -350, -200, 0, 3, 25, 30, 1, 20, 1, 12000, 1, -1]), []).bypass, true, 'the plug-in\'s own bypass word');

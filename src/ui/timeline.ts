@@ -6,10 +6,14 @@
 
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, eventEnd, findEvent, loopPeriod, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
+import { AUDIO_CHANNELS, animTime, entryName, eventEnd, findEvent, loopPeriod, markerEnd, minEventLength, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
 import { waveRange } from '../media/peaks.ts';
 import { isNeutralMotion } from '../core/motion.ts';
 import { rippleMove, rippleTrim } from '../core/ripple.ts';
+import { addTake, cycleTakes, deleteTake, renameTake, switchTake, withVelocity } from '../core/edit.ts';
+import { insertKey } from '../core/anim.ts';
+import { velocityAt, type VelocityPoint } from '../core/velocity.ts';
+import { promptName, velocityPointDialog } from './trackUi.ts';
 import { PAN_CROP, contentRoom, setPreservePitch, setRate, setReverse, stretchEvents, updateEvent, expandGroups, insertText, moveEvents, moveTrack, setAudioFade, setEventLevels, setTrackGroup, updateTrackEnvelope, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
 import { chainOf, crossfadePartner, explicitFades, fadeShape, fadeSpecs } from '../core/timeline.ts';
 import { formatRuler, gridLines, gridOf, measureTicks, beatTicks, nearestGrid, rulerOf, spacingTicks } from '../core/timing.ts';
@@ -57,6 +61,8 @@ const COLLAPSED_ROW = 22;
 /** Envelope point handles (half size) and how near the pointer must be to a point or a line. */
 const ENV_POINT = 3.5;
 const ENV_NEAR = 5;
+/** The velocity a video event's height shows, bottom to top. */
+const VELOCITY_SHOWN: [number, number] = [-1, 3];
 
 /** A component dragged from the organizer. */
 export function readComponent(data: string): { id: string; preset: number; user?: string } | null {
@@ -105,6 +111,8 @@ const C = {
   wave: '#9fd6c4',
   missing: '#7a3434',
   marker: '#e8a63e',
+  velocity: '#d9d36a',
+  region: '#62a874',
 };
 
 /** The colors an event is drawn with: its body, label bar, label text and waveform. */
@@ -182,13 +190,15 @@ type Drag =
   | { kind: 'stretch'; base: Project; ids: Id[]; edge: 'start' | 'end'; x0: number; anchor: TimelineEvent; video: boolean; started: boolean; toggle: boolean }
   /** An audio event's fade handle: the fade of every selected audio event follows. */
   | { kind: 'fade'; base: Project; ids: Id[]; edge: 'in' | 'out'; x0: number; anchor: AudioEvent }
-  | { kind: 'marker'; id: Id; x0: number; base: Ticks; started: boolean; project?: Project }
+  | { kind: 'marker'; id: Id; x0: number; base: Ticks; length: Ticks; part: 'all' | 'start' | 'end'; started: boolean; project?: Project }
   | { kind: 'scrub' }
   | { kind: 'band'; x0: number; y0: number; x1: number; y1: number; additive: boolean; base: Set<Id> }
   /** Time selection on the ruler: created from `anchor`, an edge resized, or moved whole. */
   | { kind: 'range'; mode: 'new' | 'start' | 'end' | 'move'; x0: number; anchor: Ticks; started: boolean; base: [Ticks, Ticks] | null }
   /** A track envelope point (0.2.2): its time between its neighbors and its value. */
   | { kind: 'env'; base: Project; trackId: Id; env: EnvelopeKind; time0: Ticks; x0: number; y0: number; started: boolean; lo: Ticks; hi: Ticks }
+  /** A point of a video event's velocity envelope (0.2.7), in the event's animation time. */
+  | { kind: 'velocity'; base: Project; id: Id; time0: Ticks; x0: number; y0: number; started: boolean; lo: Ticks; hi: Ticks }
   /** An event's opacity (video) or gain (audio) line (0.2.2): every selected event of its type follows. */
   | { kind: 'level'; base: Project; ids: Id[]; video: boolean; y0: number; u0: number; gain0: number; span: number; anchor: TimelineEvent; started: boolean };
 
@@ -505,7 +515,10 @@ export class TimelineView {
       if (d < bestD) { bestD = d; best = { t: c, placed: c, kind, trackId }; }
     };
     consider(app.player.position, 'cursor');
-    if (app.prefs.snapMarkers) for (const m of markersNear(p.markers ?? [], t - limit, t + limit)) consider(m.time, 'marker');
+    if (app.prefs.snapMarkers) {
+      for (const m of markersNear(p.markers ?? [], t - limit, t + limit)) consider(m.time, 'marker');
+      for (const m of p.markers ?? []) if (m.length && Math.abs(markerEnd(m) - t) <= limit) consider(markerEnd(m), 'marker');
+    }
     if (app.timeSelection) { consider(app.timeSelection[0], 'selection'); consider(app.timeSelection[1], 'selection'); }
     for (const tr of p.tracks) {
       if (!app.prefs.snapAllEvents && opts.trackIds && !opts.trackIds.has(tr.id)) continue;
@@ -569,9 +582,25 @@ export class TimelineView {
     for (let k = near.length - 1; k >= 0; k--) {
       const m = near[k];
       const mx = this.x(m.time);
-      if (x >= mx - 2 && x <= mx + Math.max(14, this.tagWidth(m, list.indexOf(m)))) return m;
+      if (!m.length && x >= mx - 2 && x <= mx + Math.max(14, this.tagWidth(m, list.indexOf(m)))) return m;
     }
+    // Regions lie under markers; the one that begins last is on top.
+    for (let k = list.length - 1; k >= 0; k--) if (list[k].length && x >= this.x(list[k].time) - 2 && x <= Math.max(this.x(markerEnd(list[k])), this.x(list[k].time) + 8) + 2) return list[k];
     return null;
+  }
+
+  /** Which part of a region is under the point: an end to drag, or all of it. */
+  private regionPart(m: Marker, x: number): 'all' | 'start' | 'end' {
+    if (!m.length) return 'all';
+    const [a, b] = [this.x(m.time), this.x(markerEnd(m))];
+    const reach = Math.min(6, (b - a) / 3);
+    return x >= b - reach ? 'end' : x <= a + reach ? 'start' : 'all';
+  }
+
+  /** "Marker 3" or "Region 2": each is counted among its own kind. */
+  private markerLabel(m: Marker): string {
+    const list = (this.app.viewProject.markers ?? []).filter((x) => !!x.length === !!m.length);
+    return `${m.length ? 'Region' : 'Marker'} ${list.findIndex((x) => x.id === m.id) + 1}`;
   }
 
   private tagWidth(m: Marker, i: number): number {
@@ -626,6 +655,14 @@ export class TimelineView {
       const ids = app.selectedEvents().filter((ev) => ev.type === 'audio').map((ev) => ev.id);
       app.begin();
       this.drag = { kind: 'fade', base: app.project, ids, edge: fade.edge, x0: x, anchor: fade.event };
+      return;
+    }
+    const vel = !e.shiftKey && !(e.ctrlKey || e.metaKey) ? this.velocityAt(x, y) : null;
+    if (vel?.point !== undefined) {
+      const pts = vel.event.velocity!;
+      const i = pts.findIndex((q) => q.time === vel.point);
+      if (!app.selection.has(vel.event.id)) app.select([vel.event.id]);
+      this.drag = { kind: 'velocity', base: app.project, id: vel.event.id, time0: vel.point, x0: x, y0: y, started: false, lo: i > 0 ? pts[i - 1].time + 1 : -Infinity, hi: i < pts.length - 1 ? pts[i + 1].time - 1 : Infinity };
       return;
     }
     const env = !e.shiftKey && !(e.ctrlKey || e.metaKey) ? this.envAt(x, y) : null;
@@ -686,7 +723,7 @@ export class TimelineView {
   private markerDown(e: PointerEvent, x: number): void {
     const m = this.markerAt(x);
     if (!m) { this.drag = null; return; }
-    this.drag = { kind: 'marker', id: m.id, x0: x, base: m.time, started: false };
+    this.drag = { kind: 'marker', id: m.id, x0: x, base: m.time, length: m.length ?? 0, part: this.regionPart(m, x), started: false };
     void e;
   }
 
@@ -698,6 +735,13 @@ export class TimelineView {
       if (button) {
         this.canvas.style.cursor = 'pointer';
         this.canvas.title = button.which === 'pancrop' ? 'Event Pan/Crop' : button.event.type === 'audio' ? 'Audio Event FX' : 'Event FX';
+        return;
+      }
+      const vel = y >= RULER ? this.velocityAt(x, y) : null;
+      if (vel) {
+        const v = vel.point !== undefined ? vel.event.velocity!.find((q) => q.time === vel.point)!.value : velocityAt(vel.event.velocity!, animTime(vel.event, this.t(x)));
+        this.canvas.style.cursor = vel.point !== undefined ? 'move' : 'copy';
+        this.canvas.title = `Velocity: ${fmt(v * 100, 1)} %${vel.point !== undefined ? ' (drag to move, Alt keeps its time; double-click to type it; right-click for more)' : ' (double-click to add a point)'}`;
         return;
       }
       const env = y >= RULER ? this.envAt(x, y) : null;
@@ -720,11 +764,28 @@ export class TimelineView {
       const range = y >= RULER_TOP && y < RULER ? this.rangeZone(x, y) : null;
       const marker = y < MARKER_BAR ? this.markerAt(x) : null;
       const stretching = !!hit && hit.zone !== 'body' && (e.ctrlKey || e.metaKey || this.app.prefs.stretchTool);
-      this.canvas.style.cursor = fade ? (fade.edge === 'in' ? 'ne-resize' : 'nw-resize') : hit ? (hit.zone === 'body' ? 'grab' : stretching ? 'col-resize' : 'ew-resize') : marker ? 'grab' : range === 'start' || range === 'end' ? 'ew-resize' : range === 'move' ? 'grab' : y < RULER && y >= RULER_TOP ? 'text' : 'default';
-      this.canvas.title = marker ? `Marker ${(this.app.project.markers ?? []).indexOf(marker) + 1}${marker.name ? `: ${marker.name}` : ''} at ${formatRuler(marker.time, this.app.project.settings)} (drag to move, double-click to rename, right-click for more)` : fade ? `Fade ${fade.edge}: drag to change` : '';
+      this.canvas.style.cursor = fade ? (fade.edge === 'in' ? 'ne-resize' : 'nw-resize') : hit ? (hit.zone === 'body' ? 'grab' : stretching ? 'col-resize' : 'ew-resize') : marker ? (this.regionPart(marker, x) === 'all' ? 'grab' : 'ew-resize') : range === 'start' || range === 'end' ? 'ew-resize' : range === 'move' ? 'grab' : y < RULER && y >= RULER_TOP ? 'text' : 'default';
+      this.canvas.title = marker ? `${this.markerLabel(marker)}${marker.name ? `: ${marker.name}` : ''} at ${formatRuler(marker.time, this.app.project.settings)}${marker.length ? ` to ${formatRuler(markerEnd(marker), this.app.project.settings)} (drag it or an end, double-click to select its time, right-click for more)` : ' (drag to move, double-click to rename, right-click for more)'}` : fade ? `Fade ${fade.edge}: drag to change` : '';
       return;
     }
     this.shiftHeld = e.shiftKey;
+    if (d.kind === 'velocity') {
+      if (!d.started) {
+        if (Math.abs(x - d.x0) < 3 && Math.abs(y - d.y0) < 3) return;
+        d.started = true;
+        this.app.begin();
+      }
+      const r = this.rows().find((q) => q.track.events.some((ev) => ev.id === d.id));
+      const ev = r?.track.events.find((q) => q.id === d.id) as VideoEvent | undefined;
+      if (!r || !ev) return;
+      const value = this.velocityValue(y, r);
+      // The point's time is the event's own: placed on the timeline's grid, kept inside the event and between its neighbours.
+      const at = e.altKey ? d.time0 : Math.round(Math.min(d.hi, Math.max(d.lo, animTime(ev, Math.min(eventEnd(ev), Math.max(ev.start, this.snap(Math.max(0, ev.start + (d.time0 - ev.offset) + (x - d.x0) / this.pxPerTick), new Set())))))));
+      this.app.update(updateEvent<VideoEvent>(d.base, d.id, (q) => withVelocity(q, q.velocity!.map((k) => (k.time === d.time0 ? { ...k, time: at, value } : k)))));
+      this.canvas.title = `Velocity: ${fmt(value * 100, 1)} % at ${formatRuler(ev.start + (at - ev.offset), this.app.project.settings)}`;
+      this.draw();
+      return;
+    }
     if (d.kind === 'env') {
       if (!d.started) {
         if (Math.abs(x - d.x0) < 3 && Math.abs(y - d.y0) < 3) return;
@@ -774,8 +835,12 @@ export class TimelineView {
     if (d.kind === 'marker') {
       if (!d.started && Math.abs(x - d.x0) < 3) return;
       if (!d.started) { d.started = true; d.project = this.app.project; this.app.begin(); }
-      const t = this.snap(Math.max(0, d.base + (x - d.x0) / this.pxPerTick), new Set());
-      this.app.update(updateMarkers(d.project!, new Map([[d.id, { time: t }]])));
+      const by = (x - d.x0) / this.pxPerTick;
+      const least = minEventLength(d.project!);
+      const end = d.base + d.length;
+      if (d.part === 'end') this.app.update(updateMarkers(d.project!, new Map([[d.id, { length: Math.max(least, this.snap(Math.max(0, end + by), new Set()) - d.base) }]])));
+      else if (d.part === 'start') { const t = Math.min(end - least, this.snap(Math.max(0, d.base + by), new Set())); this.app.update(updateMarkers(d.project!, new Map([[d.id, { time: t, length: end - t }]]))); }
+      else this.app.update(updateMarkers(d.project!, new Map([[d.id, { time: this.snap(Math.max(0, d.base + by), new Set()) }]])));
       this.draw();
       return;
     }
@@ -867,6 +932,12 @@ export class TimelineView {
     this.shiftHeld = false;
     if (!d) return;
     const app = this.app;
+    if (d.kind === 'velocity') {
+      if (d.started) app.end('Velocity point');
+      this.canvas.title = '';
+      this.draw();
+      return;
+    }
     if (d.kind === 'env') {
       if (d.started) app.end(`${ENVELOPE_INFO[d.env].label} envelope point`);
       this.canvas.title = '';
@@ -890,7 +961,7 @@ export class TimelineView {
     }
     else if (d.kind === 'fade') app.end(d.edge === 'in' ? 'Audio fade in' : 'Audio fade out');
     else if (d.kind === 'marker') {
-      if (d.started) app.end('Move marker');
+      if (d.started) app.end(d.length ? (d.part === 'all' ? 'Move region' : 'Resize region') : 'Move marker');
       else app.seek(d.base);
     } else if (d.kind === 'move') {
       if (d.started) app.end('Move');
@@ -912,7 +983,7 @@ export class TimelineView {
 
   private cancelDrag(): void {
     const d = this.drag;
-    if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker' || d.kind === 'stretch' || d.kind === 'env' || d.kind === 'level') && d.started))) this.app.cancel();
+    if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker' || d.kind === 'stretch' || d.kind === 'env' || d.kind === 'velocity' || d.kind === 'level') && d.started))) this.app.cancel();
     if (d?.kind === 'range' && d.started) this.app.setTimeSelection(d.base);
     this.drag = null;
     this.snapHit = null;
@@ -931,13 +1002,20 @@ export class TimelineView {
     const [x, y] = this.local(e);
     if (y < MARKER_BAR) {
       const m = this.markerAt(x);
-      if (m) this.renameMarker(m.id);
+      if (m?.length) this.app.setTimeSelection([m.time, markerEnd(m)]);
+      else if (m) this.renameMarker(m.id);
       else this.renameMarker(this.app.insertMarker(this.snap(Math.max(0, this.t(x)), new Set())));
       return;
     }
     if (y < RULER) {
       // Double-clicking the selection bar selects the whole project's time.
       if (y < SEL_BAR) this.app.setTimeSelection([0, projectEnd(this.app.project)]);
+      return;
+    }
+    const vel = this.velocityAt(x, y);
+    if (vel) {
+      if (vel.point !== undefined) velocityPointDialog(this.app, vel.event.id, vel.point);
+      else { const at = animTime(vel.event, this.app.place(Math.max(0, this.t(x)))); this.app.edit('Add velocity point', (p) => updateEvent<VideoEvent>(p, vel.event.id, (q) => withVelocity(q, insertKey(q.velocity!, at, (k) => k.value, (b, value) => ({ ...b, value }))))); }
       return;
     }
     const env = this.envAt(x, y);
@@ -993,6 +1071,91 @@ export class TimelineView {
       if (d <= ENV_NEAR - 1 && (!best || d < best.d)) best = { track: r.track, kind: e.kind, d };
     }
     return best;
+  }
+
+  // Velocity envelopes on video events (0.2.7): −100 % at the bottom of the event, 100 % in the middle, 300 % at the top, as VEGAS shows them.
+
+  private velocityY(v: number, r: { y: number; h: number }): number {
+    const top = r.y + 2 + EVENT_HEAD;
+    const span = Math.max(1, r.h - 4 - EVENT_HEAD);
+    return top + (1 - Math.min(1, Math.max(0, (v - VELOCITY_SHOWN[0]) / (VELOCITY_SHOWN[1] - VELOCITY_SHOWN[0])))) * span;
+  }
+
+  private velocityValue(y: number, r: { y: number; h: number }): number {
+    const top = r.y + 2 + EVENT_HEAD;
+    const span = Math.max(1, r.h - 4 - EVENT_HEAD);
+    const u = Math.min(1, Math.max(0, 1 - (y - top) / span));
+    // Whole percents, and 100 % held near the middle so a point is easily put back there.
+    const v = Math.round((VELOCITY_SHOWN[0] + u * (VELOCITY_SHOWN[1] - VELOCITY_SHOWN[0])) * 100) / 100;
+    return Math.abs(v - 1) < 0.03 ? 1 : v;
+  }
+
+  /** A shown velocity envelope's point (its animation time) or line under the pointer. */
+  private velocityAt(x: number, y: number): { event: VideoEvent; point?: Ticks } | null {
+    if (!this.app.prefs.showVelocity) return null;
+    const r = this.rowAt(y);
+    if (!r || r.h < 30 || r.track.type !== 'video') return null;
+    const t = this.t(x);
+    for (const e of eventsInRange(r.track, t - ENV_NEAR / this.pxPerTick, t + ENV_NEAR / this.pxPerTick).reverse()) {
+      const v = e as VideoEvent;
+      if (!v.velocity?.length) continue;
+      for (const p of v.velocity) {
+        const px = this.x(v.start + (p.time - v.offset));
+        if (Math.hypot(px - x, this.velocityY(p.value, r) - y) <= ENV_NEAR + 1) return { event: v, point: p.time };
+      }
+      if (t >= v.start && t < eventEnd(v) && Math.abs(this.velocityY(velocityAt(v.velocity, animTime(v, t)), r) - y) <= ENV_NEAR - 1) return { event: v };
+    }
+    return null;
+  }
+
+  private drawVelocity(track: Track, r: { y: number; h: number }, t0: Ticks, t1: Ticks): void {
+    if (!this.app.prefs.showVelocity || track.type !== 'video' || r.h < 30) return;
+    const g = this.g;
+    for (const ev of eventsInRange(track, t0, t1)) {
+      const e = ev as VideoEvent;
+      if (!e.velocity?.length) continue;
+      const [x0, x1] = [this.x(e.start), this.x(eventEnd(e))];
+      if (x1 - x0 < 4) continue;
+      g.save();
+      g.beginPath();
+      g.rect(x0, r.y, x1 - x0, r.h);
+      g.clip();
+      g.strokeStyle = C.velocity;
+      g.fillStyle = C.velocity;
+      g.lineWidth = 1.5;
+      g.beginPath();
+      for (let x = Math.max(0, Math.floor(x0)); x <= x1; x += 2) {
+        const yy = this.velocityY(velocityAt(e.velocity, animTime(e, this.t(x))), r);
+        if (x <= Math.max(0, Math.floor(x0))) g.moveTo(x, yy); else g.lineTo(x, yy);
+      }
+      g.stroke();
+      for (const p of e.velocity) {
+        const px = this.x(e.start + (p.time - e.offset));
+        if (px < x0 - ENV_POINT || px > x1 + ENV_POINT) continue;
+        g.fillRect(Math.round(px - ENV_POINT), Math.round(this.velocityY(p.value, r) - ENV_POINT), ENV_POINT * 2, ENV_POINT * 2);
+      }
+      g.restore();
+    }
+  }
+
+  private velocityMenu(e: MouseEvent, vel: { event: VideoEvent; point?: Ticks }, x: number): void {
+    const app = this.app;
+    const id = vel.event.id;
+    const put = (label: string, fn: (keys: VelocityPoint[]) => VelocityPoint[] | null) => app.edit(label, (p) => updateEvent<VideoEvent>(p, id, (q) => withVelocity(q, q.velocity ? fn(q.velocity) : null)));
+    const at = vel.point ?? animTime(vel.event, app.place(Math.max(0, this.t(x))));
+    const point = vel.point !== undefined ? vel.event.velocity!.find((k) => k.time === vel.point) : undefined;
+    const set = (v: number) => put('Velocity point', (keys) => keys.map((k) => (k.time === at ? { ...k, value: v } : k)));
+    showMenu(e.clientX, e.clientY, [
+      ...(point ? [
+        { label: 'Properties…', run: () => velocityPointDialog(app, id, at) },
+        { label: 'Set To', run: () => {}, items: [[-1, '−100 % (backward)'], [0, '0 % (still)'], [0.5, '50 %'], [1, '100 % (as it is)'], [2, '200 %'], [3, '300 %']].map(([v, l]) => ({ label: String(l), checked: point.value === v, run: () => set(Number(v)) })) },
+        { label: 'Curve to the Next Point', run: () => {}, items: INTERPS.map((i) => ({ label: INTERP_LABELS[i], checked: point.interp === i, run: () => put('Velocity curve', (keys) => keys.map((k) => (k.time === at ? { ...k, interp: i } : k))) })) },
+        { label: 'Delete Point', disabled: vel.event.velocity!.length < 2, run: () => put('Delete velocity point', (keys) => keys.filter((k) => k.time !== at)) },
+      ] : [{ label: 'Add Point', run: () => put('Add velocity point', (keys) => insertKey(keys, at, (k) => k.value, (b, value) => ({ ...b, value }))) }]),
+      null,
+      { label: 'Reset All Points to 100 %', run: () => put('Reset velocity', (keys) => keys.map((k) => ({ ...k, value: 1 }))) },
+      { label: 'Remove Velocity Envelope', run: () => put('Remove velocity envelope', () => null) },
+    ]);
   }
 
   /** An event's level line: opacity (video) or gain (audio, the top is 0 dB; louder stays at the top). */
@@ -1165,6 +1328,7 @@ export class TimelineView {
       { label: 'Render Selection…', run: () => this.onRenderSelection?.(), disabled: !r },
       null,
       { label: 'Insert Marker at Cursor', key: 'M', run: () => app.insertMarker() },
+      { label: 'Insert Region', key: 'R', disabled: !r && !app.selection.size, run: () => { app.insertRegion(); } },
     ]);
   }
 
@@ -1193,7 +1357,7 @@ export class TimelineView {
     const i = list.findIndex((m) => m.id === id);
     if (i < 0) return;
     const m = list[i];
-    const input = h('input', { class: 'marker-rename', value: m.name, maxlength: '500', 'aria-label': `Name of marker ${i + 1}`, placeholder: `Marker ${i + 1}` });
+    const input = h('input', { class: 'marker-rename', value: m.name, maxlength: '500', 'aria-label': `Name of ${this.markerLabel(m).toLowerCase()}`, placeholder: this.markerLabel(m) });
     input.style.left = `${Math.max(0, Math.min(this.canvas.clientWidth - 160, this.x(m.time)))}px`;
     let done = false;
     const finish = (save: boolean) => {
@@ -1216,7 +1380,19 @@ export class TimelineView {
     const at = this.snap(Math.max(0, this.t(x)), new Set());
     this.snapHit = null;
     if (m) {
-      showMenu(e.clientX, e.clientY, [
+      const range = app.timeSelection;
+      const own: [Ticks, Ticks] = [m.time, markerEnd(m)];
+      showMenu(e.clientX, e.clientY, m.length ? [
+        { label: 'Go To Start', run: () => app.seek(own[0]) },
+        { label: 'Go To End', run: () => app.seek(own[1]) },
+        { label: 'Select Region', run: () => app.setTimeSelection(own) },
+        { label: 'Loop Region', run: () => { app.setTimeSelection(own); app.setLoopPlayback(true); } },
+        { label: 'Render Region…', run: () => { app.setTimeSelection(own); this.onRenderSelection?.(); } },
+        null,
+        { label: 'Set to Time Selection', disabled: !range, run: () => range && app.setRegion(m.id, range[0], range[1] - range[0]) },
+        { label: 'Rename…', run: () => this.renameMarker(m.id) },
+        { label: 'Delete Region', run: () => app.deleteMarker(m.id) },
+      ] : [
         { label: 'Go To', run: () => app.seek(m.time) },
         { label: 'Rename…', run: () => this.renameMarker(m.id) },
         { label: 'Delete', run: () => app.deleteMarker(m.id) },
@@ -1228,6 +1404,7 @@ export class TimelineView {
     showMenu(e.clientX, e.clientY, [
       { label: 'Insert Marker Here', run: () => this.renameMarker(app.insertMarker(at)) },
       { label: 'Insert Marker at Cursor', key: 'M', run: () => app.insertMarker() },
+      { label: 'Insert Region', key: 'R', disabled: !sel && !app.selection.size, run: () => { const id = app.insertRegion(); if (id) this.renameMarker(id); } },
       null,
       { label: 'Delete Markers in Time Selection', disabled: !sel || !markers.some((x2) => x2.time >= sel[0] && x2.time < sel[1]), run: () => app.deleteMarker(...markers.filter((x2) => sel && x2.time >= sel[0] && x2.time < sel[1]).map((x2) => x2.id)) },
       { label: 'Delete All Markers', disabled: !markers.length, run: () => app.deleteMarker(...markers.map((x2) => x2.id)) },
@@ -1239,6 +1416,8 @@ export class TimelineView {
     const [x, y] = this.local(e);
     if (y < MARKER_BAR) { this.markerMenu(e, x); return; }
     if (y < RULER) { this.rulerMenu(e); return; }
+    const vel = this.velocityAt(x, y);
+    if (vel) { this.velocityMenu(e, vel, x); return; }
     const env = this.envAt(x, y);
     if (env) { this.envelopeMenu(e, env, x); return; }
     const hit = this.hit(x, y);
@@ -1268,6 +1447,15 @@ export class TimelineView {
     if (hit) {
       if (!app.selection.has(hit.event.id)) app.select([hit.event.id]);
       const video = hit.event.type === 'video';
+      const vEvent = video ? hit.event as VideoEvent : null;
+      const velocityItems: (MenuItem | null)[] = vEvent && vEvent.source.kind === 'media' ? [{
+        label: 'Velocity Envelope', checked: !!vEvent.velocity?.length,
+        title: 'How fast the event\'s media runs: a line on the event, from −100 % at its bottom through 100 % in the middle to 300 % at its top',
+        run: () => {
+          if (!vEvent.velocity?.length && !app.prefs.showVelocity) app.setPref('showVelocity', true);
+          app.edit(vEvent.velocity?.length ? 'Remove velocity envelope' : 'Add velocity envelope', (p) => updateEvent<VideoEvent>(p, vEvent.id, (q) => withVelocity(q, q.velocity?.length ? null : [{ time: q.offset, interp: 'linear', value: 1 }])));
+        },
+      }] : [];
       const fadeItems: MenuItem[] = video ? [
         { label: 'Add Fade In', run: () => app.edit('Add fade in', (p) => setFade(p, hit.event.id, 'in', Math.min(app.transitionLength(), Math.floor(hit.event.length / 2)))), disabled: !!(hit.event as VideoEvent).fadeIn },
         { label: 'Add Fade Out', run: () => app.edit('Add fade out', (p) => setFade(p, hit.event.id, 'out', Math.min(app.transitionLength(), Math.floor(hit.event.length / 2)))), disabled: !!(hit.event as VideoEvent).fadeOut },
@@ -1288,6 +1476,23 @@ export class TimelineView {
       const reversed = sel.length > 0 && sel.every((x) => !!x.reverse);
       const rated = sel.some((x) => (x.rate ?? 1) !== 1);
       const selAudio = sel.filter((x): x is AudioEvent => x.type === 'audio');
+      // Takes (0.2.7): the event's own and its alternatives; media of the project can be added as one.
+      const ev = hit.event;
+      const own = ev.source.kind === 'media' ? app.project.assets[ev.source.assetId] : null;
+      const fits = Object.values(app.project.assets).filter((a) => !a.unresolved && (ev.type === 'audio' ? !!a.audio : a.kind !== 'audio'));
+      const takeItems: (MenuItem | null)[] = own ? [{
+        label: `Takes${ev.takes?.length ? ` (${ev.takes.length + 1})` : ''}`, run: () => {},
+        items: [
+          { label: `${ev.native?.name || entryName(own)} (playing)`, checked: true, run: () => {} },
+          ...(ev.takes ?? []).map((t, i) => ({ label: t.name || (app.project.assets[t.assetId] ? entryName(app.project.assets[t.assetId]) : 'Missing media'), run: () => app.edit('Choose take', (p) => switchTake(p, ev.id, i)) })),
+          null,
+          { label: 'Next Take', key: 'Alt+T', disabled: !ev.takes?.length, run: () => app.edit('Next take', (p) => cycleTakes(p, [ev.id], 1)) },
+          { label: 'Previous Take', key: 'Alt+Shift+T', disabled: !ev.takes?.length, run: () => app.edit('Previous take', (p) => cycleTakes(p, [ev.id], -1)) },
+          { label: 'Add Take', disabled: !fits.length, run: () => {}, items: fits.slice(0, 40).map((a) => ({ label: entryName(a), run: () => app.edit('Add take', (p) => addTake(p, [ev.id], a.id, true)) })) },
+          { label: 'Rename Take…', disabled: !ev.takes?.length, run: () => {}, items: (ev.takes ?? []).map((t, i) => ({ label: t.name || entryName(app.project.assets[t.assetId] ?? own), run: () => promptName('Rename Take', 'Take name', t.name ?? '', (n) => app.edit('Rename take', (p) => renameTake(p, ev.id, i, n))) })) },
+          { label: 'Delete Playing Take', disabled: !ev.takes?.length, run: () => app.edit('Delete take', (p) => deleteTake(p, ev.id, 'active')) },
+        ],
+      }] : [];
       const playbackItems: (MenuItem | null)[] = [
         { label: 'Reverse', checked: reversed, run: () => app.edit(reversed ? 'Play forward' : 'Reverse', (p) => setReverse(p, sel.map((x) => x.id), !reversed)) },
         { label: 'Normal Speed', disabled: !rated, run: () => app.edit('Normal speed', (p) => setRate(p, sel.map((x) => x.id), 1)) },
@@ -1310,7 +1515,8 @@ export class TimelineView {
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selectedEvents().some((ev) => ev.groupId) },
         null,
-        ...(fadeItems.length ? [...fadeItems, null] : []),
+        ...(fadeItems.length ? [...fadeItems, ...velocityItems, null] : []),
+        ...takeItems,
         ...playbackItems,
         ...channelItems,
       ].filter((x, i, a) => x !== null || (i > 0 && a[i - 1] !== null && i < a.length - 1)));
@@ -1479,7 +1685,7 @@ export class TimelineView {
   render(): void {
     // Headers rebuild only when what they show changes, and never during an edit: that
     // would replace the slider, field or header being dragged. The end of the edit renders again.
-    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${(t.videoEffects ?? t.audioEffects ?? []).map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.prefs.audioTrackMeters ? 'm' : ''}|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
+    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${[...(t.videoEffects ?? t.audioEffects ?? []), ...(t.postEffects ?? [])].map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.prefs.audioTrackMeters ? 'm' : ''}|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
     if (sig !== this.headerSig && !this.app.history.inTransaction && !this.trackDrag) {
       this.headerSig = sig;
       this.renderHeaders();
@@ -1705,7 +1911,7 @@ export class TimelineView {
       level.addEventListener('change', () => { if (base) set(Number(level.value), true); });
       level.addEventListener('dblclick', () => { endDrag(true); app.edit('Reset level', (p) => setTrack(p, track.id, { volume: 1 })); });
       const grip = h('span', { class: 'track-grip', title: 'Drag to reorder the track (a compositing parent moves with its children)' }, icon('grip', 14));
-      const chain = (video ? track.videoEffects : track.audioEffects) ?? [];
+      const chain = video ? [...(track.videoEffects ?? []), ...(track.postEffects ?? [])] : track.audioEffects ?? [];
       const fxOn = chain.some((f) => !f.bypass);
       const fxBtn = h('button', { class: `toggle fx${fxOn ? ' on' : ''}`, type: 'button', title: `${video ? 'Video' : 'Audio'} Track FX${chain.length ? `: ${chain.length} effect${chain.length === 1 ? '' : 's'}` : ''}`, 'aria-label': 'Track FX', onclick: () => this.onTrackFx?.(track.id) }, icon('fx', 12));
       const depth = trackDepth(track);
@@ -1811,6 +2017,7 @@ export class TimelineView {
     for (const r of this.rows()) {
       if (r.y > hgt || r.y + r.h < RULER) continue;
       this.drawRow(r.track, r.y, r.h, t0, t1, w);
+      this.drawVelocity(r.track, r, t0, t1);
       this.drawEnvelopes(r, w);
     }
 
@@ -1930,6 +2137,34 @@ export class TimelineView {
     g.fillRect(0, MARKER_BAR - 1, w, 1);
     const list = this.app.viewProject.markers ?? [];
     if (!list.length) return;
+    // Regions first, under the markers: a band from end to end with both ends marked, and its name.
+    let region = 0;
+    for (const m of list) {
+      if (!m.length) continue;
+      region++;
+      const a = Math.round(this.x(m.time));
+      const b = Math.max(a + 2, Math.round(this.x(markerEnd(m))));
+      if (b < 0 || a > w) continue;
+      g.fillStyle = 'rgba(98,168,116,0.32)';
+      g.fillRect(a, 2, b - a, MARKER_BAR - 5);
+      g.fillStyle = C.region;
+      g.fillRect(a, 1, 2, MARKER_BAR - 2);
+      g.fillRect(b - 2, 1, 2, MARKER_BAR - 2);
+      g.globalAlpha = 0.35;
+      g.fillRect(a, RULER, 1, hgt - RULER);
+      g.fillRect(b - 1, RULER, 1, hgt - RULER);
+      g.globalAlpha = 1;
+      if (b - a >= 16) {
+        g.save();
+        g.beginPath();
+        g.rect(a + 3, 0, b - a - 6, MARKER_BAR);
+        g.clip();
+        g.font = '10px system-ui, sans-serif';
+        g.fillStyle = '#dcefe1';
+        g.fillText(`${region}${m.name ? ` ${m.name}` : ''}`, Math.max(a, 0) + 5, MARKER_BAR - 5);
+        g.restore();
+      }
+    }
     // Only the markers in view (binary search), at most one per pixel column: a zoomed-out view of
     // thousands costs what its width does. Guides are one dashed path.
     let lo = 0;
@@ -1939,10 +2174,14 @@ export class TimelineView {
     while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].time < t0) lo = mid + 1; else hi = mid; }
     g.font = '10px system-ui, sans-serif';
     const shown: { m: Marker; i: number; x: number }[] = [];
-    for (let i = lo; i < list.length && list[i].time <= t1; i++) {
+    let number = list.slice(0, lo).filter((m) => !m.length).length - 1;
+    for (let k = lo; k < list.length && list[k].time <= t1; k++) {
+      if (list[k].length) continue;
+      const i = k;
+      number++;
       const x = Math.round(this.x(list[i].time));
-      if (shown.length && shown[shown.length - 1].x === x) { shown[shown.length - 1] = { m: list[i], i, x }; continue; }
-      shown.push({ m: list[i], i, x });
+      if (shown.length && shown[shown.length - 1].x === x) { shown[shown.length - 1] = { m: list[i], i: number, x }; continue; }
+      shown.push({ m: list[i], i: number, x });
     }
     g.save();
     g.strokeStyle = 'rgba(232,166,62,0.35)';

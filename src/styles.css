@@ -484,3 +484,18 @@ kbd { font: 11px var(--mono); background: var(--input); border: 1px solid var(--
 .export-output .rate-text { width: 110px; }
 /* Re-evaluate: corrections since the import (0.2.6). */
 .corrections { border: 1px solid var(--border); margin: 6px 0; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+
+/* A drawn progress (0.2.7). */
+.progress-editor { display: grid; gap: 6px; }
+.progress-graph { width: 100%; height: auto; background: var(--input); border-radius: 4px; touch-action: none; outline-offset: 2px; }
+.progress-graph .progress-frame { fill: none; stroke: var(--line); stroke-width: 1; }
+.progress-graph .progress-line { stroke: var(--accent); stroke-width: 2; }
+.progress-graph circle { fill: var(--panel-2); stroke: var(--accent); stroke-width: 2; cursor: grab; }
+.progress-graph circle.on { fill: var(--accent); }
+.missing-plugins { display: grid; gap: 4px; }
+
+/* Colors along a gradient (0.2.7). */
+.stops { display: grid; gap: 8px; }
+.stops-bar { position: relative; height: 22px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 3px; touch-action: none; background-color: var(--input); }
+.stops-bar .stop { position: absolute; bottom: -9px; width: 12px; height: 12px; margin-left: -6px; border: 2px solid var(--dim); border-radius: 50%; cursor: ew-resize; }
+.stops-bar .stop.on { border-color: var(--accent-strong); }

@@ -2,7 +2,17 @@
 
 SandBox is a free, open-source video editor that runs in your browser. It is made for YouTube Poops, YTPMVs and any other creative editing. You don't install anything or create an account. Your media is never uploaded: SandBox reads files straight from your computer and renders on your own machine.
 
-**Status: prototype (0.2.6).** It is a working editor, but some areas are still unfinished; see [Known limitations](#known-limitations).
+**Status: prototype (0.2.7).** It is a working editor, but some areas are still unfinished; see [Known limitations](#known-limitations).
+
+**New in 0.2.7:**
+
+- **VEGAS projects match VEGAS's renders more closely**, checked frame by frame and second by second on five projects: media whose shape nearly matches fill the frame as in VEGAS, replaced media keep VEGAS's framing, Track FX after the Composite point work on what lies below, loops repeat by whole samples, and ExpressFX Distortion, Chorus, ExpressFX Chorus and Flange were corrected. Older projects keep what they showed until you ask Re-evaluate for the corrections.
+- **25 transitions** (19 new: Barn Door, Venetian Blinds, Star Wipe, Squeeze, Split, Swap, Zoom, Spiral, Flash, Cross Effect, Portals, the four 3D ones, Page Loop, Page Peel, Page Roll, Gradient Wipe), with factory and your own presets and a progress curve you can draw. VEGAS projects bring theirs.
+- **Generators:** Noise Texture, Credit Roll, Color Gradient with many points, and Titles & Text with outline, shadow, tracking, placement and animation.
+- **Scene Rotation and Dual Fish Eye Stitching** (74 Video FX).
+- **Regions, alternative takes, the velocity line on events and window layouts.**
+- **Missing plug-ins:** leave them out (the default) or end an event's chain there as VEGAS does, per project.
+- **WAV renders at 16-bit, 24-bit or 32-bit floating point.**
 
 **New in 0.2.6:**
 
@@ -91,12 +101,12 @@ With `npm run dev` running, open `/tests/browser/effects.html` to compare your G
 ## Known limitations
 
 - The prototype targets desktop Chrome and Edge. Touch and mobile layouts are not designed yet.
-- Projects saved by 0.2.6 use project format 12, which older versions refuse to open (they say so); 0.2.6 opens older projects as they were and asks before saving over them.
-- VEGAS import is partial. The report says per item what was carried, what it rests on and what was kept without being processed: NewBlue's plug-ins, three unidentified ones, the legacy Displacement Map compositor, 3D motion, Master FX and automation; regions become markers. Projects from VEGAS 8 to Pro 15 and two from Pro 18 have been examined. About twenty effects, the timing, looping, framing and video levels were compared with VEGAS Pro 18's renders; the other effects follow published measurements or were built for VEGAS's controls, and say so. NewBlue's effects are not imitated.
-- MP3 renders need an encoder extension that is not installed; WMV and AVI cannot be written in the browser.
+- Projects saved by 0.2.7 use project format 13, which older versions refuse to open (they say so); 0.2.7 opens older projects as they were and asks before saving over them.
+- VEGAS import is partial. The report says per item what was carried, what it rests on and what was kept without being processed: NewBlue's plug-ins, three unidentified ones, 3D motion, Master FX and automation. 0.2.7's transitions are drawn SandBox's way: no VEGAS render with them was available to compare. Projects from VEGAS 8 to Pro 15 and two from Pro 18 have been examined. About twenty effects, the timing, looping, framing and video levels were compared with VEGAS Pro 18's renders; the other effects follow published measurements or were built for VEGAS's controls, and say so. NewBlue's effects are not imitated.
+- MP3 renders need an encoder extension that is not installed; FLAC needs a browser that encodes it (headless Chrome here does not); WMV and AVI cannot be written in the browser.
 - Pitch shifting uses a phase vocoder: very short or percussive sounds smear somewhat, sounds lose up to about 1–2 dB, and very low notes shifted far can be up to about 10 cents off. Pitched events longer than 8 s are processed in 8 s pieces starting where you play, so a deep seek waits about as long as a short event does; the pieces are joined with 30 ms crossfades (export always waits for every piece). Pitch is per event (no pitch automation or formant control yet).
 - Keyframe curves are the six presets; there are no hand-drawn Bézier handles or motion paths. Distortion's and the dynamics' level curves are not animated.
-- Compositing is 2D only (no 3D track motion), and Track FX apply before compositing only. Audio FX that change time are for events only, and an Event FX tail ends with its event. Denoise, Defocus and large Medians use cheaper versions of their filters; Flicker Control works on events only and averages up to 8 frames. Lens Correction has no list of lenses.
+- Compositing is 2D only (no 3D track motion). Audio FX that change time are for events only, and an Event FX tail ends with its event. Denoise, Defocus and large Medians use cheaper versions of their filters; Flicker Control works on events only and averages up to 8 frames. Lens Correction has no list of lenses.
 - The External Video Preview is a browser window: putting it full screen on another display needs a click in it, and choosing the display needs a browser that offers the Window Management API (Chrome and Edge do).
 - Decoded audio is cached in about 3 minutes of chunks; audio that is playing is never evicted, so very many simultaneous long sources use more memory rather than dropping sound.
 - Edits made during playback reach the sound after about 0.4 s (the mixing lead).

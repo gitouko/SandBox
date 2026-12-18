@@ -15,6 +15,7 @@ import { checkControl, h, numberControl, type NumberControl } from './dom.ts';
 import type { KeyTrack, KeyframeView, Row } from './keyframes.ts';
 import { curveControl } from './curveEditor.ts';
 import { lutControl, meshControl, pathControl } from './controls026.ts';
+import { gradientControl, stopsControl } from './controls027.ts';
 
 export interface ParamControl {
   el: HTMLElement;
@@ -76,6 +77,8 @@ export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) =
   }
   if (d.type === 'curve') return curveControl(d, set, cancel, reset);
   if (d.type === 'lut') return lutControl(d, set);
+  if (d.type === 'gradient') return gradientControl(d, set);
+  if (d.type === 'stops') return stopsControl(d, set, params);
   if (d.type === 'mesh') return meshControl(d, set, cancel, params);
   if (d.type === 'path') return pathControl(d, set, cancel);
   const input = d.multiline ? h('textarea', { class: 'text-input', rows: '3', spellcheck: 'false', 'aria-label': d.label }) : h('input', { type: 'text', 'aria-label': d.label, maxlength: String(d.maxLength) });

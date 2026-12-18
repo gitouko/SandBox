@@ -23,8 +23,10 @@ export const KINDS_026 = [
   'mesh-warp', 'bezier-masking', 'color-match', 'flicker-control', 'color-grading',
   'swirl-2', 'pinch-punch-2', 'spherize-2', 'gradient-map-2', 'wave-2', 'bump-map-2', 'cookie-cutter-2', 'border-2', 'lens-flare-2', 'unsharp-mask-2',
 ] as const;
-export type Kind026 = (typeof KINDS_026)[number];
-export const isKind026 = (k: string): k is Kind026 => (KINDS_026 as readonly string[]).includes(k);
+/** 0.2.7's Video FX, drawn the same way (format 13). */
+export const VIDEO_KINDS_027 = ['scene-rotation', 'stitching'] as const;
+export type Kind026 = (typeof KINDS_026)[number] | (typeof VIDEO_KINDS_027)[number];
+export const isKind026 = (k: string): k is Kind026 => (KINDS_026 as readonly string[]).includes(k) || (VIDEO_KINDS_027 as readonly string[]).includes(k);
 
 /** Effects whose picture changes by itself: they get the seconds since their event's start, the ruler's time and the frame rate. */
 export const CLOCK_KINDS: readonly string[] = ['tv-simulator-3', 'film-effects-2', 'add-noise', 'film-grain', 'timecode', 'flicker-control'];
@@ -63,6 +65,8 @@ export const LEVELS_CHANNELS = [['all', 'All'], ['red', 'Red'], ['green', 'Green
 export const LOOKS = [['none', 'None'], ['restored', 'Restored'], ['bleach-bypass', 'Bleach Bypass'], ['cross-process', 'Cross Process'], ['warm-summer', 'Warm Summer'], ['cold-night', 'Cold Night'], ['faded-film', 'Faded Film'],
   ['high-contrast', 'High Contrast'], ['noir', 'Noir'], ['two-strip', 'Two-Strip Color'], ['neon', 'Neon']] as const;
 export const IRISES = [['circle', 'Circle'], ['pentagon', 'Pentagon'], ['hexagon', 'Hexagon'], ['heptagon', 'Heptagon'], ['octagon', 'Octagon']] as const;
+/** Dual Fish Eye Stitching's orientations, in VEGAS's order (0.2.7). */
+export const ORIENTATIONS = [['0', '0°'], ['-90', '−90°'], ['180', '180°'], ['90', '90°']] as const;
 export const WRAPS = [['repeat', 'Repeat'], ['mirror', 'Mirror'], ['off', 'Off']] as const;
 export const MASK_SOURCES = [['luminance', 'Luminance'], ['red', 'Red'], ['green', 'Green'], ['blue', 'Blue'], ['alpha', 'Alpha']] as const;
 export const NEWSPRINTS = [['color', 'Color'], ['monochrome', 'Monochrome'], ['offset', 'Offset color']] as const;
@@ -345,6 +349,31 @@ export const INFO_026: Record<Kind026, Info024> = {
       BOOL('show', 'Show distortion', 'Leaves the picture and draws over it the grid the settings bend, to match the curved lines that were filmed. It is part of the picture: turn it off to render'),
     ],
     defaults: { model: 'ptlens', center: [0.5, 0.5], k1: 0, k2: 0, k3: 0, scale: 1, show: false },
+  },
+  'scene-rotation': {
+    name: 'Scene Rotation',
+    params: [
+      N('xAngle', 'X angle', -360, 360, 2, 'Turns the 360° picture\'s view up or down', DEG),
+      N('yAngle', 'Y angle', -360, 360, 2, 'Turns it left or right', DEG),
+      N('zAngle', 'Z angle', -360, 360, 2, 'Tilts it about the line of sight', DEG),
+      CHOICE('stereo', 'Stereoscopic 3D', [['none', 'None'], ['top-bottom', 'Top and bottom'], ['side-by-side', 'Side by side']], 'Two eyes\' pictures in one frame: each half is turned on its own'),
+    ],
+    defaults: { xAngle: 0, yAngle: 0, zAngle: 0, stereo: 'none' },
+  },
+  stitching: {
+    name: 'Dual Fish Eye Stitching',
+    params: [
+      N('fov', 'Field of view', 180, 220, 2, 'How wide each fish-eye lens sees: past 180° the two overlap and are blended there', DEG),
+      CHOICE('orientLeft', 'Left fisheye', ORIENTATIONS, 'How the circle on the left half (the back lens) is turned in the footage'),
+      CHOICE('orientRight', 'Right fisheye', ORIENTATIONS, 'How the circle on the right half (the front lens) is turned in the footage'),
+      BOOL('falloffUse', 'Remove vignetting', 'Brightens the circles\' darker rims'),
+      N('falloffFactor', 'Intensity', 0, 100, 2, 'The most the rims are brightened'),
+      N('falloffRange', 'Range', 0, 100, 2, 'How far in from each circle\'s rim, in percent of its radius'),
+      N('center', 'Center', 0, 10, 2, 'How far each circle\'s middle lies off its half\'s middle'),
+      N('narrowing', 'Radius', 70, 100, 2, 'Each circle\'s radius, in percent'),
+      N('rotation', 'Rotation', -100, 100, 2, 'The turn between both circles, in hundredths of a degree'),
+    ],
+    defaults: { fov: 180, orientLeft: '0', orientRight: '0', falloffUse: true, falloffFactor: 20, falloffRange: 40, center: 0, narrowing: 100, rotation: 0 },
   },
   'tiny-planet': {
     name: 'Tiny Planet',

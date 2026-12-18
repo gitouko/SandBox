@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { addTrack, copyEvents, deleteEvents, duplicateEvents, groupEvents, insertMedia, insertText, moveEvents, moveTrack, pasteEvents, removeTrack, splitEvents, trimEvents, ungroupEvents, updateEvent } from '../src/core/edit.ts';
-import { animTime, eventEnd, findEvent, type VideoEvent } from '../src/core/model.ts';
+import { animTime, eventEnd, findEvent, type Project, type VideoEvent } from '../src/core/model.ts';
 import { addKey, evalPan, setPanAt } from '../src/core/pancrop.ts';
 import { FRAME30, S, events, sampleProject } from './helpers.ts';
 
@@ -199,9 +199,17 @@ test('replacing media keeps every event property, records the reference size, an
   for (const [a, b] of events(project).map((e, i) => [e, events(r)[i]] as const)) {
     assert.deepEqual({ ...b, panCrop: null }, { ...a, panCrop: null });
     assert.equal((b.source as { assetId: string }).assetId, 'av');
+    // 0.2.7: an event that only shows its whole picture shows the new one whole, as VEGAS does.
+    if (b.type === 'video') { assert.equal(b.panCrop.ref, undefined); assert.deepEqual(b.panCrop.keys.map((k) => [Math.round(k.w * 1e6) / 1e6, k.h]), [[Math.round(((480 * 16) / 9) * 1e6) / 1e6, 480]], 'its default box: the whole picture, in the frame\'s shape'); }
+  }
+  // A box of its own keeps its values and records the size they were made for.
+  const zoomed: Project = { ...project, tracks: project.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.type === 'video' ? { ...e, panCrop: { ...e.panCrop, keys: e.panCrop.keys.map((k) => ({ ...k, w: k.w / 2, h: k.h / 2 })) } } : e)) })) };
+  const rz = replaceAsset(zoomed, 'av', v, true);
+  for (const [a, b] of events(zoomed).map((e, i) => [e, events(rz)[i]] as const)) {
     if (b.type === 'video') { assert.deepEqual(b.panCrop.ref, [1920, 1080]); assert.deepEqual(b.panCrop.keys, (a as VideoEvent).panCrop.keys); }
   }
   // Replacing back to the original size drops the reference.
+  assert.ok(events(replaceAsset(rz, 'av', { ...asset('again', 'video', 10), loop: undefined }, false)).every((e) => e.type !== 'video' || !e.panCrop.ref));
   const back = replaceAsset(r, 'av', { ...asset('again', 'video', 10), loop: undefined }, false);
   assert.ok(events(back).every((e) => e.type !== 'video' || !e.panCrop.ref));
   assert.equal(back.assets.av.original, 'av.bin', 'the entry keeps the name it was created with');

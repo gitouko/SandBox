@@ -18,7 +18,7 @@ import { generatePixel, generatorParamsAt, type GeneratorKind } from '../core/ge
 import type { Params } from '../core/params.ts';
 import { findEvent, mediaTime, sourceSize } from '../core/model.ts';
 import { updateEvent } from '../core/edit.ts';
-import { defaultPanCrop, panAt, writePanAt, type PanState } from '../core/pancrop.ts';
+import { withPivot, defaultPanCrop, panAt, writePanAt, type PanState } from '../core/pancrop.ts';
 import { ticksToSeconds } from '../core/time.ts';
 import { SUPERSEDED } from '../media/frames.ts';
 import { store } from '../persist/store.ts';
@@ -67,8 +67,8 @@ export class PanCropEditor {
   private gesture: Gesture | null = null;
   /** Project at the start of the edit in progress (gesture, scrub or typed value). */
   private liveBase: Project | null = null;
-  private fields: Record<'x' | 'y' | 'w' | 'h' | 'rotation' | 'opacity' | 'zoom' | 'cropL' | 'cropT' | 'cropR' | 'cropB', NumberControl>;
-  private checks: Record<'keepAspect' | 'flipH' | 'flipV' | 'lock' | 'grid' | 'snap' | 'center', { el: HTMLElement; set(v: boolean): void }>;
+  private fields: Record<'x' | 'y' | 'w' | 'h' | 'rotation' | 'pivotX' | 'pivotY' | 'smoothness' | 'opacity' | 'zoom' | 'cropL' | 'cropT' | 'cropR' | 'cropB', NumberControl>;
+  private checks: Record<'keepAspect' | 'fill' | 'flipH' | 'flipV' | 'lock' | 'grid' | 'snap' | 'center', { el: HTMLElement; set(v: boolean): void }>;
   private axisButtons: Record<Tools['axis'], HTMLButtonElement>;
   /** The Event FX window's keyframe view: its cursor is where the workspace and fields edit. */
   private keys: KeyframeView;
@@ -115,6 +115,10 @@ export class PanCropEditor {
       w: numberControl('Width', st.w, { step: 1, min: MIN_SIZE, digits: 2, unit: 'px', onInput: setAt('Pan/Crop size', (s0, v) => (lock() ? { w: v, h: Math.max(MIN_SIZE, (v * s0.h) / s0.w) } : { w: v })), onCancel }),
       h: numberControl('Height', st.h, { step: 1, min: MIN_SIZE, digits: 2, unit: 'px', onInput: setAt('Pan/Crop size', (s0, v) => (lock() ? { h: v, w: Math.max(MIN_SIZE, (v * s0.w) / s0.h) } : { h: v })), onCancel }),
       rotation: numberControl('Angle', st.rotation, { step: 0.5, digits: 2, unit: '°', onInput: setAt('Pan/Crop rotation', (_s, v) => ({ rotation: v })), onCancel }),
+      // 0.2.7: where the box turns (VEGAS's Rotation center), and how its way curves through this keyframe.
+      pivotX: numberControl('Center X', st.px ?? st.x, { step: 1, digits: 2, unit: 'px', title: 'Where the box turns, across the source (its middle unless set)', onInput: setAt('Pan/Crop rotation center', (s0, v) => withPivot(s0, v, s0.py ?? s0.y)), onCancel }),
+      pivotY: numberControl('Center Y', st.py ?? st.y, { step: 1, digits: 2, unit: 'px', title: 'Where the box turns, down the source (its middle unless set)', onInput: setAt('Pan/Crop rotation center', (s0, v) => withPivot(s0, s0.px ?? s0.x, v)), onCancel }),
+      smoothness: numberControl('Smoothness', (st.smoothness ?? 0) * 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', title: 'How much the way the box moves curves through this keyframe (0: straight lines between keyframes)', onInput: setAt('Pan/Crop smoothness', (_s, v) => ({ smoothness: v / 100 })), onCancel }),
       opacity: numberControl('Opacity', ev.opacity * 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, f) => this.edit('Event opacity', (e) => ({ ...e, opacity: v / 100 }), f), onCancel }),
       zoom: numberControl('Zoom', 100, { step: 1, min: 1, max: 6400, digits: 1, unit: '%', onInput: (v) => this.setZoom(v / 100) }),
       cropL: numberControl('Left', st.crop[0] * 100, { step: 0.1, min: 0, max: 100, digits: 2, unit: '%', onInput: crop(0), onCancel }),
@@ -126,6 +130,7 @@ export class PanCropEditor {
     const tool = (key: 'grid' | 'snap' | 'fromCenter', label: string, title: string) => checkControl(label, tools[key], (v) => { tools = { ...tools, [key]: v }; this.saveTools(); this.requestDraw(); }, title);
     this.checks = {
       keepAspect: checkControl('Maintain aspect ratio', ev.panCrop.keepAspect, (v) => this.edit('Maintain aspect ratio', (e) => ({ ...e, panCrop: { ...e.panCrop, keepAspect: v } }), true), 'Fit the box inside the frame (letterboxed) instead of stretching it to the frame'),
+      fill: checkControl('Stretch to fill frame', ev.panCrop.fill !== false, (v) => this.edit('Stretch to fill frame', (e) => { const { fill: _f, ...rest } = e.panCrop; return { ...e, panCrop: v ? rest : { ...rest, fill: false } }; }, true), 'On: what the box holds fills the frame. Off: the picture stays where the whole source lies, and the box only says what of it shows'),
       flipH: flip('flipH', 'Flip horizontal'),
       flipV: flip('flipV', 'Flip vertical'),
       lock: checkControl('Lock box aspect', app.prefs.lockAspect, (v) => app.setPref('lockAspect', v), 'Width and height change together (Shift inverts while dragging)'),
@@ -168,9 +173,10 @@ export class PanCropEditor {
     const frame = (): [number, number] => [app.project.settings.width, app.project.settings.height];
     this.positionProps = h('div', { class: 'pancrop-position' },
       section('Position', this.fields.x.el, this.fields.y.el, this.fields.w.el, this.fields.h.el, this.checks.lock.el),
-      section('Rotation', this.fields.rotation.el),
+      section('Rotation', this.fields.rotation.el, this.fields.pivotX.el, this.fields.pivotY.el),
+      section('Path', this.fields.smoothness.el),
       section('Crop', this.fields.cropL.el, this.fields.cropT.el, this.fields.cropR.el, this.fields.cropB.el),
-      section('Source', this.checks.keepAspect.el, this.checks.flipH.el, this.checks.flipV.el, this.fields.opacity.el, this.sourceInfo),
+      section('Source', this.checks.keepAspect.el, this.checks.fill.el, this.checks.flipH.el, this.checks.flipV.el, this.fields.opacity.el, this.sourceInfo),
       section('Workspace', this.fields.zoom.el, this.checks.grid.el, this.checks.snap.el, this.checks.center.el),
       h('div', { class: 'button-row wrap' },
         h('button', { type: 'button', title: 'Reset the box at the cursor to fit the whole source', onclick: () => this.edit('Reset Pan/Crop', (e, at) => ({ ...e, panCrop: writePanAt(e.panCrop, at, defaultPanCrop(src(), frame()).keys[0], src()) }), true) }, icon('reset', 14), 'Reset'),
@@ -323,6 +329,10 @@ export class PanCropEditor {
     f.w.set(state.w);
     f.h.set(state.h);
     f.rotation.set(state.rotation);
+    f.pivotX.set(state.px ?? state.x);
+    f.pivotY.set(state.py ?? state.y);
+    f.smoothness.set((state.smoothness ?? 0) * 100);
+    this.checks.fill.set(e.panCrop.fill !== false);
     f.opacity.set(e.opacity * 100);
     f.cropL.set(state.crop[0] * 100);
     f.cropT.set(state.crop[1] * 100);

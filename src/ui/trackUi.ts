@@ -6,8 +6,11 @@
  */
 
 import type { App } from '../app.ts';
-import type { Id, Track } from '../core/model.ts';
-import { addTrack, duplicateTrack, groupTracks, moveTrack, removeTrack, setTrack, setTrackGroup, toggleTrackEnvelope, ungroupTracks, updateTrackEnvelope } from '../core/edit.ts';
+import type { Id, Track, VideoEvent } from '../core/model.ts';
+import { findEvent } from '../core/model.ts';
+import { VELOCITY_RANGE } from '../core/velocity.ts';
+import type { Interp } from '../core/anim.ts';
+import { updateEvent, withVelocity, addTrack, duplicateTrack, groupTracks, moveTrack, removeTrack, setTrack, setTrackGroup, toggleTrackEnvelope, ungroupTracks, updateTrackEnvelope } from '../core/edit.ts';
 import { ENVELOPE_INFO, envelopeAt, envelopeKindsFor, setEnvelopePoint, type EnvelopeKind } from '../core/envelopes.ts';
 import { PAN_MODES, PAN_MODE_LABELS } from '../core/audioEffects.ts';
 import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMakeParent, isCompositingParent, parentMode, trackMode } from '../core/compositing.ts';
@@ -252,3 +255,42 @@ export const envelopeValueAt = (track: Track, kind: EnvelopeKind, t: Ticks): num
   const e = track.envelopes?.find((x) => x.kind === kind);
   return e ? envelopeAt(e, t) : ENVELOPE_INFO[kind].initial;
 };
+
+/** A velocity point's time, value and curve, typed (0.2.7). The time is the point's place on the timeline. */
+export function velocityPointDialog(app: App, eventId: Id, time: Ticks): void {
+  const found = findEvent(app.project, eventId);
+  const e = found?.event.type === 'video' ? (found.event as VideoEvent) : null;
+  const point = e?.velocity?.find((p) => p.time === time);
+  if (!e || !point) return;
+  const rate = app.project.settings.rate;
+  const base = app.project;
+  const state = { time, value: point.value, interp: point.interp };
+  let began = false;
+  const apply = (final: boolean) => {
+    const next = updateEvent<VideoEvent>(base, eventId, (q) => withVelocity(q, (q.velocity ?? []).map((k) => (k.time === time ? { ...k, time: state.time, value: state.value, interp: state.interp } : k))));
+    if (!app.prefs.livePreview && !final) return;
+    if (!began) { app.begin(); began = true; }
+    app.update(next);
+  };
+  const warn = h('p', { class: 'hint note', role: 'status' });
+  const onTimeline = (t: Ticks) => e.start + (t - e.offset);
+  const timeField = numberControl('Time', ticksToFrames(onTimeline(time), rate), {
+    step: 1, digits: 0, integer: true, min: 0, title: 'Where the point is on the timeline (timecode or frames)',
+    format: (frames) => formatTimecode(framesToTicks(frames, rate), rate),
+    parse: (t) => { const v = parseTimecode(t, rate); return v === null ? null : ticksToFrames(v, rate); },
+    onInput: (frames) => {
+      const t = e.offset + (framesToTicks(frames, rate) - e.start);
+      if (e.velocity!.some((p) => p.time === t && p.time !== time)) { warn.textContent = 'Another point is at that time.'; return; }
+      warn.textContent = '';
+      state.time = t;
+      apply(false);
+    },
+  });
+  const valueField = numberControl('Velocity', point.value * 100, { step: 1, min: VELOCITY_RANGE[0] * 100, max: VELOCITY_RANGE[1] * 100, digits: 2, unit: '%', title: '100 % plays as the event\'s rate says, 0 % holds the picture, below 0 runs backward', onInput: (v) => { state.value = v / 100; apply(false); } });
+  const curve = h('select', { 'aria-label': 'Curve to the next point' }, ...INTERPS.map((i) => h('option', { value: i, selected: i === point.interp }, INTERP_LABELS[i])));
+  curve.addEventListener('change', () => { state.interp = curve.value as Interp; apply(false); });
+  const d = modal('Velocity Point', timeField.el, valueField.el, h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Curve to the next point'), curve), warn);
+  const done = (keep: boolean) => { if (keep) { apply(true); if (began) app.end('Velocity point'); } else if (began) app.cancel(); d.close(); };
+  d.footer.append(h('button', { type: 'button', onclick: () => done(false) }, 'Cancel'), h('button', { type: 'button', class: 'primary', onclick: () => done(true) }, 'OK'));
+  d.onCancel = () => done(false);
+}

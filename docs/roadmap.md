@@ -154,25 +154,44 @@ Stretch built as VEGAS builds them; renders with their own size, rate and shape 
 Re-evaluate corrects what earlier versions imported; two projects and TV Simulator compared frame by frame
 with VEGAS's renders; format 12. Evidence and limits: [status.md](status.md).
 
-## Proposed 0.2.7
+## 0.2.7: native render fidelity, transitions and generator expansion (done)
 
-In order of value (details in [status.md](status.md), "Inventory for 0.2.7"). A proposal: each item needs
+Done: framing as VEGAS's (Adjust source media, replaced media with and without Maintain aspect ratio,
+pixel edges, Pan/Crop rotation centres, smoothness and fill); Track FX after the Composite point;
+missing plug-ins left out (policy A) or ending the chain (policy B, per project, never automatic);
+sound against VEGAS (whole-sample loops; ExpressFX Distortion, Chorus, ExpressFX Chorus and Flange
+corrected as new kinds); 19 transitions (25 in all) with presets, drawn progress and native mapping;
+Noise Texture, Credit Roll, multi-point Color Gradient, fuller Titles & Text (8 generators); Scene
+Rotation and Dual Fish Eye Stitching (74 Video FX); regions, takes, the velocity line on events,
+window layouts; WAV 16/24/32-bit float; Re-evaluate's 0.2.7 parts; reference comparisons on all five
+owner projects; format 13. Evidence and limits: [status.md](status.md).
+
+## Proposed 0.2.8
+
+In order of value (details in [status.md](status.md), "Inventory for 0.2.8"). A proposal: each item needs
 the owner's specification.
 
-1. **Transitions:** the ones VEGAS has and SandBox lacks.
-2. **Generators:** Noise Texture and fuller Titles & Text first.
-3. **Reference renders** of CoolVEGReplace, X Goes Crazy and one of each new effect, then what they correct.
-4. **Real-hardware performance** on the RTX 4070 and what it calls for.
-5. **Workflows:** the velocity line on events, regions, window layouts, 3D Track Motion, busses.
-6. **Specialized effects:** Scene Rotation, Stitching and Smart Zoom; then motion analysis for Video
-   Stabilization; then optical flow.
-7. **Rendering:** MP3 (with the owner's approval of its encoder), WAV bit depths, a render queue.
-8. Master FX, master automation and the project tempo from `.veg` files, once a sample has them.
+1. **Fidelity still open:** Starburst (VEGAS's is a convolution with a star kernel), Radial Pixelate's
+   mapping, TV Simulator's Bad Sync, the localized differences left in New MAD VEG 3 Remake and TEOX,
+   scan's 214 legacy Linear Blurs (verify), Film Effects' particles against a render, effect keyframes
+   landing on the frame VEGAS rounds to, the fade after pitch shifting (scan).
+2. **Transitions against VEGAS:** one render per transition kind, then corrections.
+3. **NewBlue's legacy plug-ins:** a controlled project per plug-in with VEGAS's render, then their layouts.
+4. **Master FX, master automation, undersampling** from `.veg` files, once a sample has them.
+5. **Rendering:** MP3 (needs the owner's approval of `@mediabunny/mp3-encoder`), a render queue;
+   FLAC where the browser has no encoder.
+6. **Workflows:** busses and a mixing console, 3D Track Motion, Smart Zoom, Video Stabilization's analysis.
+7. **Real-hardware performance** on the owner's RTX 4070.
+8. **Logo checkpoint** (below).
+
+## Logo checkpoint
+
+Unchanged from 0.2.6 (see "Release strategy" above): before public launch, the owner's final logo.
+The present mark is still the placeholder; no replacement logo was invented in 0.2.7.
 
 ## 0.2.x: what is still open from the 0.2.0–0.2.3 scopes
 
-- Transition progress envelopes, a velocity line on the event itself, regions as regions (they import as markers).
-- Window Layouts; busses and a mixing console.
+- Busses and a mixing console (transition progress envelopes, the velocity line, regions and Window Layouts came in 0.2.7).
 - MP3 render (needs the owner's approval of `@mediabunny/mp3-encoder`); WMV and AVI have no
   browser writer and stay listed as unavailable.
 - More native effects mapped by identity (each needs a measured parameter correspondence): NewBlue's

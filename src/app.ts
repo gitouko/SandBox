@@ -47,7 +47,7 @@ import { validSetups, type OutputSetup } from './core/output.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.6';
+export const APP_VERSION = '0.2.7';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 
@@ -68,6 +68,8 @@ export interface Prefs {
   snapAllEvents: boolean;
   /** Live preview of proposed changes in configuration windows. */
   livePreview: boolean;
+  /** Video events' velocity envelopes are shown on the timeline (0.2.7). */
+  showVelocity: boolean;
   /** Metronome during playback (never rendered). */
   metronome: boolean;
   /** Metronome level, linear. */
@@ -103,6 +105,8 @@ export interface Prefs {
   /** Kept render setups (0.2.6), and the one last used ('' for the project's own picture). */
   outputs: OutputSetup[];
   lastOutput: string;
+  /** WAV's bits a sample, last chosen (0.2.7): 16, 24 or 32 (floating point). */
+  wavBits: number;
   /** Video Preview: its status bar of project, preview and display sizes and frame statistics. */
   previewStatusBar: boolean;
   /** Video Preview overlays (preview only, never rendered or in snapshots): a grid and safe areas. */
@@ -113,10 +117,10 @@ export interface Prefs {
 export const DEFAULT_PREFS: Prefs = {
   snapping: true, previewQuality: 'auto', lockAspect: true,
   quantize: true, audioOnlyFree: true, snapGrid: false, snapMarkers: true, snapAllEvents: true,
-  livePreview: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
+  livePreview: true, showVelocity: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
   ignoreGrouping: false, autoRipple: false, rippleScope: 'tracks', bypassAudioFx: false,
   stretchTool: false, mediaView: 'grouped',
-  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true, outputs: [], lastOutput: '',
+  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true, outputs: [], lastOutput: '', wavBits: 16,
   previewStatusBar: true, previewGrid: false, previewSafeAreas: false,
 };
 
@@ -130,6 +134,7 @@ function validPrefs(stored: unknown): Partial<Prefs> {
     const d = (DEFAULT_PREFS as unknown as Record<string, unknown>)[k];
     if (d === undefined || typeof v !== typeof d) continue;
     if (k === 'outputs') { out[k] = validSetups(v); continue; }
+    if (k === 'wavBits' && v !== 16 && v !== 24 && v !== 32) continue;
     if (typeof v === 'number' && !Number.isFinite(v)) continue;
     if (k === 'rippleScope' && !RIPPLE_VALUES.has(v as string)) continue;
     if (k === 'previewQuality' && !['auto', 'full', 'half', 'quarter'].includes(v as string)) continue;
@@ -785,6 +790,25 @@ export class App {
     let id = '';
     this.edit('Insert marker', (p) => { const r = addMarker(p, this.place(t), name); id = r.id; return r.project; });
     return id;
+  }
+
+  /** Makes a region of the time selection, or of the selected events' span without one; null when there is neither. */
+  insertRegion(): Id | null {
+    let range = this.timeSelection;
+    if (!range && this.selection.size) {
+      const all = this.project.tracks.flatMap((t) => t.events).filter((e) => this.selection.has(e.id));
+      if (all.length) range = [Math.min(...all.map((e) => e.start)), Math.max(...all.map((e) => e.start + e.length))];
+    }
+    if (!range || range[1] <= range[0]) { this.notify('Select a time range (drag along the ruler) or events first: R makes a region of it.'); return null; }
+    const [a, b] = range;
+    let id = '';
+    this.edit('Insert region', (p) => { const r = addMarker(p, a, '', b - a); id = r.id; return r.project; });
+    return id;
+  }
+
+  /** Resizes or moves a region, or makes one of a marker. */
+  setRegion(id: Id, time: Ticks, length: Ticks): void {
+    this.edit('Change region', (p) => updateMarkers(p, new Map([[id, { time: Math.max(0, time), length }]])));
   }
 
   renameMarker(id: Id, name: string): void {

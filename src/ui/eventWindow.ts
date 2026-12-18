@@ -40,6 +40,8 @@ import { KeyframeView, type KeyTrack, type Row } from './keyframes.ts';
 import { showMenu } from './menu.ts';
 import { PanCropEditor } from './panCropEditor.ts';
 import { paramRows, type ParamAccess } from './params.ts';
+import { TEXT_MORE } from '../core/generators027.ts';
+import type { Params } from '../core/params.ts';
 
 /** 'gen' (the generator), Pan/Crop, or an effect id. */
 type Tab = 'gen' | typeof PAN_CROP | string;
@@ -62,6 +64,7 @@ export class EventWindow {
   private editor: Editor | null = null;
   private keys: KeyframeView;
   private textPanelEl: HTMLElement | null = null;
+  private textMore: GeneratorEditor | null = null;
   private chainDrag: { id: string; pointerId: number; x0: number; started: boolean; to: number; el: HTMLElement } | null = null;
   private readonly app: App;
 
@@ -171,6 +174,7 @@ export class EventWindow {
         this.editor?.destroy();
         this.editor = null;
         this.textPanelEl = null;
+        this.textMore = null;
         if (this.tab === PAN_CROP) this.editor = new PanCropEditor(this.app, e.id, this.keys);
         else if (fx) {
           const ed = new EffectEditor(this.app, this.keys, e.id, fx, (l, f, fin) => this.edit(l, f, fin), () => this.cancelEdit(), (dir) => this.moveItem(fx, dir));
@@ -188,6 +192,9 @@ export class EventWindow {
     }
     this.keys.sync();
     if (this.editor) { this.editor.update(); return; }
+    // Its further settings (0.2.7) are controls like any generator's, keyframes included.
+    this.textMore ??= new GeneratorEditor(this.app, this.keys, e.id, (l, f, fin) => this.edit(l, f, fin), () => this.cancelEdit(), TEXT_MORE.map((d) => d.id));
+    this.textMore.update();
     // The text panel is small: rebuilt when its values change, unless an edit or typing is in progress.
     const content = JSON.stringify([e.source, e.opacity]);
     const active = document.activeElement as HTMLElement | null;
@@ -195,7 +202,7 @@ export class EventWindow {
     if (content === this.content || !idle || typing) return;
     this.content = content;
     this.textPanelEl = this.textPanel(e);
-    this.body.replaceChildren(this.textPanelEl);
+    this.body.replaceChildren(this.textPanelEl, this.textMore.el);
   }
 
   // Editing: one transaction per gesture, recomputed from the event as it was when it began.
@@ -226,7 +233,7 @@ export class EventWindow {
 
   private rows(e: VideoEvent): Row[] {
     const rows: Row[] = [];
-    if (e.source.kind === 'generated' && !isText(e.source)) {
+    if (e.source.kind === 'generated') {
       const g = e.source.generator;
       const access: ParamAccess = {
         id: 'gen', kind: g, defs: GENERATOR_INFO[g].params, defaults: generatorDefaults(g),
@@ -528,7 +535,7 @@ export class EventWindow {
 
   private textPanel(e: VideoEvent): HTMLElement {
     const s = (e.source as GeneratedSource).params as unknown as TextStyle;
-    const patch = (ev: VideoEvent, p: Partial<TextStyle>): VideoEvent => (ev.source.kind === 'generated' ? { ...ev, source: { ...ev.source, params: { ...ev.source.params, ...p } } } : ev);
+    const patch = (ev: VideoEvent, p: Partial<TextStyle>): VideoEvent => (ev.source.kind === 'generated' ? { ...ev, source: { ...ev.source, params: { ...ev.source.params, ...(p as Params) } } } : ev);
     const set = (label: string, p: Partial<TextStyle>) => this.commit(label, (ev) => patch(ev, p));
     const text = h('textarea', { class: 'text-input', rows: '3', spellcheck: 'false', 'aria-label': 'Text' });
     text.value = s.text;

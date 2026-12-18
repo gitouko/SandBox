@@ -2,9 +2,12 @@
 
 import type { App } from '../app.ts';
 import { addTrack } from '../core/edit.ts';
-import { projectEnd } from '../core/model.ts';
+import { markerEnd, projectEnd } from '../core/model.ts';
 import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
+import { promptName } from './trackUi.ts';
+import { cycleTakes } from '../core/edit.ts';
+import { FACTORY_LAYOUTS, MAX_LAYOUTS, deleteLayout, loadLayouts, saveLayout, userLayouts, type SideTab, type WindowLayout } from './layouts.ts';
 import { TimelineBar } from './timelineBar.ts';
 import { RIPPLE_SCOPES } from '../core/ripple.ts';
 import { aboutDialog, eventPropertiesDialog, exportDialog, mediaGroupPropertiesDialog, mediaPropertiesDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
@@ -156,6 +159,7 @@ export class Workspace {
         { label: 'Audio Track', run: () => app.edit('Insert audio track', (p) => addTrack(p, 'audio').project) },
         null,
         { label: 'Marker', key: 'M', run: () => app.insertMarker() },
+        { label: 'Region from Selection', key: 'R', run: () => { app.insertRegion(); } },
         null,
         { label: 'Text at Cursor', key: 'T', run: () => this.timeline.insertTextAt(app.time) },
         ...GENERATOR_KINDS.filter((k) => k !== 'text').map((k) => ({ label: `${GENERATOR_INFO[k].name} at Cursor`, run: () => { const id = app.insertGenerator(k, {}, app.time); if (id) openEvent(id); } })),
@@ -166,6 +170,7 @@ export class Workspace {
         { label: 'External Video Preview', checked: this.external.isOpen, run: () => this.external.toggle() },
         { label: 'Master Bus', checked: app.prefs.masterPanel, run: () => app.setPref('masterPanel', !app.prefs.masterPanel), title: 'The Master Bus panel: master faders, meters, Master FX and monitoring (hiding it never turns the bus off)' },
         { label: 'Master Audio FX', run: () => this.chainWindow.open({ kind: 'master' }) },
+        { label: 'Event Velocity Envelopes', checked: app.prefs.showVelocity, run: () => app.setPref('showVelocity', !app.prefs.showVelocity), title: 'The lines on video events that set how fast their media runs (add one from an event\'s right-click menu)' },
         { label: 'Audio Track Meters', checked: app.prefs.audioTrackMeters, run: () => app.setPref('audioTrackMeters', !app.prefs.audioTrackMeters), title: 'Peak meters in the audio tracks\' headers: what each track sends to the Master Bus' },
         null,
         { label: 'Zoom In', key: '= (no audio selected)', run: () => this.timeline.zoom(1.5) },
@@ -176,6 +181,14 @@ export class Workspace {
         { label: 'Go to Next Marker', key: 'Ctrl+Right', run: () => this.jumpMarker(1) },
         null,
         { label: 'Loop Playback', key: 'Q', checked: app.loopPlayback, run: () => app.setLoopPlayback(!app.loopPlayback) },
+        null,
+        { label: 'Window Layouts', run: () => {}, items: [
+          ...FACTORY_LAYOUTS.map((l, i) => ({ label: l.name, key: i === 0 ? 'Ctrl+Alt+D' : `Alt+${i + 1}`, run: () => this.applyLayout(l) })),
+          ...(userLayouts().length ? [null, ...userLayouts().map((l, i) => ({ label: l.name, key: i < 7 ? `Alt+${i + 4}` : undefined, run: () => this.applyLayout(l) }))] : []),
+          null,
+          { label: 'Save Layout As…', run: () => this.saveLayoutAs() },
+          { label: 'Delete Layout', disabled: !userLayouts().length, run: () => {}, items: userLayouts().map((l) => ({ label: l.name, run: () => { if (confirm(`Delete the window layout "${l.name}"?`)) { deleteLayout(l.name); app.notify(`Window layout "${l.name}" deleted.`); } } })) },
+        ] },
       ]],
       ['Options', () => {
         const pr = app.prefs;
@@ -308,6 +321,7 @@ export class Workspace {
     }).catch(() => {});
 
     window.addEventListener('keydown', (e) => this.key(e));
+    void loadLayouts();
     // The autosave timer may not get to run once the page is going away, so write it now.
     window.addEventListener('beforeunload', (e) => {
       if (app.dirty) { app.flushAutosave(); e.preventDefault(); }
@@ -344,6 +358,38 @@ export class Workspace {
       e.stopPropagation();
       set(Math.min(max, Math.max(min, current() + d)));
       save();
+    });
+  }
+
+  /** The workspace as it is now, as a layout to keep. */
+  private currentLayout(name: string): WindowLayout {
+    const app = this.app;
+    const tab = (Object.entries(this.tabs).find(([, b]) => b.classList.contains('on'))?.[0] ?? 'media') as SideTab;
+    return {
+      name, side: Math.round(this.upper?.firstElementChild?.getBoundingClientRect().width ?? 340), upper: (this.upper?.getBoundingClientRect().height ?? window.innerHeight / 2) / Math.max(1, window.innerHeight),
+      master: app.prefs.masterPanel, masterWidth: app.prefs.masterWidth, meters: app.prefs.audioTrackMeters, tab, eventFx: this.eventWindow.isOpen,
+    };
+  }
+
+  /** Arranges the workspace as a layout says. */
+  applyLayout(l: WindowLayout): void {
+    const app = this.app;
+    this.el.style.setProperty('--side-width', `${l.side}px`);
+    this.el.style.setProperty('--upper-height', `${Math.round(Math.min(window.innerHeight - 200, Math.max(200, l.upper * window.innerHeight)))}px`);
+    app.setPref('masterPanel', l.master);
+    app.setPref('masterWidth', l.masterWidth);
+    app.setPref('audioTrackMeters', l.meters);
+    this.showTab(l.tab);
+    if (l.eventFx) { const f = app.focusEvent(); if (f?.event.type === 'video') this.eventWindow.open(f.event.id); }
+    else this.eventWindow.close();
+    void store.savePref('layout', { side: l.side, upper: parseFloat(this.el.style.getPropertyValue('--upper-height')) || undefined }).catch(() => {});
+    app.notify(`Window layout: ${l.name}`);
+  }
+
+  private saveLayoutAs(): void {
+    promptName('Save Window Layout', 'Layout name', '', (name) => {
+      const r = saveLayout(this.currentLayout(name));
+      this.app.notify(r === 'saved' ? `Window layout "${name}" saved.` : r === 'factory' ? 'That is the name of one of SandBox\'s own layouts: choose another.' : `There are ${MAX_LAYOUTS} layouts already: delete one first.`, r === 'saved' ? 'info' : 'warn');
     });
   }
 
@@ -551,9 +597,9 @@ export class Workspace {
   private jumpMarker(dir: -1 | 1): void {
     const app = this.app;
     const t = app.time;
-    const list = app.project.markers ?? [];
-    const m = dir > 0 ? list.find((x) => x.time > t) : [...list].reverse().find((x) => x.time < t);
-    if (m) app.seek(m.time);
+    const list = [...new Set((app.project.markers ?? []).flatMap((m) => (m.length ? [m.time, markerEnd(m)] : [m.time])))].sort((a, b) => a - b);
+    const m = dir > 0 ? list.find((x) => x > t) : [...list].reverse().find((x) => x < t);
+    if (m !== undefined) app.seek(m);
     else app.notify(list.length ? `No marker ${dir > 0 ? 'after' : 'before'} the cursor.` : 'The project has no markers yet: press M to insert one at the cursor.');
   }
 
@@ -795,10 +841,18 @@ export class Workspace {
       else run(() => app.setPref('snapping', !app.prefs.snapping));
       return;
     }
+    if (e.altKey && !ctrl && e.code === 'KeyT') { run(() => { const ids = app.selectedEvents().filter((x) => x.takes?.length).map((x) => x.id); if (ids.length) app.edit(e.shiftKey ? 'Previous take' : 'Next take', (p) => cycleTakes(p, ids, e.shiftKey ? -1 : 1)); else app.notify('No selected event has other takes (add one from the event\'s right-click menu, Takes).'); }); return; }
     if (e.altKey && !ctrl && (e.code === 'BracketLeft' || e.code === 'BracketRight')) { run(() => app.trimToCursor(e.code === 'BracketLeft' ? 'start' : 'end')); return; }
     if (ctrl && e.shiftKey && e.code === 'KeyU') { run(() => { app.setPref('ignoreGrouping', !app.prefs.ignoreGrouping); app.notify(app.prefs.ignoreGrouping ? 'Ignore Event Grouping is on: edits act on events alone.' : 'Ignore Event Grouping is off.'); }); return; }
     if (ctrl && !e.shiftKey && e.code === 'KeyL') { run(() => app.setPref('autoRipple', !app.prefs.autoRipple)); return; }
     if (e.altKey && k === 'Enter') { run(() => (app.selection.size ? eventPropertiesDialog(app) : settingsDialog(app))); return; }
+    // Window layouts: Ctrl+Alt+D the default one; Alt with a digit SandBox's own (1–3) and the person's (4 on).
+    if (ctrl && e.altKey && e.code === 'KeyD') { run(() => this.applyLayout(FACTORY_LAYOUTS[0])); return; }
+    if (e.altKey && !ctrl && /^Digit[1-9]$/.test(e.code)) {
+      const n = Number(e.code.slice(5)) - 1;
+      const l = n < FACTORY_LAYOUTS.length ? FACTORY_LAYOUTS[n] : userLayouts()[n - FACTORY_LAYOUTS.length];
+      if (l) { run(() => this.applyLayout(l)); return; }
+    }
     if (ctrl && (k === 'ArrowLeft' || k === 'ArrowRight')) { run(() => this.jumpMarker(k === 'ArrowLeft' ? -1 : 1)); return; }
     if (ctrl) {
       const lower = k.toLowerCase();
@@ -832,6 +886,7 @@ export class Workspace {
       case 'q': case 'Q': run(() => app.setLoopPlayback(!app.loopPlayback)); break;
       // Works during playback too: the marker lands at the time being heard.
       case 'm': case 'M': run(() => app.insertMarker()); break;
+      case 'r': case 'R': run(() => { app.insertRegion(); }); break;
       case '+': case '=': run(() => this.timeline.zoom(1.5)); break;
       case '-': case '_': run(() => this.timeline.zoom(1 / 1.5)); break;
       case '\\': run(() => this.timeline.fit()); break;

@@ -21,7 +21,10 @@ import { INTERPS, INTERP_LABELS, type Interp } from '../core/anim.ts';
 import { crossfadePartner, videoFades } from '../core/timeline.ts';
 import { TRANSITION_INFO, TRANSITION_KINDS, createTransition, type TransitionKind, type TransitionSpec } from '../core/transitions.ts';
 import { durationFrames, durationTicks, floorToFrame, formatTimecode, parseTimecode, type Ticks } from '../core/time.ts';
-import { h, numberControl } from './dom.ts';
+import { componentById } from '../core/components.ts';
+import { progressControl } from './controls027.ts';
+import { checkControl, h, numberControl } from './dom.ts';
+import { presetBar } from './presetBar.ts';
 import { paramControl } from './params.ts';
 import { previewToggle, toolWindow } from './toolWindow.ts';
 
@@ -62,12 +65,23 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
 
   const kind = h('select', { 'aria-label': 'Transition' }, ...TRANSITION_KINDS.map((k) => h('option', { value: k }, TRANSITION_INFO[k].name)));
   kind.addEventListener('change', () => {
-    pending.spec = createTransition(kind.value as TransitionKind, undefined, spec().interp);
+    const progress = spec().progress;
+    pending.spec = { ...createTransition(kind.value as TransitionKind, undefined, spec().interp), ...(progress ? { progress } : {}) };
     build();
     propose(`${TRANSITION_INFO[kind.value as TransitionKind].name} transition`);
   });
   const curve = h('select', { 'aria-label': 'Progress curve', title: 'How the transition progresses over its duration' }, ...INTERPS.map((i) => h('option', { value: i }, INTERP_LABELS[i])));
   curve.addEventListener('change', () => { pending.spec = { ...spec(), interp: curve.value as Interp }; propose('Transition curve'); });
+  // The progress drawn point by point (0.2.7) instead of by one of the curves.
+  const drawn = checkControl('Draw the progress', false, (on) => {
+    const { progress: _p, ...rest } = spec();
+    const e = (u: number) => ({ u, v: u, interp: spec().interp });
+    pending.spec = on ? { ...rest, progress: [e(0), e(1)] } : rest;
+    propose('Transition progress');
+  }, 'Sets how far the transition has gone at points of your own, as VEGAS\'s transition progress envelope. It can go back and forth, start late or stop before the end');
+  const graph = progressControl((progress) => { pending.spec = { ...spec(), progress }; propose('Transition progress'); });
+  const presets = h('div');
+  let bar: { el: HTMLElement; destroy(): void } | null = null;
   const params = h('div', { class: 'prop-section' });
   const note = h('p', { class: 'hint' });
   const status = h('p', { class: 'hint' });
@@ -102,6 +116,15 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
     const s0 = spec();
     const info = TRANSITION_INFO[s0.kind];
     controls.length = 0;
+    bar?.destroy();
+    bar = presetBar({
+      type: 'transition', component: s0.kind, label: info.name,
+      factory: () => (componentById(s0.kind, 'transition')?.presets ?? []).map((x) => ({ name: x.name, params: { ...info.defaults, ...x.params } })),
+      current: () => structuredClone(spec().params),
+      apply: (name, q) => { pending.spec = { ...spec(), params: { ...structuredClone(info.defaults), ...q } }; propose(`${info.name}: ${name}`); },
+      notify: (t, k) => app.notify(t, k),
+    });
+    presets.replaceChildren(...(info.params.length ? [bar.el] : []));
     params.replaceChildren(h('div', { class: 'section-label' }, info.name), ...(info.params.length ? info.params.map((d) => {
       const c = paramControl(d, (v, final) => { if (!final) return; pending.spec = { ...spec(), params: { ...spec().params, [d.id]: v } }; propose(`${info.name} ${d.label.toLowerCase()}`); }, () => {}, info.defaults[d.id]);
       controls.push((sp) => c.update(sp.params[d.id]));
@@ -109,11 +132,14 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
     }) : [h('p', { class: 'hint' }, 'No settings: the pictures blend by the progress curve.')]));
   };
 
-  const w = toolWindow('transition', edge === 'in' ? 'Transition (fade in)' : 'Transition (fade out)', [340, 300], [400, 520]);
+  const w = toolWindow('transition', edge === 'in' ? 'Transition (fade in)' : 'Transition (fade out)', [340, 300], [420, 620]);
   w.body.append(
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Transition'), kind),
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Curve'), curve),
+    drawn.el,
+    graph.el,
     duration.el,
+    presets,
     params,
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Position'), position),
     note,
@@ -138,6 +164,10 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
     const s0 = spec();
     kind.value = s0.kind;
     curve.value = s0.interp;
+    curve.disabled = !!s0.progress;
+    drawn.set(!!s0.progress);
+    graph.el.hidden = !s0.progress;
+    if (s0.progress) graph.update(s0.progress);
     for (const c of controls) c(s0);
     const shown = ref(app.viewProject) ?? r;
     const f = videoFades(shown.track, shown.e);
@@ -153,7 +183,7 @@ export function transitionWindow(app: App, id: Id, edge: 'in' | 'out'): void {
     status.textContent = changed() ? (app.prefs.livePreview ? 'Not applied yet: the preview shows the changes.' : 'Not applied yet (Live Preview is off: the preview shows the project as it is).') : '';
   };
   const unsubscribe = app.subscribe(() => { if (!app.history.inTransaction) refresh(); });
-  w.onClose = () => { unsubscribe(); app.withdraw(owner); };
+  w.onClose = () => { unsubscribe(); bar?.destroy(); app.withdraw(owner); };
   build();
   refresh();
   // Start at the middle of the transition, where it shows.

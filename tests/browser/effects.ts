@@ -12,12 +12,17 @@ import { ellipsePath, maskCoverage, rectanglePath, type MaskState } from '../../
 import type { MaskPath } from '../../src/core/model.ts';
 import { generatePixel, generatorDefaults, type GeneratorKind } from '../../src/core/generators.ts';
 import { applyTransition, createTransition, over, type RGBA, type TransitionSpec } from '../../src/core/transitions.ts';
+import { NOISE_STYLES } from '../../src/core/generators027.ts';
+import { KINDS_027, gradientText, isKind027, pixel027, plan027 } from '../../src/core/transitions027.ts';
+import { TRANSITION_PRESETS_027 } from '../../src/core/transitionPresets027.ts';
+import { blurPass } from '../../src/core/effects.ts';
 import { generatedUniforms } from '../../src/engine/frame.ts';
 import { COMPOSITE_MODES, compositePixel, type CompositeMode } from '../../src/core/compositing.ts';
 import { COMPOSITOR_INFO, compositePicture, type CompositorKind } from '../../src/core/compositors.ts';
 import type { Params } from '../../src/core/params.ts';
 import { lutValue } from '../../src/core/lut.ts';
 import { meshAtRest } from '../../src/core/effects026Info.ts';
+import { VIDEO_026 } from '../../src/core/components026.ts';
 import { apply, boxMatrix, compose, DEFAULT_GLOW, DEFAULT_SHADOW, haloMatrix, haloSigma, IDENTITY_BOX, invert, type Affine, type HaloLook, type MotionAt, type MotionBox } from '../../src/core/motion.ts';
 
 const W = 96;
@@ -275,6 +280,13 @@ const q026: [string, Effect[], number?][] = [
   ['Lens Correction: the grid', [fx('lens-correction', { k2: 0.2, show: true })], 12],
   ['Tiny Planet', [fx('tiny-planet', { longitude: 40, latitude: 20, z: 15 })], 8],
   ['Tiny Planet: the horizon', [fx('tiny-planet', { latitude: 90 })], 8],
+  // 0.2.7.
+  ['Scene Rotation', [fx('scene-rotation', { xAngle: 20, yAngle: -35, zAngle: 10 })], 8],
+  ['Scene Rotation: side by side', [fx('scene-rotation', { yAngle: 90, stereo: 'side-by-side' })], 8],
+  ['Scene Rotation: top and bottom', [fx('scene-rotation', { xAngle: 30, stereo: 'top-bottom' })], 8],
+  ['Stitching: default', [fx('stitching', {})], 8],
+  ...(['Samsumg Gear 360°', 'LG 360° Cam', 'Ricoh Theta V', 'Ricoh Theta S', 'Ricoh Theta'] as const).map((name): [string, Effect[], number] => [`Stitching: ${name}`, [fx('stitching', VIDEO_026.find((c) => c.kind === 'stitching')!.presets.find((pr) => pr.name === name)!.params)], 8]),
+  ['Stitching: rotated', [fx('stitching', { fov: 210, rotation: 60, orientLeft: '180', orientRight: '-90' })], 8],
   ['Add Noise: even, gray', [clocked(fx('add-noise', {}), 0.5)]],
   ['Add Noise: Gaussian, colored', [clocked(fx('add-noise', { gaussian: true, monochromatic: false, level: 0.8 }), 0.5)]],
   ['Film Grain: colored', [clocked(fx('film-grain', { amount: 0.8, chromaticity: 1 }), 0.5)]],
@@ -596,6 +608,8 @@ const genCases: [string, GeneratorKind, Record<string, unknown>][] = [
   ['Rectangle', 'shapes', { size: [80, 37], center: [0.45, 0.55], color: [0.2, 0.9, 0.3, 1], opacity: 0.8 }],
   ['Ellipse', 'shapes', { shape: 'ellipse', size: [100, 60], center: [0.5, 0.5], color: [1, 1, 1, 1] }],
   ...(['smpte-ntsc', 'smpte-pal', 'bars-ntsc', 'pluge-porches', 'ramp', 'gradient'] as const).map((pattern): [string, GeneratorKind, Record<string, unknown>] => [`Test Pattern: ${pattern}`, 'test-pattern', { pattern, level: 0.75 }]),
+  ...NOISE_STYLES.map(([style, label], i): [string, GeneratorKind, Record<string, unknown>] => [`Noise Texture: ${label}`, 'noise-texture', { style, layers: 1 + i * 0.65, frequency: [3 + i, 5 - i * 0.4], offset: [0.3 * i, -0.2], progress: 25 * i, seed: i * 977, grain: 0.6, bias: i % 2 ? 0.05 : 0, color1: [0.1, 0.2, 0.5, 1], color2: [1, 0.8, 0.3, 0.7], swap: i === 3 }]),
+  ...(['linear', 'radial', 'elliptical', 'rectangular'] as const).map((mode): [string, GeneratorKind, Record<string, unknown>] => [`Color Gradient: ${mode}, four points`, 'color-gradient', { mode, angle: 33, center: [0.4, 0.55], size: 0.8, stops: [0.05, 1, 0, 0, 1, 0.3, 0, 1, 0.2, 0.5, 0.31, 0.2, 0.2, 1, 1, 0.9, 1, 1, 1, 1] }]),
 ];
 rows.push(...genCases.map(([name, kind, q]) => row(name, checkGenerator(kind, q))));
 
@@ -619,6 +633,21 @@ function checkTransition(spec: TransitionSpec, p: number, exit: boolean): { max:
   const sa = (x: number, y: number) => bilinear(imgA, x, y);
   const sb = (x: number, y: number) => bilinear(imgB, x, y);
   // Exit fades: the event (B) over what is below (A) goes to what is below.
+  if (isKind027(spec.kind)) {
+    // 0.2.7's: worked out once for the frame, with the pictures blurred first where it asks for it.
+    const plan = plan027(spec.kind, spec.params, p, W, H);
+    const [ax, ay, bx, by] = plan.blur;
+    const soft = (s: (x: number, y: number) => RGBA, sx: number, sy: number) => {
+      if (!(sx > 0 || sy > 0)) return s;
+      const px: RGBA[] = [];
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) px.push(s(x + 0.5, y + 0.5));
+      const done = blurPass(blurPass({ w: W, h: H, px: Float64Array.from(px.flat()) }, [1, 0], sx), [0, 1], sy);
+      return (x: number, y: number) => bilinear(done as unknown as Img, x, y);
+    };
+    const [a, b] = exit ? [(u: number, v: number) => over(sb(u, v), sa(u, v)), sa] : [sa, sb];
+    const [a2, b2] = [soft(a, ax, ay), soft(b, bx, by)];
+    return compare((x, y) => pixel027(plan, x, y, W, H, a2, b2), W, H);
+  }
   return compare((x, y) => (exit ? applyTransition(spec, p, x, y, W, H, (u, v) => over(sb(u, v), sa(u, v)), sa) : applyTransition(spec, p, x, y, W, H, sa, sb)), W, H);
 }
 const trCases: [string, TransitionSpec, number, boolean][] = [
@@ -636,6 +665,10 @@ const trCases: [string, TransitionSpec, number, boolean][] = [
   ['Slide out to the bottom', createTransition('slide', { direction: 'down', mode: 'out' }), 0.58, false],
   ['Exit fade: linear wipe', createTransition('linear-wipe', { angle: 90 }), 0.5, true],
   ['Exit fade: push right', createTransition('push', { direction: 'right' }), 0.25, true],
+  // 0.2.7: every factory preset of the new ones, at a progress of its own, two as exit fades.
+  ...KINDS_027.flatMap((k) => TRANSITION_PRESETS_027[k].presets.map((pr, i): [string, TransitionSpec, number, boolean] => [`${k}: ${pr.name}`, createTransition(k, pr.params), [0.31, 0.5, 0.73, 0.12, 0.88][i % 5], i === 1])),
+  ['gradient-wipe: custom picture, inverted', createTransition('gradient-wipe', { gradient: 'custom', picture: gradientText('test', Array.from({ length: 16384 }, (_, i) => (i * 37 + (i >> 7) * 11) % 256)), invert: true, border: 0.2, borderColor: [0.9, 0.1, 0.4, 1] }), 0.42, false],
+  ['star-wipe: flips, mirrors, 3 cycles, reverse', createTransition('star-wipe', { arms: 7, center: [0.3, 0.7], angle: 20, cycles: 3, horizontalFlip: true, verticalFlip: true, horizontalMirror: true, verticalMirror: true, direction: 'reverse', border: 0.3 }), 0.4, false],
 ];
 rows.push(...trCases.map(([name, spec, p, exit]) => row(`Transition: ${name}`, checkTransition(spec, p, exit))));
 

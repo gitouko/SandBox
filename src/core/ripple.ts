@@ -93,11 +93,21 @@ function rippleKeys<K extends { time: Ticks }>(keys: readonly K[], shifts: reado
   return out;
 }
 
-function shiftMarkers(markers: readonly Marker[], shifts: readonly Shift[]): Marker[] {
+export function shiftMarkers(markers: readonly Marker[], shifts: readonly Shift[]): Marker[] {
   return markers.map((m) => {
     let d = 0;
-    for (const s of shifts) if (m.time >= s.at) d += s.delta;
-    return d ? { ...m, time: Math.max(0, m.time + d) } : m;
+    let end = 0;
+    for (const s of shifts) {
+      if (m.time >= s.at) d += s.delta;
+      if (m.time + (m.length ?? 0) >= s.at) end += s.delta;
+    }
+    if (!m.length) return d ? { ...m, time: Math.max(0, m.time + d) } : m;
+    // A region grows or shrinks with what is put in or taken out inside it; one whose whole time went stays as a marker.
+    const time = Math.max(0, m.time + d);
+    const length = m.time + m.length + end - time;
+    if (!d && !end) return m;
+    const { length: _l, ...rest } = m;
+    return length > 0 ? { ...rest, time, length } : { ...rest, time };
   });
 }
 

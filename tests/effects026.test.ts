@@ -59,7 +59,8 @@ test('Every 0.2.6 effect: an identity, a place in the catalogue, presets in rang
     const old = JSON.parse(text); old.version = 11;
     assert.throws(() => parseProjectFile(JSON.stringify(old)), /kind/, `${kind} is not in format 11`);
   }
-  assert.equal(componentsOf('video-fx').length, 72);
+  // 0.2.7 adds Scene Rotation and Dual Fish Eye Stitching (`effects027.test.ts`).
+  assert.equal(componentsOf('video-fx').length, 74);
 });
 
 test('Corrected effects replace the older ones on request only, keeping what they were', () => {

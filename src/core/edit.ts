@@ -5,12 +5,14 @@
  * aligned.
  */
 
+import type { Take } from './model.ts';
+import { MAX_TAKES } from './model.ts';
 import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, MasterBus, PanCrop, Project, TextStyle, TimelineEvent, Track, TrackType, VideoEvent } from './model.ts';
 import { withMaster } from './master.ts';
 import { isIdentityBox, type TrackMotion } from './motion.ts';
 import { MAX_VELOCITY_POINTS, VELOCITY_RANGE, type VelocityPoint } from './velocity.ts';
 import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE, MAX_LEAD, VEGAS_AAC_LEAD } from './model.ts';
-import { addKey, defaultPanCrop } from './pancrop.ts';
+import { addKey, defaultPanCrop, showsWhole } from './pancrop.ts';
 import { addMaskKey } from './mask.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
 import type { AudioEffect, PanMode } from './audioEffects.ts';
@@ -135,7 +137,7 @@ export function moveTrack(p: Project, id: Id, toIndex: number): Project {
   return tracks === p.tracks ? p : withTracks(p, tracks);
 }
 
-export type TrackPatch = Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume' | 'compositeMode' | 'parentMode' | 'compositor' | 'videoEffects' | 'audioEffects' | 'pan' | 'panType' | 'invertPhase' | 'envelopes' | 'color' | 'groupId'>>;
+export type TrackPatch = Partial<Pick<Track, 'name' | 'mute' | 'solo' | 'volume' | 'compositeMode' | 'parentMode' | 'compositor' | 'videoEffects' | 'postEffects' | 'audioEffects' | 'pan' | 'panType' | 'invertPhase' | 'envelopes' | 'color' | 'groupId'>>;
 
 export function setTrack(p: Project, id: Id, patch: TrackPatch): Project {
   return setTracks(p, [id], patch);
@@ -152,6 +154,7 @@ export function setTracks(p: Project, ids: readonly Id[], patch: TrackPatch): Pr
     if (next.parentMode === 'source-alpha') delete next.parentMode;
     if (!next.compositor || next.type !== 'video') delete next.compositor;
     if (next.videoEffects && !next.videoEffects.length) delete next.videoEffects;
+    if (!next.postEffects?.length) delete next.postEffects;
     if (next.audioEffects && !next.audioEffects.length) delete next.audioEffects;
     if (next.pan === 0 || next.type !== 'audio') delete next.pan;
     if (next.panType === 'balance-0' || next.type !== 'audio') delete next.panType;
@@ -223,6 +226,7 @@ export function duplicateTrack(p: Project, id: Id): { project: Project; trackId:
   const n = p.tracks.filter((t) => t.type === src.type).length + 1;
   const copy: Track = { ...structuredClone({ ...src, events: [] }), id: newId(), name: src.name ? `${src.name} (copy)` : `${src.type === 'video' ? 'Video' : 'Audio'} ${n}`, events };
   if (copy.videoEffects) copy.videoEffects = copy.videoEffects.map(reFx);
+  if (copy.postEffects) copy.postEffects = copy.postEffects.map(reFx);
   if (copy.compositor) copy.compositor = reFx(copy.compositor);
   if (copy.audioEffects) copy.audioEffects = copy.audioEffects.map(reFx);
   if (copy.native?.records) copy.native.records = copy.native.records.map((r) => (r.mapped && fxIds.has(r.mapped) ? { ...r, mapped: fxIds.get(r.mapped) } : r));
@@ -286,7 +290,8 @@ export function addAsset(p: Project, asset: Asset): Project {
 
 /** Removes an asset that no event uses; returns the project unchanged otherwise. */
 export function removeAsset(p: Project, id: Id): Project {
-  if (!p.assets[id] || p.tracks.some((t) => t.events.some((e) => e.source.kind === 'media' && e.source.assetId === id))) return p;
+  // An entry a take reads is in use too (0.2.7).
+  if (!p.assets[id] || p.tracks.some((t) => t.events.some((e) => (e.source.kind === 'media' && e.source.assetId === id) || e.takes?.some((k) => k.assetId === id)))) return p;
   const { [id]: _removed, ...assets } = p.assets;
   return { ...p, assets };
 }
@@ -609,7 +614,8 @@ function cloneEffects(e: TimelineEvent): TimelineEvent {
  * extending the event back to the left restores the original animation.
  */
 function startKeys(e: VideoEvent, t: Ticks): VideoEvent {
-  let panCrop: PanCrop = e.panCrop.keys.length > 1 ? addKey(e.panCrop, t) : e.panCrop;
+  // A smooth path has no key between its keys that leaves it as it was; the keys before `t` carry it on their own.
+  let panCrop: PanCrop = e.panCrop.keys.length > 1 && !e.panCrop.keys.some((k) => k.smoothness) ? addKey(e.panCrop, t) : e.panCrop;
   // The Mask lane (0.2.3) has its own keys: an animated mask gets its exact start key too.
   if (panCrop.mask && panCrop.mask.keys.length > 1) panCrop = { ...panCrop, mask: addMaskKey(panCrop.mask, t) };
   const effects = e.effects.map((fx) => keyEffectAt(fx, t));
@@ -990,7 +996,7 @@ export function setTransition(p: Project, id: Id, edge: 'in' | 'out', spec: Tran
     const { [key]: _old, ...rest } = e;
     if (spec && !isTransitionKind(spec.kind)) return e;
     // Every parameter present and in range, whatever the caller passed (a drop, a preset, a script of the future).
-    return spec ? { ...rest, [key]: sanitizeTransition(spec.kind, spec.interp, structuredClone(spec.params)) } : (rest as VideoEvent);
+    return spec ? { ...rest, [key]: sanitizeTransition(spec.kind, spec.interp, structuredClone(spec.params), structuredClone(spec.progress)) } : (rest as VideoEvent);
   });
 }
 
@@ -1262,7 +1268,8 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
  * entry keeps its own Media FX, its native origin and its original name.
  * Pan/Crop keys keep the coordinates of the source they were made for
  * (`PanCrop.ref`), which the renderer maps onto the new picture; replacing
- * back to that size drops the reference again. Other entries, even ones
+ * back to that size drops the reference again. An event that only shows its
+ * whole picture shows the new one whole (0.2.7, as in VEGAS). Other entries, even ones
  * reading the same file, are untouched.
  */
 export function replaceAsset(p: Project, id: Id, found: Asset, loop: boolean, unstatedLead = false): Project {
@@ -1288,7 +1295,7 @@ function bindAsset(old: Asset, found: Asset, unstatedLead: boolean): Asset {
   const asset: Asset = { ...found, id: old.id };
   if (asset.audio) {
     const { lead: _l, ...audio } = asset.audio;
-    asset.audio = old.origin !== undefined && unstatedLead ? { ...audio, lead: VEGAS_AAC_LEAD } : audio;
+    asset.audio = old.origin === undefined ? audio : { ...audio, ...(unstatedLead ? { lead: VEGAS_AAC_LEAD } : {}), wholeLoop: true };
   }
   delete asset.unresolved;
   delete asset.loop;
@@ -1309,15 +1316,22 @@ function rebind(p: Project, old: Asset, asset: Asset): Project {
   const newSize: [number, number] | null = asset.video ? [asset.video.width, asset.video.height] : null;
   const project = { ...p, assets: { ...p.assets, [id]: asset } };
   if (!oldSize || !newSize) return project;
+  const frame: [number, number] = [p.settings.width, p.settings.height];
   const ids = new Set(p.tracks.flatMap((t) => t.events.filter((e) => e.type === 'video' && e.source.kind === 'media' && e.source.assetId === id).map((e) => e.id)));
   return mapEvents(project, ids, (e) => {
     if (e.type !== 'video') return e;
     const ref = e.panCrop.ref ?? oldSize;
     const { ref: _r, fit, ...pc } = e.panCrop;
-    if (ref[0] === newSize[0] && ref[1] === newSize[1]) return { ...e, panCrop: pc };
+    // An event from VEGAS keeps following its media's shape, whatever it reads.
+    const declared = fit && pc.keepAspect ? { fit } : {};
+    if (ref[0] === newSize[0] && ref[1] === newSize[1]) return { ...e, panCrop: { ...pc, ...declared } };
+    if (!e.panCrop.ref && !fit && pc.keepAspect && showsWhole(e.panCrop, oldSize, frame)) {
+      const whole = defaultPanCrop(newSize, frame).keys[0];
+      return { ...e, panCrop: { ...pc, keys: [{ ...whole, time: pc.keys[0].time, interp: pc.keys[0].interp }] } };
+    }
     // Without Maintain aspect ratio the framing follows the new picture's shape, as VEGAS's does (`PanCrop.fit`);
     // framing already kept for another size stays the way it is mapped.
-    const stretch = e.panCrop.ref ? fit : pc.keepAspect ? undefined : 'stretch';
+    const stretch = e.panCrop.ref || fit ? fit : pc.keepAspect ? undefined : 'stretch';
     return { ...e, panCrop: { ...pc, ref: [ref[0], ref[1]], ...(stretch ? { fit: stretch } : {}) } };
   });
 }
@@ -1454,15 +1468,16 @@ function withMarkers(p: Project, markers: Marker[]): Project {
   return rest;
 }
 
-export function addMarker(p: Project, time: Ticks, name = ''): { project: Project; id: Id } {
-  const m: Marker = { id: newId(), time: Math.max(0, Math.round(time)), name };
+/** Places a marker, or with a length a region. */
+export function addMarker(p: Project, time: Ticks, name = '', length = 0): { project: Project; id: Id } {
+  const m: Marker = { id: newId(), time: Math.max(0, Math.round(time)), name, ...(length > 0 ? { length: Math.round(length) } : {}) };
   const before = (p.markers ?? []).filter((x) => x.time <= m.time);
   const after = (p.markers ?? []).filter((x) => x.time > m.time);
   return { project: withMarkers(p, [...before, m, ...after]), id: m.id };
 }
 
-/** Renames or moves markers; a moved marker goes after others already at its new time. */
-export function updateMarkers(p: Project, patch: ReadonlyMap<Id, Partial<Pick<Marker, 'time' | 'name'>>>): Project {
+/** Renames or moves markers, and resizes regions (a length of 0 makes one a marker); a moved marker goes after others already at its new time. */
+export function updateMarkers(p: Project, patch: ReadonlyMap<Id, Partial<Pick<Marker, 'time' | 'name' | 'length'>>>): Project {
   const list = p.markers ?? [];
   if (!list.some((m) => patch.has(m.id))) return p;
   const moved: Marker[] = [];
@@ -1470,7 +1485,10 @@ export function updateMarkers(p: Project, patch: ReadonlyMap<Id, Partial<Pick<Ma
   for (const m of list) {
     const q = patch.get(m.id);
     if (!q) { kept.push(m); continue; }
-    const next = { ...m, ...q, time: Math.max(0, Math.round(q.time ?? m.time)) };
+    const { length: _l, ...rest } = m;
+    const { length: _q, ...change } = q;
+    const length = Math.max(0, Math.round(q.length ?? m.length ?? 0));
+    const next: Marker = { ...rest, ...change, time: Math.max(0, Math.round(q.time ?? m.time)), ...(length ? { length } : {}) };
     if (next.time !== m.time) moved.push(next); else kept.push(next);
   }
   return withMarkers(p, sortMarkers([...kept, ...moved]));
@@ -1530,4 +1548,84 @@ export function setAssetEffects(p: Project, assetId: Id, effects: Effect[]): Pro
   if (effects.length) next = { ...a, effects };
   else { const { effects: _e, ...rest } = a; next = rest; }
   return { ...p, assets: { ...p.assets, [assetId]: next } };
+}
+
+// Takes (0.2.7)
+
+/** The take an event plays, as a take. */
+const ownTake = (e: TimelineEvent, name?: string): Take | null => (e.source.kind === 'media' ? { assetId: e.source.assetId, start: sourceBase(e), ...(name ? { name } : {}) } : null);
+
+/** An event playing take `t` instead: its media and its source position change; its keys, effects and timing do not. */
+function playing<E extends TimelineEvent>(e: E, t: Take): E {
+  if (e.source.kind !== 'media') return e;
+  return { ...e, source: { ...e.source, assetId: t.assetId }, sourceStart: t.start };
+}
+
+/** Adds media as a take of each event (where its type fits), read from `start` (the event's own place when absent); `activate` plays it. */
+export function addTake(p: Project, ids: readonly Id[], assetId: Id, activate: boolean, start?: Ticks, name?: string): Project {
+  const asset = p.assets[assetId];
+  if (!asset) return p;
+  return ids.reduce((q, id) => updateEvent(q, id, (e) => {
+    // A video event takes pictures, an audio event sound.
+    if (e.source.kind !== 'media' || (e.type === 'audio' ? !asset.audio : asset.kind === 'audio')) return e;
+    const t: Take = { assetId, start: start ?? sourceBase(e), ...(name ? { name } : {}) };
+    const list = [...(e.takes ?? [])];
+    if (list.length >= MAX_TAKES) return e;
+    if (!activate) return { ...e, takes: [...list, t] };
+    const mine = ownTake(e, e.native?.name);
+    return { ...playing(e, t), takes: mine ? [...list, mine] : list };
+  }), p);
+}
+
+/** Plays the event's take `index` (of its alternatives); its own goes among them in that place. */
+export function switchTake(p: Project, id: Id, index: number): Project {
+  return updateEvent(p, id, (e) => {
+    const list = e.takes ?? [];
+    const t = list[index];
+    const mine = ownTake(e);
+    if (!t || !mine) return e;
+    return { ...playing(e, t), takes: list.map((x, i) => (i === index ? mine : x)) };
+  });
+}
+
+/** Steps each event to its next (or previous) take, round its list. */
+export function cycleTakes(p: Project, ids: readonly Id[], dir: 1 | -1): Project {
+  return ids.reduce((q, id) => {
+    const e = q.tracks.flatMap((t) => t.events).find((x) => x.id === id);
+    const n = e?.takes?.length ?? 0;
+    if (!e || !n) return q;
+    // The alternatives in order, the playing one before the first: next is the first, previous the last.
+    if (dir > 0) {
+      const t = e.takes![0];
+      const mine = ownTake(e);
+      return mine ? updateEvent(q, id, (x) => ({ ...playing(x, t), takes: [...x.takes!.slice(1), mine] })) : q;
+    }
+    const t = e.takes![n - 1];
+    const mine = ownTake(e);
+    return mine ? updateEvent(q, id, (x) => ({ ...playing(x, t), takes: [mine, ...x.takes!.slice(0, n - 1)] })) : q;
+  }, p);
+}
+
+/** Takes out an alternative take, or with 'active' the one playing (the next one plays instead). */
+export function deleteTake(p: Project, id: Id, index: number | 'active'): Project {
+  return updateEvent(p, id, (e) => {
+    const list = e.takes ?? [];
+    if (index === 'active') {
+      if (!list.length) return e;
+      const rest = list.slice(1);
+      const next = playing(e, list[0]);
+      if (rest.length) return { ...next, takes: rest };
+      const { takes: _t, ...plain } = next;
+      return plain as typeof e;
+    }
+    const rest = list.filter((_, i) => i !== index);
+    if (rest.length) return { ...e, takes: rest };
+    const { takes: _t, ...plain } = e;
+    return plain as typeof e;
+  });
+}
+
+/** Renames an alternative take. */
+export function renameTake(p: Project, id: Id, index: number, name: string): Project {
+  return updateEvent(p, id, (e) => (e.takes?.[index] ? { ...e, takes: e.takes.map((t, i) => (i === index ? { ...t, name: name.slice(0, 200) } : t)) } : e));
 }

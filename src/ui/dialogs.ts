@@ -9,12 +9,13 @@ import type { FadeCurve, GridUnit, Project, RulerFormat, RulerSettings } from '.
 import { DEFAULT_GRID, DEFAULT_RULER } from '../core/model.ts';
 import { BEAT_NOTES, SAMPLE_RATES } from '../core/projectFile.ts';
 import { previewToggle } from './toolWindow.ts';
+import { cutEffects, missingPlugins } from '../core/missingPlugins.ts';
 import { PROJECT_RATES, TICKS_PER_SECOND, durationFrames, durationTicks, formatTimecode, framesToTicks, longestFrame, parseRate, parseTimecode, rateLabel, rateProblem, reduceRate, ticksToFrames, type Rate, type Ticks } from '../core/time.ts';
 import { renderRange } from '../engine/export.ts';
 import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
 import { BUILT_IN_OUTPUTS, MAX_OUTPUT_SETUPS, OUTPUT_BITRATE, OUTPUT_SIZE, outputBox, type OutputPicture, type OutputSetup } from '../core/output.ts';
-import { AUDIO_ONLY, exportProblems, hasAudibleAudio, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan } from '../engine/export.ts';
+import { AUDIO_ONLY, WAV_DEPTHS, exportProblems, hasAudibleAudio, isWavBits, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan, type WavBits } from '../engine/export.ts';
 import { checkControl, dbField, formatSeconds, h, icon, numberControl } from './dom.ts';
 import { promptName } from './trackUi.ts';
 import { importReportDialog, nativeSummary } from './importReport.ts';
@@ -61,7 +62,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
   // The Render As formats. Those SandBox cannot write are listed, disabled, with the reason; none is faked.
   const format = h('select', { 'aria-label': 'Format' },
     h('option', { value: 'mp4' }, 'MP4 (H.264 video, AAC audio)'),
-    h('option', { value: 'wav' }, 'WAV (PCM 16-bit stereo audio)'),
+    h('option', { value: 'wav' }, 'WAV (PCM stereo audio: 16-bit, 24-bit or 32-bit float)'),
     h('option', { value: 'flac' }, 'FLAC (lossless audio)'),
     h('option', { value: 'mp3', disabled: true, title: 'Needs the MP3 encoder extension (@mediabunny/mp3-encoder), which is not installed' }, 'MP3 (needs the MP3 encoder extension: not installed)'),
     h('option', { value: 'wmv', disabled: true, title: 'No Windows Media writer or encoder is available in the browser' }, 'WMV (not available in the browser)'),
@@ -75,6 +76,13 @@ export function exportDialog(app: App, selectionOnly = false): void {
   // The file's picture (0.2.6): the project's, or one of its own, kept by name for other projects.
   let picture: OutputPicture | null = null;
   let bitrate: number | null = null;
+  // WAV's sample format (0.2.7), kept like the other render choices.
+  const depth = h('select', { 'aria-label': 'Bit depth', title: 'Bits a sample: 16- and 24-bit are rounded and clipped at full scale; 32-bit floating point keeps levels above full scale' },
+    ...WAV_DEPTHS.map(([bits, , label]) => h('option', { value: String(bits) }, label)));
+  depth.value = String(isWavBits(app.prefs.wavBits) ? app.prefs.wavBits : 16);
+  const wavBits = (): WavBits => { const b = Number(depth.value); return isWavBits(b) ? b : 16; };
+  depth.addEventListener('change', () => { app.setPref('wavBits', wavBits()); void describe(); });
+  const depthRow = h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Bit depth'), depth);
   const setups = () => [...BUILT_IN_OUTPUTS, ...app.prefs.outputs];
   const setup = h('select', { 'aria-label': 'Output' });
   const fillSetups = (chosen: string) => {
@@ -98,7 +106,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
       if (!name) return;
       if (BUILT_IN_OUTPUTS.some((s) => s.name === name)) { app.notify(`"${name}" is one of SandBox's own setups; choose another name.`, 'warn'); return; }
       if (app.prefs.outputs.some((s) => s.name === name) && !confirm(`Replace the output setup "${name}"?`)) return;
-      const made: OutputSetup = { name, container: format.value, picture: o, ...(bitrate ? { bitrate } : {}) };
+      const made: OutputSetup = { name, container: format.value, picture: o, ...(bitrate ? { bitrate } : {}), ...(format.value === 'wav' && wavBits() !== 16 ? { wavBits: wavBits() } : {}) };
       app.setPref('outputs', [...app.prefs.outputs.filter((s) => s.name !== name), made].slice(-MAX_OUTPUT_SETUPS));
       app.setPref('lastOutput', name);
       fillSetups(name);
@@ -132,12 +140,14 @@ export function exportDialog(app: App, selectionOnly = false): void {
     custom.hidden = setup.value !== '?' && !app.prefs.outputs.some((s) => s.name === setup.value);
     drop.disabled = !app.prefs.outputs.some((s) => s.name === setup.value);
     outputRow.hidden = AUDIO_ONLY.has(format.value as Container);
+    depthRow.hidden = format.value !== 'wav';
   };
   const choose = (name: string) => {
     const s = setups().find((x) => x.name === name);
     picture = s?.picture ? { ...s.picture } : name === '?' ? picture : null;
     bitrate = s ? s.bitrate ?? null : name === '?' ? bitrate : null;
     if (s) format.value = s.container;
+    if (s?.container === 'wav') depth.value = String(s.wavBits ?? 16);
     if (name !== '?') app.setPref('lastOutput', s ? name : '');
     refreshOutput();
   };
@@ -172,6 +182,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
   const d = modal('Render As',
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Format'), format),
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Range'), region),
+    depthRow,
     outputRow,
     info, disclosure, silence, progress, status,
   );
@@ -191,7 +202,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
     const container = format.value as Container;
     try {
       const asked = ++asking;
-      const next = await planExport(p, container, picture ?? undefined, bitrate ?? undefined);
+      const next = await planExport(p, container, picture ?? undefined, bitrate ?? undefined, wavBits());
       if (asked !== asking) return;
       plan = next;
       const o = outputPicture();
@@ -203,7 +214,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
           : h('div', {}, `Audio only: ${p.settings.sampleRate} Hz stereo, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)}${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''}`),
         h('div', {}, next.videoCodec
           ? `Video ${next.videoCodec.toUpperCase()} ${(next.videoBitrate / 1e6).toFixed(1)} Mb/s · Audio ${next.audioCodec ? `${next.audioCodec.toUpperCase()} ${next.audioBitrate / 1000} kb/s` : 'none'}`
-          : next.audioCodec === 'flac' ? 'FLAC, lossless' : 'PCM, 16-bit'),
+          : next.audioCodec === 'flac' ? 'FLAC, lossless' : `PCM, ${WAV_DEPTHS.find(([, c]) => c === next.audioCodec)?.[2] ?? '16-bit'}`),
         next.videoCodec && (box.w !== o.width || box.h !== o.height) ? h('div', { class: 'note' }, `The project's ${p.settings.width}×${p.settings.height} picture is ${box.w}×${box.h} in it, with black borders.`) : '',
         next.videoCodec && box.scale > 1.001 ? h('div', { class: 'hint' }, 'Composed larger than the project: media with more detail than the project\'s size shows it.') : '',
         ...next.notes.map((n) => h('div', { class: 'note' }, n)),
@@ -425,6 +436,25 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
   resample.addEventListener('change', () => change({ resample: resample.value === 'disable' ? undefined : resample.value as 'frame-blend' | 'smart' }));
   const levels = h('select', { 'aria-label': 'Video levels' }, h('option', { value: 'full' }, 'Full range (0 to 255)'), h('option', { value: 'studio' }, 'Video levels (16 to 235), as VEGAS\'s legacy 8-bit projects'));
   levels.addEventListener('change', () => change({ videoLevels: levels.value === 'studio' ? 'studio' : undefined }));
+  const placing = h('select', { 'aria-label': 'Picture placement' }, h('option', { value: 'edges' }, 'Picture edges on the frame\'s edges'), h('option', { value: 'vegas' }, 'First and last pixels on first and last, as VEGAS'));
+  placing.addEventListener('change', () => change({ placement: placing.value === 'vegas' ? 'vegas' : undefined }));
+  // Missing plug-ins of a VEGAS project's event chains: SandBox's way, or VEGAS's for the ones picked.
+  const absent = missingPlugins(app.project);
+  const policy = h('select', { 'aria-label': 'Missing plug-ins' }, h('option', { value: 'skip' }, 'Leave them out, keep the other effects'), h('option', { value: 'stop' }, 'End the event\'s chain there, as VEGAS does'));
+  policy.addEventListener('change', () => {
+    const suggested = absent.filter((m) => m.unidentified);
+    change({ chainStop: policy.value === 'skip' ? undefined : (suggested.length ? suggested : absent).map((m) => m.plugin) });
+  });
+  const stops = absent.map((m) => ({ m, c: checkControl(m.name, false, (on) => {
+    const now = new Set(next.chainStop ?? []);
+    if (on) now.add(m.plugin); else now.delete(m.plugin);
+    change({ chainStop: now.size ? [...now] : undefined });
+  }, `In ${m.events} event${m.events === 1 ? '' : 's'}; ${m.after} effect${m.after === 1 ? '' : 's'} after it. ${m.unidentified ? 'In no list of VEGAS plug-ins: the VEGAS that made the render probably did not have it either' : 'A known plug-in SandBox does not have: pick it only if your VEGAS does not have it'}`) }));
+  const stopNote = h('p', { class: 'hint' });
+  const missingBox = h('div', { class: 'missing-plugins', hidden: !absent.length && !base.chainStop?.length },
+    h('div', { class: 'section-label' }, 'Missing plug-ins'),
+    h('label', { class: 'field wide', title: 'What an event shows when its chain names a plug-in that is missing. VEGAS applies the effects before it and none after it (found on renders of two projects); SandBox leaves the missing one out and applies the rest. Event chains only: media, track and output effects always all work. Nothing is removed either way' }, h('span', { class: 'field-label' }, 'An event with one'), policy),
+    ...stops.map((s) => s.c.el), stopNote);
   const startAll = checkControl('Start all new projects with these settings', false, () => {}, 'New projects (File › New) start with this size, rate, sample rate, quality, resampling and ruler');
   const videoTab = h('div', { class: 'prop-section' },
     h('label', { class: 'field wide' }, h('span', { class: 'field-label' }, 'Template'), template),
@@ -433,8 +463,10 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
     customRow,
     h('label', { class: 'field wide', title: 'Good samples scaled pictures bilinearly; Best also filters over several source pixels where a picture is scaled down (sharper renders of large stills, more work)' }, h('span', { class: 'field-label' }, 'Rendering quality'), quality),
     h('label', { class: 'field wide', title: 'The values effects, fades and compositing work on. At video levels a video\'s black is 16 and its white 235 until the frame is finished, as in VEGAS projects whose pixel format is Legacy 8-bit (video levels); curves, thresholds and other effects then change a picture as they do there. Pictures without effects look the same either way; stills and generated media get more contrast' }, h('span', { class: 'field-label' }, 'Video levels'), levels),
+    h('label', { class: 'field wide', title: 'How an event\'s picture is scaled into the frame. As VEGAS: its first and last pixels lie on the first and last it covers, and effects after Pan/Crop work on the part of the frame it covers, not on the bars beside it. VEGAS projects import so; the two differ by at most half a source pixel' }, h('span', { class: 'field-label' }, 'Placement'), placing),
     h('label', { class: 'field wide', title: 'Disable shows each source frame until the next. Frame blend mixes the two neighbouring frames, by how far between them each project frame falls, for media with fewer frames per second than the project. Smart does so whenever the media\'s frames, at the event\'s rate, do not come exactly as often as the project\'s, as VEGAS does. An event can have its own mode. No optical flow.' }, h('span', { class: 'field-label' }, 'Resample mode'), resample),
     h('p', { class: 'hint' }, 'Fixed in SandBox: square pixels (1.0), progressive scan, no output rotation, 8-bit values composited at video gamma (2.222, as VEGAS\'s 8-bit modes) in 16-bit floating-point intermediates where the GPU allows.'),
+    missingBox,
     startAll.el,
   );
   // Audio
@@ -496,6 +528,11 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
     quality.value = next.quality ?? 'good';
     levels.value = next.videoLevels ?? 'full';
     resample.value = next.resample ?? 'disable';
+    placing.value = next.placement ?? 'edges';
+    policy.value = next.chainStop?.length ? 'stop' : 'skip';
+    for (const s of stops) { s.c.set(!!next.chainStop?.includes(s.m.plugin)); s.c.el.hidden = !next.chainStop?.length; }
+    const gone = next.chainStop?.length ? app.project.tracks.reduce((n, t) => n + t.events.reduce((k, e) => k + (e.type === 'video' ? cutEffects(e, next.chainStop)?.size ?? 0 : 0), 0), 0) : 0;
+    stopNote.textContent = next.chainStop?.length ? `${gone} effect${gone === 1 ? ' is' : 's are'} not shown; they stay in their chains.` : '';
     sr.value = String(next.sampleRate);
     const r = ruler();
     format.value = r.format;
@@ -536,6 +573,9 @@ export const SHORTCUTS: [string, string][] = [
   ['Drag on empty timeline', 'Select events in the rectangle (Ctrl: add to the selection)'],
   ['Esc', 'Cancel a drag, close the top window, or clear the selection'],
   ['M', 'Insert a marker at the cursor (also during playback)'],
+  ['R', 'Insert a region over the time selection (or the selected events)'],
+  ['Alt+T / Alt+Shift+T', 'Next or previous take of the selected events'],
+  ['Ctrl+Alt+D', 'Window layout: Default Editing (Alt+1 to Alt+9: the others)'],
   ['Ctrl+Left / Ctrl+Right', 'Previous / next marker'],
   ['Ctrl+B', 'Paste Repeat'],
   ['F8', 'Enable snapping'], ['Alt+F8', 'Quantize to frames'], ['Ctrl+F8', 'Snap to grid'], ['Shift+F8', 'Snap to markers'], ['Ctrl+Shift+F8', 'Snap to all events'],

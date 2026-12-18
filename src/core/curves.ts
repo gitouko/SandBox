@@ -168,3 +168,64 @@ export function matchCurves(a: readonly number[], b: readonly number[]): [number
   if (![p, q].every((c) => c.every((v, i) => i === 0 || v.x >= c[i - 1].x))) return [[...a], [...a]];
   return p.length < q.length ? [flattenCurve(withPointsOf(p, q), 6), [...b]] : [[...a], flattenCurve(withPointsOf(q, p), 6)];
 }
+
+/** Whether a list of numbers is a Bézier curve over x (stride 6): whole points, x never falling. */
+export function isCurve(v: readonly number[]): boolean {
+  if (v.length < 12 || v.length % 6) return false;
+  for (let i = 6; i < v.length; i += 6) if (!(v[i] >= v[i - 6])) return false;
+  return true;
+}
+
+/** A handle as VEGAS keeps it: its reach across as a share of the way to the neighbour, and its slope (null: straight up or down). */
+interface ShareHandle { share: number; slope: number | null }
+const shareOf = (dx: number, dy: number, gap: number): ShareHandle | null => (gap > 1e-12 && (Math.abs(dx) > 1e-9 || Math.abs(dy) < 1e-9) ? { share: Math.abs(dx) / gap, slope: Math.abs(dx) > 1e-9 ? dy / dx : null } : null);
+
+/**
+ * Two curve values mixed as VEGAS moves between the keyframes of its Color Curves (0.2.7). Points
+ * go straight from place to place; a handle keeps its share of the way to the neighbouring point
+ * and its slope, each mixed on its own, so it grows and shrinks with the gap it lies in. A curve
+ * of two points next to one of more has the others' extra points all in the middle of its one
+ * segment, with handles of no length along the line there.
+ *
+ * Measured on the green curve of CoolVEGReplace's last event (seven points to two over 2.7 s),
+ * read back from the owner's VEGAS render: 91 % of the samples within 8 of 255. Curves of unequal
+ * numbers of points where the shorter has three or more were in no render (`matchCurves` decides),
+ * and the same event's red and blue curves, whose handles stand straight up, are not matched by this.
+ */
+export function mixCurves(a: readonly number[], b: readonly number[], p: number): number[] {
+  let [P, Q] = [curvePoints(a, 6), curvePoints(b, 6)];
+  if (P.length !== Q.length) {
+    const short = P.length < Q.length ? P : Q;
+    if (short.length === 2) {
+      const n = Math.max(P.length, Q.length);
+      const [u, v] = short;
+      const [, mid] = cutSegment(u, v, (u.x + v.x) / 2);
+      const slope = Math.abs(mid.outX) > 1e-9 ? mid.outY / mid.outX : 0;
+      // No length, but a direction: kept as a handle too short to matter.
+      const e = 1e-7;
+      const extra: CurvePoint = { x: mid.x, y: mid.y, inX: -e, inY: -e * slope, outX: e, outY: e * slope };
+      const full = [u, ...Array.from({ length: n - 2 }, () => extra), v];
+      if (short === P) P = full; else Q = full;
+    } else {
+      const [x, y] = matchCurves(a, b);
+      [P, Q] = [curvePoints(x, 6), curvePoints(y, 6)];
+    }
+  }
+  const n = P.length;
+  const out = P.map((c, i): CurvePoint => ({ ...c, x: c.x + (Q[i].x - c.x) * p, y: c.y + (Q[i].y - c.y) * p }));
+  const lerp = (u: number, v: number) => u + (v - u) * p;
+  const side = (i: number, j: number, dx: 'inX' | 'outX', dy: 'inY' | 'outY') => {
+    const gap = (c: CurvePoint[]) => (j < 0 || j >= n ? 0 : Math.abs(c[j].x - c[i].x));
+    const [s, t] = [shareOf(P[i][dx], P[i][dy], gap(P)), shareOf(Q[i][dx], Q[i][dy], gap(Q))];
+    // The extra points lie on one another: their handles have no gap to be a share of.
+    const u = s ?? (gap(P) <= 1e-12 ? { share: 0, slope: Math.abs(P[i][dx]) > 0 ? P[i][dy] / P[i][dx] : null } : null);
+    const v = t ?? (gap(Q) <= 1e-12 ? { share: 0, slope: Math.abs(Q[i][dx]) > 0 ? Q[i][dy] / Q[i][dx] : null } : null);
+    if (!u || !v || j < 0 || j >= n) { out[i][dx] = lerp(P[i][dx], Q[i][dx]); out[i][dy] = lerp(P[i][dy], Q[i][dy]); return; }
+    const slope = lerp(u.slope ?? v.slope ?? 0, v.slope ?? u.slope ?? 0);
+    const reach = lerp(u.share, v.share) * gap(out) * (dx === 'inX' ? -1 : 1);
+    out[i][dx] = reach;
+    out[i][dy] = reach * slope;
+  };
+  for (let i = 0; i < n; i++) { side(i, i - 1, 'inX', 'inY'); side(i, i + 1, 'outX', 'outY'); }
+  return flattenCurve(out, 6);
+}

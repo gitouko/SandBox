@@ -63,6 +63,8 @@ export interface VegAudioFx {
 
 export interface VegEnvelope {
   kind: number;
+  /** From the list of an event's fade-out (0.2.7). */
+  exit?: true;
   points: { time: bigint; value: number; curve: number }[];
 }
 
@@ -123,7 +125,7 @@ export interface VegEvent {
   /** Fade-in, fade-out and their reciprocal curves, as the file numbers them. */
   curves: [number, number, number, number];
   audio?: { channels: number; flags: number; method: number; pitch: number; structSize: number; lockToStretch?: number };
-  video?: { flags: number; keepAspect: boolean; undersample: number; transitionIn?: VegEffect; transitionOut?: VegEffect };
+  video?: { flags: number; keepAspect: boolean; undersample: number; transitionIn?: VegEffect; transitionOut?: VegEffect; /** Records after the first of an edge, which no known project has (0.2.7). */ moreTransitions?: { exit: boolean; fx: VegEffect }[] };
   panCrop?: VegPanCrop;
   effects: VegEffect[];
   audioFx: VegAudioFx[];
@@ -149,6 +151,8 @@ export interface VegTrack {
   compositeLevel?: number;
   compositeDepth?: number;
   effects: VegEffect[];
+  /** Track FX of the second list: those after the Composite point (a compositor plug-in there composites the track). */
+  postEffects: VegEffect[];
   audioFx: VegAudioFx[];
   audioFxUnread: boolean;
   envelopes: VegEnvelope[];

@@ -92,6 +92,10 @@ const OFX: Record<string, VideoFxIdentity> = {
   // Its wheels are stored in a way no project here shows: identified, kept.
   colorcorrector: { name: 'Color Corrector', source: 'host', sandbox: 'color-corrector-2' },
   vignette: { name: 'Vignette', source: 'file' },
+  // 0.2.7: no project here has either, so their plug-in names are inferred from the names VEGAS shows;
+  // their settings are read by the names BananaV gives them.
+  scenerotation: { name: 'Scene Rotation', source: 'inferred', sandbox: 'scene-rotation' },
+  dualfisheyestitching: { name: 'Dual Fish Eye Stitching', source: 'inferred', sandbox: 'stitching' },
   // 0.2.6: ids as VEGAS Pro 18 lists them (the owner's inventory). No project here holds one, so their
   // parameters are read by the names VEGAS shows (nativeFx.ts, `NAMED`), and only when all of them fit.
   addnoise: { name: 'Add Noise', source: 'host', sandbox: 'add-noise' },
@@ -305,7 +309,7 @@ export function audioFxName(plugin: string, fileName: string): string {
 
 export interface GeneratorIdentity {
   name: string;
-  sandbox?: 'solid-color' | 'text' | 'test-pattern';
+  sandbox?: 'solid-color' | 'text' | 'test-pattern' | 'noise-texture' | 'color-gradient' | 'checkerboard';
 }
 
 /** Generators by class; names come from the media entries of the corpus files themselves. */
@@ -335,6 +339,10 @@ export function testPatternOf(data: Uint8Array | undefined): { pattern: string; 
 const OFX_GENERATORS: Record<string, GeneratorIdentity> = {
   solidcolor: { name: 'Solid Color', sandbox: 'solid-color' },
   testpattern: { name: 'Test Pattern', sandbox: 'test-pattern' },
+  // 0.2.7: in no project here; read by the names BananaV's panels give their settings, and only where those fit (generated.ts).
+  noisetexture: { name: 'Noise Texture', sandbox: 'noise-texture' },
+  colorgradient: { name: 'Color Gradient', sandbox: 'color-gradient' },
+  checkerboard: { name: 'Checkerboard', sandbox: 'checkerboard' },
 };
 
 export function generatorIdentity(plugin: string, fileName: string): GeneratorIdentity {

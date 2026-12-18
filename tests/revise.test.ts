@@ -17,12 +17,13 @@ import { parseProjectFile } from '../src/core/projectFile.ts';
 import { importVeg } from '../src/core/veg/import.ts';
 import { readVeg } from '../src/core/veg/read.ts';
 import { reevaluateNative } from '../src/core/veg/recover.ts';
-import { REVISION_PARTS, originalProblem, reviseNative, type RevisionPart } from '../src/core/veg/revise.ts';
+import { originalProblem, reviseNative, type RevisionPart } from '../src/core/veg/revise.ts';
 import { fromRecord, mapAudioFx, mapVideoFx } from '../src/core/veg/nativeFx.ts';
 import { TICKS_PER_SECOND as S, frameStart } from '../src/core/time.ts';
 
 const toBase64 = (b: Uint8Array) => Buffer.from(b).toString('base64');
-const ALL = new Set<RevisionPart>(REVISION_PARTS.map((p) => p.id));
+// The parts 0.2.6 had: what these tests are about (0.2.7's own are in `revise027.test.ts`).
+const ALL = new Set<RevisionPart>(['effects', 'levels', 'framing', 'edges', 'sound', 'timing', 'velocity', 'resample', 'curves']);
 const asset = (over: Partial<Asset> = {}): Asset => ({ id: 'm', kind: 'video', name: 'clip.mp4', size: 1, lastModified: 0, fingerprint: 'f', duration: 60 * S, origin: 'C:\\clip.mp4', video: { width: 640, height: 360, codec: 'avc', fps: 30, rotation: 0 }, audio: { sampleRate: 44100, channels: 2, codec: 'aac' }, ...over });
 const UNIT = 1764 / 125;
 /** Event 7 reads its take from `units` (100 ns units in the take's own time) at `rate`. */

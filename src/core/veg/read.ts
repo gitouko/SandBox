@@ -31,6 +31,8 @@ const G = {
   eventHeader: '168D206A-2321-11D2-86B0-00C04F8EDB8A',
   take: '168D206D-2321-11D2-86B0-00C04F8EDB8A',
   eventEnvelopes: '84701B5A-6863-11D2-86FD-00C04F8EDB8A',
+  // A video event's own, and those of its fade-out (as BananaV reads them; no project here has either).
+  videoEnvelopes: '3277F926-B5D3-40A1-8203-0EE5FA443F4A', exitEnvelopes: 'EF72046C-3A19-40E8-B7E1-56BA79A825ED',
   envelope: '84701B5C-6863-11D2-86FD-00C04F8EDB8A',
   trackEnvelopes: '84701B5D-6863-11D2-86FD-00C04F8EDB8A',
   audioEvent: 'D54AD82A-EFA7-4C24-8C0C-316427A5F209',
@@ -534,7 +536,7 @@ function eventOf(r: Reader, list: VegChunk, where: string): VegEvent | null {
       name: h.utf16(cb, nameBytes), rate: Number.isFinite(rate) && rate > 0 ? rate : 1, activeTake: h.i32(0x20),
       takes: kids(list, G.take).map((c, i) => r.guard(`${where}, take ${i + 1}`, null, () => takeOf(r.block(c)))).filter((t): t is VegTake => !!t),
       level: 1, fadeIn: 0n, fadeOut: 0n, curves: [1, 1, 1, 1], effects: effectsOf(r, listOf(list, G.eventFx), where),
-      audioFx: [], audioFxUnread: false, envelopes: envelopesOf(r, listOf(list, G.eventEnvelopes), where), headerSize: cb,
+      audioFx: [], audioFxUnread: false, envelopes: [...envelopesOf(r, listOf(list, G.eventEnvelopes), where), ...envelopesOf(r, listOf(list, G.videoEnvelopes), where), ...envelopesOf(r, listOf(list, G.exitEnvelopes), where).map((x) => ({ ...x, exit: true as const }))], headerSize: cb,
     };
     if (rate !== e.rate) r.issues.push({ where, message: `An invalid playback rate (${rate}) was read as 1.` });
     // The fade and level structure follows the name.
@@ -587,6 +589,7 @@ function eventOf(r: Reader, list: VegChunk, where: string): VegEvent | null {
             if (!got) break;
             at = got.end;
             if (k === 0) e.video![slot] = got.fx;
+            else (e.video!.moreTransitions ??= []).push({ exit: slot === 'transitionOut', fx: got.fx });
           }
         }
       });
@@ -604,7 +607,9 @@ function trackOf(r: Reader, list: VegChunk, index: number): VegTrack | null {
     const cb = h.u32(0);
     const t: VegTrack = {
       kind: h.u32(0x0c), name: h.utf16(cb, h.u32(0x10)), flags: h.u32(0x04), headerSize: cb,
-      effects: [...effectsOf(r, listOf(list, G.trackFx), `${where} FX`), ...effectsOf(r, listOf(list, G.trackFx2), `${where} FX`)],
+      // Two lists: X Goes Crazy's Deform, a plain effect, is in the first; CoolVEGReplace's Displacement Map, which takes
+      // the track's picture and what is below it, in the second. VEGAS's chain has its Composite button between them.
+      effects: effectsOf(r, listOf(list, G.trackFx), `${where} FX`), postEffects: effectsOf(r, listOf(list, G.trackFx2), `${where} FX after Composite`),
       audioFx: [], audioFxUnread: false, envelopes: envelopesOf(r, listOf(list, G.trackEnvelopes), where),
       events: [],
     };

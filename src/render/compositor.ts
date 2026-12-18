@@ -19,9 +19,11 @@
 
 import { CURVE_TABLE, convolutionWeights, curveTables, gaussianSigmas, linearBlurLine, mirrorNormal, spherizeRadii, type Effect } from '../core/effects.ts';
 import { COMPOSITE_INDEX, type CompositeMode } from '../core/compositing.ts';
-import type { Placement } from '../core/pancrop.ts';
+import { endsMapping, type Placement } from '../core/pancrop.ts';
+import { RUN, isKind027, plan027, type Kind027 } from '../core/transitions027.ts';
+import { TRANSITION_027 } from './transitions027.ts';
 import type { TransitionStep } from '../core/timeline.ts';
-import { DIRECTION_INDEX, SHAPE_INDEX, directionVector, type TransitionSpec } from '../core/transitions.ts';
+import { DIRECTION_INDEX, SHAPE_INDEX, createTransition, directionVector, type TransitionSpec } from '../core/transitions.ts';
 import { BLUR, COMPOSITE, COPY, CUSTOM_COMPOSITE, EFFECT, FX24, GENERATE, HALO, HEIGHTS, MASK, PLACE, PRESENT, LEVELS_OUT, SAMPLE_EFFECT, TRANSITION, VERTEX, WIDE, wideFactor, wideSigma } from './shaders.ts';
 import { isKind024, pack } from '../core/effects024.ts';
 import { isKind025, neutral025, pack025, starRays, streakDecay, streakGain, streakPasses, streakSum, type Packed025 } from '../core/effects025.ts';
@@ -33,17 +35,22 @@ import { rasterizeTimecode } from './text.ts';
 import { compositorNumbers, heightTaps, type CompositorKind } from '../core/compositors.ts';
 import type { Params } from '../core/params.ts';
 import { maskCoverage, maskSignature, type MaskState } from '../core/mask.ts';
-import { affinePlacement, boxMatrix, compose, haloMatrix, haloSigma, isIdentityBox, type HaloLook, type MotionAt } from '../core/motion.ts';
+import { affinePlacement, boxMatrix, compose, haloBlur, haloGain, haloMatrix, haloShows, isIdentityBox, type HaloDrawn, type MotionAt } from '../core/motion.ts';
 
 export type Upload = TexImageSource | VideoFrame;
 
 /** A built-in generator drawn by the GPU (not text): `generators.ts` parameters as uniforms. */
 export interface Generated {
-  kind: 0 | 1 | 2 | 3 | 4;
+  kind: 0 | 1 | 2 | 3 | 4 | 5 | 6;
   c1: [number, number, number, number];
   c2: [number, number, number, number];
   a: [number, number, number, number];
   b: [number, number, number, number];
+  /** Noise Texture's depth, range and bias, and its amplitude (0.2.7). */
+  c?: [number, number, number, number];
+  d?: number;
+  /** Color Gradient's points, five numbers each (0.2.7). */
+  stops?: number[];
 }
 
 export interface LayerInput {
@@ -57,6 +64,8 @@ export interface LayerInput {
   generate?: Generated;
   srcSize: [number, number];
   orientation: 0 | 90 | 180 | 270;
+  /** Placed as VEGAS places pictures (0.2.7, `ProjectSettings.placement`): scaled end to end, effects on the box's part of the frame. */
+  vegas?: boolean;
   /** A video's picture in a project at video levels (0.2.6): put at 16-235 as it is placed. */
   studio?: boolean;
   placement: Placement;
@@ -94,6 +103,8 @@ export interface TrackInput {
   compositor?: { kind: CompositorKind; params: Params };
   /** Track FX, evaluated at the frame's time, applied before the Level. */
   effects?: readonly Effect[];
+  /** Track FX after the Composite point (0.2.7): on the picture the track and all below it make (a parent's: on its group). */
+  after?: readonly Effect[];
   /** Compositing children, bottom first. */
   children?: TrackInput[];
   /** Track Motion at the frame's time (0.2.2): moves the track's picture (after Track FX) before it composites; absent when neutral. */
@@ -213,6 +224,21 @@ function textureBytes(src: Upload, fallback: [number, number]): number {
   return Math.max(1, w) * Math.max(1, h) * 4;
 }
 
+/** The render pixels a Pan/Crop box covers (x0, y0, x1, y1), or null where that is the whole frame (or nothing). */
+export function boxArea(clip: Placement['clip'], frame: [number, number], scale: number): [number, number, number, number] | null {
+  const at = (v: number, size: number) => Math.min(Math.round(size * scale), Math.max(0, Math.round(v * scale)));
+  const area: [number, number, number, number] = [at(clip[0], frame[0]), at(clip[1], frame[1]), at(clip[2], frame[0]), at(clip[3], frame[1])];
+  if (area[2] <= area[0] || area[3] <= area[1]) return null;
+  return area[0] === 0 && area[1] === 0 && area[2] === Math.round(frame[0] * scale) && area[3] === Math.round(frame[1] * scale) ? null : area;
+}
+
+/** A placement seen from the frame point (x, y): that point becomes its origin. */
+function shifted(pl: Placement, x: number, y: number): Placement {
+  const move = (r: [number, number, number, number]): [number, number, number, number] => [r[0] - x, r[1] - y, r[2] - x, r[3] - y];
+  const at = (m: Placement['m']): Placement['m'] => [m[0], m[1], m[2], m[3], m[4] + m[0] * x + m[1] * y, m[5] + m[2] * x + m[3] * y];
+  return { ...pl, m: at(pl.m), clip: move(pl.clip), ...(pl.rect ? { rect: { from: pl.rect.from, to: move(pl.rect.to) } } : {}), ...(pl.box ? { box: at(pl.box) } : {}) };
+}
+
 export class Compositor {
   readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   private gl: WebGL2RenderingContext;
@@ -286,14 +312,14 @@ export class Compositor {
   private init(): void {
     const gl = this.gl;
     this.floatTargets = !!gl.getExtension('EXT_color_buffer_float');
-    this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix', 'u_studio']);
+    this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix', 'u_studio', 'u_windowed', 'u_box', 'u_boxo']);
     this.effect = this.program(EFFECT, ['u_tex', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_color']);
     this.sampleEffect = this.program(SAMPLE_EFFECT, ['u_tex', 'u_lut', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_c', 'u_d', 'u_k']);
     this.copy = this.program(COPY, ['u_tex', 'u_alpha']);
     this.present = this.program(PRESENT, ['u_tex', 'u_size', 'u_keepAlpha']);
     this.levelsOut = this.program(LEVELS_OUT, ['u_tex']);
     this.compositeProg = this.program(COMPOSITE, ['u_under', 'u_top', 'u_level', 'u_mode']);
-    this.generator = this.program(GENERATE, ['u_kind', 'u_frame', 'u_scale', 'u_c1', 'u_c2', 'u_a', 'u_b']);
+    this.generator = this.program(GENERATE, ['u_kind', 'u_frame', 'u_scale', 'u_c1', 'u_c2', 'u_a', 'u_b', 'u_c', 'u_d', 'u_stops']);
     this.transition = this.program(TRANSITION, ['u_a', 'u_b', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_kind', 'u_p', 'u_frame', 'u_scale', 'u_q0', 'u_q1']);
     this.blurProg = this.program(BLUR, ['u_tex', 'u_size', 'u_dir', 'u_sigma', 'u_edge', 'u_orig', 'u_pick', 'u_usePick']);
     this.haloProg = this.program(HALO, ['u_tex', 'u_color', 'u_amount']);
@@ -526,6 +552,9 @@ export class Compositor {
     gl.uniform4fv(p.u.u_c2, g.c2);
     gl.uniform4fv(p.u.u_a, g.a);
     gl.uniform4fv(p.u.u_b, g.b);
+    gl.uniform4fv(p.u.u_c, g.c ?? [0, 0, 1, 0]);
+    gl.uniform1f(p.u.u_d, g.d ?? 1);
+    if (g.stops) gl.uniform1fv(p.u.u_stops, g.stops);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     t.version = version;
     t.lastUsed = this.frameCounter;
@@ -650,6 +679,7 @@ export class Compositor {
     for (const track of tracks) {
       const mode = track.mode ?? 'source-alpha';
       const fx = (track.effects ?? []).filter((e) => !e.bypass);
+      const after = (track.after ?? []).filter((e) => !e.bypass);
       if (track.children?.length) {
         // The children over transparency, the parent's picture into that group by its mode,
         // then the group (moved by Parent Motion) onto what is below by the parent composite mode.
@@ -659,29 +689,39 @@ export class Compositor {
         if (track.layers.length) {
           let pic = this.trackPicture(track, frame, scale, null)!;
           if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
-          if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale);
+          const below = group;
+          if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale, mode === 'source-alpha' && !track.compositor ? undefined : (halos) => { this.composite(below, halos, 'source-alpha', track.opacity); });
           group = track.compositor ? this.customComposite(group, pic, track.compositor, track.opacity, frame, scale) : this.composite(group, pic, mode, track.opacity);
         }
-        if (track.parentMotion) group = this.applyMotion(group, track.parentMotion, frame, scale);
+        if (after.length) group = this.applyEffects(group, after, frame, scale);
+        const under = acc;
+        if (track.parentMotion) group = this.applyMotion(group, track.parentMotion, frame, scale, (track.parentMode ?? 'source-alpha') === 'source-alpha' ? undefined : (halos) => { this.composite(under, halos, 'source-alpha', 1); });
         acc = this.composite(acc, group, track.parentMode ?? 'source-alpha', 1);
         this.releaseTarget(group);
         continue;
       }
       // A custom compositor guides what is below by the track's picture; with no event here it changes nothing.
-      if (track.compositor) {
-        if (!track.layers.length) continue;
+      if (track.compositor || !track.layers.length) {
+        if (!track.compositor || !track.layers.length) { if (after.length) acc = this.applyEffects(acc, after, frame, scale); continue; }
         let pic = this.trackPicture(track, frame, scale, null)!;
         if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
         if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale);
         acc = this.customComposite(acc, pic, track.compositor, track.opacity, frame, scale);
+        if (after.length) acc = this.applyEffects(acc, after, frame, scale);
         continue;
       }
       const direct = mode === 'source-alpha' && !fx.length && !track.motion && track.opacity >= 1 && track.layers.every((l) => l.mode === 'over');
-      if (direct) { this.trackPicture(track, frame, scale, acc); continue; }
+      if (direct) {
+        this.trackPicture(track, frame, scale, acc);
+        if (after.length) acc = this.applyEffects(acc, after, frame, scale);
+        continue;
+      }
       let pic = this.trackPicture(track, frame, scale, null)!;
       if (fx.length) pic = this.applyEffects(pic, fx, frame, scale);
-      if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale);
+      const under = acc;
+      if (track.motion) pic = this.applyMotion(pic, track.motion, frame, scale, mode === 'source-alpha' ? undefined : (halos) => { this.composite(under, halos, 'source-alpha', track.opacity); });
       acc = this.composite(acc, pic, mode, track.opacity);
+      if (after.length) acc = this.applyEffects(acc, after, frame, scale);
     }
     return acc;
   }
@@ -690,8 +730,10 @@ export class Compositor {
    * Track or Parent Motion (0.2.2): the picture moved by its box, with its
    * glow and shadow under it. Returns a pooled target (`src` is released
    * when it came from the pool). An identity box with no halo never gets here.
+   * With `apart`, halos of the 'edge' law are handed to it on their own instead
+   * (they go on what is below before the picture is composited by its mode).
    */
-  private applyMotion(src: Target, mo: MotionAt, frame: [number, number], scale: number): Target {
+  private applyMotion(src: Target, mo: MotionAt, frame: [number, number], scale: number, apart?: (halos: Target) => void): Target {
     const gl = this.gl;
     gl.disable(gl.BLEND);
     gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
@@ -707,7 +749,7 @@ export class Compositor {
       moved = this.acquire();
       moveInto(moved, src, box);
     }
-    const halos = [mo.glow, mo.shadow].filter((x): x is HaloLook => !!x && x.intensity > 0 && x.color[3] > 0);
+    const halos = [mo.glow, mo.shadow].filter((x): x is HaloDrawn => !!x && haloShows(x));
     if (!halos.length) {
       if (moved !== src) this.releaseTarget(src);
       return moved;
@@ -719,7 +761,7 @@ export class Compositor {
     for (const look of halos) {
       // The halo is the source picture moved by the box and then by the halo's own map.
       moveInto(mask, src, compose(haloMatrix(mo.box, look, frame), box));
-      const sigma = haloSigma(look.blur, frame[0]) * scale;
+      const sigma = haloBlur(look, frame[0]) * scale;
       this.blur2(tmp, mask, sigma, sigma, false);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -731,12 +773,18 @@ export class Compositor {
       gl.uniform1i(p.u.u_tex, 0);
       const [r, g, b, a] = look.color;
       gl.uniform4f(p.u.u_color, r * a, g * a, b * a, a);
-      gl.uniform1f(p.u.u_amount, Math.min(1, Math.max(0, look.intensity)));
+      gl.uniform1f(p.u.u_amount, haloGain(look));
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.disable(gl.BLEND);
     }
     this.releaseTarget(tmp);
     this.releaseTarget(mask);
+    if (apart && halos.every((x) => x.law === 'edge')) {
+      apart(out);
+      this.releaseTarget(out);
+      if (moved !== src) this.releaseTarget(src);
+      return moved;
+    }
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     this.drawCopy(out, moved, 1);
@@ -894,16 +942,34 @@ export class Compositor {
         srcLayer = { ...layer, orientation: 0, studio: false, srcSize: processed.size };
         gl.viewport(0, 0, w, h);
       }
-      const active = layer.effects.filter((e) => !e.bypass);
+      const chain = layer.effects.filter((e) => !e.bypass);
+      let active = chain;
       const alpha = layer.opacity;
       // A mask that applies to FX changes nothing without effects after Pan/Crop (the picture is the same inside and out).
       const mask = layer.mask && (!layer.mask.state.applyToFx || active.length) ? layer.mask : null;
+      let unmasked: Target | null = null;
+      const area = layer.vegas && chain.length ? boxArea(layer.placement.clip, frame, scale) : null;
+      if (area) {
+        if (mask?.state.applyToFx) {
+          gl.disable(gl.BLEND);
+          this.clear(evA, 0);
+          this.drawPlace(evA, tex, srcLayer, scale, 1, blendTex);
+          unmasked = this.keepPlain(evA);
+        }
+        // The chain runs on the box's part of the frame; what comes out is a picture that goes back there.
+        const done = this.processArea(tex, srcLayer, chain, scale, blendTex, area);
+        tex = done.tex;
+        blendTex = null;
+        active = [];
+        srcLayer = { ...srcLayer, ...done.place };
+        gl.viewport(0, 0, w, h);
+      }
       if (layer.mode === 'transition') {
         // The event's picture (opacity applied in the transition) into a layer target.
         gl.disable(gl.BLEND);
         this.clear(evA, 0);
         this.drawPlace(evA, tex, srcLayer, scale, 1, blendTex);
-        const plain = mask?.state.applyToFx ? this.keepPlain(evA) : null;
+        const plain = unmasked ?? (mask?.state.applyToFx ? this.keepPlain(evA) : null);
         let src = evA;
         let dst = evB;
         for (const fx of active) {
@@ -933,7 +999,7 @@ export class Compositor {
         gl.disable(gl.BLEND);
         this.clear(evA, 0);
         this.drawPlace(evA, tex, srcLayer, scale, 1, blendTex);
-        const plain = mask?.state.applyToFx ? this.keepPlain(evA) : null;
+        const plain = unmasked ?? (mask?.state.applyToFx ? this.keepPlain(evA) : null);
         let src = evA;
         let dst = evB;
         for (const fx of active) {
@@ -945,9 +1011,45 @@ export class Compositor {
         this.blend(layer);
         this.drawCopy(dest(), src, alpha);
       }
+      this.giveBackArea();
     }
     gl.disable(gl.BLEND);
     return direct ? null : trackT;
+  }
+
+  /** The part of the frame effects work on now (`processArea`), and the target that holds its result. */
+  private area: [number, number, number, number] | null = null;
+  private areaResult: Target | null = null;
+  private giveBackArea(): void {
+    if (this.areaResult) this.giveBack(this.areaResult);
+    this.areaResult = null;
+  }
+
+  /**
+   * Runs a chain on the render pixels `area` (x0, y0, x1, y1) of the frame, as if they were all of it.
+   * The result is a picture of that size with the placement that puts it back; its target is kept
+   * until `giveBackArea`. Leaves the viewport changed.
+   */
+  private processArea(tex: WebGLTexture, layer: LayerInput, chain: readonly Effect[], scale: number, blendTex: { tex: WebGLTexture; weight: number } | null, area: [number, number, number, number]): { tex: WebGLTexture; place: Partial<LayerInput> } {
+    const gl = this.gl;
+    const [x0, y0, x1, y1] = area;
+    const size: [number, number] = [(x1 - x0) / scale, (y1 - y0) / scale];
+    gl.viewport(0, 0, x1 - x0, y1 - y0);
+    gl.disable(gl.BLEND);
+    this.area = area;
+    let a = this.borrow();
+    let b = this.borrow();
+    this.clear(a, 0);
+    this.drawPlace(a, tex, { ...layer, placement: shifted(layer.placement, x0 / scale, y0 / scale) }, scale, 1, blendTex);
+    for (const fx of chain) {
+      this.drawEffect(b, a, fx, size, scale);
+      [a, b] = [b, a];
+    }
+    this.giveBack(b);
+    this.area = null;
+    this.areaResult = a;
+    const placement: Placement = { m: [1, 0, 0, 1, -x0 / scale, -y0 / scale], clip: [x0 / scale, y0 / scale, x1 / scale, y1 / scale], limits: [0, 0, size[0], size[1]], scale: [1, 1] };
+    return { tex: a.tex, place: { orientation: 0, studio: false, vegas: false, srcSize: size, placement } };
   }
 
   /**
@@ -1173,7 +1275,8 @@ export class Compositor {
 
   private drawPlace(dest: Target, tex: WebGLTexture, layer: LayerInput, scale: number, alpha: number, blendTex: { tex: WebGLTexture; weight: number } | null = null): void {
     const gl = this.gl;
-    const { m, clip, limits, scale: s } = layer.placement;
+    const { clip, limits, scale: s, box } = layer.placement;
+    const m = layer.vegas ? endsMapping(layer.placement) : layer.placement.m;
     const p = this.place;
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
@@ -1191,6 +1294,11 @@ export class Compositor {
     gl.uniform1f(p.u.u_srcPerPx, 2 / ((s[0] + s[1]) * scale));
     gl.uniform1f(p.u.u_alpha, alpha);
     gl.uniform1i(p.u.u_studio, layer.studio ? 1 : 0);
+    gl.uniform1i(p.u.u_windowed, box ? 1 : 0);
+    if (box) {
+      gl.uniformMatrix2fv(p.u.u_box, false, [box[0], box[2], box[1], box[3]]);
+      gl.uniform2f(p.u.u_boxo, box[4], box[5]);
+    }
     // The second sampler is always bound (to the same texture when unused); u_mix 0 skips it.
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, blendTex?.tex ?? tex);
@@ -1657,7 +1765,7 @@ export class Compositor {
       gl.disable(gl.BLEND);
       this.clear(a, 0);
       const [sw, sh] = layer.srcSize;
-      this.drawPlace(a, tex, own ? { ...layer, placement: { m: [1, 0, 0, 1, 0, 0], clip: [0, 0, sw, sh], limits: [0, 0, sw, sh], scale: [1, 1] } } : placed, level, 1);
+      this.drawPlace(a, tex, own ? { ...layer, placement: { m: [1, 0, 0, 1, 0, 0], clip: [0, 0, sw, sh], limits: [0, 0, sw, sh], scale: [1, 1] } } : this.area ? { ...placed, placement: shifted(placed.placement, this.area[0] / scale, this.area[1] / scale) } : placed, level, 1);
       for (const fx of own ? pre : layer.effects.filter((e) => !e.bypass)) { this.drawEffect(b, a, fx, size, level); [a, b] = [b, a]; }
       this.giveBack(b);
       out.push(a);
@@ -1700,6 +1808,7 @@ export class Compositor {
 
   /** dest = transition(A, B): A = a (or a over b with `aOver`), B = b, each scaled by its alpha. */
   private drawTransition(dest: Target, a: Target, b: Target, aAlpha: number, bAlpha: number, aOver: boolean, step: TransitionStep, frame: [number, number], scale: number): void {
+    if (isKind027(step.spec.kind)) { this.drawTransition027(dest, a, b, aAlpha, bAlpha, aOver, step, frame, scale); return; }
     const gl = this.gl;
     const p = this.transition;
     const u = transitionUniforms(step.spec, frame[0], frame[1]);
@@ -1725,6 +1834,79 @@ export class Compositor {
     gl.activeTexture(gl.TEXTURE0);
   }
 
+  private transition027: Program | null = null;
+
+  /** One of 0.2.7's transitions (`transitions027.ts`); the picture going in or out alone at its ends, as the others. */
+  private drawTransition027(dest: Target, a: Target, b: Target, aAlpha: number, bAlpha: number, aOver: boolean, step: TransitionStep, frame: [number, number], scale: number): void {
+    const gl = this.gl;
+    if (step.p <= 0 || step.p >= 1) {
+      const plain: TransitionStep = { ...step, spec: createTransition('linear-wipe') };
+      this.drawTransition(dest, a, b, aAlpha, bAlpha, aOver, plain, frame, scale);
+      return;
+    }
+    const plan = plan027(step.spec.kind as Kind027, step.spec.params, step.p, frame[0], frame[1]);
+    let [from, to] = [a, b];
+    const [ax, ay, bx, by] = plan.blur;
+    const borrowed: Target[] = [];
+    // What is blurred is the picture going as it is seen: over what is below it, where it leaves.
+    if ((ax > 0 || ay > 0) && aOver) {
+      const whole = this.borrow();
+      gl.disable(gl.BLEND);
+      this.drawCopy(whole, b, bAlpha);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawCopy(whole, a, aAlpha);
+      gl.disable(gl.BLEND);
+      borrowed.push(whole);
+      from = whole;
+      [aAlpha, aOver] = [1, false];
+    }
+    if (ax > 0 || ay > 0) { const t = this.borrow(); this.blur2(t, from, ax * scale, ay * scale, true); borrowed.push(t); from = t; }
+    if (bx > 0 || by > 0) { const t = this.borrow(); this.blur2(t, to, bx * scale, by * scale, true); borrowed.push(t); to = t; }
+    const p = (this.transition027 ??= this.program(TRANSITION_027, ['u_a', 'u_b', 'u_table', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_run', 'u_n', 'u_frame', 'u_scale', 'u_p']));
+    // Cards change every frame: their texture is this transition's own, not one of the kept tables.
+    const table = plan.table ? (plan.run === RUN.cards ? this.cardTexture(plan.table) : this.tableTexture(plan.table)) : null;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+    gl.useProgram(p.prog);
+    for (const [i, tex] of [from.tex, to.tex, table ?? from.tex].entries()) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex); }
+    gl.uniform1i(p.u.u_a, 0);
+    gl.uniform1i(p.u.u_b, 1);
+    gl.uniform1i(p.u.u_table, 2);
+    gl.uniform1f(p.u.u_aAlpha, aAlpha);
+    gl.uniform1f(p.u.u_bAlpha, bAlpha);
+    gl.uniform1i(p.u.u_aOver, aOver ? 1 : 0);
+    gl.uniform1i(p.u.u_run, plan.run);
+    gl.uniform1i(p.u.u_n, plan.n);
+    gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
+    gl.uniform1f(p.u.u_scale, scale);
+    gl.uniform1fv(p.u.u_p, plan.p);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    for (const i of [2, 1, 0]) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, null); }
+    for (const t of borrowed) this.giveBack(t);
+  }
+
+  private cardsTex: WebGLTexture | null = null;
+  /** A frame's cards (at most 258 of seven rows: two lines of 1024). */
+  private cardTexture(t: Float32Array): WebGLTexture {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE2);
+    if (!this.cardsTex) {
+      this.cardsTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, this.cardsTex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, 2);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
+    const n = t.length / 4;
+    gl.bindTexture(gl.TEXTURE_2D, this.cardsTex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, Math.min(1024, n), 1, gl.RGBA, gl.FLOAT, t);
+    if (n > 1024) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 1, n - 1024, 1, gl.RGBA, gl.FLOAT, t, 4096);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    return this.cardsTex;
+  }
+
   private drawCopy(dest: Target, src: Target, alpha: number): void {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
@@ -1740,6 +1922,7 @@ export class Compositor {
     const gl = this.gl;
     for (const t of this.textures.values()) this.deleteEntry(t);
     for (const t of this.tables.values()) gl.deleteTexture(t);
+    if (this.cardsTex) gl.deleteTexture(this.cardsTex);
     this.tables.clear();
     for (const t of this.targets) this.deleteTarget(t);
     for (const t of [...this.pool, ...this.inUse]) this.deleteTarget(t);
