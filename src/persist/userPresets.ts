@@ -23,7 +23,7 @@ import { compositorKindOf, sanitizeCompositorParams } from '../core/compositors.
 import { newId } from '../core/model.ts';
 import { createTransition, isTransitionKind } from '../core/transitions.ts';
 import { isGeneratorKind, sanitizeGeneratorParams } from '../core/generators.ts';
-import { store } from './store.ts';
+import { onStoredElsewhere, store } from './store.ts';
 
 export type PresetType = 'video-fx' | 'audio-fx' | 'track-motion' | 'compositor' | 'transition' | 'generator';
 /** Track Motion presets: what part of the motion they hold. */
@@ -99,7 +99,15 @@ export function validatePreset(v: unknown): UserPreset | null {
 
 /** Loads the collection once (later calls share the promise). */
 export function loadUserPresets(): Promise<void> {
-  loaded ??= store.loadPref<unknown>(KEY).then((v) => {
+  loaded ??= readPresets();
+  return loaded;
+}
+
+// Another tab changed the collection: read it again, so this tab never writes back an older copy.
+onStoredElsewhere(KEY, () => { loaded = readPresets(); });
+
+function readPresets(): Promise<void> {
+  return store.loadPref<unknown>(KEY).then((v) => {
     const list = Array.isArray(v) ? v : [];
     const seen = new Set<string>();
     presets = [];
@@ -109,7 +117,6 @@ export function loadUserPresets(): Promise<void> {
     }
     emit();
   }).catch(() => {});
-  return loaded;
 }
 
 function emit(): void {
@@ -225,6 +232,33 @@ export function importUserPresets(text: string, replace = false, dryRun = false)
   presets = next;
   persist();
   return { added, replaced, skipped, conflicts };
+}
+
+/** A backup's presets that this version can use (valid, not a factory name, one per name), and how many it held. */
+export function usablePresets(text: string): { list: UserPreset[]; total: number } {
+  let doc: unknown;
+  try { doc = JSON.parse(text); } catch { throw new Error('This file is not a SandBox preset backup (not JSON).'); }
+  const d = doc as Partial<Backup>;
+  if (!d || d.app !== 'SandBox' || d.kind !== 'user-presets' || !Array.isArray(d.presets)) throw new Error('This file is not a SandBox preset backup.');
+  const list: UserPreset[] = [];
+  for (const raw of d.presets.slice(0, MAX_PRESETS)) {
+    const p = validatePreset({ ...(raw as object), id: newId() });
+    if (!p || factoryNames(p.type, p.component).some((f) => f.toLowerCase() === p.name.toLowerCase()) || list.some((x) => x.type === p.type && x.component === p.component && x.name.toLowerCase() === p.name.toLowerCase())) continue;
+    list.push(p);
+  }
+  return { list, total: d.presets.length };
+}
+
+/**
+ * Replaces the whole collection with a backup's usable presets (Settings › Restore, Replace). A
+ * backup with none usable changes nothing: the collection is never replaced by an empty one.
+ */
+export function replaceAllUserPresets(text: string): { added: number; skipped: number } {
+  const { list, total } = usablePresets(text);
+  if (!list.length) throw new Error('None of the backup\'s presets can be used by this version; yours were kept.');
+  presets = list;
+  persist();
+  return { added: list.length, skipped: total - list.length };
 }
 
 /** Tests: replaces the collection without storage. */

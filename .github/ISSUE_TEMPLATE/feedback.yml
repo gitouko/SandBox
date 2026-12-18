@@ -1,0 +1,14 @@
+name: Idea or feedback
+description: Something SandBox could do, or do better.
+labels: [feedback]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea or feedback
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What it would help you do

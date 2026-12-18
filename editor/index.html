@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="description" content="The SandBox video editor. Media and projects stay on your device." />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#191b1e" />
+    <title>SandBox Editor</title>
+    <!--sandbox:head-->
+    <link rel="icon" href="../brand/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="icon" href="../brand/favicon-48.png" sizes="48x48" type="image/png" />
+    <link rel="apple-touch-icon" href="../brand/apple-touch-icon.png" />
+    <!-- Before the editor's program: shows a failed or slow start (public/startup.js). -->
+    <script src="/startup.js"></script>
+    <!-- The startup message and its failure states, styled here: the editor's own styles load with its program. -->
+    <style>
+      /* The same values as the editor's own styles, so whichever loads last changes nothing. */
+      html, body { margin: 0; background: #191b1e; color: #e5e7ea; }
+      #startup { max-width: 560px; margin: 15vh auto; padding: 0 20px; font: 14px/1.5 system-ui, -apple-system, 'Segoe UI', sans-serif; animation: startup-in 0s linear 0.6s backwards; }
+      @keyframes startup-in { from { visibility: hidden; } }
+      #startup h1 { font-size: 20px; margin: 0 0 8px; }
+      #startup[data-state='failed'] { background: #24272b; border: 1px solid #383d44; padding: 20px 24px; }
+      #startup a { color: #769ddc; }
+      #startup .startup-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+      #startup button { font: inherit; color: inherit; background: #2e3237; border: 1px solid #4a5058; border-radius: 0; padding: 5px 14px; cursor: pointer; }
+      #startup button:focus-visible, #startup a:focus-visible { outline: 2px solid #769ddc; outline-offset: 2px; }
+      #startup textarea { box-sizing: border-box; width: 100%; font: 12px/1.4 ui-monospace, Consolas, monospace; color: inherit; background: #191b1e; border: 1px solid #383d44; border-radius: 0; margin: 4px 0 8px; }
+      #startup summary { cursor: pointer; margin-top: 8px; }
+    </style>
+  </head>
+  <body>
+    <div id="startup" data-version="__SANDBOX_VERSION__" role="status" aria-live="polite"><p>Starting the SandBox editor…</p></div>
+    <noscript>SandBox needs JavaScript to run. <a href="../">SandBox home page</a> · <a href="../help/">Help</a></noscript>
+    <script type="module" src="../src/main.ts"></script>
+  </body>
+</html>

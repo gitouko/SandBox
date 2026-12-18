@@ -1,0 +1,25 @@
+# Checks every push and pull request: types, unit tests, the build and the site audit. No secrets,
+# read-only, never deploys anything.
+name: CI
+on:
+  push:
+    branches: [main, '0.*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: node tools/site/audit-dist.mjs dist --commit="$GITHUB_SHA"

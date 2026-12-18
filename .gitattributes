@@ -3,3 +3,7 @@
 *.mp4 binary
 *.webm binary
 *.wasm binary
+*.bundle binary
+# Git history bundles are backups of the repository's own history: kept in the tree (and in Git's
+# history) as they are, but left out of source archives made with `git archive`.
+sandbox-history*.bundle export-ignore

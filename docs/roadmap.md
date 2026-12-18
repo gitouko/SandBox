@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated at the end of Prototype 0.2.6 (2026-12-17). Items past 0.1.4 are directions, not
+Updated at the 0.3.0 release candidate (2026-12-18). Items past 0.1.4 are directions, not
 commitments: each gets its own specification and owner approval before work starts.
 
 ## Product mission
@@ -166,7 +166,27 @@ Rotation and Dual Fish Eye Stitching (74 Video FX); regions, takes, the velocity
 window layouts; WAV 16/24/32-bit float; Re-evaluate's 0.2.7 parts; reference comparisons on all five
 owner projects; format 13. Evidence and limits: [status.md](status.md).
 
-## 0.2.8: VEGAS source timing fidelity and final prototype stabilization (locally verified; awaiting the owner's acceptance)
+## 0.3.0: official launch and public alpha (release candidate; awaiting the owner's acceptance)
+
+Settings & Configurations (every preference in one searchable window, any accent color, touch-sized
+controls, profiles, backups), safe persistence (preferences read before the workspace, autosave per
+tab, storage failures reported), the owner's logo everywhere, the Welcome window, the Help window and
+public help pages (the guide written by the owner; a generated reference), browser capability
+measurement, responsive and touch layouts, renders streamed to disk where no save picker exists, the
+public homepage, and owner-controlled Cloudflare Pages hosting with preview, go-live, maintenance and
+rollback. No engine changes. Details and evidence: [status.md](status.md); publishing:
+[release.md](release.md).
+
+**Logo checkpoint:** the owner's final logo is now in the page icon, the header, the Welcome window,
+the About dialog, the homepage, help pages and the README; the owner's acceptance of how it renders
+there is part of 0.3.0's acceptance.
+
+## After launch: 0.3.1 and later
+
+Community feedback first: data integrity, stability, accessibility, performance and compatibility
+on the devices people actually use; then the items below as the owner decides.
+
+## 0.2.8: VEGAS source timing fidelity and final prototype stabilization (accepted by the owner, 2026-12-18)
 
 The owner's specification replaced the proposal below: no new features, one essential correction. A
 VEGAS project whose media is replaced by a render of itself, again and again (TEOX, TEOX², …), reads

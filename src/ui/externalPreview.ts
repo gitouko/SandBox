@@ -17,6 +17,7 @@
  * claimed about where the window ended up beyond what the browser reports.
  */
 
+import { theme } from './theme.ts';
 import type { App } from '../app.ts';
 
 interface ScreenInfo { label: string; availLeft: number; availTop: number; availWidth: number; availHeight: number; isPrimary?: boolean }
@@ -28,7 +29,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: co
 .bar { position: absolute; top: 8px; left: 8px; display: flex; gap: 6px; align-items: center; background: rgba(25, 27, 30, 0.85); border: 1px solid #383d44; padding: 4px 6px; transition: opacity 0.3s; }
 .bar.hidden { opacity: 0; pointer-events: none; }
 button, select { background: #2b2f34; color: #e5e7ea; border: 1px solid #383d44; height: 24px; padding: 0 8px; border-radius: 0; font: inherit; }
-button:hover { border-color: #769ddc; }
+button:hover { border-color: var(--accent, #769ddc); }
 .note { color: #9aa1ab; max-width: 420px; }
 `;
 
@@ -76,7 +77,7 @@ export class ExternalPreview {
     this.win = w;
     const doc = w.document;
     doc.title = 'SandBox – External Video Preview';
-    doc.head.replaceChildren(Object.assign(doc.createElement('style'), { textContent: STYLE }));
+    doc.head.replaceChildren(Object.assign(doc.createElement('style'), { textContent: `:root { --accent: ${theme.ink}; }\n${STYLE}` }));
     const canvas = doc.createElement('canvas');
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d', { alpha: false });

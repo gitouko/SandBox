@@ -1,0 +1,167 @@
+# SandBox Release Control: the owner's manual operations on the public site (docs/release.md).
+#
+# Cloudflare Pages builds the `release` branch as production and the `preview` branch as a preview;
+# nothing else deploys. This workflow is the only thing that moves those branches, and only for an
+# exact commit of main that passes the checks first:
+#
+#   verify       build and check a commit, keep the built site as an artifact (no deployment)
+#   preview      verify, then point `preview` at the commit (Cloudflare builds the preview address)
+#   go-live      verify, then point `release` at the commit (Cloudflare builds production) and tag it
+#   rollback     point `release` back at an earlier released commit (a `site-*` tag), verified again
+#   maintenance  turn the hosted editor's maintenance mode on or off (needs the KV token secret)
+#
+# Runs only when started by hand (workflow_dispatch) by someone with write access, and the
+# operations that change the public site run in the `production` environment, which the owner
+# configures to require their approval. Inputs are validated before any use; nothing from them is
+# placed into a shell command unchecked.
+name: Release Control
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: What to do
+        type: choice
+        options: [verify, preview, go-live, rollback, maintenance-on, maintenance-off]
+        default: verify
+      commit:
+        description: Full 40-character commit SHA (verify, preview, go-live), or a site-* tag (rollback). Not used for maintenance.
+        type: string
+        required: false
+      confirm:
+        description: Type the operation's name again to confirm (not needed for verify)
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: sandbox-release-control
+  cancel-in-progress: false
+jobs:
+  check:
+    name: Validate and build
+    if: ${{ !startsWith(inputs.operation, 'maintenance') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Validate inputs
+        id: ref
+        env:
+          OP: ${{ inputs.operation }}
+          REF: ${{ inputs.commit }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -eu
+          if [ "$OP" != verify ] && [ "$CONFIRM" != "$OP" ]; then echo "::error::Type '$OP' in the confirm field."; exit 1; fi
+          if [ "$OP" = rollback ]; then
+            printf '%s' "$REF" | grep -Eq '^site-[0-9]{8}-[0-9]{6}-[0-9a-f]{12}$' || { echo "::error::Rollback needs a site-YYYYMMDD-HHMMSS-<sha12> tag."; exit 1; }
+          else
+            printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::Give the full 40-character commit SHA."; exit 1; }
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit is on main (or, for a rollback, was released before)
+        id: sha
+        env:
+          OP: ${{ inputs.operation }}
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          set -eu
+          git fetch --tags --quiet origin
+          if [ "$OP" = rollback ]; then SHA=$(git rev-parse --verify "refs/tags/$REF^{commit}"); else SHA=$(git rev-parse --verify "$REF^{commit}"); fi
+          git merge-base --is-ancestor "$SHA" origin/main || { echo "::error::$SHA is not on main."; exit 1; }
+          git checkout --quiet --detach "$SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "Commit: $SHA $(git log -1 --format=%s)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Build as production
+        env:
+          SANDBOX_DEPLOY: production
+          SANDBOX_SITE_URL: ${{ vars.SANDBOX_SITE_URL }}
+          SANDBOX_COMMIT: ${{ steps.sha.outputs.sha }}
+        run: npm run build
+      - name: Audit the built site
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: node tools/site/audit-dist.mjs dist --commit="$SHA" ${{ vars.SANDBOX_SITE_URL && '--production' || '' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sandbox-site-${{ steps.sha.outputs.sha }}
+          path: dist
+          retention-days: 90
+
+  publish:
+    name: Move the deployment branch
+    needs: check
+    if: ${{ inputs.operation == 'preview' || inputs.operation == 'go-live' || inputs.operation == 'rollback' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.operation == 'preview' && 'preview' || 'production' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Point the branch at the verified commit
+        env:
+          OP: ${{ inputs.operation }}
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          set -eu
+          printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'
+          BRANCH=release
+          [ "$OP" = preview ] && BRANCH=preview
+          # The rollback tag exists before production moves, so no release is ever without one.
+          if [ "$OP" = go-live ]; then
+            TAG="site-$(date -u +%Y%m%d-%H%M%S)-$(printf '%s' "$SHA" | cut -c1-12)"
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/$TAG"
+            echo "Tagged $TAG: give it to a later rollback." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          git push --force origin "$SHA:refs/heads/$BRANCH"
+          echo "$BRANCH now points at $SHA; Cloudflare Pages builds it (check its dashboard)." >> "$GITHUB_STEP_SUMMARY"
+
+  maintenance:
+    name: Maintenance mode
+    if: ${{ startsWith(inputs.operation, 'maintenance') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - name: Set the mode in Cloudflare KV
+        env:
+          OP: ${{ inputs.operation }}
+          CONFIRM: ${{ inputs.confirm }}
+          TOKEN: ${{ secrets.CLOUDFLARE_KV_TOKEN }}
+          ACCOUNT: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          NAMESPACE: ${{ vars.SANDBOX_KV_NAMESPACE_ID }}
+          SITE: ${{ vars.SANDBOX_SITE_URL }}
+        run: |
+          set -eu
+          [ "$CONFIRM" = "$OP" ] || { echo "::error::Type '$OP' in the confirm field."; exit 1; }
+          if [ -z "$TOKEN" ] || [ -z "$ACCOUNT" ] || [ -z "$NAMESPACE" ]; then
+            echo "::error::Not configured: set the CLOUDFLARE_KV_TOKEN secret and the CLOUDFLARE_ACCOUNT_ID and SANDBOX_KV_NAMESPACE_ID variables (docs/release.md), or change the key in the Cloudflare dashboard."
+            exit 1
+          fi
+          printf '%s' "$ACCOUNT$NAMESPACE" | grep -Eq '^[0-9a-f]{64}$' || { echo "::error::The account and namespace ids must be 32 hexadecimal characters each."; exit 1; }
+          MODE=live
+          [ "$OP" = maintenance-on ] && MODE=maintenance
+          curl -fsS -X PUT "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT/storage/kv/namespaces/$NAMESPACE/values/mode" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: text/plain" --data "$MODE" > /dev/null
+          echo "Editor mode set to $MODE (takes effect within about a minute)." >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$SITE" ]; then
+            SITE="${SITE%/}/"
+            sleep 75
+            curl -s -o /dev/null -w "GET ${SITE}editor/ -> %{http_code}\n" "${SITE}editor/" | tee -a "$GITHUB_STEP_SUMMARY"
+            curl -s "${SITE}api/status" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

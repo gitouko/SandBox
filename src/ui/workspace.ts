@@ -7,7 +7,14 @@ import { ProjectFileError } from '../core/projectFile.ts';
 import { store } from '../persist/store.ts';
 import { promptName } from './trackUi.ts';
 import { cycleTakes } from '../core/edit.ts';
-import { FACTORY_LAYOUTS, MAX_LAYOUTS, deleteLayout, loadLayouts, saveLayout, userLayouts, type SideTab, type WindowLayout } from './layouts.ts';
+import { FACTORY_LAYOUTS, MAX_LAYOUTS, deleteLayout, saveLayout, userLayouts, type SideTab, type WindowLayout } from './layouts.ts';
+import { openSettings, type SettingsHost } from './settingsWindow.ts';
+import { openWelcome, type WelcomeHost } from './welcome.ts';
+import { openHelp } from './helpWindow.ts';
+import { feedbackDialog } from './feedback.ts';
+import { brandUrl } from './brand.ts';
+import { onStoredElsewhere, type RecoveryEntry } from '../persist/store.ts';
+import type { SettingsGroup } from '../persist/prefs.ts';
 import { TimelineBar } from './timelineBar.ts';
 import { RIPPLE_SCOPES } from '../core/ripple.ts';
 import { aboutDialog, eventPropertiesDialog, exportDialog, mediaGroupPropertiesDialog, mediaPropertiesDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
@@ -33,7 +40,10 @@ import { PreviewView } from './preview.ts';
 import { MasterPanel } from './masterPanel.ts';
 import { TimelineView } from './timeline.ts';
 
-interface RecentEntry { name: string; handle: FileSystemFileHandle; at: number }
+export interface RecentEntry { name: string; handle: FileSystemFileHandle; at: number }
+
+/** What main.ts read from storage before building the workspace. */
+export interface WorkspaceStart { layout?: { side?: number; upper?: number } | null; recent?: unknown }
 /** Entries in File › Recent Projects. */
 const MAX_RECENT = 15;
 
@@ -58,7 +68,7 @@ export class Workspace {
   private tabs: Record<'media' | ComponentType, HTMLButtonElement>;
   private readonly app: App;
 
-  constructor(app: App) {
+  constructor(app: App, start: WorkspaceStart = {}) {
     this.app = app;
     this.timeline = new TimelineView(app);
     this.preview = new PreviewView(app);
@@ -192,11 +202,14 @@ export class Workspace {
       ]],
       ['Options', () => {
         const pr = app.prefs;
+        const settingsItem: MenuItem = { label: 'Settings & Configurations…', key: 'Ctrl+,', run: () => this.settings() };
         const flip = (k: 'quantize' | 'snapping' | 'snapGrid' | 'snapMarkers' | 'snapAllEvents' | 'audioOnlyFree' | 'metronome' | 'metronomeAccent' | 'livePreview') => () => app.setPref(k, !pr[k]);
         const s = app.project.settings;
         const grid = gridOf(s);
         const ruler = rulerOf(s);
         return [
+          settingsItem,
+          null,
           { label: 'Quantize to Frames', key: 'Alt+F8', checked: pr.quantize, run: flip('quantize') },
           { label: 'Free Audio-Only Edits (no frame quantizing)', checked: pr.audioOnlyFree, run: flip('audioOnlyFree'), title: 'Audio-only moves, trims and fades land on samples even with Quantize to Frames on' },
           null,
@@ -241,7 +254,11 @@ export class Workspace {
         ];
       }],
       ['Help', () => [
+        { label: 'Help & Introduction', key: 'F1', run: () => openHelp() },
+        { label: 'Welcome', run: () => this.welcome() },
         { label: 'Keyboard Shortcuts', key: '?', run: () => shortcutsDialog() },
+        null,
+        { label: 'Report a Bug or Send Feedback…', run: () => feedbackDialog(app) },
         { label: 'About SandBox', run: () => aboutDialog() },
       ]],
     ];
@@ -280,7 +297,11 @@ export class Workspace {
       // Snapping and automatic crossfades are on the timeline toolbar, as in VEGAS.
       this.toggles.quantize, this.toggles.metronome,
       h('span', { class: 'sep' }),
-      h('button', { class: 'render-btn', type: 'button', title: 'Render the project to a video file (Ctrl+M)', onclick: () => exportDialog(app) }, icon('render', 16), 'Render'),
+      h('button', { class: 'render-btn', type: 'button', title: 'Render the project to a video file (Ctrl+M)', onclick: () => exportDialog(app) }, icon('render', 16), h('span', { class: 'render-label' }, 'Render')),
+      h('span', { class: 'sep' }),
+      iconButton('speaker', 'Master Bus', () => this.togglePane('master-open'), { class: 'icon-btn narrow-only' }),
+      iconButton('properties', 'Settings & Configurations (Ctrl+,)', () => this.settings()),
+      iconButton('help', 'Help (F1)', () => openHelp()),
     );
 
     const tab = (key: 'media' | ComponentType, label: string) => h('button', { class: `tab${key === 'media' ? ' on' : ''}`, role: 'tab', type: 'button', onclick: () => this.showTab(key) }, label);
@@ -306,7 +327,13 @@ export class Workspace {
     this.bar = new TimelineBar(app, this.timeline.zoomBar, { toggleCrossfades: () => this.toggleCrossfades(), trim: (edge) => app.trimToCursor(edge) });
     const timelineSection = h('section', { class: 'timeline-panel panel', 'aria-label': 'Timeline' }, this.timeline.el, this.bar.el);
     this.el = h('div', { class: 'workspace' },
-      h('header', { class: 'topbar' }, h('span', { class: 'brand' }, h('span', { class: 'brand-mark' }), 'SandBox'), menubar, toolbar, h('span', { class: 'spacer' }), this.titleEl),
+      h('header', { class: 'topbar' },
+        // Narrow screens (phones, small tablets): the side and master panes open over the preview.
+        iconButton('menu', 'Media, effects, transitions and generators', () => this.togglePane('side-open'), { class: 'icon-btn narrow-only pane-toggle' }),
+        h('a', { class: 'brand', href: '../', title: 'SandBox home page (opens in a new tab)', target: '_blank', rel: 'noopener' },
+          h('img', { class: 'brand-title', src: brandUrl('title-v1-64.webp'), alt: 'SandBox', width: '100', height: '22' }),
+          h('img', { class: 'brand-icon', src: brandUrl('icon-128.webp'), alt: 'SandBox', width: '22', height: '22' })),
+        menubar, toolbar, h('span', { class: 'spacer' }), this.titleEl),
       upper, hSplit, timelineSection,
       this.notices,
     );
@@ -315,23 +342,95 @@ export class Workspace {
     this.splitter(hSplit, 'y', (v) => this.el.style.setProperty('--upper-height', `${v}px`), () => upper.getBoundingClientRect().height, 200, window.innerHeight - 200);
     // The Master Bus's width is a preference (it grows to the left).
     this.splitter(mSplit, 'x', (v) => this.el.style.setProperty('--master-width', `${-v}px`), () => -this.master.el.getBoundingClientRect().width, -600, -96, (v) => app.setPref('masterWidth', Math.round(-v)));
-    void store.loadPref<{ side?: number; upper?: number }>('layout').then((l) => {
-      if (l?.side) this.el.style.setProperty('--side-width', `${l.side}px`);
-      if (l?.upper) this.el.style.setProperty('--upper-height', `${l.upper}px`);
-    }).catch(() => {});
+    this.setPaneSizes(start.layout ?? {});
 
     window.addEventListener('keydown', (e) => this.key(e));
-    void loadLayouts();
     // The autosave timer may not get to run once the page is going away, so write it now.
     window.addEventListener('beforeunload', (e) => {
-      if (app.dirty) { app.flushAutosave(); e.preventDefault(); }
+      if (app.dirty) { app.flushAutosave(); if (!app.leaving) e.preventDefault(); }
     });
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') app.flushAutosave(); });
+    // A tab closing with nothing unsaved leaves no autosave behind (its project is in its file, or empty).
+    window.addEventListener('pagehide', (e) => { if (!e.persisted && !app.dirty) void store.clearAutosave().catch(() => {}); });
+    // A tap outside an open pane closes it (narrow screens only; on wide ones the classes do nothing).
+    this.el.addEventListener('pointerdown', (e) => {
+      const t = e.target as HTMLElement;
+      if ((this.el.classList.contains('side-open') || this.el.classList.contains('master-open')) && !t.closest('.side, .master, .pane-toggle, .narrow-only, .menu')) this.el.classList.remove('side-open', 'master-open');
+    }, { capture: true });
     document.addEventListener('dragover', (e) => e.preventDefault());
     document.addEventListener('drop', (e) => e.preventDefault());
     app.subscribe(() => this.render());
-    void this.loadRecent();
+    this.recent = validRecent(start.recent);
+    onStoredElsewhere('recentProjects', () => void store.loadPref<unknown>('recentProjects').then((v) => { this.recent = validRecent(v); }).catch(() => {}));
     this.render();
+  }
+
+  /** Opens or closes a pane that lies over the preview on narrow screens (the other one closes). */
+  private togglePane(cls: 'side-open' | 'master-open'): void {
+    const open = !this.el.classList.contains(cls);
+    this.el.classList.remove('side-open', 'master-open');
+    this.el.classList.toggle(cls, open);
+  }
+
+  /** Pane sizes as stored (`layout` preference), and setting them (a restored backup). */
+  paneSizes(): { side?: number; upper?: number } {
+    return { side: parseFloat(this.el.style.getPropertyValue('--side-width')) || undefined, upper: parseFloat(this.el.style.getPropertyValue('--upper-height')) || undefined };
+  }
+
+  setPaneSizes(l: { side?: number; upper?: number }): void {
+    if (l.side) this.el.style.setProperty('--side-width', `${Math.min(700, Math.max(220, l.side))}px`);
+    if (l.upper) this.el.style.setProperty('--upper-height', `${Math.max(120, l.upper)}px`);
+    void store.savePref('layout', this.paneSizes()).catch(() => {});
+  }
+
+  private settingsHost(): SettingsHost {
+    return {
+      applyLayout: (l) => this.applyLayout(l),
+      currentLayout: (name) => this.currentLayout(name),
+      paneSizes: () => this.paneSizes(),
+      setPaneSizes: (l) => this.setPaneSizes(l),
+      projectProperties: () => settingsDialog(this.app),
+      welcome: () => this.welcome(),
+      restore: (r) => this.restore(r),
+      clearRecent: () => { this.recent = []; this.saveRecent(); this.app.notify('Recent projects cleared (the files are not touched).'); },
+      recentCount: () => this.recent.length,
+    };
+  }
+
+  settings(group?: SettingsGroup): void {
+    openSettings(this.app, this.settingsHost(), group);
+  }
+
+  private welcomeHost(): WelcomeHost {
+    return {
+      openProject: (native) => this.open(native),
+      openRecent: (i) => (this.recent[i] ? this.openRecent(this.recent[i]) : Promise.resolve(false)),
+      recentNames: () => this.recent.map((r) => ({ name: r.name, at: r.at })),
+      newProject: () => this.newProject(),
+      restore: (r) => this.restore(r),
+      settings: () => this.settings(),
+      help: () => openHelp(),
+      ready: () => this.pruned,
+    };
+  }
+
+  private pruned: Promise<unknown> = Promise.resolve();
+
+  welcome(): void {
+    openWelcome(this.app, this.welcomeHost());
+  }
+
+  /**
+   * Opens an autosave as the current project (another tab's, or one from before a crash or from an
+   * older SandBox). This tab then keeps it in its own record, and the old record is removed only
+   * after that one was written, so the work is never in no record at all.
+   */
+  async restore(r: RecoveryEntry): Promise<void> {
+    const app = this.app;
+    if (app.dirty && !confirm(`Replace the current project with the autosave of "${r.name}"? Unsaved changes in the current project will be lost.`)) return;
+    const opened = await this.openText(r.json, r.name, null, r.unsaved ?? true);
+    if (!opened) return;
+    if (await app.autosave()) await store.deleteRecovery(r.key).catch(() => {});
   }
 
   private splitter(el: HTMLElement, axis: 'x' | 'y', set: (v: number) => void, current: () => number, min: number, max: number, done?: (v: number) => void): void {
@@ -362,7 +461,7 @@ export class Workspace {
   }
 
   /** The workspace as it is now, as a layout to keep. */
-  private currentLayout(name: string): WindowLayout {
+  currentLayout(name: string): WindowLayout {
     const app = this.app;
     const tab = (Object.entries(this.tabs).find(([, b]) => b.classList.contains('on'))?.[0] ?? 'media') as SideTab;
     return {
@@ -376,9 +475,7 @@ export class Workspace {
     const app = this.app;
     this.el.style.setProperty('--side-width', `${l.side}px`);
     this.el.style.setProperty('--upper-height', `${Math.round(Math.min(window.innerHeight - 200, Math.max(200, l.upper * window.innerHeight)))}px`);
-    app.setPref('masterPanel', l.master);
-    app.setPref('masterWidth', l.masterWidth);
-    app.setPref('audioTrackMeters', l.meters);
+    app.setPrefs({ masterPanel: l.master, masterWidth: l.masterWidth, audioTrackMeters: l.meters });
     this.showTab(l.tab);
     if (l.eventFx) { const f = app.focusEvent(); if (f?.event.type === 'video') this.eventWindow.open(f.event.id); }
     else this.eventWindow.close();
@@ -445,9 +542,11 @@ export class Workspace {
 
   // Files
 
-  private newProject(): void {
-    if (this.app.dirty && !confirm('Start a new project? Unsaved changes in this one will be lost (the last autosave is replaced).')) return;
+  /** True when a new project was started. */
+  private newProject(): boolean {
+    if (this.app.dirty && !confirm('Start a new project? Unsaved changes in this one will be lost (its autosave is removed).')) return false;
     this.app.newProject();
+    return true;
   }
 
   private async importMedia(): Promise<void> {
@@ -507,9 +606,9 @@ export class Workspace {
   }
 
   /** Opens a SandBox project, or (with `native`, or when the chosen file is one) imports a VEGAS project. */
-  async open(native = false): Promise<void> {
+  async open(native = false): Promise<boolean> {
     const app = this.app;
-    if (app.dirty && !confirm('Open another project? Unsaved changes in this one will be lost.')) return;
+    if (app.dirty && !confirm('Open another project? Unsaved changes in this one will be lost.')) return false;
     type Picker = (o: object) => Promise<FileSystemFileHandle[]>;
     const picker = (window as unknown as { showOpenFilePicker?: Picker }).showOpenFilePicker;
     const types = native
@@ -524,14 +623,14 @@ export class Workspace {
       } else {
         file = await new Promise<File | null>((res) => { const i = h('input', { type: 'file', accept: native ? '.veg' : '.sbx,.veg' }); i.addEventListener('change', () => res(i.files?.[0] ?? null)); i.click(); });
       }
-    } catch { return; }
-    if (!file) return;
-    if (/\.veg$/i.test(file.name)) { await this.importNative(file); return; }
-    await this.openText(await file.text(), file.name, handle);
+    } catch { return false; }
+    if (!file) return false;
+    if (/\.veg$/i.test(file.name)) return this.importNative(file);
+    return this.openText(await file.text(), file.name, handle);
   }
 
   /** Imports a VEGAS project; a file that cannot be read leaves the current project as it is. */
-  async importNative(file: File): Promise<void> {
+  async importNative(file: File): Promise<boolean> {
     const app = this.app;
     const notice = app.notify(`Reading ${file.name}…`);
     let report;
@@ -543,27 +642,28 @@ export class Workspace {
       app.dismiss(notice);
       const msg = e instanceof VegFormatError || e instanceof ProjectFileError ? e.message : `${(e as Error).message || (e as Error).name}`;
       app.notify(`Could not import ${file.name}: ${msg} The current project was not changed.`, 'error');
-      return;
+      return false;
     }
     app.dismiss(notice);
     this.timeline.fit();
     app.player.requestRender();
     importReportDialog(app, report);
+    return true;
   }
 
-  async openText(text: string, name: string, handle: FileSystemFileHandle | null = null, unsaved = false): Promise<void> {
+  async openText(text: string, name: string, handle: FileSystemFileHandle | null = null, unsaved = false): Promise<boolean> {
     const app = this.app;
     try {
       app.load(text, name, unsaved);
     } catch (e) {
       app.notify(e instanceof ProjectFileError ? e.message : `Could not open ${name}: ${(e as Error).message}`, 'error');
-      return;
+      return false;
     }
     app.fileHandle = handle;
     void this.remember(handle, name);
     const session = app.session;
     await app.reconnectStoredHandles(false);
-    if (session !== app.session) return;
+    if (session !== app.session) return true;
     this.timeline.fit();
     const missing = app.missingAssets().length;
     if (missing) {
@@ -573,21 +673,27 @@ export class Workspace {
       ]);
     }
     app.player.requestRender();
+    return true;
   }
 
-  /** Offers the autosaved session at startup. */
-  async offerRecovery(): Promise<void> {
-    let rec;
-    try { rec = await store.loadAutosave(); } catch { return; }
+  /**
+   * At startup: the Welcome window (which lists recoverable work first), or, when the person turned
+   * it off, a notice offering the newest autosave that no open tab owns. Nothing is discarded unasked.
+   */
+  async startup(showWelcome: boolean): Promise<void> {
+    // Autosaves of closed tabs whose projects were saved to their files hold nothing to recover; the
+    // Welcome window opens at once and lists what is left once they are gone.
+    this.pruned = store.pruneRecovery().catch(() => 0);
+    if (showWelcome) { this.welcome(); return; }
+    await this.pruned;
+    let list: RecoveryEntry[] = [];
+    try { list = (await store.listRecovery()).filter((r) => !r.live); } catch { return; }
+    const rec = list[0];
     if (!rec) return;
     const when = new Date(rec.savedAt).toLocaleString();
-    const id = this.app.notify(`Restore the autosaved session from ${when}?`, 'info', [
-      { label: 'Restore', run: () => {
-        if (this.app.dirty && !confirm('Replace the current project with the autosaved session? Unsaved changes in the current project will be lost.')) return;
-        this.app.dismiss(id);
-        void this.openText(rec.json, rec.name, null, rec.unsaved ?? true);
-      } },
-      { label: 'Discard', run: () => { this.app.dismiss(id); void store.clearAutosave(); } },
+    const id = this.app.notify(`Restore "${rec.name}", autosaved ${when}${list.length > 1 ? ` (${list.length - 1} more in Help › Welcome)` : ''}?`, 'info', [
+      { label: 'Restore', run: () => { this.app.dismiss(id); void this.restore(rec); } },
+      { label: 'Later', run: () => this.app.dismiss(id) },
     ]);
   }
 
@@ -692,11 +798,6 @@ export class Workspace {
 
   private recent: RecentEntry[] = [];
 
-  private async loadRecent(): Promise<void> {
-    try { this.recent = (await store.loadPref<RecentEntry[]>('recentProjects')) ?? []; } catch { this.recent = []; }
-    this.recent = this.recent.filter((r) => r && typeof r.name === 'string' && r.handle).slice(0, MAX_RECENT);
-  }
-
   private saveRecent(): void {
     void store.savePref('recentProjects', this.recent).catch(() => {});
   }
@@ -723,23 +824,24 @@ export class Workspace {
   }
 
   /** Opens a recent project: asks for permission again if the browser needs it; a file that moved or vanished can be removed from the list. */
-  private async openRecent(r: RecentEntry): Promise<void> {
+  private async openRecent(r: RecentEntry): Promise<boolean> {
     const app = this.app;
-    if (app.dirty && !confirm('Open another project? Unsaved changes in this one will be lost.')) return;
+    if (app.dirty && !confirm('Open another project? Unsaved changes in this one will be lost.')) return false;
     type Perm = { queryPermission(o: object): Promise<PermissionState>; requestPermission(o: object): Promise<PermissionState> };
     try {
       const h2 = r.handle as unknown as Perm;
       let state = await h2.queryPermission({ mode: 'readwrite' });
       if (state !== 'granted') state = await h2.requestPermission({ mode: 'readwrite' });
-      if (state !== 'granted') { app.notify(`${r.name}: permission to open it was not given.`, 'warn'); return; }
+      if (state !== 'granted') { app.notify(`${r.name}: permission to open it was not given.`, 'warn'); return false; }
       const file = await r.handle.getFile();
-      await this.openText(await file.text(), file.name, r.handle);
+      return await this.openText(await file.text(), file.name, r.handle);
     } catch (e) {
       const gone = (e as DOMException).name === 'NotFoundError';
       const id = app.notify(gone ? `${r.name} is no longer where it was (moved, renamed or deleted).` : `Could not open ${r.name}: ${(e as Error).message}`, 'warn', [
         { label: 'Remove from list', run: () => { app.dismiss(id); this.recent = this.recent.filter((x) => x !== r); this.saveRecent(); } },
         { label: 'Open…', run: () => { app.dismiss(id); void this.open(); } },
       ]);
+      return false;
     }
   }
 
@@ -854,6 +956,8 @@ export class Workspace {
       if (l) { run(() => this.applyLayout(l)); return; }
     }
     if (ctrl && (k === 'ArrowLeft' || k === 'ArrowRight')) { run(() => this.jumpMarker(k === 'ArrowLeft' ? -1 : 1)); return; }
+    if (k === 'F1') { run(() => openHelp()); return; }
+    if (ctrl && !e.altKey && k === ',') { run(() => this.settings()); return; }
     if (ctrl) {
       const lower = k.toLowerCase();
       if (lower === 'z' && !e.shiftKey) run(() => app.undo());
@@ -901,4 +1005,9 @@ export class Workspace {
         break;
     }
   }
+}
+
+/** Recent projects as stored: entries with a name and a file handle (browsers without handles keep none). */
+function validRecent(v: unknown): RecentEntry[] {
+  return (Array.isArray(v) ? v : []).filter((r): r is RecentEntry => !!r && typeof r.name === 'string' && !!r.handle && typeof r.at === 'number').slice(0, MAX_RECENT);
 }

@@ -21,6 +21,7 @@
  * decoded fails the render with a message naming it.
  */
 
+import { TAB_ID, liveTabs } from '../persist/store.ts';
 import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, FlacOutputFormat, Mp4OutputFormat, Output, StreamTarget, WavOutputFormat, WebMOutputFormat, canEncodeAudio, canEncodeVideo, type StreamTargetChunk, type Target } from 'mediabunny';
 import type { Project } from '../core/model.ts';
 import { VEGAS_AAC_LEAD, projectEnd } from '../core/model.ts';
@@ -255,6 +256,55 @@ export async function pickExportFile(container: Container, suggestedName: string
   const handle = await picker({ suggestedName, types: [{ description: type.description, accept: { [type.mime]: [type.ext] } }] });
   const previousSize = (await handle.getFile()).size;
   return { handle, writable: await handle.createWritable(), previousSize };
+}
+
+/**
+ * A render's temporary file (0.3.0) for browsers that cannot write to a file the person chooses
+ * (Firefox, Safari, phones): the origin private file system, on disk, so a long render is not held
+ * in memory. It is downloaded when finished and removed later (`cleanTempExports`), never shown in
+ * the person's folders.
+ */
+export interface TempExport { handle: FileSystemFileHandle; writable: FileSystemWritableFileStream; name: string; remove: () => Promise<void> }
+
+const TEMP_PREFIX = 'sandbox-render-';
+
+export async function tempExportFile(ext: string): Promise<TempExport | null> {
+  try {
+    const root = await navigator.storage?.getDirectory?.();
+    if (!root) return null;
+    const name = `${TEMP_PREFIX}${TAB_ID}-${Date.now()}.${ext}`;
+    const handle = await root.getFileHandle(name, { create: true });
+    const remove = () => root.removeEntry(name).catch(() => {});
+    if (typeof (handle as FileSystemFileHandle & { createWritable?: unknown }).createWritable !== 'function') { await remove(); return null; }
+    return { handle, writable: await handle.createWritable(), name, remove };
+  } catch {
+    return null;
+  }
+}
+
+/** Removes temporary renders of tabs that are gone, and this tab's own except `keep` (the one still downloading). */
+export async function cleanTempExports(keep?: string): Promise<void> {
+  try {
+    const root = await navigator.storage?.getDirectory?.();
+    if (!root) return;
+    const live = await liveTabs();
+    const names: string[] = [];
+    for await (const name of (root as FileSystemDirectoryHandle & { keys(): AsyncIterable<string> }).keys()) if (name.startsWith(TEMP_PREFIX)) names.push(name);
+    for (const name of names) {
+      if (name === keep) continue;
+      const tab = name.slice(TEMP_PREFIX.length).replace(/-\d+\.\w+$/, '');
+      // Another open tab's file may be its render in progress; without the browser's lock list only this tab's own are removed.
+      if (tab !== TAB_ID && (!live || live.has(tab))) continue;
+      await root.removeEntry(name).catch(() => {});
+    }
+  } catch { /* nothing to clean, or no file system here */ }
+}
+
+/** About how many bytes a render will be (bit rates times length; WAV exactly), for the storage and memory notes. */
+export function estimateBytes(plan: Pick<ExportPlan, 'container' | 'videoCodec' | 'audioCodec' | 'videoBitrate' | 'audioBitrate'>, seconds: number, sampleRate: number): number {
+  if (plan.container === 'wav') return Math.round(seconds * sampleRate * 2 * (plan.audioCodec === 'pcm-s24' ? 3 : plan.audioCodec === 'pcm-f32' ? 4 : 2)) + 44;
+  if (plan.container === 'flac') return Math.round(seconds * sampleRate * 2 * 2 * 0.6);
+  return Math.round(((plan.videoCodec ? plan.videoBitrate : 0) + (plan.audioCodec ? plan.audioBitrate : 0)) * seconds / 8 * 1.02);
 }
 
 const inRange = (e: { start: Ticks; length: Ticks }, range?: [Ticks, Ticks] | null) => !range || (e.start < range[1] && e.start + e.length > range[0]);

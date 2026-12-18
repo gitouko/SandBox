@@ -10,6 +10,7 @@
  * ever has it.
  */
 
+import { theme } from './theme.ts';
 import type { App, PreviewQuality } from '../app.ts';
 import type { Project, VideoEvent } from '../core/model.ts';
 import { animTime, eventEnd, findEvent, projectEnd, sourceSize } from '../core/model.ts';
@@ -383,7 +384,7 @@ export class PreviewView {
       g.stroke();
     }
     if (app.prefs.previewSafeAreas) {
-      for (const [share, color] of [[0.9, 'rgba(118, 157, 220, 0.8)'], [0.8, 'rgba(224, 184, 76, 0.8)']] as const) {
+      for (const [share, color] of [[0.9, theme.tint(0.8)], [0.8, 'rgba(224, 184, 76, 0.8)']] as const) {
         g.strokeStyle = color;
         g.strokeRect(Math.round((w * (1 - share)) / 2) + 0.5, Math.round((hh * (1 - share)) / 2) + 0.5, Math.round(w * share), Math.round(hh * share));
       }
@@ -411,7 +412,7 @@ export class PreviewView {
     if (pip) { this.drawPip(g, pip); return; }
     const geo = this.geometry();
     if (!geo) return;
-    g.strokeStyle = '#769ddc';
+    g.strokeStyle = theme.ink;
     g.lineWidth = 1.5;
     g.beginPath();
     geo.corners.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));

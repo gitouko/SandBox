@@ -1,0 +1,31 @@
+name: Bug report
+description: Something in SandBox does not work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+      description: Step by step, from opening SandBox.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened instead
+    validations:
+      required: true
+  - type: dropdown
+    id: again
+    attributes:
+      label: Does it happen again?
+      options: [Every time, Sometimes, Only once so far]
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: In SandBox, Help › Report a Bug or Send Feedback › Copy diagnostics. Read them first; remove anything you do not want to share.
+      render: text
+  - type: markdown
+    attributes:
+      value: Everything here is public. Attach projects or media only if you are happy for anyone to see them.

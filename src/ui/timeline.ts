@@ -4,6 +4,8 @@
  * each recomputed from the state at drag start so one drag is one undo step.
  */
 
+import { theme } from './theme.ts';
+import { longPressedAt } from './touch.ts';
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
 import { AUDIO_CHANNELS, animTime, entryName, eventEnd, findEvent, eventLoopPeriod, markerEnd, minEventLength, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
@@ -41,6 +43,8 @@ const MARKER_BAR = 16;
 const RULER = 44;
 const RULER_TOP = MARKER_BAR;
 const EDGE = 6;
+/** Event edges are this wide for a finger (0.3.0). */
+const TOUCH_EDGE = 16;
 /** Height of an event's head strip (its name and buttons). */
 const EVENT_HEAD = 15;
 const SNAP_PX = 8;
@@ -101,7 +105,10 @@ const C = {
   ruler: '#24272b',
   text: '#e5e7ea',
   dim: '#9aa1ab',
-  accent: '#769ddc',
+  /** The accent as lines and marks on the dark rows (Settings › Appearance). */
+  get accent() { return theme.ink; },
+  /** The accent as a fill (the selected event's label bar, active event buttons). */
+  get fill() { return theme.fill; },
   video: '#35507a',
   videoHead: '#46699e',
   text_: '#5a4c7c',
@@ -275,11 +282,12 @@ export class TimelineView {
       this.hTrack,
     );
     new ResizeObserver(() => this.draw()).observe(this.canvas);
-    this.canvas.addEventListener('pointerdown', (e) => this.pointerDown(e));
-    this.canvas.addEventListener('pointermove', (e) => this.pointerMove(e));
-    this.canvas.addEventListener('pointerup', (e) => this.pointerUp(e));
-    this.canvas.addEventListener('pointercancel', () => this.cancelDrag());
-    this.canvas.addEventListener('dblclick', (e) => this.doubleClick(e));
+    // Touch first (0.3.0): fingers pan and pinch where a mouse would draw a selection band.
+    this.canvas.addEventListener('pointerdown', (e) => { if (!this.touchDown(e)) this.pointerDown(e); });
+    this.canvas.addEventListener('pointermove', (e) => { if (!this.touchMove(e)) this.pointerMove(e); });
+    this.canvas.addEventListener('pointerup', (e) => { if (!this.touchUp(e)) this.pointerUp(e); });
+    this.canvas.addEventListener('pointercancel', (e) => { if (!this.touchUp(e)) this.cancelDrag(); });
+    this.canvas.addEventListener('dblclick', (e) => { if (performance.now() - this.lastDoubleTap > 500) this.doubleClick(e); });
     this.canvas.addEventListener('contextmenu', (e) => this.contextMenu(e));
     this.canvas.addEventListener('wheel', (e) => this.wheel(e), { passive: false });
     this.canvas.addEventListener('dragover', (e) => this.dragOver(e));
@@ -354,7 +362,7 @@ export class TimelineView {
       const x1 = this.x(eventEnd(e));
       if (x < x0 - 1 || x > x1 + 1) continue;
       const w = x1 - x0;
-      const edge = Math.min(EDGE, w / 3);
+      const edge = Math.min(this.coarse ? TOUCH_EDGE : EDGE, w / 3);
       const zone = x - x0 <= edge ? 'start' : x1 - x <= edge ? 'end' : 'body';
       return { event: e, track: row.track, zone };
     }
@@ -628,6 +636,106 @@ export class TimelineView {
     if (!anchor) app.selectionAnchor = { trackIndex, start: t0, end: t1 };
   }
 
+  /** The last pointer was a finger: edges are easier to catch. */
+  private coarse = false;
+  private touches = new Map<number, { x: number; y: number }>();
+  private touchGesture: { kind: 'pan'; x0: number; y0: number; t0: Ticks; s0: number; tap: Id | null; at: number } | { kind: 'pinch'; dist: number; mid: [number, number] } | { kind: 'wait' } | null = null;
+  private lastTap: { at: number; x: number; y: number } | null = null;
+  private lastDoubleTap = 0;
+
+  /**
+   * A finger on the timeline: one finger on empty rows, or on an event that is not selected, pans
+   * (a tap selects the event, as a click does); on a selected event or a handle it edits as a mouse
+   * does. Two fingers pinch to zoom and pan; a double tap acts as a double-click. So a finger moving
+   * across a full timeline scrolls it instead of dragging whatever it touched first. True when the
+   * touch layer took the event.
+   */
+  private touchDown(e: PointerEvent): boolean {
+    this.coarse = e.pointerType === 'touch' || e.pointerType === 'pen';
+    if (e.pointerType !== 'touch') return false;
+    const [x, y] = this.local(e);
+    this.touches.set(e.pointerId, { x, y });
+    if (this.touches.size === 2) {
+      // The second finger turns whatever the first began into a pinch; the first's edit is undone.
+      this.cancelDrag();
+      const [a, b] = [...this.touches.values()];
+      this.touchGesture = { kind: 'pinch', dist: Math.hypot(a.x - b.x, a.y - b.y), mid: [(a.x + b.x) / 2, (a.y + b.y) / 2] };
+      this.canvas.setPointerCapture(e.pointerId);
+      return true;
+    }
+    if (this.touches.size > 2) return true;
+    const now = performance.now();
+    const tap = this.lastTap;
+    if (tap && now - tap.at < 350 && Math.hypot(tap.x - x, tap.y - y) < 24) {
+      this.lastTap = null;
+      this.lastDoubleTap = now;
+      this.doubleClick(new MouseEvent('dblclick', { clientX: e.clientX, clientY: e.clientY }));
+      this.touchGesture = { kind: 'wait' };
+      return true;
+    }
+    this.lastTap = { at: now, x, y };
+    const hit = y >= RULER ? this.hit(x, y) : null;
+    const handle = !!this.fadeAt(x, y) || this.velocityAt(x, y)?.point !== undefined || this.envAt(x, y)?.point !== undefined || !!this.levelAt(x, y) || !!this.buttonAt(x, y);
+    const loose = !!hit && hit.zone === 'body' && !this.app.selection.has(hit.event.id) && !handle;
+    if (y < RULER || handle || (hit && !loose)) return false;
+    this.canvas.setPointerCapture(e.pointerId);
+    this.touchGesture = { kind: 'pan', x0: x, y0: y, t0: this.scrollT, s0: this.scrollY, tap: loose ? hit!.event.id : null, at: performance.now() };
+    return true;
+  }
+
+  private touchMove(e: PointerEvent): boolean {
+    if (e.pointerType !== 'touch' || !this.touches.has(e.pointerId)) return false;
+    const [x, y] = this.local(e);
+    this.touches.set(e.pointerId, { x, y });
+    const g = this.touchGesture;
+    if (!g) return false;
+    if (g.kind === 'pan') {
+      this.scrollT = Math.max(0, g.t0 - (x - g.x0) / this.pxPerTick);
+      const maxY = Math.max(0, this.contentHeight() - (this.canvas.clientHeight - RULER) + 20);
+      this.scrollY = Math.min(maxY, Math.max(0, g.s0 - (y - g.y0)));
+      if (Math.hypot(x - g.x0, y - g.y0) > 10) this.lastTap = null;
+      this.draw();
+    } else if (g.kind === 'pinch' && this.touches.size >= 2) {
+      const [a, b] = [...this.touches.values()];
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      const mid: [number, number] = [(a.x + b.x) / 2, (a.y + b.y) / 2];
+      // Pan by the midpoint's travel, zoom about it by the spread's change.
+      this.scrollT = Math.max(0, this.scrollT - (mid[0] - g.mid[0]) / this.pxPerTick);
+      const maxY = Math.max(0, this.contentHeight() - (this.canvas.clientHeight - RULER) + 20);
+      this.scrollY = Math.min(maxY, Math.max(0, this.scrollY - (mid[1] - g.mid[1])));
+      if (g.dist > 8 && dist > 8) this.zoom(dist / g.dist, mid[0]); else this.draw();
+      this.touchGesture = { kind: 'pinch', dist, mid };
+      this.lastTap = null;
+    }
+    return true;
+  }
+
+  private touchUp(e: PointerEvent): boolean {
+    if (e.pointerType !== 'touch' || !this.touches.has(e.pointerId)) return false;
+    this.touches.delete(e.pointerId);
+    const g = this.touchGesture;
+    if (!this.touches.size) this.touchGesture = null;
+    // A tap on empty rows does what a click there does: clears the selection and moves the cursor.
+    if (g?.kind === 'pan' && !this.touches.size) {
+      const [x, y] = this.local(e);
+      // A finger held still long enough opened a context menu: lifting it is not also a tap.
+      if (e.type === 'pointerup' && Math.hypot(x - g.x0, y - g.y0) < 10 && longPressedAt() < g.at) {
+        if (g.tap) {
+          this.app.select([g.tap]);
+          const row = this.rowAt(y);
+          if (row) this.app.activeTrack = row.track.id;
+        } else {
+          this.app.clearSelection();
+          this.app.selectionAnchor = null;
+        }
+        this.app.seek(this.app.place(Math.max(0, this.t(x))));
+      }
+    }
+    // After a pinch, the finger still down neither pans nor edits until all are lifted.
+    else if (g?.kind === 'pinch') this.touchGesture = { kind: 'wait' };
+    return !!g;
+  }
+
   private pointerDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     this.canvas.focus();
@@ -728,6 +836,7 @@ export class TimelineView {
   }
 
   private pointerMove(e: PointerEvent): void {
+    if (e.pointerType === 'mouse') this.coarse = false;
     const [x, y] = this.local(e);
     const d = this.drag;
     if (!d) {
@@ -2009,7 +2118,7 @@ export class TimelineView {
       g.fillStyle = C.line;
       g.fillRect(0, r.y + r.h - 1, w, 1);
       if (this.dropHint?.trackIndex === r.index) {
-        g.fillStyle = 'rgba(118,157,220,0.12)';
+        g.fillStyle = theme.tint(0.12);
         g.fillRect(0, r.y, w, r.h);
       }
     }
@@ -2026,7 +2135,7 @@ export class TimelineView {
       const sx0 = Math.max(-1, this.x(sel[0]));
       const sx1 = Math.min(w + 1, this.x(sel[1]));
       if (sx1 > sx0) {
-        g.fillStyle = this.app.loopPlayback ? 'rgba(118,157,220,0.13)' : 'rgba(229,231,234,0.07)';
+        g.fillStyle = this.app.loopPlayback ? theme.tint(0.13) : 'rgba(229,231,234,0.07)';
         g.fillRect(sx0, RULER, sx1 - sx0, hgt - RULER);
       }
     }
@@ -2060,7 +2169,7 @@ export class TimelineView {
     if (this.drag?.kind === 'band') {
       const d = this.drag;
       g.strokeStyle = C.accent;
-      g.fillStyle = 'rgba(118,157,220,0.12)';
+      g.fillStyle = theme.tint(0.12);
       const [x, y, bw, bh] = [Math.min(d.x0, d.x1), Math.min(d.y0, d.y1), Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0)];
       g.fillRect(x, y, bw, bh);
       g.strokeRect(x + 0.5, y + 0.5, bw, bh);
@@ -2223,7 +2332,7 @@ export class TimelineView {
       const x0 = this.x(e.start);
       const x1 = this.x(eventEnd(e));
       if (x1 - x0 < 3) {
-        const color = this.app.selection.has(e.id) ? C.accent : eventPalette(track, e.type === 'audio' ? 'audio' : e.source.kind === 'generated' ? 'text' : 'video').head;
+        const color = this.app.selection.has(e.id) ? C.fill : eventPalette(track, e.type === 'audio' ? 'audio' : e.source.kind === 'generated' ? 'text' : 'video').head;
         const a = Math.floor(x0);
         const b = Math.max(a + 1, Math.ceil(x1));
         if (color === runColor && a <= runEnd) runEnd = Math.max(runEnd, b);
@@ -2299,7 +2408,7 @@ export class TimelineView {
     // Missing media keeps its warning color; the track's color stays on its label bar.
     g.fillStyle = missing ? C.missing : pal.body;
     g.fillRect(left, top, right - left, hh);
-    g.fillStyle = selected ? C.accent : pal.head;
+    g.fillStyle = selected ? C.fill : pal.head;
     g.fillRect(left, top, right - left, head);
 
     g.save();
@@ -2318,15 +2427,15 @@ export class TimelineView {
     if ((e.rate ?? 1) !== 1) label = `×${(e.rate ?? 1).toFixed(3).replace(/\.?0+$/, '')}${e.type === 'audio' && e.preservePitch === false ? ' (tape)' : ''}  ${label}`;
     if (e.reverse) label = `◂ reversed  ${label}`;
     if (asset?.loop) label = `${label}  (looping)`;
-    g.fillStyle = selected ? '#10141a' : pal.text;
+    g.fillStyle = selected ? theme.label : pal.text;
     g.font = '11px system-ui, sans-serif';
     const buttons = this.eventButtons(e, top, viewW);
     g.fillText(label, Math.max(x0, 0) + 5, top + 11, Math.max(10, (buttons.length ? buttons[0].x : right) - Math.max(x0, 0) - 8));
     for (const b of buttons) {
       const on = b.which === 'fx' ? (e.type === 'video' ? e.effects.some((fx) => !fx.bypass) : !!e.effects?.some((fx) => !fx.bypass)) : e.type === 'video' && e.panCrop.keys.length > 1;
-      g.fillStyle = on ? C.accent : 'rgba(16,20,26,0.55)';
+      g.fillStyle = on ? C.fill : 'rgba(16,20,26,0.55)';
       g.fillRect(b.x, b.y, b.w, b.h);
-      g.fillStyle = on ? '#10141a' : C.text;
+      g.fillStyle = on ? theme.label : C.text;
       g.font = 'bold 9px system-ui, sans-serif';
       g.fillText(b.which === 'fx' ? 'fx' : 'PC', b.x + (b.which === 'fx' ? 4 : 2.5), b.y + 10);
     }

@@ -401,3 +401,63 @@ With `settings.videoLevels = 'studio'` the PLACE shader brings a decoded video t
 - **Subclips** (`EventBase.subclip`, `Take.subclip`; format 14): an event that plays a VEGAS subclip does not repeat looping media. `eventPictureTime` gives the media time of its picture or null (no layer: nothing drawn) before the file and past its picture's end; `eventLoopPeriod` and `eventSoundPeriod` give 0 for it, so the mixer, pitch runs, Event FX units, waveforms and loop marks read the file as it is and hear silence past its end. Events without the mark take exactly the paths they took before.
 - **Picture places near a frame**: the importer aligns a picture event's take offset (plain, subclip, reversed, other takes) onto a project frame within `EDGE_UNITS`, as it does the event's edges; sound keeps its place to the tick. Re-evaluate's `places` part does the same for earlier imports by setting the source clock only (`sourceStart`), so keyframes keep their animation times; every piece of a split moves by the shift its native take gives, so chains stay chains, and the timing part accepts either import's animation clock.
 - **Rendered AAC states its start** (`leadInFor`, `ExportPlan.leadIn`): the export feeds the encoder silence at timestamps before zero, as much as makes `VEGAS_AAC_LEAD` together with what the browser's encoder puts first (`encoderPriming`, measured once as Mediabunny measures it), and Mediabunny writes the edit list that cuts it all off. A reader that honours edit lists starts at the project's first sample; one that skips VEGAS's 2112 samples regardless finds the same sample. Other codecs (Opus, FLAC, PCM) are unchanged. On import, a stated start (first timestamp before zero) is honoured as it is and only AAC that states nothing gets the 2112 samples (`bindAsset`), as since 0.2.6.
+
+## The site, settings and launch (0.3.0)
+
+**Pages.** The build has two entry pages: `index.html` (the public homepage: static, no editor code,
+readable in any browser) and `editor/index.html` (the editor). `site/plugin.ts` adds the help pages
+(`/help/`, `/help/<chapter>/`) rendered from the owner's `help/*.md`, the head tags (canonical address
+and social preview in production builds only, `noindex` elsewhere), `robots.txt`, `sitemap.xml` and
+`version.json`. The production address comes from `SANDBOX_SITE_URL`; nothing invents it. Asset URLs
+stay relative (`base: './'`), so the build works under any path; the editor reaches the site's shared
+files with `../`. IndexedDB is per origin, so moving the editor from `/` to `/editor/` keeps 0.2.8's
+stored settings, presets and autosave.
+
+**Startup.** `main.ts` reads every stored setting (`prefs`, track and new-project defaults, pane sizes,
+layouts, recent projects) before building anything, applies the appearance, checks the required
+capabilities (`capabilities.ts`: measured, never guessed from the browser's name), and only then
+builds `App` and the workspace. Before 0.3.0 preferences arrived asynchronously after the workspace
+was up, so a change made in the first moments could be overwritten by the stored value, and the
+first `setPref` could store defaults over the stored record.
+
+**Preferences** (`persist/prefs.ts`) are one schema: each has a default, a validator and a Settings
+entry (`PREF_META`, with its group, reach: interface, editing, monitor or output, and where else it
+is set). Records carry `schema` (2 since 0.3.0; 0.2.8's have none and read unchanged); keys a newer
+version wrote are kept and written back. `App.setPrefs` stores, broadcasts to other tabs and applies
+side effects in one place, so the menus, toolbars, keys and the Settings window are views of the same
+values. Configurations that already existed (window layouts, render setups, new-project and track
+defaults, presets) keep their own stores; `persist/config.ts` writes any chosen subset to a
+versioned backup file and reads one back scope by scope with the same validation, merging named
+lists or replacing them. Settings profiles are named snapshots of the application settings.
+
+**Appearance** (`ui/color.ts`, `ui/theme.ts`): the chosen accent becomes a fill, the text on that fill
+(whichever of near-black and white contrasts more), and an "ink" lightened until it reaches 3:1
+against the panels, so no choice can make focus or selection invisible. CSS reads custom properties;
+canvases read `theme`. The default accent reproduces the earlier colors exactly. The compositor
+never reads either: pictures, snapshots and renders cannot change with the interface's colors.
+Control size (compact or touch) is a `data-density` attribute; automatic picks touch when the only
+pointer is coarse.
+
+**Autosave per tab** (`persist/store.ts`): each page writes `tab:<uuid>` and holds a Web Lock named
+after it. Another page lists the records whose lock is not held as recoverable (0.2.8's single
+`current` record included). Restoring opens the record, writes this tab's own autosave, and only
+then deletes the old record. Before 0.3.0 two tabs wrote the same record, and starting to edit while
+the "restore?" notice was showing replaced the work it offered.
+
+**Touch.** One app and one model: the narrow layout (phones, small windows) stacks the preview over
+the timeline and opens the side pane and the Master Bus over the preview; floating windows and
+dialogs fill the screen. On the timeline a finger pans over empty rows and unselected events (a tap
+selects, as a click does), edits selected events and handles as a mouse does, pinches to zoom, and
+double-taps as a double-click; a long press anywhere opens the context menu (`ui/touch.ts`).
+
+**Renders without a save picker** (Firefox, Safari, phones) stream into a temporary file in the
+origin private file system and are downloaded from it when finished, instead of being held in memory
+(Mediabunny's `BufferTarget`); the file is removed at the next render or start (files of tabs still
+open are left alone). Where the browser has no such file system, the render is held in memory as
+before, and the Render window says so with the expected size.
+
+**Hosting** (`docs/release.md`): Cloudflare Pages builds the `release` branch as production and the
+`preview` branch as a private preview; the Release Control workflow is the only thing that moves them,
+for verified commits of `main`. `functions/_middleware.js` runs only for `/editor` and `/api/status`:
+maintenance mode (HTTP 503 with `Retry-After`, read from a KV key so it changes without a deployment)
+and the page headers, which Cloudflare's `_headers` file does not apply to Function responses.

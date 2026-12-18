@@ -3,13 +3,63 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="SandBox: a free, open-source video editor that runs in your browser. Your media stays on your computer." />
     <meta name="color-scheme" content="dark" />
-    <title>SandBox</title>
-    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <meta name="theme-color" content="#191b1e" />
+    <title>SandBox: Free Browser Video Editor with VEGAS Project Import</title>
+    <meta name="description" content="SandBox is a free, open-source video editor that runs in the browser. It opens VEGAS Pro projects, is made for YTP, YTPMV and any creative editing, and keeps your media on your device." />
+    <!--sandbox:head-->
+    <link rel="icon" href="brand/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="icon" href="brand/favicon-48.png" sizes="48x48" type="image/png" />
+    <link rel="apple-touch-icon" href="brand/apple-touch-icon.png" />
+    <link rel="stylesheet" href="site.css" />
   </head>
-  <body>
-    <noscript>SandBox needs JavaScript to run.</noscript>
-    <script type="module" src="./src/main.ts"></script>
+  <body class="home">
+    <header class="site-header">
+      <a class="site-brand" href="./"><img src="brand/title-v1-64.webp" alt="SandBox" width="146" height="32" /></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="help/">Help</a>
+        <a href="https://github.com/gitouko/SandBox">Source</a>
+        <a class="site-cta" href="editor/">Open the editor</a>
+      </nav>
+    </header>
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <img class="hero-logo" src="brand/title-v1-160.webp" alt="" width="448" height="160" />
+        <h1 id="hero-title">Free browser video editor with VEGAS project import</h1>
+        <p class="lead">For YouTube Poops, YTPMVs and any other creative editing. No installation, no account: open the editor and start.</p>
+        <p class="status">Public alpha · version __SANDBOX_VERSION__</p>
+        <p class="actions"><a class="button primary" href="editor/">Open the editor</a> <a class="button" href="help/">Help</a></p>
+      </section>
+
+      <section aria-labelledby="what">
+        <h2 id="what">What it does</h2>
+        <ul class="features">
+          <li><strong>Multitrack editing</strong> with events, takes, groups, fades and crossfades, snapping, markers, regions and ripple editing.</li>
+          <li><strong>VEGAS Pro projects</strong> (.veg) open as SandBox projects; the .veg file is only read. A report lists what was carried over and what was not.</li>
+          <li><strong>__SANDBOX_VIDEO_FX__ Video FX, __SANDBOX_AUDIO_FX__ Audio FX, __SANDBOX_TRANSITIONS__ transitions, __SANDBOX_GENERATORS__ media generators</strong> and custom compositors, with keyframes and presets.</li>
+          <li><strong>Pan/Crop with masks</strong>, Track Motion, compositing modes and parent tracks.</li>
+          <li><strong>Pitch, playback rate and reverse</strong>, a master bus with meters, and audio effects on events, tracks and the master.</li>
+          <li><strong>Rendering</strong> to MP4, WAV and FLAC, as far as the browser can encode them.</li>
+        </ul>
+      </section>
+
+      <section aria-labelledby="local">
+        <h2 id="local">Your media stays on your device</h2>
+        <p>SandBox reads your files where they are and renders on your computer. Nothing is uploaded, there is no account, and there is no tracking. Projects are small <code>.sbx</code> files that point to your media.</p>
+      </section>
+
+      <section aria-labelledby="browsers">
+        <h2 id="browsers">Browsers and devices</h2>
+        <p>SandBox is built and checked on Chrome and Edge on Windows. Safari 26 or later (Mac, iPad, iPhone), Firefox 130 or later on a computer and Chrome on Android have what the editor needs but have not been tested on real devices yet; there, renders are downloaded and some formats differ (Firefox writes MP4 sound as Opus, not AAC). Firefox on Android cannot run the editor. The editor measures what your browser can read and write (Help › Reference › This browser), and <a href="help/devices/">Devices and browsers</a> has the details.</p>
+      </section>
+
+      <section aria-labelledby="alpha">
+        <h2 id="alpha">Alpha status</h2>
+        <p>SandBox is free and open source (GPL-3.0-or-later) and still changing. Save your projects to files, keep your original media, and <a href="https://github.com/gitouko/SandBox/issues">report what breaks</a>.</p>
+      </section>
+    </main>
+    <footer class="site-footer">
+      <p>SandBox __SANDBOX_VERSION__ · <a href="https://github.com/gitouko/SandBox">Source code</a> · <a href="https://github.com/gitouko/SandBox/blob/main/LICENSE">GPL-3.0-or-later</a> · <a href="THIRD_PARTY_LICENSES.txt">Third-party licenses</a> · <a href="https://github.com/gitouko/SandBox/issues">Report a bug</a></p>
+    </footer>
   </body>
 </html>
