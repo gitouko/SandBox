@@ -1,10 +1,208 @@
 # Status and continuation
 
-Updated: 2026-12-18, at the end of the Prototype 0.2.8 session ("VEGAS Source Timing Fidelity & Final Prototype Stabilization"). The 0.2.7 and 0.2.6 statuses follow below it, unchanged.
+Updated: 2026-12-18, at the end of the 0.3.0 session ("Official Launch & Public Alpha"). The 0.2.8
+status (accepted by the owner) and earlier ones follow below it, unchanged.
+
+## Where things stand (0.3.0)
+
+- **Version:** 0.3.0 (`package.json`, About, `.sbx` files record `SandBox 0.3.0`). **A local release
+  candidate: not accepted by the owner, not published.** 0.3.0 is concluded only by the owner's
+  acceptance (below) and published only on the owner's explicit authorization.
+- **Base:** 0.2.8 as published (`11f1dab`), **accepted by the owner on 2026-12-18** (TEOX¹–³ timing as
+  VEGAS's). Continued on branch `0.3.0`; the commits are in `sandbox-history-0.3.0.bundle`. **Nothing
+  was pushed, merged, deployed or published.**
+- **Project format 14, unchanged.** No engine change: `src/core`, `src/render`, `src/audio`,
+  `src/media` are untouched; `src/engine` gained only the temporary render file (export) and a pause
+  when the system takes the audio away (player).
+- **Dependencies:** none added or upgraded (Mediabunny 1.66.5, TypeScript 7.0.2, Vite 8.4.1). The new
+  GitHub workflows use GitHub's own `actions/checkout` (v4.4.0), `actions/setup-node` (v4.4.0) and
+  `actions/upload-artifact` (v4.6.2), pinned to their commits (owner approval requested, below).
+
+## What 0.3.0 adds
+
+- **Settings & Configurations** (Options menu, Ctrl+,, toolbar, Welcome): every application
+  preference in eight searchable groups, each with what it does, where else it is set, and whether it
+  reaches renders (Bypass All Audio FX, and the WAV bit depth Render As starts with) or only what is
+  heard. Menus, toolbar, keys and the
+  window are the same values. Project settings stay in Project Properties (linked).
+- **Accent color:** any RGB color (picker, HEX, RGB text, swatches), validated, reset, kept; applied
+  to the CSS and to every canvas the interface draws (timeline, keyframes, Pan/Crop, masks, Track
+  Motion, preview guides), never to pictures. Dark or dull colors are lightened where drawn as lines
+  (3:1 against the panels); fills get black or white text by contrast. The default looks as before.
+- **Control size:** compact, touch, or automatic (touch when the only pointer is a finger).
+- **Configurations:** window layouts (apply, save, rename, duplicate, delete), render setups (rename,
+  duplicate, delete), new-project and track defaults (show, reset), settings profiles (named
+  snapshots), **backup to a file and restore** (chosen scopes; merge keeping yours, merge with the
+  backup's winning, or replace; newer and damaged files read safely and reported), scoped resets.
+- **Persistence:** stored settings are read before the workspace is built (no late overwrite);
+  records carry a schema; a newer SandBox's fields are kept; tabs share setting changes; **autosave
+  is per tab** (a second tab no longer replaces the first's recoverable work, and editing while the
+  restore offer shows no longer destroys it); storage failures are reported once and shown in
+  Settings › Storage & Recovery with quota, persistence and the last autosave.
+- **Welcome window** (startup, Help › Welcome): Open VEGAS Project, Open SandBox Project, recent
+  projects, New Project, recover autosaves of closed tabs, Settings, Help, what this browser limits,
+  and the "show at startup" choice. A cancelled picker changes nothing.
+- **The owner's logo** (from the owner's own files, transparent padding cropped, never redrawn): page
+  icons (32/48 px and the touch icon on the workspace's dark square so the white art reads on light
+  browser chrome), the editor header (wordmark; icon on narrow screens), Welcome, About, the unsupported
+  page, homepage, help pages, social preview, README.
+- **Help & Introduction** (F1): a floating, searchable window with the owner's guide (none yet: see
+  below) and a generated **Reference**: keyboard shortcuts, every component with its category and
+  description, and this browser's measured capabilities. Works without a GPU (also on the
+  unsupported-browser page). The same chapters become public pages at `/help/`.
+- **Report a Bug or Send Feedback** (Help menu): where and how to report, optional diagnostics the
+  person reads and copies (version, browser, GPU, measured formats, storage state, project shape,
+  recent errors; file, media and track names and paths replaced). Nothing is sent by SandBox. GitHub
+  issue forms added (`.github/ISSUE_TEMPLATE/`).
+- **Capabilities measured**, not guessed (`src/capabilities.ts`): decoders and encoders by
+  WebCodecs/Mediabunny, file pickers, origin private file system writes, clipboard, storage, locks.
+- **Phones and tablets:** one app and model; the narrow layout stacks preview over timeline and opens
+  the side pane and Master Bus over the preview; windows and dialogs fit the screen; safe areas;
+  touch-sized controls; on the timeline a finger pans (empty rows and unselected events; a tap
+  selects), pinches to zoom, double-taps, and edits selected events and handles; a long press opens
+  any context menu (which is how media, effects and transitions are added without drag and drop).
+- **Renders without a save picker** (Firefox, Safari, phones) stream to a temporary file on disk
+  (origin private file system) and are downloaded, instead of being held in memory; the Render window
+  states the expected size and warns when it may not fit; temporary files are cleaned up.
+- **Playback** pauses where it was heard when the system suspends or interrupts the audio.
+- **Update notices:** the editor compares its build with the site's `version.json` (at most hourly)
+  and offers a reload; it never reloads by itself, saves the autosave first, and warns during a render.
+- **Site:** public homepage `/` (no editor code), editor `/editor/`, help `/help/`, `robots.txt`,
+  `sitemap.xml` and canonical links in production builds only (from `SANDBOX_SITE_URL`), `noindex` on
+  previews and local builds, `version.json`, security headers with a CSP the editor runs under.
+- **Release control** (`docs/release.md`): Cloudflare Pages builds `release` (production) and
+  `preview` (private) only; the manual Release Control workflow verifies an exact `main` commit (tests,
+  production build, dist audit) before moving either, tags every go-live for rollback, and switches
+  maintenance mode; a Pages Function answers 503 with Retry-After for `/editor` during maintenance.
+
+## Decisions taken without the owner's guidance (reversible)
+
+1. **WebM is not re-listed in Render As**, though the engine still writes it: it was removed by the
+   owner's 0.2.0 specification. Where a browser has no H.264 encoder, WAV and FLAC remain; say if WebM
+   (VP9/Opus) should return as the fallback for such browsers.
+2. **Homepage and README wording** is short factual text I drafted as interface copy, for you to
+   replace or approve; the issue forms' labels likewise. No guide prose was written.
+3. **Automation skips the Welcome window** (`navigator.webdriver`), so the existing browser checks run
+   unchanged; `?welcome` forces it.
+4. **The release model** (deployment branches moved only by a manual workflow, KV maintenance switch)
+   was chosen because it needs no new dependency (no `wrangler`) and no paid feature.
+5. **On touch, a finger on an unselected event scrolls** rather than moving the event (a tap selects
+   it; then it drags). With a mouse nothing changed.
+6. **`window.sandbox`** (the test hook) is not set on the production site for ordinary visitors.
+
+## Verified here (Linux VM, headless Chrome 158, software WebGL; executed this session)
+
+- `npm test`: **537 pass, 0 fail, 1 skipped** (538; the owner's `.veg` fixtures present; 0.2.8 was 517 + 1
+  skipped: the 20 new tests are `tests/v030.test.ts` and `tests/site.test.ts`). No existing test changed.
+  `npm run check` and `npm run build` clean.
+- **Locked engine:** `check_v028.py` **all pass** on this build (the timing oracle: PCM and three AAC
+  layouts read at lag 0, frames on their expected index, the subclip past the file, five generations of
+  renders put back in, the stated 2112-sample lead-in). Together with the untouched engine sources this
+  is the evidence that 0.2.8's accepted source timing is unchanged. No new codec path was added.
+- `check_v030.py` (new): **94 of 94** after the review fixes (92 before), served with the production CSP: Welcome, multi-tab recovery,
+  Settings, accent on CSS and canvas but not pictures, persistence across reloads, Help, feedback,
+  About, phone portrait and landscape and tablet layouts with touch pan, pinch and long-press,
+  layouts and settings changed in two tabs at once,
+  homepage and routes, the unsupported page, a render without a save picker read back by ffprobe,
+  and restoring a newer backup.
+- Earlier suites on this build: `check_export.py` pass; `check_v027.py` 58/58; `check_v024.py` A and D
+  30/30; `check_v022.py` P 14/14 and T 24/24; `monkey.py` seeds 3, 7, 11 and (after the review fixes) 5,
+  700 random steps: every reopen exact, redo restores the end, no errors. `check_v028.py` and
+  `check_v030.py` were run again after the review fixes: all pass.
+- `tools/site/audit-dist.mjs`: 26 files, 9.5 MiB (largest: the 7.5 MB source map, under Cloudflare's
+  25 MiB); no private files or paths.
+- **Startup** (navigation to a usable editor, 8 loads each, same machine): 0.2.8 median 688 ms (first
+  visit) / 741 ms (stored settings); 0.3.0 673 / 696 ms. The storage read before building the
+  workspace costs nothing measurable here. JavaScript: 2.02 MB (0.2.8: 1.95 MB), CSS 45 KB (33 KB).
+- **Emulated viewports are not devices:** the phone and tablet checks prove layout, touch event
+  handling and CSS; they say nothing about Safari, iOS memory, real GPUs or codecs.
+
+## Independent review
+
+A separate agent session (the same model family, not a person), given only the diff, the
+specification, the protocol and AGENTS.md, reviewed 0.3.0 and ran the checks itself. It confirmed
+the Markdown escaping, the Function's maintenance and headers, the workflow's input validation and
+main-ancestor check, the 0.2.8 preference and autosave migration, the temporary-file cleanup, the
+unchanged desktop mouse handling, and that no guide prose is published. It found 14 issues, four
+material; all were fixed and retested:
+
+1. The release workflow set `GITHUB_SHA`, which GitHub ignores: `version.json` named main's head and
+   the audit refused every rollback and any go-live of an older commit. The verified commit now
+   travels in `SANDBOX_COMMIT` (unit-tested).
+2. Per-tab autosaves accumulated forever. Records of closed tabs whose project was saved to its file
+   are pruned at start, and a tab closing with nothing unsaved removes its own.
+3. Two tabs overwrote each other's layouts, presets, profiles, recent projects and defaults (each wrote
+   back its own old list), and preferences were broadcast whole. Every stored list is now re-read when
+   another tab writes it; preferences travel as patches (two new browser checks).
+4. No `404.html`: Cloudflare would answer unknown paths with the homepage and status 200. Added.
+5. Settings rebuilt its lists on every repaint (playback, notices), swallowing clicks and focus: now only
+   when a list changes.
+6. Restore › Replace could empty the presets when none in the backup were usable: presets are validated
+   first, the usable count is shown, and a list is never replaced by an empty one.
+7. A render to the temporary file could be reported done when the browser had not let the late download
+   start: the notice now keeps a Download button while the file is kept.
+8. Lifting the finger after a long-press menu also counted as a tap: no longer.
+9.–14. Recovery read in one transaction; stale Render details; the default accent's exact former
+   colors restored (two shades); redaction now covers every file the session touched and more path
+   forms, and personal identifiers were removed from a test and the audit script; support claims
+   corrected; the rollback tag is pushed before production moves; actions pinned by commit; a slow
+   storage open is retried instead of remembered.
+
+## Browser and device support (what is known, and how)
+
+| Combination | Status |
+|---|---|
+| Chrome/Edge desktop (Windows) | The owner's accepted platform through 0.2.8; 0.3.0 to be confirmed by the owner. |
+| Chrome 158 Linux (headless, software GL) | Verified this session (all checks above). No AAC encoder on Linux: MP4 renders carry Opus. |
+| Safari 26+ macOS / iPadOS / iOS | Per Apple's release notes: WebCodecs audio and video, AAC encoding, file streams to the private file system. **Unverified**: the owner's M1 iPad and iPhone 16 Pro tests decide. |
+| Firefox 130+ desktop | Per Mozilla and MDN: WebCodecs; no AAC encoder (MP4 with Opus); no save picker (downloads). **Unverified.** |
+| Chrome Android | Expected as desktop Chrome; **unverified**. |
+| Firefox Android | No WebCodecs: the editor shows the unsupported page; homepage and help work. |
+
+## For the owner: what is needed to conclude 0.3.0
+
+1. **Write the Help chapters** (`docs/help-outline.md`: twelve chapters, file names, the Markdown that
+   works, questions per chapter). Public launch needs them, or your explicit decision to launch without
+   the guide. Put them in `help/`; I integrate them without changing your wording.
+2. **Approve or replace** the homepage and README wording, the issue forms, and how the logo looks in
+   each place (favicon on its dark square, header wordmark, Welcome, About, homepage).
+3. **Approve** GitHub's `actions/checkout`, `actions/setup-node`, `actions/upload-artifact` in the two
+   workflows (or ask for an alternative).
+4. **Test on your devices** (Windows desktop Chrome/Edge, M1 iPad, iPhone 16 Pro; both orientations
+   on the mobile ones), from a local build or the private preview:
+   - first start (Welcome), open a `.veg` and a `.sbx` from Files, relink media, play, edit by touch
+     (tap, drag a selected event, trim, pinch, long-press menus), Settings (accent, control size),
+     render a short MP4 (does it download and play? is the audio AAC?), reload and see the settings
+     kept, close the tab during an edit and recover the work, switch apps during playback;
+   - note the OS and browser versions, what failed, and anything clipped or unreachable;
+   - on Windows, one TEOX render as a spot check of the unchanged engine.
+5. **Hosting setup** (`docs/release.md`): GitHub environment and variables, the Cloudflare Pages
+   project and its address, the KV switch. Then: `preview` a commit, check it, `go-live` on your word.
+6. **Google Search Console** after the first go-live (steps in `docs/release.md`).
+
+## Not done in 0.3.0, and limits
+
+- **The guide itself** (owner-authored; the window and public pages are ready for it).
+- **Touch in the detailed editors** (Pan/Crop, masks, keyframe view, Track Motion, curves): they use
+  pointer events, so one-finger drags work, but their handles are mouse-sized and they have no pinch;
+  the main timeline has the full touch layer. To be improved from device feedback in 0.3.1.
+- **Drag and drop from Project Media and the organizers** needs a mouse or a browser that supports
+  touch drag; long-press menus (Add at Cursor, Add to selected events) are the touch route.
+- **External Video Preview** on phones and tablets is a pop-up window; not designed for them.
+- **Offline use / installable app:** not added (would need a service worker; not approved).
+- **WebM render** not listed (decision 1); **MP3** still needs the approved encoder extension.
+- **Maintenance mode** cannot close tabs already open, and the Function's behavior past Cloudflare's
+  free daily Functions quota (100,000 requests) is not documented by Cloudflare.
+- Hosted verification (real Cloudflare deployment, 503 headers on the real host, rollback) awaits the
+  owner's account setup: the Function's logic is unit-tested locally with Node's own Request/Response.
+
+---
+
+# 0.2.8 (accepted by the owner on 2026-12-18; as written at the end of that session)
 
 ## Where things stand (0.2.8)
 
-- **Version:** 0.2.8 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.8`). **Locally verified; not yet accepted by the owner.** 0.2.8 is concluded only by the owner's own test of the TEOX² workflow (below).
+- **Version:** 0.2.8 (`package.json`, About dialog, `.sbx` files record `SandBox 0.2.8`). **Accepted by the owner on 2026-12-18** after testing TEOX¹, TEOX² and TEOX³ (the corrected source offsets match VEGAS).
 - **Base:** 0.2.7 as published (commit `0a8cd492…`, tree `edfdff6…`; the evaluation's "tree" identity is this commit), continued on branch `0.2.8`; the commits are in `sandbox-history-0.2.8.bundle`. **Nothing was pushed, merged, published, deployed or released.**
 - **Project format 14** (one field: `event.subclip`, `take.subclip`). 0.2.8 opens formats 1–13 with the meaning they had and saves 14, which 0.2.7 refuses. **Re-evaluate Native Compatibility** offers two new parts.
 - **Dependencies:** none added or changed. **No new features**: every change below corrects where SandBox reads its media.

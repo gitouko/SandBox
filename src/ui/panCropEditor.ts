@@ -12,6 +12,7 @@
  * elements a gesture runs on survive the re-renders its own edits cause.
  */
 
+import { theme } from './theme.ts';
 import type { App } from '../app.ts';
 import type { Id, Project, TextStyle, VideoEvent } from '../core/model.ts';
 import { generatePixel, generatorParamsAt, type GeneratorKind } from '../core/generators.ts';
@@ -517,7 +518,7 @@ export class PanCropEditor {
     if (tools.mode === 'mask') {
       // Mask mode: the masks over the source; the box as a thin outline for orientation.
       this.mask.draw(g, false);
-      g.strokeStyle = 'rgba(118, 157, 220, 0.5)';
+      g.strokeStyle = theme.tint(0.5);
       g.lineWidth = 1;
       g.setLineDash([5, 4]);
       g.beginPath();
@@ -560,11 +561,11 @@ export class PanCropEditor {
     }
     for (const [axis, v] of [['x', this.snapGuides.x], ['y', this.snapGuides.y]] as const) {
       if (v === null) continue;
-      g.fillStyle = '#769ddc';
+      g.fillStyle = theme.ink;
       if (axis === 'x') g.fillRect(Math.round(this.toView(cam, v, 0)[0]), 0, 1, vh);
       else g.fillRect(0, Math.round(this.toView(cam, 0, v)[1]), vw, 1);
     }
-    g.strokeStyle = '#769ddc';
+    g.strokeStyle = theme.ink;
     g.lineWidth = 1.5;
     g.beginPath();
     geo.corners.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
@@ -586,7 +587,7 @@ export class PanCropEditor {
     g.translate(...geo.center);
     g.rotate((state.rotation * Math.PI) / 180);
     g.scale(state.flipH ? -1 : 1, state.flipV ? -1 : 1);
-    g.fillStyle = '#769ddc';
+    g.fillStyle = theme.ink;
     g.font = 'bold 13px system-ui, sans-serif';
     g.textBaseline = 'top';
     g.fillText('F', -(state.w / 2) * cam.zoom + 6, -(state.h / 2) * cam.zoom + 5);

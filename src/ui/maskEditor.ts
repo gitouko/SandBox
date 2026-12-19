@@ -14,6 +14,7 @@
  * reference coordinates (`ref`), so replaced media keeps the mask in place.
  */
 
+import { theme } from './theme.ts';
 import type { App } from '../app.ts';
 import type { AnchorKind, MaskAnchor, MaskFeather, MaskMode, MaskPath, PanMask, VideoEvent } from '../core/model.ts';
 import { sourceSize } from '../core/model.ts';
@@ -506,7 +507,7 @@ export class MaskEditor {
       g.moveTo(x, y);
       g.lineTo(px, py);
       g.stroke();
-      g.fillStyle = strong ? '#769ddc' : 'rgba(118, 157, 220, 0.5)';
+      g.fillStyle = strong ? theme.ink : theme.tint(0.5);
       g.beginPath();
       g.arc(px, py, HANDLE_PX, 0, Math.PI * 2);
       g.fill();
@@ -526,7 +527,7 @@ export class MaskEditor {
   private drawTransformBox(g: CanvasRenderingContext2D, p: MaskPath): void {
     const { handles, rotate } = this.transformBox(p);
     const [c0, c1] = [handles.find((x) => x.hx < 0 && x.hy < 0)!.at, handles.find((x) => x.hx > 0 && x.hy > 0)!.at];
-    g.strokeStyle = '#769ddc';
+    g.strokeStyle = theme.ink;
     g.setLineDash([3, 3]);
     g.strokeRect(c0[0], c0[1], c1[0] - c0[0], c1[1] - c0[1]);
     g.setLineDash([]);

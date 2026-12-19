@@ -15,11 +15,14 @@ import { renderRange } from '../engine/export.ts';
 import { probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
 import { BUILT_IN_OUTPUTS, MAX_OUTPUT_SETUPS, OUTPUT_BITRATE, OUTPUT_SIZE, outputBox, type OutputPicture, type OutputSetup } from '../core/output.ts';
-import { AUDIO_ONLY, WAV_DEPTHS, exportProblems, hasAudibleAudio, isWavBits, pickExportFile, planExport, runExport, type Container, type ExportDestination, type ExportPlan, type WavBits } from '../engine/export.ts';
-import { checkControl, dbField, formatSeconds, h, icon, numberControl } from './dom.ts';
+import { AUDIO_ONLY, WAV_DEPTHS, cleanTempExports, estimateBytes, exportProblems, hasAudibleAudio, isWavBits, pickExportFile, planExport, runExport, tempExportFile, type Container, type ExportDestination, type ExportPlan, type TempExport, type WavBits } from '../engine/export.ts';
+import { opfsWritable } from '../capabilities.ts';
+import { checkControl, dbField, formatBytes, formatSeconds, h, icon, numberControl } from './dom.ts';
 import { promptName } from './trackUi.ts';
 import { importReportDialog, nativeSummary } from './importReport.ts';
+import { brandUrl } from './brand.ts';
 import { currentCompatibility } from '../core/veg/current.ts';
+import { SHORTCUTS } from './shortcuts.ts';
 
 /**
  * A modal dialog. `clear` keeps the workspace undimmed behind it, for dialogs
@@ -208,6 +211,8 @@ export function exportDialog(app: App, selectionOnly = false): void {
       const o = outputPicture();
       const box = outputBox([p.settings.width, p.settings.height], o);
       const r = renderRange(p, range(), next.videoCodec ? o.rate : undefined);
+      const where = await destinationNote(estimateBytes(next, (r.end - r.start) / TICKS_PER_SECOND, p.settings.sampleRate));
+      if (asked !== asking) return;
       info.replaceChildren(
         next.videoCodec
           ? h('div', {}, `${o.width}×${o.height}, ${rateLabel(o.rate)} fps, ${formatSeconds((r.end - r.start) / TICKS_PER_SECOND)} (${r.frames} frames${range() ? `, from ${formatTimecode(r.start, p.settings.rate)}` : ''})`)
@@ -219,6 +224,7 @@ export function exportDialog(app: App, selectionOnly = false): void {
         next.videoCodec && box.scale > 1.001 ? h('div', { class: 'hint' }, 'Composed larger than the project: media with more detail than the project\'s size shows it.') : '',
         ...next.notes.map((n) => h('div', { class: 'note' }, n)),
         app.prefs.bypassAudioFx ? h('div', { class: 'note' }, 'Bypass All Audio FX is on: the render leaves out track audio effects (Options › Bypass All Audio FX).') : '',
+        where,
       );
       silence.hidden = !!next.audioCodec || !audible;
     } catch (e) {
@@ -241,8 +247,11 @@ export function exportDialog(app: App, selectionOnly = false): void {
     const chosen: ExportPlan = { ...plan, acceptSilence: silenceBox.checked, range: range() ?? undefined };
     const base = app.fileName.replace(/\.sbx$/i, '') || 'SandBox';
     let dest: ExportDestination | null = null;
+    let temp: TempExport | null = null;
     try {
       dest = await pickExportFile(container, `${base}.${container}`);
+      // Without a file to write to, a temporary file on disk (where the browser has one) rather than memory.
+      if (!dest) temp = await tempExportFile(container);
     } catch (e) {
       running = false;
       delete d.el.dataset.busy;
@@ -261,22 +270,38 @@ export function exportDialog(app: App, selectionOnly = false): void {
     status.textContent = '';
     const t0 = performance.now();
     try {
-      const blob = await runExport(p, app.library, chosen, dest?.writable ?? null, (pr) => {
+      const blob = await runExport(p, app.library, chosen, dest?.writable ?? temp?.writable ?? null, (pr) => {
         progress.value = pr.frame / pr.frames;
         const rate = pr.frame / (pr.elapsedMs / 1000);
         const left = (pr.frames - pr.frame) / rate;
         status.textContent = `Frame ${pr.frame} of ${pr.frames} · ${rate.toFixed(1)} fps · about ${formatSeconds(left)} left`;
       }, controller.signal);
       const seconds = (performance.now() - t0) / 1000;
-      if (blob) {
-        const url = URL.createObjectURL(blob);
-        const a = h('a', { href: url, download: outName });
-        a.click();
+      const download = blob ?? (temp ? await temp.handle.getFile() : null);
+      const give = (f: Blob) => {
+        const url = URL.createObjectURL(f);
+        h('a', { href: url, download: outName }).click();
         setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      }
-      app.notify(`Rendered ${outName} in ${formatSeconds(seconds)}.`);
+      };
+      if (download) give(download);
+      if (temp) {
+        // The temporary file stays until the next render or the next start: the browser may not have
+        // let a download start this long after the click, so the person can ask again, from a click.
+        const keep = temp;
+        void cleanTempExports(keep.name);
+        const id = app.notify(`Rendered ${outName} in ${formatSeconds(seconds)}. The browser downloads it now; if it does not appear, choose Download.`, 'info', [
+          { label: 'Download', run: () => void keep.handle.getFile().then(give, () => { app.dismiss(id); app.notify(`${outName} is no longer kept (a newer render or a restart removed it): render it again.`, 'warn'); }) },
+          { label: 'Done', run: () => app.dismiss(id) },
+        ]);
+      } else if (blob) {
+        const id = app.notify(`Rendered ${outName} in ${formatSeconds(seconds)}. The browser downloads it now; if it does not appear, choose Download.`, 'info', [
+          { label: 'Download', run: () => give(blob) },
+          { label: 'Done', run: () => app.dismiss(id) },
+        ]);
+      } else app.notify(`Rendered ${outName} in ${formatSeconds(seconds)}.`);
       d.close();
     } catch (e) {
+      void temp?.remove();
       const untouched = !dest ? '' : dest.previousSize > 0 ? ` ${outName} was not changed.` : ` Nothing was written; ${outName} was left empty and can be deleted.`;
       if ((e as DOMException).name === 'AbortError') status.textContent = `Render canceled.${untouched}`;
       else status.replaceChildren(h('span', { class: 'note error' }, `${e instanceof RenderError ? e.message : `Render failed: ${(e as Error).message}`}${untouched}`));
@@ -298,6 +323,24 @@ export function exportDialog(app: App, selectionOnly = false): void {
   fillSetups(setups().some((s) => s.name === app.prefs.lastOutput) ? app.prefs.lastOutput : '');
   choose(setup.value);
   void describe();
+}
+
+/**
+ * Where a render goes and what it costs there (0.3.0): straight to the chosen file, or, where the
+ * browser cannot write to one, a download when finished, written to the browser's storage meanwhile
+ * or (without that) held in memory, which long renders on phones may not survive.
+ */
+async function destinationNote(bytes: number): Promise<HTMLElement | string> {
+  if (typeof (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker === 'function') return '';
+  const size = `about ${formatBytes(bytes)}`;
+  if ((await opfsWritable()) === 'yes') {
+    let free: number | null = null;
+    try { const e = await navigator.storage.estimate(); if (e.quota !== undefined && e.usage !== undefined) free = e.quota - e.usage; } catch { free = null; }
+    if (free !== null && bytes > free * 0.9) return h('div', { class: 'note error' }, `This render (${size}) may not fit in the space this browser allows the site (${formatBytes(Math.max(0, free))} free). Render a shorter part, a smaller size or a lower bit rate, or use a browser that saves straight to a file (Chrome or Edge on a computer).`);
+    return h('div', { class: 'hint' }, `The file (${size}) is downloaded when it is finished; meanwhile it is written to this browser's storage, not kept in memory.`);
+  }
+  const big = bytes > 512 * 1024 ** 2;
+  return h('div', { class: big ? 'note' : 'hint' }, `This browser keeps the whole render (${size}) in memory until it is downloaded.${big ? ' That much may be more than a phone or tablet allows: render a shorter part or a smaller size if it fails.' : ''}`);
 }
 
 export function relinkDialog(app: App, only?: Asset | readonly Asset[]): void {
@@ -563,38 +606,6 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
   refresh();
 }
 
-export const SHORTCUTS: [string, string][] = [
-  ['Space', 'Play / pause'], ['Left / Right', 'Previous / next frame'], ['Home / End', 'Go to start / end'],
-  ['F2', 'Rename the active track'], ['S', 'Split at cursor'], ['Delete', 'Delete selected events'], ['Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste at cursor'],
-  ['Ctrl+D', 'Duplicate'], ['Ctrl+Z / Ctrl+Y', 'Undo / redo'], ['Ctrl+A', 'Select all events'], ['G / U', 'Group / ungroup'],
-  ['Alt+Enter', 'Event properties (nothing selected: Project Properties)'],
-  ['Click / Shift+click', 'Select an event / select every event from the anchor to here'],
-  ['Ctrl+click / Ctrl+Shift+click', 'Add or remove one event / add the range from the anchor'],
-  ['Drag on empty timeline', 'Select events in the rectangle (Ctrl: add to the selection)'],
-  ['Esc', 'Cancel a drag, close the top window, or clear the selection'],
-  ['M', 'Insert a marker at the cursor (also during playback)'],
-  ['R', 'Insert a region over the time selection (or the selected events)'],
-  ['Alt+T / Alt+Shift+T', 'Next or previous take of the selected events'],
-  ['Ctrl+Alt+D', 'Window layout: Default Editing (Alt+1 to Alt+9: the others)'],
-  ['Ctrl+Left / Ctrl+Right', 'Previous / next marker'],
-  ['Ctrl+B', 'Paste Repeat'],
-  ['F8', 'Enable snapping'], ['Alt+F8', 'Quantize to frames'], ['Ctrl+F8', 'Snap to grid'], ['Shift+F8', 'Snap to markers'], ['Ctrl+Shift+F8', 'Snap to all events'],
-  ['Shift while dragging', 'Invert snapping for that drag'],
-  ['Drag on the ruler', 'Time selection (drag its edges to resize, its bar to move; double-click the bar: whole project)'],
-  ['Shift+click on the ruler', 'Extend the time selection'],
-  ['Q', 'Loop playback of the time selection'],
-  ['= / -', 'Audio selected: pitch up / down a semitone; otherwise zoom in / out'],
-  ['Shift+= / Shift+-', 'Pitch up / down an octave (12 semitones)'],
-  ['Ctrl+= / Ctrl+-', 'Pitch up / down a cent (0.01 semitone)'],
-  ['Ctrl+Shift+= or -', 'Reset pitch'],
-  ['Numpad + / -', 'Same as = / - (Shift: octave)'],
-  ['\\', 'Fit project in timeline'], ['Ctrl+wheel', 'Zoom timeline'], ['Shift+wheel', 'Scroll timeline'],
-  ['Ctrl+S / Ctrl+O', 'Save / open project'], ['Ctrl+I', 'Import media'], ['Ctrl+M', 'Render as…'],
-  ['Keyframes: Ins / Del', 'Add / delete keyframes (in the keyframe view)'], ['Keyframes: Page Up / Down', 'Previous / next keyframe'],
-  ['Keyframes: Up / Down', 'Previous / next row'], ['Keyframes: wheel / Shift+wheel', 'Scroll rows / scroll in time'],
-  ['Event FX chain: Alt+Left / Right', 'Move the focused chain item earlier / later (Pan/Crop included)'],
-  ['Double-click a transition', 'Transition properties'],
-];
 
 export function shortcutsDialog(): void {
   const d = modal('Keyboard Shortcuts', h('table', { class: 'shortcuts' }, ...SHORTCUTS.map(([k, v]) => h('tr', {}, h('td', {}, h('kbd', {}, k)), h('td', {}, v)))));
@@ -603,9 +614,10 @@ export function shortcutsDialog(): void {
 
 export function aboutDialog(): void {
   const d = modal('About SandBox',
-    h('p', {}, h('strong', {}, `SandBox ${APP_VERSION} (prototype)`)),
+    h('img', { class: 'about-logo', src: brandUrl('title-v1-160.webp'), alt: 'SandBox', width: '224', height: '80' }),
+    h('p', {}, h('strong', {}, `SandBox ${APP_VERSION} (public alpha)`)),
     h('p', {}, 'A free, open-source, browser-based video editor for YouTube Poops, YTPMVs and any other creative editing. Your media stays on your computer.'),
-    h('p', {}, 'Licensed under the GNU General Public License, version 3 or later. Uses Mediabunny (MPL-2.0) for media containers and Signalsmith Stretch with Signalsmith Linear (MIT) for pitch shifting. ', h('a', { href: 'THIRD_PARTY_LICENSES.txt', target: '_blank', rel: 'noopener' }, 'Third-party licenses')),
+    h('p', {}, 'Licensed under the GNU General Public License, version 3 or later. Uses Mediabunny (MPL-2.0) for media containers and Signalsmith Stretch with Signalsmith Linear (MIT) for pitch shifting. ', h('a', { href: new URL('../THIRD_PARTY_LICENSES.txt', document.baseURI).href, target: '_blank', rel: 'noopener' }, 'Third-party licenses'), ' · ', h('a', { href: 'https://github.com/gitouko/SandBox', target: '_blank', rel: 'noopener' }, 'Source code')),
   );
   d.footer.append(button('Close', () => d.close(), 'primary'));
 }

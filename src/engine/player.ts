@@ -152,7 +152,12 @@ export class Player {
     const rate = this.deps.project().settings.sampleRate;
     if (!this.output || this.output.sampleRate !== rate) {
       void this.output?.close();
-      this.output = new AudioOutput(rate);
+      const out = new AudioOutput(rate);
+      this.output = out;
+      // The system can take the audio away (a phone call, iOS suspending a page in the background,
+      // another app claiming the output): playback stops where it was heard, so Play resumes cleanly
+      // instead of the picture running on a frozen clock.
+      out.ctx.addEventListener('statechange', () => { if (this.output === out && this.playing && out.ctx.state !== 'running') this.pause(); });
     }
     return this.output;
   }

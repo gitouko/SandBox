@@ -40,112 +40,18 @@ import { MediaLibrary, closeMedia, physicalKey, probeFile, ImportError, type Loa
 import { Compositor } from './render/compositor.ts';
 import { buildFrame } from './engine/frame.ts';
 import { Player } from './engine/player.ts';
-import { store, requestPersistence } from './persist/store.ts';
-import { RIPPLE_SCOPES, rippleDelete, rippleInsert, rippleTrim, type RippleScope } from './core/ripple.ts';
+import { onStoredElsewhere, store, requestPersistence, setStorageFailureHandler, storageStatus } from './persist/store.ts';
+import { DEFAULT_PREFS, prefsRecord, validPrefs, type Prefs, type StoredPrefs } from './persist/prefs.ts';
+import { applyAppearance } from './ui/theme.ts';
+import { rippleDelete, rippleInsert, rippleTrim, type RippleScope } from './core/ripple.ts';
 import { readVeg } from './core/veg/read.ts';
-import { validSetups, type OutputSetup } from './core/output.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.2.8';
+export const APP_VERSION = '0.3.1';
 
-export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
-
-export interface Prefs {
-  /** Options › Enable Snapping (F8): magnetic alignment to snap targets. */
-  snapping: boolean;
-  previewQuality: PreviewQuality;
-  lockAspect: boolean;
-  /** Options › Quantize to Frames (Alt+F8): edits land on frame boundaries (independent of snapping). */
-  quantize: boolean;
-  /** Audio-only edits land on samples even with Quantize to Frames (VEGAS: "Do not quantize to frames for audio-only edits"). */
-  audioOnlyFree: boolean;
-  /** Snap to Grid (Ctrl+F8). */
-  snapGrid: boolean;
-  /** Snap to Markers (Shift+F8). */
-  snapMarkers: boolean;
-  /** Snap to All Events (Ctrl+Shift+F8): event edges on every track, not only the edited event's own track. */
-  snapAllEvents: boolean;
-  /** Live preview of proposed changes in configuration windows. */
-  livePreview: boolean;
-  /** Video events' velocity envelopes are shown on the timeline (0.2.7). */
-  showVelocity: boolean;
-  /** Metronome during playback (never rendered). */
-  metronome: boolean;
-  /** Metronome level, linear. */
-  metronomeVolume: number;
-  /** Accent on the first beat of each measure. */
-  metronomeAccent: boolean;
-  /** Options › Ignore Event Grouping (Ctrl+Shift+U): edits act on events alone; groups are kept. */
-  ignoreGrouping: boolean;
-  /** Auto Ripple (Ctrl+L): deletes, cuts, pastes, inserts, trims and moves ripple what follows. */
-  autoRipple: boolean;
-  rippleScope: RippleScope;
-  /** Bypass All Audio FX: track and event audio effects are left out of playback and renders until turned off. */
-  bypassAudioFx: boolean;
-  /** Time Stretch/Compress tool: dragging an event edge stretches it (as Ctrl+drag always does). */
-  stretchTool: boolean;
-  /** Project Media: entries sharing one file shown as one expandable group, or each on its own. */
-  mediaView: 'grouped' | 'individual';
-  /** View › Master Bus (0.2.4): the panel is shown (closing it never turns the bus off). */
-  masterPanel: boolean;
-  /** The Master Bus panel's width in pixels. */
-  masterWidth: number;
-  /** Master faders move together (keeping their balance). */
-  faderLink: boolean;
-  /** The meters' range: how many dB below full scale they show. */
-  meterRange: number;
-  /** Monitor Mono: playback folded to mono (never rendered). */
-  monitorMono: boolean;
-  /** Dim: playback lowered by `dimDb` (never rendered). */
-  monitorDim: boolean;
-  dimDb: number;
-  /** Audio track headers show their meters (0.2.5). */
-  audioTrackMeters: boolean;
-  /** Kept render setups (0.2.6), and the one last used ('' for the project's own picture). */
-  outputs: OutputSetup[];
-  lastOutput: string;
-  /** WAV's bits a sample, last chosen (0.2.7): 16, 24 or 32 (floating point). */
-  wavBits: number;
-  /** Video Preview: its status bar of project, preview and display sizes and frame statistics. */
-  previewStatusBar: boolean;
-  /** Video Preview overlays (preview only, never rendered or in snapshots): a grid and safe areas. */
-  previewGrid: boolean;
-  previewSafeAreas: boolean;
-}
-
-export const DEFAULT_PREFS: Prefs = {
-  snapping: true, previewQuality: 'auto', lockAspect: true,
-  quantize: true, audioOnlyFree: true, snapGrid: false, snapMarkers: true, snapAllEvents: true,
-  livePreview: true, showVelocity: true, metronome: false, metronomeVolume: 0.5, metronomeAccent: true,
-  ignoreGrouping: false, autoRipple: false, rippleScope: 'tracks', bypassAudioFx: false,
-  stretchTool: false, mediaView: 'grouped',
-  masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true, outputs: [], lastOutput: '', wavBits: 16,
-  previewStatusBar: true, previewGrid: false, previewSafeAreas: false,
-};
-
-const RIPPLE_VALUES = new Set<string>(RIPPLE_SCOPES.map((r) => r.value));
-
-/** Stored preferences, kept only where each value has the expected type (a damaged store falls back to defaults). */
-function validPrefs(stored: unknown): Partial<Prefs> {
-  if (!stored || typeof stored !== 'object') return {};
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
-    const d = (DEFAULT_PREFS as unknown as Record<string, unknown>)[k];
-    if (d === undefined || typeof v !== typeof d) continue;
-    if (k === 'outputs') { out[k] = validSetups(v); continue; }
-    if (k === 'wavBits' && v !== 16 && v !== 24 && v !== 32) continue;
-    if (typeof v === 'number' && !Number.isFinite(v)) continue;
-    if (k === 'rippleScope' && !RIPPLE_VALUES.has(v as string)) continue;
-    if (k === 'previewQuality' && !['auto', 'full', 'half', 'quarter'].includes(v as string)) continue;
-    if (k === 'mediaView' && v !== 'grouped' && v !== 'individual') continue;
-    if (k === 'meterRange' && ![36, 48, 60, 96].includes(v as number)) continue;
-    if (k === 'masterWidth' && ((v as number) < 96 || (v as number) > 600)) continue;
-    if (k === 'dimDb' && ((v as number) < -60 || (v as number) > 0)) continue;
-    out[k] = v;
-  }
-  return out as Partial<Prefs>;
-}
+export type { PreviewQuality, Prefs } from './persist/prefs.ts';
+export { DEFAULT_PREFS } from './persist/prefs.ts';
 
 const bypassed = new WeakMap<Project, Project>();
 
@@ -222,6 +128,8 @@ export class App {
   session = 0;
   /** True while a render is running. */
   exporting = false;
+  /** Set just before a reload the person agreed to (update notice), so the page does not ask a second time. */
+  leaving = false;
   notices: Notice[] = [];
   /** The "media not connected" notice, dismissed once everything is linked. */
   missingNotice: number | null = null;
@@ -254,7 +162,47 @@ export class App {
   /** The project as last saved to (or opened from) a file; null when never saved in this form. */
   private savedProject: Project | null;
 
-  constructor(previewCanvas: HTMLCanvasElement) {
+  /** Fields of the stored preferences this version does not know (a newer SandBox's), written back unchanged. */
+  private prefsUnknown: Record<string, unknown> = {};
+  private prefsSchema = 1;
+  /** Other tabs of this site hear preference changes, so one tab's settings never overwrite another's later. */
+  private prefsChannel: BroadcastChannel | null = null;
+
+  /**
+   * `initial` holds what was read from storage before the workspace was built (main.ts), so no
+   * preference arrives after the person may already have changed it.
+   */
+  constructor(previewCanvas: HTMLCanvasElement, initial?: { prefs?: StoredPrefs; trackDefaults?: unknown; newProjectSettings?: unknown }) {
+    if (initial?.prefs) {
+      this.prefs = initial.prefs.prefs;
+      this.prefsUnknown = initial.prefs.unknown;
+      this.prefsSchema = initial.prefs.schema;
+    }
+    grouping.ignored = this.prefs.ignoreGrouping;
+    if (initial?.trackDefaults) setNewTrackDefaults(validateTrackDefaults(initial.trackDefaults));
+    // Only settings that pass the project file's own validation.
+    try { if (initial?.newProjectSettings) this.newSettings = validateProject({ settings: initial.newProjectSettings, assets: {}, tracks: [] }).settings; } catch { /* ignore stale preferences */ }
+    onStoredElsewhere('trackDefaults', () => void store.loadPref<unknown>('trackDefaults').then((d) => { setNewTrackDefaults(validateTrackDefaults(d ?? {})); this.changed(); }).catch(() => {}));
+    onStoredElsewhere('newProjectSettings', () => void store.loadPref<unknown>('newProjectSettings').then((v) => {
+      try { this.newSettings = v ? validateProject({ settings: v, assets: {}, tracks: [] }).settings : null; } catch { this.newSettings = null; }
+      this.changed();
+    }).catch(() => {}));
+    setStorageFailureHandler((what, message) => this.notify(
+      what === 'autosave' ? `Autosave could not be written (${message}). Save the project to a file to keep your work.`
+        : `${what === 'settings' ? 'Settings' : 'Media connections'} could not be stored in this browser (${message}). They apply until this page is closed.`, 'warn', undefined, true));
+    if (typeof BroadcastChannel !== 'undefined') {
+      this.prefsChannel = new BroadcastChannel('sandbox-prefs');
+      // Another tab changed some settings: take exactly those (validated), and store the result, so
+      // two tabs changing different settings at once both keep both.
+      this.prefsChannel.onmessage = (e: MessageEvent) => {
+        const patch = validPrefs((e.data as { patch?: unknown })?.patch);
+        if (!Object.keys(patch).length) return;
+        const before = this.prefs;
+        this.prefs = { ...this.prefs, ...patch };
+        void store.savePref('prefs', prefsRecord(this.prefs, this.prefsUnknown, this.prefsSchema)).catch(() => {});
+        this.prefsChanged(before);
+      };
+    }
     this.compositor = new Compositor(previewCanvas);
     this.compositor.onLost = () => this.notify('The graphics context was lost; waiting for the browser to restore it.', 'warn');
     this.compositor.onRestored = () => { this.notify('Graphics restored.'); this.player.requestRender(); };
@@ -277,18 +225,6 @@ export class App {
     this.player.onTime = () => this.changed();
     this.player.onState = () => this.changed();
     this.library.onChange = () => this.changed();
-    void store.loadPref<Prefs>('prefs').then((p) => {
-      if (!p) return;
-      this.prefs = { ...this.prefs, ...validPrefs(p) };
-      grouping.ignored = this.prefs.ignoreGrouping;
-      this.player.requestRender();
-      this.changed();
-    }).catch(() => {});
-    void store.loadPref<unknown>('trackDefaults').then((d) => { if (d) setNewTrackDefaults(validateTrackDefaults(d)); }).catch(() => {});
-    void store.loadPref<ProjectSettings>('newProjectSettings').then((s) => {
-      // Only settings that pass the project file's own validation.
-      try { if (s) this.newSettings = validateProject({ settings: s, assets: {}, tracks: [] }).settings; } catch { /* ignore stale preferences */ }
-    }).catch(() => {});
   }
 
   get project(): Project {
@@ -318,6 +254,13 @@ export class App {
     }
     setNewTrackDefaults(d);
     void store.savePref('trackDefaults', d).catch(() => {});
+    this.changed();
+  }
+
+  /** Default Track Properties back to SandBox's own (Settings › Import & Rendering). */
+  resetTrackDefaults(): void {
+    setNewTrackDefaults({});
+    void store.savePref('trackDefaults', {}).catch(() => {});
     this.changed();
   }
 
@@ -434,15 +377,45 @@ export class App {
   }
 
   setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
-    this.prefs = { ...this.prefs, [key]: value };
-    void store.savePref('prefs', this.prefs).catch(() => {});
-    if (key === 'ignoreGrouping') grouping.ignored = !!value;
-    if (key === 'previewQuality' || key === 'livePreview' || key === 'bypassAudioFx') this.player.requestRender();
+    this.setPrefs({ [key]: value } as Partial<Prefs>);
+  }
+
+  /** Several preferences at once (Settings resets, profiles, restored backups): one write, one notice to other tabs. */
+  setPrefs(patch: Partial<Prefs>): void {
+    const before = this.prefs;
+    this.prefs = { ...this.prefs, ...patch };
+    void store.savePref('prefs', prefsRecord(this.prefs, this.prefsUnknown, this.prefsSchema)).catch(() => {});
+    try { this.prefsChannel?.postMessage({ patch }); } catch { /* the channel is closed when the page goes away */ }
+    this.prefsChanged(before);
+  }
+
+  /** What a change of preferences does besides being read where it is used. */
+  private prefsChanged(before: Prefs): void {
+    const now = this.prefs;
+    grouping.ignored = now.ignoreGrouping;
+    if (now.accent !== before.accent || now.density !== before.density) applyAppearance(now.accent, now.density);
+    if (now.previewQuality !== before.previewQuality || now.livePreview !== before.livePreview || now.bypassAudioFx !== before.bypassAudioFx || now.accent !== before.accent) this.player.requestRender();
     this.changed();
+  }
+
+  /** Whether preferences and recovery can be kept in this browser, for Settings and the Welcome window. */
+  get storageProblem(): string | null {
+    return storageStatus.unavailable ? `This browser's storage is not available (${storageStatus.unavailable}): settings, recent projects and autosave last only until the page is closed.` : null;
+  }
+
+  /** The last errors shown or thrown this session, for a bug report's diagnostics (the person reviews them before sharing). */
+  readonly errorLog: { at: number; text: string }[] = [];
+  /** Names of every file this session opened, imported or tried to (a bug report's diagnostics leave them out). */
+  readonly fileNames = new Set<string>();
+
+  logError(text: string): void {
+    this.errorLog.push({ at: Date.now(), text: text.slice(0, 500) });
+    if (this.errorLog.length > 20) this.errorLog.shift();
   }
 
   notify(text: string, kind: Notice['kind'] = 'info', actions?: Notice['actions'], sticky = false): number {
     const id = ++this.noticeId;
+    if (kind !== 'info') this.logError(`${kind}: ${text}`);
     this.notices = [...this.notices.slice(-4), { id, text, kind, actions, sticky: sticky || !!actions }];
     if (!sticky && !actions) setTimeout(() => this.dismiss(id), kind === 'error' ? 9000 : 5000);
     this.changed();
@@ -929,6 +902,7 @@ export class App {
 
   /** Imports files; returns the new asset ids. Unsupported files are reported, not fatal. */
   async importFiles(files: File[], handles: (FileSystemFileHandle | null)[] = []): Promise<Id[]> {
+    for (const f of files) this.fileNames.add(f.name);
     const session = this.session;
     const ids: Id[] = [];
     const assets: Asset[] = [];
@@ -1193,10 +1167,36 @@ export class App {
   /** Settings new projects start with (Project Properties › Start all new projects with these settings). */
   private newSettings: ProjectSettings | null = null;
 
-  setNewProjectSettings(s: ProjectSettings): void {
+  setNewProjectSettings(s: ProjectSettings, quiet = false): void {
     this.newSettings = structuredClone(s);
     void store.savePref('newProjectSettings', this.newSettings).catch(() => {});
-    this.notify('New projects will start with these settings.');
+    if (!quiet) this.notify('New projects will start with these settings.');
+    this.changed();
+  }
+
+  /** The settings new projects start with; null for SandBox's own. */
+  get newProjectDefaults(): ProjectSettings | null {
+    return this.newSettings;
+  }
+
+  /** New projects start with SandBox's own settings again (open and saved projects are not changed). */
+  resetNewProjectSettings(): void {
+    this.newSettings = null;
+    void store.deletePref('newProjectSettings').catch(() => {});
+    this.changed();
+  }
+
+  /** Validated new-project defaults from a restored backup; false when they are not usable. */
+  restoreNewProjectSettings(v: unknown): boolean {
+    try { this.setNewProjectSettings(validateProject({ settings: v, assets: {}, tracks: [] }).settings, true); return true; } catch { return false; }
+  }
+
+  /** Validated Default Track Properties from a restored backup. */
+  restoreTrackDefaults(v: unknown): void {
+    const d = validateTrackDefaults(v);
+    setNewTrackDefaults(d);
+    void store.savePref('trackDefaults', d).catch(() => {});
+    this.changed();
   }
 
   newProject(): void {
@@ -1222,6 +1222,7 @@ export class App {
    * current project as it is) when the file cannot be read as a project.
    */
   importNative(bytes: Uint8Array, name: string): ImportReport {
+    this.fileNames.add(name);
     const doc = readVeg(bytes);
     const { project, report } = importVeg(doc, name);
     // The Original Import Report stays with the project (bounded), so it outlives this session.
@@ -1241,6 +1242,7 @@ export class App {
    * marks recovered work that was never written to a file.
    */
   load(text: string, name: string, unsaved = false): void {
+    this.fileNames.add(name);
     const file = parseProjectFile(text);
     this.replaceProject(file.project, !unsaved);
     this.importReport = null;
@@ -1263,12 +1265,15 @@ export class App {
     void this.autosave();
   }
 
-  async autosave(): Promise<void> {
+  /** Writes this tab's autosave now; false when storage refused it. */
+  async autosave(): Promise<boolean> {
     try {
-      await store.saveAutosave({ json: this.serialize(), savedAt: Date.now(), name: this.fileName, unsaved: this.dirty });
+      await store.saveAutosave({ json: this.serialize(), savedAt: Date.now(), name: this.fileName, unsaved: this.dirty, version: APP_VERSION });
       void requestPersistence();
-    } catch (e) {
-      this.notify(`Autosave failed: ${(e as Error).message}. Save the project to a file to keep your work.`, 'warn');
+      return true;
+    } catch {
+      // Reported once by the storage failure handler (sticky); Settings › Storage & Recovery shows the last failure.
+      return false;
     }
   }
 }

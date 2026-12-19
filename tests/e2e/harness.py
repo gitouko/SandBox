@@ -24,6 +24,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         p = urllib.parse.unquote(path.split('?')[0])
         if p.startswith('/test-media/'):
             return os.path.join(MEDIA, p[len('/test-media/'):])
+        # Since 0.3.0 the editor is at /editor/ and / is the public homepage. The checks written for
+        # earlier versions open / or /index.html: they get the editor (its ../assets resolve to /assets).
+        if p in ('/', '/index.html') and os.path.exists(os.path.join(DIST, 'editor', 'index.html')) and not os.environ.get('SANDBOX_HOME'):
+            return os.path.join(DIST, 'editor', 'index.html')
         return os.path.join(DIST, p.lstrip('/'))
 
     def end_headers(self):

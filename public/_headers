@@ -1,0 +1,20 @@
+# Cloudflare Pages response headers for static files (functions/_middleware.js sets the same on the
+# editor page, which these rules do not reach). Keep the two in sync: tests/site.test.ts checks it.
+
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' blob: 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' blob: data:; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'
+
+# Hashed build files never change under their name.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/version.json
+  Cache-Control: no-cache
+
+# Preview and per-deployment addresses (<branch>.<project>.pages.dev, <hash>.<project>.pages.dev) stay out
+# of search results. The production address (<project>.pages.dev or a custom domain) is not matched.
+https://:version.:project.pages.dev/*
+  X-Robots-Tag: noindex, nofollow

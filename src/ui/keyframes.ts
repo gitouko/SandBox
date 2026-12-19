@@ -25,6 +25,7 @@
  * time while the timeline stays at another (as in VEGAS).
  */
 
+import { theme } from './theme.ts';
 import type { App } from '../app.ts';
 import type { VideoEvent } from '../core/model.ts';
 import { animTime, eventEnd } from '../core/model.ts';
@@ -760,7 +761,7 @@ export class KeyframeView {
         const x0 = this.xOf(keys[i].time - e.offset);
         const x1 = this.xOf(keys[i + 1].time - e.offset);
         if (x1 < 0 || x0 > w) continue;
-        g.fillStyle = keys[i].interp === 'hold' ? 'rgba(217,173,102,0.2)' : 'rgba(118,157,220,0.16)';
+        g.fillStyle = keys[i].interp === 'hold' ? 'rgba(217,173,102,0.2)' : theme.tint(0.16);
         g.fillRect(Math.max(0, x0), mid - 2, Math.min(w, x1) - Math.max(0, x0), 4);
       }
     }
@@ -773,7 +774,7 @@ export class KeyframeView {
       g.beginPath();
       if (hold) g.rect(x - KEY_PX + 1, mid - KEY_PX + 1, 2 * KEY_PX - 2, 2 * KEY_PX - 2);
       else { g.moveTo(x, mid - KEY_PX); g.lineTo(x + KEY_PX, mid); g.lineTo(x, mid + KEY_PX); g.lineTo(x - KEY_PX, mid); g.closePath(); }
-      g.fillStyle = sel ? '#e5e7ea' : hold ? '#d9ad66' : all ? '#769ddc' : '#4f6a96';
+      g.fillStyle = sel ? '#e5e7ea' : hold ? '#d9ad66' : all ? theme.ink : theme.muted;
       g.fill();
       g.lineWidth = 1;
       g.strokeStyle = time === at ? '#e5e7ea' : '#101214';
@@ -789,7 +790,7 @@ export class KeyframeView {
     for (const [time, tracks] of this.markers(v.parent!, e)) {
       const x = this.xOf(time - e.offset);
       if (x < -4 || x > this.canvas.clientWidth + 4) continue;
-      g.fillStyle = tracks.some((t) => this.isSelected(t, time)) ? '#e5e7ea' : '#769ddc';
+      g.fillStyle = tracks.some((t) => this.isSelected(t, time)) ? '#e5e7ea' : theme.ink;
       g.fillRect(x - 2.5, yOf(curve.at(e, time)) - 2.5, 5, 5);
     }
   }
@@ -837,7 +838,7 @@ export class KeyframeView {
     samples.sort((a, b) => a[0] - b[0]);
     const yOf = this.curveScale(v, y, samples.map((s) => s[1]));
     const animated = keyTracks.some((t) => t.get(e));
-    g.strokeStyle = animated ? '#8fb1e6' : 'rgba(143,177,230,0.35)';
+    g.strokeStyle = animated ? theme.strong : `rgba(${theme.strongRgb}, 0.35)`;
     g.lineWidth = 1.5;
     g.beginPath();
     samples.forEach(([x, val], i) => (i ? g.lineTo(x, yOf(val)) : g.moveTo(x, yOf(val))));

@@ -12,6 +12,7 @@
  * the window's transaction: one undo step per gesture.
  */
 
+import { theme } from './theme.ts';
 import type { App } from '../app.ts';
 import type { GeneratedSource, Id, VideoEvent } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
@@ -293,7 +294,7 @@ export class EffectEditor {
     g.fillStyle = 'rgba(200, 206, 214, 0.75)';
     for (const [hz, t] of [[100, '100'], [1000, '1 k'], [10000, '10 k']] as const) g.fillText(t, x(hz) + 3, hh - 3);
     for (const db of [0, -24, -48]) g.fillText(`${db}`, 2, y(db) - 2);
-    g.strokeStyle = '#769ddc';
+    g.strokeStyle = theme.ink;
     g.lineWidth = 1.5;
     g.beginPath();
     const sr = this.app.project.settings.sampleRate;

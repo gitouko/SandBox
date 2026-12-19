@@ -14,6 +14,7 @@
  * state.
  */
 
+import { theme } from './theme.ts';
 import type { App } from '../app.ts';
 import type { Id, Project, Track } from '../core/model.ts';
 import { INTERPS, INTERP_LABELS, clampKeyShift, keyBefore, removeKeys, setInterp, shiftKeys, type Interp, type KeyBase } from '../core/anim.ts';
@@ -535,10 +536,10 @@ export class TrackMotionWindow {
       poly(compose(haloMatrix(b, haloAt(hl, at), fr), bm), [3, 3], 'rgba(229,231,234,0.3)');
     }
     const s = this.shape(m, at);
-    const pts = poly(s.m, this.lane === 'position' ? [] : [5, 3], '#769ddc');
+    const pts = poly(s.m, this.lane === 'position' ? [] : [5, 3], theme.ink);
     // Orientation mark: the picture's top edge is drawn thicker.
     g.lineWidth = 3;
-    g.strokeStyle = '#769ddc';
+    g.strokeStyle = theme.ink;
     g.beginPath();
     g.moveTo(...pts[0]);
     g.lineTo(...pts[1]);
@@ -863,7 +864,7 @@ export class TrackMotionWindow {
         const x = this.laneX(k.time);
         if (x < -6 || x > r.width + 6) continue;
         const sel = lane === this.lane && this.selected.has(k.time);
-        g.fillStyle = sel ? '#ffe28c' : on ? '#769ddc' : '#5a606a';
+        g.fillStyle = sel ? '#ffe28c' : on ? theme.ink : '#5a606a';
         g.beginPath();
         g.moveTo(x, y + 4); g.lineTo(x + 5, y + LANE_H / 2); g.lineTo(x, y + LANE_H - 5); g.lineTo(x - 5, y + LANE_H / 2);
         g.closePath();
