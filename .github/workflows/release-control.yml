@@ -92,7 +92,8 @@ jobs:
       - name: Audit the built site
         env:
           SHA: ${{ steps.sha.outputs.sha }}
-        run: node tools/site/audit-dist.mjs dist --commit="$SHA" ${{ vars.SANDBOX_SITE_URL && '--production' || '' }}
+          SANDBOX_SITE_URL: ${{ vars.SANDBOX_SITE_URL }}
+        run: node tools/site/audit-dist.mjs dist --commit="$SHA" --production
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sandbox-site-${{ steps.sha.outputs.sha }}
