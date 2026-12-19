@@ -4,6 +4,8 @@ SandBox is a free, open-source video editor that runs in your browser, made for 
 
 **Status: public alpha, 0.3.1 (release candidate).** It works well on real projects, but it is still changing, so save your projects to files and keep your original media. The address of the hosted editor will be listed here once it is published; until then you can run it yourself (below).
 
+Join Our Official Discord Server for more info: https://discord.gg/SsmKWc9YEn
+
 ## What it can do
 
 - **Edit on a multitrack timeline:** events, takes, groups, fades and crossfades, snapping, markers, regions, Auto Ripple, Paste Repeat, and undo for every change.
