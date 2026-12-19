@@ -55,6 +55,32 @@ export interface ProbedMedia {
   warnings: string[];
   /** AAC sound whose file does not state the silence its encoder put first (`AudioInfo.lead`). */
   unstatedLead?: boolean;
+  /** Streams the file has that this browser cannot decode (0.3.2), named for the person (`codecLabel`). */
+  undecodable?: { video?: string; audio?: string };
+}
+
+const CODEC_NAMES: Record<string, string> = {
+  avc: 'H.264 (AVC)', hevc: 'HEVC (H.265)', vp8: 'VP8', vp9: 'VP9', av1: 'AV1', prores: 'ProRes',
+  aac: 'AAC', opus: 'Opus', mp3: 'MP3', vorbis: 'Vorbis', flac: 'FLAC', ac3: 'AC-3', eac3: 'E-AC-3', alaw: 'A-law', ulaw: 'μ-law',
+};
+/** HEVC's general_profile_idc, the second field of its codec string (ISO/IEC 14496-15 annex E). */
+const HEVC_PROFILES: Record<string, string> = { 1: 'Main', 2: 'Main 10', 3: 'Main Still Picture', 4: 'Range Extensions: 4:2:2, 4:4:4 or 12-bit' };
+
+/**
+ * A stream's codec as a person would name it, with the HEVC profile and the exact codec string the
+ * browser was asked about ("HEVC (H.265) Main 10, hvc1.2.4.L93.B0"). Whether a browser decodes HEVC
+ * depends on the profile, the computer's hardware and the browser, so a report needs all three.
+ */
+export function codecLabel(codec: string | null | undefined, params: string | null | undefined): string {
+  const name = codec ? CODEC_NAMES[codec] ?? (codec.startsWith('pcm') ? 'PCM' : codec) : 'an unknown codec';
+  const profile = codec === 'hevc' && params ? HEVC_PROFILES[/^(?:hev1|hvc1)\.[ABC]?(\d+)\./.exec(params)?.[1] ?? ''] : undefined;
+  return `${name}${profile ? ` ${profile}` : ''}${params && params !== codec ? `, ${params}` : ''}`;
+}
+
+async function trackLabel(track: InputVideoTrack | InputAudioTrack): Promise<string> {
+  let params: string | null = null;
+  try { params = await track.getCodecParameterString(); } catch { /* the name alone */ }
+  return codecLabel(track.codec, params);
 }
 
 export async function probeFile(file: File, id: Id = newId()): Promise<ProbedMedia> {
@@ -88,15 +114,23 @@ export async function probeFile(file: File, id: Id = newId()): Promise<ProbedMed
     let video = (await input.getPrimaryVideoTrack()) ?? undefined;
     let audio = (await input.getPrimaryAudioTrack()) ?? undefined;
     if (!video && !audio) throw new ImportError(`${file.name}: no video or audio stream found (${formatName}).`);
+    const undecodable: NonNullable<ProbedMedia['undecodable']> = {};
     if (video && !(await video.canDecode())) {
-      warnings.push(`${file.name}: this browser cannot decode its video (${video.codec ?? 'unknown codec'}).`);
+      undecodable.video = await trackLabel(video);
       video = undefined;
     }
     if (audio && !(await audio.canDecode())) {
-      warnings.push(`${file.name}: this browser cannot decode its audio (${audio.codec ?? 'unknown codec'}).`);
+      undecodable.audio = await trackLabel(audio);
       audio = undefined;
     }
-    if (!video && !audio) throw new ImportError(warnings.join(' '));
+    // Said once, with what was kept: a file whose picture cannot be decoded is not imported as if it were whole.
+    const convert = 'Converting it on your computer to H.264 video with AAC sound in an MP4 file usually works everywhere.';
+    if (!video && !audio) {
+      const what = [undecodable.video && `its ${undecodable.video} video`, undecodable.audio && `its ${undecodable.audio} audio`].filter(Boolean).join(' or ');
+      throw new ImportError(`${file.name}: this browser cannot decode ${what}. ${convert}`);
+    }
+    if (undecodable.video) warnings.push(`${file.name}: only its sound can be used. This browser cannot decode its ${undecodable.video} video. ${convert}`);
+    if (undecodable.audio) warnings.push(`${file.name}: only its picture can be used. This browser cannot decode its ${undecodable.audio} audio.`);
     const duration = secondsToTicks(await input.computeDuration());
     if (duration <= 0) throw new ImportError(`${file.name}: the file reports no duration.`);
     const asset: Asset = { ...base, kind: video ? 'video' : 'audio', duration };
@@ -119,7 +153,7 @@ export async function probeFile(file: File, id: Id = newId()): Promise<ProbedMed
     const videoStart = video ? await video.getFirstTimestamp() : undefined;
     // A stated delay (edit list, iTunes gapless information) puts the first samples before time 0.
     const unstatedLead = audio?.codec === 'aac' && (await audio.getFirstTimestamp()) >= 0;
-    return { asset, media: { file, input, video, videoStart, audio }, warnings, ...(unstatedLead ? { unstatedLead } : {}) };
+    return { asset, media: { file, input, video, videoStart, audio }, warnings, ...(unstatedLead ? { unstatedLead } : {}), ...(undecodable.video || undecodable.audio ? { undecodable } : {}) };
   } catch (e) {
     input.dispose();
     throw e;

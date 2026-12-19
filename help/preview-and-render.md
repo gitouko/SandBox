@@ -4,7 +4,11 @@ SandBox draws the preview, plays the project and renders the final file through 
 
 ## The Video Preview
 
-The preview shows the frame at the cursor. Its transport buttons play (**Space**), stop, step a frame (**Left/Right**) and jump to the start or end (**Home/End**); the loop button (**Q**) repeats the time selection. Above the picture, a row of buttons gives you:
+The preview shows the frame at the cursor. Its transport buttons play (**Space**), stop, step a frame (**Left/Right**) and jump to the start or end (**Home/End**); the loop button (**Q**) repeats the time selection.
+
+**Stop** ends playback and puts the cursor back where that playback started, so you can listen to the same part again and again. **Pause** (the play button while playing) leaves the cursor where it is. What **Space** does while playing is your choice: the button with the space bar on it, beside the loop button, switches between **Play/Pause** (Space pauses, the default) and **Play/Stop** (Space stops and goes back), and so does **Settings › Preview & Performance › Space bar during playback**. Home still goes to the start of the project.
+
+Above the picture, a row of buttons gives you:
 
 | Button | What it does |
 |---|---|

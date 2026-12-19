@@ -12,6 +12,12 @@ Press **Ctrl+I** (File › Import Media…), use the **Import Media…** button 
 
 Being able to *pick* a file is not the same as being able to *decode* it, though. What actually plays depends on the codecs your browser has: H.264 with AAC in an MP4 works almost everywhere, while H.265 (HEVC), AV1 or some audio codecs depend on the browser and the computer. If a file cannot be decoded, SandBox says so and leaves the project as it was. **Help › Reference › This browser** shows which codecs your browser decodes, so you know before you build a whole project around a clip.
 
+### If a file will not decode
+
+When the browser cannot decode a file's picture or sound, SandBox says which codec it is (for HEVC, also its profile, such as Main or Main 10) and what it could still use. A file whose sound decodes but whose picture does not comes in as **sound only**, and the message says so; nothing pretends the whole file came in. Replace Media and locating a VEGAS project's media check the file first: a file without a picture this browser can decode is refused for video events, and your project and its media stay as they were.
+
+HEVC (H.265) is the usual case. Whether a browser decodes it depends on the browser, the computer's graphics hardware and the profile: Safari on Apple devices usually does, Chrome and Edge do on many computers with hardware support, and Firefox did not when 0.3.2 was tested. If a clip will not decode, convert it on your own computer (for example with HandBrake or ffmpeg) to **H.264 video with AAC sound in an MP4 file** and import or replace with that. Converting re-encodes the picture, so keep the original and use a high quality setting; for a VEGAS project, keep the converted file the same length and frame rate as the original so events still line up.
+
 ## Project Media: entries, groups and views
 
 Each imported file becomes a **media entry** in Project Media. An entry is more than a file name: it can have its own **Media FX** (effects applied everywhere the entry is used), its own looping, and its own name. Usually one entry reads one file, but several entries can read the *same* file, for example after a VEGAS import or after you replaced a few entries with one clip. They share the decoded file in memory but keep their own settings.

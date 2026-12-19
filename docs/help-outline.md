@@ -12,6 +12,11 @@ owner's review and wording approval. `npm test` (`tests/v031.test.ts`) keeps eve
 in order, substantive and free of broken links, anchors and pictures; `tools/site/audit-dist.mjs`
 checks the same on the built pages.
 
+**0.3.2:** the chapters that describe what changed were updated in the same change (devices, media,
+audio, video-effects, preview-and-render, settings, troubleshooting, getting-started, history), drafted
+the same way and awaiting the owner's review: the support table's owner-tested labels, touch editing of
+pitch and effects, the Space bar modes, descriptions, and HEVC with its workaround.
+
 ## Chapters
 
 | File | Title | Covers |
@@ -27,7 +32,7 @@ checks the same on the built pages.
 | `settings.md` | Settings and configurations | Reach of settings, the eight groups, accent and control size, layouts, setups and defaults, profiles, backup and restore, resets, per-address storage. |
 | `devices.md` | Devices and browsers | Measured capabilities, the support table (tested / not tested yet / cannot run), files and downloads per device, touch gestures, mobile limits, moving between devices. |
 | `troubleshooting.md` | Troubleshooting | Failed or slow start, unsupported browser, running from source, missing or undecodable media, sync, failed renders, lost graphics, storage, versions, updating safely, maintenance, privacy, reporting. |
-| `history.md` | History | One line or two per release from 0.1 to 0.3.1, linking the roadmap and status. |
+| `history.md` | History | One line or two per release from 0.1 to 0.3.2, linking the roadmap and status. |
 
 ## Coverage: features → where they are explained
 
@@ -41,7 +46,11 @@ checks the same on the built pages.
 | Audio events, tracks, envelopes, Master Bus, monitoring | audio (Reference: components) | Event and track menus, Master Bus panel | Stereo only, no busses, no MP3 render |
 | Preview, Render As, formats, snapshots | preview-and-render (Reference: browser) | Preview toolbar, Ctrl+M | Format availability per browser; MP3/WMV/AVI unavailable |
 | Settings, layouts, profiles, backup | settings | Ctrl+, | Settings are per browser and per address |
-| Browsers, devices, touch | devices (Reference: browser) | Help › Reference › This browser | Untested combinations named as such |
+| Browsers, devices, touch | devices (Reference: browser) | Help › Reference › This browser | Untested combinations named as such; phones not recommended for full editing |
+| Event Pitch without a keyboard | audio, devices | Timeline toolbar › Pitch, Edit › Event Pitch… | The event's own pitch, not an effect |
+| Space bar Play/Pause or Play/Stop | preview-and-render, settings | Preview transport toggle, Settings › Preview & Performance | Home still goes to the project's start |
+| Effect descriptions, choosing a preset to apply | video-effects | Effect browser menu, Settings › Workspace | Search still reads hidden descriptions |
+| HEVC and undecodable files | media, troubleshooting | The import message | Depends on browser, hardware and profile; convert to H.264/AAC MP4 |
 | Errors, privacy, reporting | troubleshooting | Startup page, Help › Report a Bug | No automatic upload of anything |
 
 ## Not implemented (never documented as available)

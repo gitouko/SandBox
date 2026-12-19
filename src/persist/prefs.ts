@@ -16,6 +16,8 @@ import { normalizeHex } from '../ui/color.ts';
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 /** Control size: compact (desktop, mouse), touch (larger targets), or chosen from the pointer. */
 export type Density = 'auto' | 'compact' | 'touch';
+/** What Space does while playing (0.3.2): pause where it is, or stop and go back to where that playback started. */
+export type SpaceAction = 'pause' | 'stop';
 
 export interface Prefs {
   /** Options › Enable Snapping (F8): magnetic alignment to snap targets. */
@@ -87,6 +89,10 @@ export interface Prefs {
   showWelcome: boolean;
   /** 0.3.0: a notice when a newer SandBox has been published at this address (reads its own version file only). */
   updateNotices: boolean;
+  /** 0.3.2: Space pauses playback (Play/Pause) or stops it and returns the cursor (Play/Stop). */
+  spaceAction: SpaceAction;
+  /** 0.3.2: the effect browsers show each component's description under the list. */
+  showEffectDescriptions: boolean;
 }
 
 export const DEFAULT_ACCENT = '#769ddc';
@@ -100,6 +106,7 @@ export const DEFAULT_PREFS: Prefs = {
   masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true, outputs: [], lastOutput: '', wavBits: 16,
   previewStatusBar: true, previewGrid: false, previewSafeAreas: false,
   accent: DEFAULT_ACCENT, density: 'auto', showWelcome: true, updateNotices: true,
+  spaceAction: 'pause', showEffectDescriptions: true,
 };
 
 /** The schema this version writes. 1: 0.2.8 and earlier (no field). */
@@ -112,6 +119,7 @@ const ENUMS: Partial<Record<keyof Prefs, readonly unknown[]>> = {
   meterRange: [36, 48, 60, 96],
   wavBits: [16, 24, 32],
   density: ['auto', 'compact', 'touch'],
+  spaceAction: ['pause', 'stop'],
 };
 const RANGES: Partial<Record<keyof Prefs, readonly [number, number]>> = {
   masterWidth: [96, 600],
@@ -229,6 +237,7 @@ export const PREF_META: Partial<Record<keyof Prefs, PrefMeta>> = {
   showVelocity: { group: 'editing', label: 'Show event velocity envelopes', reach: 'interface', also: 'View menu', description: 'The lines on video events that set how fast their media runs.' },
   mediaView: { group: 'editing', label: 'Project Media view', reach: 'interface', also: 'Project Media pane', description: 'Entries that read one file shown together as a group, or each on its own.', options: [{ value: 'grouped', label: 'Grouped' }, { value: 'individual', label: 'Individual' }] },
   lockAspect: { group: 'editing', label: 'Pan/Crop: lock box aspect', reach: 'editing', also: 'Pan/Crop window', description: 'Width and height change together (Shift inverts while dragging).' },
+  spaceAction: { group: 'preview', label: 'Space bar during playback', reach: 'editing', also: 'Video Preview transport', description: 'Play/Pause: Space pauses where playback is. Play/Stop: Space stops and returns the cursor to where that playback started. The Stop button always returns there.', options: [{ value: 'pause', label: 'Play/Pause' }, { value: 'stop', label: 'Play/Stop' }], keywords: 'spacebar space play pause stop transport return cursor' },
   previewQuality: { group: 'preview', label: 'Preview quality', reach: 'interface', also: 'Video Preview toolbar', description: 'How large the preview is composed. Automatic fits the preview\'s size; renders are always full quality.', options: [{ value: 'auto', label: 'Automatic' }, { value: 'full', label: 'Full' }, { value: 'half', label: 'Half' }, { value: 'quarter', label: 'Quarter' }], keywords: 'performance speed resolution' },
   previewStatusBar: { group: 'preview', label: 'Preview status bar', reach: 'interface', also: 'Video Preview toolbar', description: 'Project, preview and display sizes and frame statistics under the preview.' },
   previewGrid: { group: 'preview', label: 'Preview grid', reach: 'interface', also: 'Video Preview toolbar', description: 'A grid over the preview. Never rendered or in snapshots.' },
@@ -244,6 +253,7 @@ export const PREF_META: Partial<Record<keyof Prefs, PrefMeta>> = {
   meterRange: { group: 'audio', label: 'Meter range', reach: 'interface', also: 'Master Bus panel', description: 'How far below full scale the meters show.', options: [36, 48, 60, 96].map((v) => ({ value: v, label: `${v} dB` })) },
   audioTrackMeters: { group: 'audio', label: 'Audio track meters', reach: 'interface', also: 'View menu', description: 'Peak meters in the audio track headers.' },
   wavBits: { group: 'rendering', label: 'WAV bit depth', reach: 'output', also: 'Render As window', description: 'The bit depth Render As starts with for WAV files.', options: [{ value: 16, label: '16-bit' }, { value: 24, label: '24-bit' }, { value: 32, label: '32-bit floating point' }] },
+  showEffectDescriptions: { group: 'workspace', label: 'Show effect descriptions', reach: 'interface', also: 'the options menu of the Video FX, Audio FX, Transitions, Media Generators and Compositors tabs', description: 'What each component does, under the list of the effect browsers. Hiding it leaves more room for the list and the presets; the Apply row stays.', keywords: 'effect browser organizer description text hide clutter' },
   masterPanel: { group: 'workspace', label: 'Show the Master Bus panel', reach: 'interface', also: 'View menu', description: 'Hiding the panel never turns the bus off.' },
 };
 

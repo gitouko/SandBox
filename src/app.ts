@@ -48,7 +48,7 @@ import { readVeg } from './core/veg/read.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 
-export const APP_VERSION = '0.3.1';
+export const APP_VERSION = '0.3.2';
 
 export type { PreviewQuality, Prefs } from './persist/prefs.ts';
 export { DEFAULT_PREFS } from './persist/prefs.ts';
@@ -522,8 +522,23 @@ export class App {
     this.changed();
   }
 
+  /** Stop: ends playback (or a start still preparing) and returns the cursor to where it started; nothing while stopped. */
+  stopPlayback(): void {
+    if (!this.player.active) return;
+    const back = this.player.startedAt;
+    this.player.pause();
+    this.seek(back);
+  }
+
+  /** The Space bar: starts playback, or ends it as Settings › Space bar during playback says (pause, or stop and return). */
+  togglePlayback(): void {
+    if (!this.player.active) void this.player.play();
+    else if (this.prefs.spaceAction === 'stop') this.stopPlayback();
+    else this.player.pause();
+  }
+
   step(frames: number): void {
-    if (this.player.playing) this.player.pause();
+    if (this.player.active) this.player.pause();
     this.seek(stepFrames(this.player.position, frames, this.project.settings.rate));
   }
 
@@ -995,8 +1010,9 @@ export class App {
     }
     this.attachMedia(asset.id, media);
     if (handle) void store.saveHandle(asset.id, handle).catch(() => {});
-    if (recorded.kind !== 'image' && recorded.video && !media.video) this.notify(`${recorded.name}: this browser cannot decode its video, so its picture will be missing.`, 'warn');
-    if (recorded.audio && !media.audio) this.notify(`${recorded.name}: this browser cannot decode its audio, so it will be silent.`, 'warn');
+    const cannot = probed.undecodable;
+    if (recorded.kind !== 'image' && recorded.video && !media.video) this.notify(`${recorded.name}: this browser cannot decode its ${cannot?.video ? `${cannot.video} ` : ''}video, so its picture will be missing.`, 'warn');
+    if (recorded.audio && !media.audio) this.notify(`${recorded.name}: this browser cannot decode its ${cannot?.audio ? `${cannot.audio} ` : ''}audio, so it will be silent.`, 'warn');
     return true;
   }
 
@@ -1011,8 +1027,9 @@ export class App {
     const needPicture = using.some((e) => e.type === 'video');
     const needSound = using.some((e) => e.type === 'audio');
     const refuse = (why: string) => { discard(media); if (!quiet) this.notify(`${found.name} cannot stand for ${recorded.name}: ${why}.`, 'error'); return false; };
-    if (needPicture && !found.video) return refuse('its events need a picture and it has none');
-    if (needSound && !found.audio) return refuse('its events need sound and it has none');
+    const cannot = probed.undecodable;
+    if (needPicture && !found.video) return refuse(cannot?.video ? `its events need a picture, and this browser cannot decode its ${cannot.video} video` : 'its events need a picture and it has none');
+    if (needSound && !found.audio) return refuse(cannot?.audio ? `its events need sound, and this browser cannot decode its ${cannot.audio} audio` : 'its events need sound and it has none');
     if (!this.edit(`Locate ${recorded.name}`, (p) => resolveAsset(p, recorded.id, found, probed.unstatedLead))) { discard(media); return false; }
     this.attachMedia(recorded.id, media);
     if (handle) void store.saveHandle(recorded.id, handle).catch(() => {});

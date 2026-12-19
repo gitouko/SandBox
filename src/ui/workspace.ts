@@ -32,6 +32,7 @@ import { h, icon, iconButton } from './dom.ts';
 import { EventWindow } from './eventWindow.ts';
 import { closeMenu, showMenu, type MenuItem } from './menu.ts';
 import { Organizer } from './organizer.ts';
+import { eventPitchWindow } from './pitchWindow.ts';
 import { MediaPanel, pickMediaFiles } from './panels.ts';
 import { FORMAT_VERSION } from '../core/projectFile.ts';
 import { GENERATOR_INFO, GENERATOR_KINDS } from '../core/generators.ts';
@@ -163,6 +164,7 @@ export class Workspace {
         { label: 'Clear Time Selection', run: () => app.setTimeSelection(null), disabled: !app.timeSelection },
         null,
         { label: 'Event Properties…', key: 'Alt+Enter', run: () => eventPropertiesDialog(app), disabled: !app.selection.size },
+        { label: 'Event Pitch…', key: '= / −', title: 'The selected audio events\' own pitch: steps of a cent, a semitone or an octave, or a typed value', run: () => eventPitchWindow(app) },
       ]],
       ['Insert', () => [
         { label: 'Video Track', run: () => app.edit('Insert video track', (p) => addTrack(p, 'video', 0).project) },
@@ -324,7 +326,7 @@ export class Workspace {
     const upper = h('div', { class: 'upper' }, left, vSplit, this.preview.el, mSplit, this.master.el);
     this.masterSplit = mSplit;
     this.upper = upper;
-    this.bar = new TimelineBar(app, this.timeline.zoomBar, { toggleCrossfades: () => this.toggleCrossfades(), trim: (edge) => app.trimToCursor(edge) });
+    this.bar = new TimelineBar(app, this.timeline.zoomBar, { toggleCrossfades: () => this.toggleCrossfades(), trim: (edge) => app.trimToCursor(edge), pitch: () => eventPitchWindow(app) });
     const timelineSection = h('section', { class: 'timeline-panel panel', 'aria-label': 'Timeline' }, this.timeline.el, this.bar.el);
     this.el = h('div', { class: 'workspace' },
       h('header', { class: 'topbar' },
@@ -977,7 +979,8 @@ export class Workspace {
     }
     if (e.altKey) return;
     switch (k) {
-      case ' ': run(() => app.player.toggle()); break;
+      // A control that already took the key (a tree item's toggle) keeps it: no second, global action.
+      case ' ': if (!e.defaultPrevented) run(() => app.togglePlayback()); break;
       case 'ArrowLeft': run(() => app.step(e.shiftKey ? -10 : -1)); break;
       case 'ArrowRight': run(() => app.step(e.shiftKey ? 10 : 1)); break;
       case 'Home': run(() => app.seek(0)); break;

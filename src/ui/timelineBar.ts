@@ -18,13 +18,14 @@ export class TimelineBar {
   readonly el: HTMLElement;
   private readonly app: App;
   private readonly playBtn: HTMLButtonElement;
+  private readonly stopBtn: HTMLButtonElement;
   private readonly switches: [HTMLButtonElement, () => boolean][] = [];
   private readonly cursor: NumberControl;
   private readonly selStart: NumberControl;
   private readonly selEnd: NumberControl;
   private readonly selLength: NumberControl;
 
-  constructor(app: App, zoom: HTMLElement, hooks: { toggleCrossfades: () => void; trim: (edge: 'start' | 'end') => void }) {
+  constructor(app: App, zoom: HTMLElement, hooks: { toggleCrossfades: () => void; trim: (edge: 'start' | 'end') => void; pitch: () => void }) {
     this.app = app;
     const toggle = (name: string, label: string, on: () => boolean, run: () => void) => {
       const b = iconButton(name, label, run);
@@ -34,6 +35,7 @@ export class TimelineBar {
     };
     const pr = () => app.prefs;
     this.playBtn = iconButton('play', 'Play (Space)', () => app.player.toggle());
+    this.stopBtn = iconButton('stop', 'Stop: back to where playback started', () => app.stopPlayback());
     const ripple = toggle('ripple', 'Auto Ripple (Ctrl+L): deletes, cuts, pastes, trims and moves ripple what follows', () => pr().autoRipple, () => app.setPref('autoRipple', !pr().autoRipple));
     const rippleMode = h('button', { type: 'button', class: 'icon-btn drop-btn', title: 'Auto Ripple mode', 'aria-label': 'Auto Ripple mode', 'aria-haspopup': 'true' }, '▾');
     rippleMode.addEventListener('click', () => {
@@ -60,13 +62,18 @@ export class TimelineBar {
     this.selLength = time('Length', 'Length of the time selection', (t) => { const [a] = sel(); app.setTimeSelection([a, a + Math.max(ft(), t)]); }, 1);
 
     const sep = () => h('span', { class: 'sep' });
+    // Labelled on touch screens (no tooltips there): the way to the pitch without = and − keys.
+    const pitchBtn = iconButton('pitch', 'Event Pitch…: the selected audio events\' own pitch, by steps or a typed value', () => hooks.pitch());
+    pitchBtn.classList.add('pitch-btn');
+    pitchBtn.append(h('span', { class: 'btn-label' }, 'Pitch'));
     this.el = h('div', { class: 'timeline-bar', role: 'toolbar', 'aria-label': 'Timeline toolbar' },
       h('div', { class: 'timeline-bar-left' }, zoom),
       h('div', { class: 'timeline-bar-main' },
         toggle('loop', 'Loop Playback of the time selection (Q)', () => app.loopPlayback, () => app.setLoopPlayback(!app.loopPlayback)),
-        iconButton('playStart', 'Play from Start', () => { app.seek(0); if (!app.player.playing) app.player.toggle(); }),
+        // A seek while playing (or starting) restarts from there; only a stopped player needs starting.
+        iconButton('playStart', 'Play from Start', () => { app.seek(0); if (!app.player.active) void app.player.play(); }),
         this.playBtn,
-        iconButton('stop', 'Stop: back to where playback started', () => { if (app.player.playing) { app.player.pause(); app.seek(app.player.startedAt); } }),
+        this.stopBtn,
         iconButton('start', 'Go to Start (Home)', () => app.seek(0)),
         iconButton('end', 'Go to End (End)', () => app.seek(projectEnd(app.project))),
         iconButton('prev', 'Previous Frame (Left)', () => app.step(-1)),
@@ -76,6 +83,7 @@ export class TimelineBar {
         iconButton('trimStart', 'Trim Start: the selected events start at the cursor (Alt+[)', () => hooks.trim('start')),
         iconButton('trimEnd', 'Trim End: the selected events end at the cursor (Alt+])', () => hooks.trim('end')),
         iconButton('split', 'Split (S)', () => app.split()),
+        pitchBtn,
         toggle('stretch', 'Time Stretch/Compress tool: dragging an event edge changes its speed instead of trimming it (Ctrl+drag does it at any time)', () => pr().stretchTool, () => app.setPref('stretchTool', !pr().stretchTool)),
         sep(),
         iconButton('marker', 'Insert Marker (M)', () => app.insertMarker()),
@@ -103,9 +111,13 @@ export class TimelineBar {
       b.setAttribute('aria-pressed', String(v));
     }
     const playing = app.player.playing;
+    const stops = app.prefs.spaceAction === 'stop';
     this.playBtn.replaceChildren(iconButton(playing ? 'pause' : 'play', '', () => {}).firstChild!);
-    this.playBtn.title = playing ? 'Pause (Space)' : 'Play (Space)';
+    this.playBtn.title = playing ? (stops ? 'Pause' : 'Pause (Space)') : 'Play (Space)';
     this.playBtn.setAttribute('aria-label', this.playBtn.title);
+    this.stopBtn.disabled = !app.player.active;
+    this.stopBtn.title = stops ? 'Stop: back to where playback started (Space)' : 'Stop: back to where playback started';
+    this.stopBtn.setAttribute('aria-label', this.stopBtn.title);
     this.cursor.set(fr(app.time));
     const sel = app.timeSelection;
     for (const c of [this.selStart, this.selEnd, this.selLength]) c.setDisabled(false);

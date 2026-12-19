@@ -4,7 +4,7 @@
  * each recomputed from the state at drag start so one drag is one undo step.
  */
 
-import { theme } from './theme.ts';
+import { onAppearance, theme, touchDensity } from './theme.ts';
 import { longPressedAt } from './touch.ts';
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
@@ -60,8 +60,9 @@ export const TRANSITION_TYPE = 'application/x-sandbox-kind-transition';
 export const COMPOSITOR_TYPE = 'application/x-sandbox-kind-compositor';
 /** Bottom of the time selection bar at the top of the ruler. */
 const SEL_BAR = RULER_TOP + 9;
-/** A track row in a collapsed track group. */
+/** A track row in a collapsed track group (its header shows one row of controls). */
 const COLLAPSED_ROW = 22;
+const TOUCH_COLLAPSED_ROW = 40;
 /** Envelope point handles (half size) and how near the pointer must be to a point or a line. */
 const ENV_POINT = 3.5;
 const ENV_NEAR = 5;
@@ -172,10 +173,19 @@ function eventPalette(track: Track, kind: 'video' | 'text' | 'audio'): EventPale
   return p;
 }
 
-/** Row heights: a video track has a third row for compositing (mode, parent/child). */
+/**
+ * Row heights: a video track has a third row for compositing (mode, parent/child). Touch-sized
+ * controls (0.3.2) need taller rows: three rows of 30 px controls in every header. `rowH` is the one
+ * source of these heights; the headers, the lanes, hit-testing, drop targets and the scroll extent
+ * all read it, so a header's controls always stay inside its own row.
+ */
 export const VIDEO_TRACK_HEIGHT = 84;
 export const AUDIO_TRACK_HEIGHT = 74;
-const trackHeight = (t: Track) => (t.type === 'video' ? VIDEO_TRACK_HEIGHT : AUDIO_TRACK_HEIGHT);
+export const TOUCH_TRACK_HEIGHT = 110;
+/** The first track of a track group also shows the group's bar (a compact video row already has room for it). */
+const GROUP_BAR = 10;
+const TOUCH_GROUP_BAR = 24;
+const trackHeight = (t: Track, touch: boolean) => (touch ? TOUCH_TRACK_HEIGHT : t.type === 'video' ? VIDEO_TRACK_HEIGHT : AUDIO_TRACK_HEIGHT);
 /** Indentation of a compositing child's header per level. */
 const INDENT = 10;
 
@@ -282,6 +292,8 @@ export class TimelineView {
       this.hTrack,
     );
     new ResizeObserver(() => this.draw()).observe(this.canvas);
+    // Control size can change by itself (Automatic, when a mouse or trackpad comes or goes): rows follow.
+    onAppearance(() => { this.headerSig = ''; this.render(); });
     // Touch first (0.3.0): fingers pan and pinch where a mouse would draw a selection band.
     this.canvas.addEventListener('pointerdown', (e) => { if (!this.touchDown(e)) this.pointerDown(e); });
     this.canvas.addEventListener('pointermove', (e) => { if (!this.touchMove(e)) this.pointerMove(e); });
@@ -311,9 +323,25 @@ export class TimelineView {
   }
 
   private rowH(t: Track): number {
+    const touch = touchDensity();
+    const p = this.app.viewProject;
+    const group = t.groupId ? p.trackGroups?.find((g) => g.id === t.groupId) : undefined;
     // A collapsed organizational group shows its tracks as compact rows.
-    if (t.groupId && this.app.viewProject.trackGroups?.find((g) => g.id === t.groupId)?.collapsed) return COLLAPSED_ROW;
-    return Math.round(trackHeight(t) * this.vScale);
+    if (group?.collapsed) return touch ? TOUCH_COLLAPSED_ROW : COLLAPSED_ROW;
+    const bar = group && this.groupFirsts(p).has(t.id) ? (touch ? TOUCH_GROUP_BAR : t.type === 'audio' ? GROUP_BAR : 0) : 0;
+    return Math.round(trackHeight(t, touch) * this.vScale) + bar;
+  }
+
+  /** The first track of each track group (by id: headers are built from the project, lanes from what is shown). */
+  private firsts: { p: Project; ids: Set<Id> } | null = null;
+  private groupFirsts(p: Project): Set<Id> {
+    if (this.firsts?.p !== p) {
+      const ids = new Set<Id>();
+      const seen = new Set<Id>();
+      for (const t of p.tracks) if (t.groupId && !seen.has(t.groupId)) { seen.add(t.groupId); ids.add(t.id); }
+      this.firsts = { p, ids };
+    }
+    return this.firsts.ids;
   }
 
   /** Track rows of what the timeline shows (the proposal while one is previewed). */
@@ -1417,7 +1445,7 @@ export class TimelineView {
       return;
     }
     if (y >= SEL_BAR && Math.abs(x - this.x(app.time)) <= 6) {
-      if (app.player.playing) app.player.pause();
+      if (app.player.active) app.player.pause();
       this.drag = { kind: 'scrub' };
       app.seek(app.place(Math.max(0, this.t(x))));
       return;
@@ -1794,7 +1822,7 @@ export class TimelineView {
   render(): void {
     // Headers rebuild only when what they show changes, and never during an edit: that
     // would replace the slider, field or header being dragged. The end of the edit renders again.
-    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${[...(t.videoEffects ?? t.audioEffects ?? []), ...(t.postEffects ?? [])].map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.prefs.audioTrackMeters ? 'm' : ''}|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
+    const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${[...(t.videoEffects ?? t.audioEffects ?? []), ...(t.postEffects ?? [])].map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.prefs.audioTrackMeters ? 'm' : ''}|${touchDensity() ? 't' : ''}|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
     if (sig !== this.headerSig && !this.app.history.inTransaction && !this.trackDrag) {
       this.headerSig = sig;
       this.renderHeaders();
