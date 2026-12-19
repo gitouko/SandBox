@@ -1,7 +1,108 @@
 # Status and continuation
 
+<<<<<<< Updated upstream
 Updated: 2026-12-18, at the end of the 0.3.0 session ("Official Launch & Public Alpha"). The 0.2.8
 status (accepted by the owner) and earlier ones follow below it, unchanged.
+=======
+Updated: 2026-12-19, at the end of the 0.3.2 session ("Community Feedback, Browser Compatibility & iPad
+Usability"). The 0.3.0 status and earlier ones follow below it, unchanged.
+
+## Where things stand (0.3.2)
+
+- **Version:** 0.3.2 (`package.json`, `APP_VERSION`; `.sbx` files record `SandBox 0.3.2`). **A local
+  candidate on branch `0.3.2`: not accepted by the owner, not pushed, not published.** Production stays
+  0.3.1 until the owner approves the exact commit through Release Control (`docs/release.md`).
+- **Base:** `main` at `eba275e` (0.3.1 as launched, the release-workflow audit fix and the Discord link).
+- **Project format 14, unchanged. Engine untouched:** `src/core`, `src/render` and `src/audio` have no
+  change; `src/engine/player.ts` changed only its transport states (a start can be called off), and
+  `src/media/library.ts` only what an undecodable stream's message says. The 0.2.8 timing oracle
+  (`check_v028.py`) passes on the candidate. No dependency was added or upgraded.
+
+## What 0.3.2 changes
+
+- **Firefox sliders:** Gecko's range pseudo-elements were never styled, so Firefox drew no track and a
+  round thumb. Now styled like Blink and WebKit, in rules of their own; touch sizes and a disabled look too.
+- **iPad layout and touch:** track rows are taller with touch-sized controls (one height function for
+  headers, lanes, hit-testing, drops and scrolling), so header controls no longer reach into the next
+  track (they did by up to 49 px; a compact audio track starting a group by 7 px). The header and toolbar
+  columns share one width. On tablet-sized windows with touch controls the top toolbar, the timeline
+  toolbar and the preview's bars wrap instead of hiding commands. The upper panes give way before the
+  timeline when a saved split or side width no longer fits (rotation, a smaller window). The effect
+  browsers keep at least 132 px for their list and presets (their description took it all in a short
+  pane: the owner's "only after resizing a window"), with one scrolling row of category chips on touch.
+  Floating windows come back fully on screen when shown or when the viewport changes.
+- **Event Pitch:** a window (timeline toolbar › Pitch, labelled on touch; Edit › Event Pitch…) with steps
+  of a cent, a semitone and an octave from each event's own pitch, a typed value for all (with a ± button
+  for number pads without a minus), Reset to 0, mixed selections shown as such. Same App operations and
+  history as the keys; no new processing.
+- **Space bar:** Play/Pause (default, as before) or Play/Stop, from a toggle beside the preview transport
+  and Settings › Preview & Performance. Stop everywhere returns to where that playback started (the
+  preview's Stop went to 0). A second press during the start's preparation calls it off.
+- **Effect browsers:** a tap chooses a preset; Apply, the chosen row's +, Enter and double-click apply that
+  preset (Apply always applied the first one before, so a finger could not apply any other). Show
+  Descriptions in the browser's menu and Settings › Workspace.
+- **HEVC:** investigated (below). Messages now name the codec, HEVC profile and codec string, say what was
+  kept, and suggest converting to H.264/AAC MP4; Replace Media and locating a VEGAS entry say why they
+  refuse such a file.
+- **Docs:** the support table (M1 iPad Safari highly recommended, iPhone not recommended for now, Opera
+  untested), Help chapters for the new behaviour, README (status, the live address), homepage.
+
+## HEVC: what the evidence says
+
+The import path asks WebCodecs about each file's own configuration (Mediabunny's `canDecode`: the codec
+string from the file's `hvcC`, its size and description), so a refusal is the browser's. Synthetic
+fixtures (`make_media.sh`: H.264 control; HEVC Main as hvc1 and hev1, Main 10, Main in Matroska):
+
+| Engine (Linux, this session) | WebCodecs for HEVC | SandBox |
+|---|---|---|
+| Chrome 158 (software) | not supported | sound only, message names `HEVC (H.265) Main, hvc1.1.6.L63.90` |
+| Firefox 155 (Playwright) | not supported | the same |
+| WebKit 26.6 (Playwright) | supported | every fixture imported whole; the preview drew frames |
+
+So where the browser decodes HEVC, SandBox does; no integration defect was found. The reporter's clip and
+machine were not available, so the cause of that report is **unconfirmed**; it is consistent with Firefox,
+whose WebCodecs did not offer HEVC in the build tested (Mozilla tracks it in bug 1942421). Not done, as it
+needs the owner's approval: a software decoder (FFmpeg WASM or similar: size, patents, licensing).
+
+## Verified here (Linux VM; executed this session)
+
+- `npm ci` on Node 22.18.0 (the pinned version). `npm test`: **559 tests, 558 pass, 0 fail, 1 skipped**
+  (baseline on `main`: 553, 552 pass, 1 skipped, with the owner's `.veg` corpus present; the skip needs
+  0.2.5-imported `.sbx` files). The 6 new tests are `tests/v032.test.ts`; one of them fails on 0.3.1's
+  stylesheet, as it should. `npm run check`, `npm run build`, the dist audit: clean.
+- `check_v032.py` (new, Chrome 158, Firefox 155 under Xvfb, WebKit 26.6): see the handoff for the count.
+- Regression on the candidate: `check_v028.py` all pass (timing oracle), `check_v031.py` 63/63,
+  `check_v030.py` 93/94 (C "search narrows the contents" fails on `main` too), `check_v024.py` A, D, E, F
+  43/43, `check_v021.py` 48/48, `check_v027.py` 58/58, `check_export.py` pass, `monkey.py` seeds 3 and 7 with
+  no failures. `check_v012.py` and `check_v013.py`: only failures that `main` has too (Replace Media's
+  reference size with this fixture; a 0.1.3 transition-search expectation older than 0.2.7's catalogue).
+- `check_v030.py` D's tablet pan now starts from a point that is not a handle: taller touch rows put an
+  event's level line where 80 % of the canvas used to be empty.
+
+## For the owner: what is needed to conclude 0.3.2
+
+1. The M1 iPad checklist (the handoff has it), including dragging Level/Vol/Pan with a finger (Playwright
+   cannot drag a finger in WebKit; it was checked with Chrome's touch events).
+2. Firefox on Windows: the sliders (Chorus in Audio Event FX, the track headers).
+3. TEOX¹–³ in VEGAS terms are unaffected by construction (no engine change, the oracle passes); the
+   owner's own TEOX project was not available here, so the owner-reference run is pending.
+4. HEVC: DLL333's clip, browser and machine, if the report should be confirmed.
+5. Review of the drafted Help and README text, then Release Control verify → preview → go-live.
+
+## Decisions taken without the owner's guidance (reversible)
+
+1. Stop when nothing plays does nothing (and is disabled); it no longer goes to 0. Home goes to 0.
+2. The event context menu still has no pitch commands (0.1.3's rule, `check_v013.py` 10); the touch way is
+   the labelled toolbar button and the Edit menu.
+3. On tablet-sized windows with touch controls the timeline toolbar wraps to a second row (about 36 px of
+   timeline height) rather than scrolling sideways with hidden buttons.
+4. With descriptions hidden, the Apply row names the component and preset; with them shown, the preset
+   and the mouse hint (the hint is left out with touch controls).
+5. Floating windows are brought fully inside the viewport whenever shown or resized (only a drag may
+   leave part outside), where before only 96 px of the title bar was kept.
+6. A compact audio track that starts a track group is 10 px taller (its group bar overflowed by 7 px);
+   compact video rows keep their height.
+>>>>>>> Stashed changes
 
 ## Where things stand (0.3.0)
 

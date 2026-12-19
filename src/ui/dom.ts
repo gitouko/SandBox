@@ -20,6 +20,11 @@ const PATHS: Record<string, string> = {
   play: 'M5 3.5v9l7-4.5z',
   pause: 'M4.5 3.5h2.5v9H4.5zM9 3.5h2.5v9H9z',
   stop: 'M4 4h8v8H4z',
+  /** Event pitch (0.3.2): a note between up and down arrows. */
+  pitch: 'M2.5 12a1.8 1.8 0 103.6 0 1.8 1.8 0 10-3.6 0M6.1 12V3h3M12 7V2M10 4l2-2 2 2M12 9v5M10 12l2 2 2-2',
+  /** The Space bar's mode (0.3.2): a space bar under pause bars, or under a stop square. */
+  spacePause: 'M1.5 10.5h13v3h-13zM5 2.5h2v6H5zM9 2.5h2v6H9z',
+  spaceStop: 'M1.5 10.5h13v3h-13zM5 2.5h6v6H5z',
   start: 'M3.5 3.5v9M13 3.5v9L6 8z',
   end: 'M12.5 3.5v9M3 3.5v9L10 8z',
   prev: 'M11.5 3.5v9L5 8zM4 3.5v9',
@@ -97,7 +102,7 @@ export function icon(name: keyof typeof PATHS | string, size = 16): SVGSVGElemen
   svg.classList.add('icon');
   const path = document.createElementNS(ns, 'path');
   path.setAttribute('d', PATHS[name] ?? '');
-  const filled = name === 'play' || name === 'pause' || name === 'stop' || name === 'key';
+  const filled = name === 'play' || name === 'pause' || name === 'stop' || name === 'key' || name === 'spacePause' || name === 'spaceStop';
   path.setAttribute('fill', filled ? 'currentColor' : 'none');
   path.setAttribute('stroke', 'currentColor');
   path.setAttribute('stroke-width', filled ? '0' : '1.3');

@@ -315,8 +315,18 @@ def part_d(browser, base):
         tl = "window.sandbox.workspace.timeline"
         # On rows that are empty or hold events that are not selected (a full timeline on a small screen).
         page.evaluate("() => window.sandbox.app.clearSelection()")
+<<<<<<< Updated upstream
         y = c['y'] + c['height'] * 0.8
         x0 = c['x'] + c['width'] * 0.7
+=======
+        x0 = c['x'] + c['width'] * 0.7
+        # A point there that is not a handle (0.3.2: touch-sized rows put an event's level line where 80 % of
+        # the canvas used to be empty; a finger on a handle edits by design).
+        free = page.evaluate("""(x) => { const t = window.sandbox.workspace.timeline; const h = t.canvas.clientHeight;
+          for (let y = Math.round(h * 0.8); y > 50; y -= 4) { const hit = t.hit(x, y);
+            if (!t.levelAt(x, y) && !t.fadeAt(x, y) && !t.envAt(x, y) && !t.buttonAt(x, y) && (!hit || hit.zone === 'body')) return y; } return Math.round(h * 0.8); }""", c['width'] * 0.7)
+        y = c['y'] + free
+>>>>>>> Stashed changes
         s0 = page.evaluate(f"() => {tl}.scrollT")
         touch(cdp, 'touchStart', [(x0, y)])
         for k in range(1, 6):

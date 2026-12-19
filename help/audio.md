@@ -9,14 +9,22 @@ An audio event plays a piece of a file. Its main controls are right on the timel
 - **Gain:** drag the level line near the top of the event down to make it quieter; double-click it to reset. Event Properties takes an exact value.
 - **Fades:** drag the small handles in the event's top corners. The fade's curve (Linear, Fast, Slow, Smooth, Sharp) is in Event Properties.
 - **Channels:** right-click › **Channels** chooses **Both**, **Left Only**, **Right Only**, **Combine** (both sides get the halved sum) or **Swap**.
+<<<<<<< Updated upstream
 - **Pitch:** with audio events selected, **=** and **-** raise and lower the pitch by a semitone, **Shift** with them by an octave, **Ctrl** with them by a cent, and **Ctrl+Shift+=** (or **-**) resets it. Event Properties takes any value in semitones and cents.
+=======
+- **Pitch:** with audio events selected, **=** and **-** raise and lower the pitch by a semitone, **Shift** with them by an octave, **Ctrl** with them by a cent, and **Ctrl+Shift+=** (or **-**) resets it. Event Properties takes any value in semitones and cents. Without a keyboard, use **Pitch** in the timeline toolbar (or **Edit › Event Pitch…**): buttons for a cent, a semitone and an octave up or down move each selected event from its own pitch, the field sets one value for all of them, and **Reset to 0** goes back to the original. This is the event's own pitch, the same one the keys change, not an effect in its chain.
+>>>>>>> Stashed changes
 - **Playback rate and reverse** work as for video (see [The timeline](timeline.md#speed-reverse-and-velocity)). With **Preserve Pitch** on, a faster or slower event keeps its pitch; with it off, pitch follows the rate like a tape.
 
 Pitched audio is always processed before it is played, so you never hear an unshifted version slip through. On long pitched events, playback may wait a moment after a jump while the next part is prepared.
 
 ## Audio Event FX
 
+<<<<<<< Updated upstream
 Right-click an audio event › **Audio Event FX…** for its own effect chain. Effects run on the event's sound in order, before its gain and fades, and before the track's effects. Add them from the **Audio FX** tab the same way as video effects: select events and double-click an effect or preset, or drag it onto an event. The tab has 49 Audio FX in categories such as Pitch, Distortion, Ambience, EQ, Modulation, Dynamics, Restoration and Level; the [Reference](reference:components) lists them all. A few effects change the *timing* of the sound (Pitch Shift, Vibrato, Gapper/Snipper and the time stretches), so they are available on events only, never on tracks or the master.
+=======
+Right-click an audio event › **Audio Event FX…** for its own effect chain. Effects run on the event's sound in order, before its gain and fades, and before the track's effects. Add them from the **Audio FX** tab the same way as video effects: select events, choose the effect and the preset you want, then Apply (or double-click), or drag it onto an event. The tab has 49 Audio FX in categories such as Pitch, Distortion, Ambience, EQ, Modulation, Dynamics, Restoration and Level; the [Reference](reference:components) lists them all. A few effects change the *timing* of the sound (Pitch Shift, Vibrato, Gapper/Snipper and the time stretches), so they are available on events only, never on tracks or the master.
+>>>>>>> Stashed changes
 
 Splitting an event with effects never changes how it sounds: the parts of a split play as one continuous piece, reverb tails and all.
 

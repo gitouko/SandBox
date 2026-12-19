@@ -13,12 +13,23 @@ An effect can be applied at four levels, and they are processed in this order:
 
 ## Adding an effect
 
+<<<<<<< Updated upstream
 Open the **Video FX** tab in the side pane. You can search by name, description or category, filter by category (Stylize, Color, Composite, Sharpen, Light, Distort, Blur, Generate) and star favorites. Pick an effect and its presets appear with little previews, drawn by the real renderer, so what a tile shows is what the preset does. Then either:
 
 - **Drag** the effect or a preset onto an event on the timeline, or
 - select one or more events and **double-click** the effect (or press Enter, or choose Apply).
 
 With several events selected, each one gets its own copy of the effect, so you can tweak them separately afterwards. On a touch screen, long-press an effect for the same commands.
+=======
+Open the **Video FX** tab in the side pane. You can search by name, description or category, filter by category (Stylize, Color, Composite, Sharpen, Light, Distort, Blur, Generate) and star favorites. Pick an effect and its presets appear with little previews, drawn by the real renderer, so what a tile shows is what the preset does. Click or tap a preset to choose it (until you do, the first one is chosen); the row under the presets names it. Then either:
+
+- **Drag** the effect or a preset onto an event on the timeline, or
+- select one or more events and choose **Apply**, the **+** on the effect's row, double-click the effect or press Enter: each applies the chosen preset. Double-clicking a preset applies that one.
+
+With several events selected, each one gets its own copy of the effect, so you can tweak them separately afterwards. On a touch screen, tap the preset and then Apply.
+
+The descriptions under the list take room in a small pane. To hide them, open the menu button beside the search box and turn off **Show Descriptions** (also in **Settings › Workspace**); Apply and the chosen preset stay, and search still looks through the descriptions. The same switch applies to Audio FX, Transitions, Media Generators and Compositors.
+>>>>>>> Stashed changes
 
 ## The Event FX window
 

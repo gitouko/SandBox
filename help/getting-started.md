@@ -52,7 +52,11 @@ Here is the quickest way to get from nothing to a finished file, so you can see 
 1. Choose **New Project** in Welcome (or File › New Project, Ctrl+Alt+N).
 2. Press **Ctrl+I** (File › Import Media…) and pick a video, or drag files from your file manager into Project Media. They appear as media entries; nothing is copied.
 3. Drag an entry from Project Media onto the timeline. Or select it and press **Enter** (Add at Cursor), which is handy on a touch screen.
+<<<<<<< Updated upstream
 4. Press **Space** to play and again to stop. A click in the ruler or on the timeline moves the cursor there.
+=======
+4. Press **Space** to play and again to pause (or to stop and go back to where you started: see [Preview and render](preview-and-render.md#the-video-preview)). A click in the ruler or on the timeline moves the cursor there.
+>>>>>>> Stashed changes
 5. Put the cursor somewhere in the event and press **S** to split it. Click the right half and press **Delete**: that is your first cut.
 6. Changed your mind? **Ctrl+Z** undoes it, and **Ctrl+Y** brings it back. Every action is one undo step.
 7. Press **Ctrl+S** to save the project as a `.sbx` file.

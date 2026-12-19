@@ -13,10 +13,17 @@ The search box at the top finds a setting by any word in its name or description
 | Appearance | The accent color and the control size. |
 | General | The Welcome window at startup, update notices, and Live Preview of proposed changes. |
 | Editing | Quantize to frames, free audio-only edits, snapping and what it snaps to, Ignore Event Grouping, Auto Ripple and its mode, the Time Stretch/Compress tool, velocity envelopes, the Project Media view, and the Pan/Crop box aspect lock. |
+<<<<<<< Updated upstream
 | Preview & Performance | Preview quality, status bar, grid and safe areas, and a table of what this browser can decode and do with files. |
 | Audio | Bypass All Audio FX (this one *does* affect renders), Mono and Dim with its level, the metronome and its volume and accent, linked master faders, meter range and track meters. |
 | Import & Rendering | The WAV bit depth Render As starts with, what this browser can encode, your render setups, new-project defaults and default track properties. |
 | Workspace | Whether the Master Bus panel shows, and your window layouts. |
+=======
+| Preview & Performance | What Space does while playing (Play/Pause or Play/Stop), preview quality, status bar, grid and safe areas, and a table of what this browser can decode and do with files. |
+| Audio | Bypass All Audio FX (this one *does* affect renders), Mono and Dim with its level, the metronome and its volume and accent, linked master faders, meter range and track meters. |
+| Import & Rendering | The WAV bit depth Render As starts with, what this browser can encode, your render setups, new-project defaults and default track properties. |
+| Workspace | Whether the effect browsers show their descriptions, whether the Master Bus panel shows, and your window layouts. |
+>>>>>>> Stashed changes
 | Storage & Recovery | The state of the browser's storage, recoverable projects, settings profiles, backup and restore, and resets. |
 
 ## Accent color and control size

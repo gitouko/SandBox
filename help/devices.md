@@ -10,6 +10,7 @@ That also means two browsers can both "run SandBox" and still differ. A common e
 
 ## Support at a glance
 
+<<<<<<< Updated upstream
 The table describes SandBox 0.3.1. "Not tested yet" means the browser's makers say it has what SandBox needs, but nobody has run SandBox on that combination for real, so treat it as experimental and keep backups.
 
 | Browser and device | Status |
@@ -21,6 +22,21 @@ The table describes SandBox 0.3.1. "Not tested yet" means the browser's makers s
 | Firefox 130 or later on a computer | Not tested yet. It has the features the editor needs; MP4 renders carry Opus sound and are downloaded. |
 | Chrome on Android | Not tested yet; expected to behave like Chrome on a computer, with downloads instead of a save picker. |
 | Firefox on Android | Cannot run the editor: it did not offer WebCodecs when this was written. The homepage and Help work. |
+=======
+The table describes SandBox 0.3.2. "Not tested yet" means nobody has run SandBox on that combination for real, which is not the same as "does not work": treat it as experimental and keep backups.
+
+| Browser and device | Status |
+|---|---|
+| Chrome and Edge on Windows | **Recommended.** The main platform SandBox is developed and checked on: editing, VEGAS imports and renders. MP4 renders carry AAC sound. |
+| Safari on an M1 iPad (iPadOS 27.2.1) | **Highly recommended** for what it was tested with: a real VEGAS project was opened there, its media replaced, edited and rendered. 0.3.2 makes the touch layout fit better (track headers, toolbars, the effect browsers, pitch without a keyboard); some layout details are still being improved. Other iPad models and iPadOS versions are not tested yet. |
+| Safari on iPhone (iOS 27.2, iPhone 16 Pro) | **Not recommended for now** for full editing. The editor opens, but its controls are cramped on a phone screen. A layout made for phones is planned for a later version. |
+| Firefox on a computer | The sliders that showed without a track in Firefox are fixed in 0.3.2 (checked in Firefox's own engine). Editing and renders on Firefox are otherwise not checked on real hardware yet. MP4 renders carry Opus sound and are downloaded. Firefox does not decode HEVC (H.265) video here (see [Media](media.md#if-a-file-will-not-decode)). |
+| Chrome on Linux | Checked in automated tests. There is no AAC encoder, so MP4 renders carry Opus sound. |
+| Chrome and Edge on macOS, Safari on a Mac | Not tested yet. |
+| Opera (computer and phone) | Not tested yet. |
+| Chrome on Android | Not tested yet; expected to behave like Chrome on a computer, with downloads instead of a save picker. |
+| Firefox on Android | Not tested on a device. When last checked it did not offer the video decoding the editor needs, so the editor would show what is missing instead of starting. The homepage and Help work. |
+>>>>>>> Stashed changes
 
 If you try SandBox on a combination marked "not tested yet", a short report of what worked and what did not is genuinely useful (see [Troubleshooting](troubleshooting.md#reporting-a-problem)).
 
@@ -41,14 +57,28 @@ The timeline has a full touch layer:
 - **One finger** on empty rows, or on an event that is *not* selected, scrolls the timeline. On a *selected* event or its edges, it moves and trims as a mouse would. That way, swiping across a full timeline scrolls it instead of grabbing the first thing you touched.
 - **Two fingers** pinch to zoom and move the view.
 - **Double tap** acts like a double-click (it opens an event's effects, for example).
+<<<<<<< Updated upstream
 - **Long press** anywhere that has a right-click menu opens that menu. This is how you add media, effects and transitions on a touch screen: long-press an item in Project Media or an organizer and choose Add at Cursor or apply it to the selected events, since dragging between panes needs a mouse in most mobile browsers.
 
 **Settings › Appearance › Control size** set to **Touch** (or Automatic, which chooses it when there is no mouse) makes buttons, fields and menus bigger. On narrow screens, the layout stacks the preview above the timeline, and the side pane and Master Bus open over the preview; tap outside them to close them.
+=======
+- **Long press** anywhere that has a right-click menu opens that menu. This is how you add media on a touch screen: long-press an item in Project Media and choose Add at Cursor, since dragging between panes needs a mouse in most mobile browsers.
+
+Effects, transitions and generators need no dragging either: select the events, open the Video FX or Audio FX tab, tap an effect, **tap the preset you want**, then tap **Apply** (or the **+** on the effect's row). The preset you tapped is the one applied.
+
+To change an audio event's own pitch without a keyboard, select it and tap **Pitch** in the timeline toolbar (also **Edit › Event Pitch…**). Steps of a cent, a semitone or an octave move each selected event from its own pitch; the field sets one value for all of them, with **±** for the sign, since not every on-screen number pad has a minus key.
+
+**Settings › Appearance › Control size** set to **Touch** (or Automatic, which chooses it when there is no mouse) makes buttons, fields and menus bigger. Track rows grow with it, so a track's controls stay inside its own row, and on a tablet the toolbars wrap onto a second row instead of hiding buttons past the edge. On narrow screens, the layout stacks the preview above the timeline, and the side pane and Master Bus open over the preview; tap outside them to close them.
+>>>>>>> Stashed changes
 
 ## Known limits on phones and tablets
 
 Being upfront about these saves you some frustration:
 
+<<<<<<< Updated upstream
+=======
+- **Phones** are not recommended for full editing yet: on a phone screen the workspace is cramped even with touch-sized controls. Opening, importing and saving work, but a layout designed for phones is still to come.
+>>>>>>> Stashed changes
 - The detailed editors (Pan/Crop, masks, the keyframe view, Track Motion and curves) work with one finger, but their handles are sized for a mouse and they have no pinch zoom. Typed values in those windows are the reliable way to get exact results on a small screen.
 - **External Video Preview** opens a pop-up window, which is not designed for phones and tablets.
 - Long or high-resolution renders need a lot of memory and free storage. A phone may stop a big render that a computer finishes easily; keep renders short there, or render on a computer.
