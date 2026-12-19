@@ -106,13 +106,7 @@ export interface BlockLevels {
 
 export class Player {
   playing = false;
-  /**
-   * From `play` until the transport runs (audio and the first picture are prepared first) or the start
-   * is called off: Pause, Stop, a seek or a new project then act on that start, instead of playback
-   * beginning after it was asked to end.
-   */
-  private starting = false;
-  /** Where the current or last playback started (Stop returns there); set when `play` is called. */
+  /** Where the last playback started (Stop returns there). */
   startedAt: Ticks = 0;
   /** Paused position, or the position playback started from. */
   position: Ticks = 0;
@@ -276,7 +270,7 @@ export class Player {
   seek(t: Ticks): void {
     this.position = Math.max(0, t);
     this.stats.seeks++;
-    if (this.playing || this.starting) {
+    if (this.playing) {
       void this.restart();
     } else {
       this.onTime?.(this.position);
@@ -286,27 +280,10 @@ export class Player {
 
   // Playback
 
-  /** Playing, or about to: what Space and Stop act on. */
-  get active(): boolean {
-    return this.playing || this.starting;
-  }
-
   async play(): Promise<void> {
-    if (this.playing || this.starting) return;
-    this.starting = true;
-    const generation = ++this.generation;
-    // Stop and Space act on the start from now on; the interface shows it.
-    this.onState?.(false);
-    try {
-      await this.begin(generation);
-    } catch (e) {
-      // A start that failed must not leave the next one waiting for it.
-      if (generation === this.generation) this.starting = false;
-      throw e;
-    }
-  }
-
-  private async begin(generation: number): Promise<void> {
+    if (this.playing) return;
+    const out = this.audio();
+    await out.resume();
     const p = this.deps.project();
     const tps = sampleTicks(p.settings.sampleRate);
     const loop = this.deps.loop();
@@ -319,12 +296,10 @@ export class Player {
       this.loopSamples = null;
       if (this.position >= projectEnd(p)) this.position = 0;
     }
-    // Known at once, so a Stop during the preparation below returns here, not to an earlier start.
+    const generation = ++this.generation;
+    // Preroll: the first second of audio and the first picture, so both start together.
     const start = this.position;
     this.startedAt = start;
-    const out = this.audio();
-    await out.resume();
-    if (generation !== this.generation) return;
     this.startSample = Math.round(start / tps);
     const loads: Promise<unknown>[] = [];
     for (const [a, b] of this.ahead(0, TICKS_PER_SECOND, tps)) {
@@ -346,7 +321,6 @@ export class Player {
     this.droppedFrames = 0;
     this.shownAt = [];
     out.start(this.startFrame);
-    this.starting = false;
     this.playing = true;
     this.schedule();
     this.timer = window.setInterval(() => this.schedule(), 25);
@@ -354,10 +328,10 @@ export class Player {
     this.onState?.(true);
   }
 
-  /** Stops playback, leaving the playhead where it is (or calls off a start still preparing). */
+  /** Stops playback, leaving the playhead where it is. */
   pause(): void {
-    if (!this.playing && !this.starting) return;
-    if (this.playing) this.position = this.time();
+    if (!this.playing) return;
+    this.position = this.time();
     this.stopTransport();
     this.onState?.(false);
     this.onTime?.(this.position);
@@ -365,7 +339,7 @@ export class Player {
   }
 
   toggle(): void {
-    if (this.active) this.pause();
+    if (this.playing) this.pause();
     else void this.play();
   }
 
@@ -405,7 +379,6 @@ export class Player {
     this.pendingLevels = [];
     this.pendingTracks = [];
     this.playing = false;
-    this.starting = false;
     this.generation++;
     this.output?.stop();
     clearInterval(this.timer);

@@ -28,10 +28,4 @@ The 0.1 releases built the editor itself, feature by feature, with older project
 - **0.3.0** (a launch candidate, never released): Settings & Configurations, the Welcome window, the Help window, layouts for tablets and phones with touch gestures, renders that stream to disk where the browser cannot save to a file, the public homepage, and owner-controlled hosting. It was held back because the editor failed to start from a development setup on Windows and the guide was still empty.
 - **0.3.1:** the editor starts reliably again (the Help content no longer breaks the development server, in any folder name), with a startup page that explains a failed start and offers Retry instead of a blank screen. This guide was written, Help works the same in the editor and on the web, reloading for an update can no longer lose unsaved work, the site's addresses for search engines were corrected, and checks now run on both Windows and Linux.
 
-<<<<<<< Updated upstream
 Project files have been at format 14 since 0.2.8, so 0.2.8, 0.3.0 and 0.3.1 all read and write the same projects.
-=======
-- **0.3.2:** the first update shaped by the community. The effect and track sliders show properly in Firefox; the iPad layout fits better (track headers stay inside their rows, the toolbars wrap instead of hiding buttons, the effect browsers keep room for their lists, windows come back on screen after rotating); **Event Pitch** changes an audio event's own pitch without a keyboard; **Space** can pause or stop and go back to where playback started; effect descriptions can be hidden and any preset applied with a tap; and a file whose video the browser cannot decode (often HEVC) now says exactly which codec and profile, and what was kept.
-
-Project files have been at format 14 since 0.2.8, so 0.2.8, 0.3.0, 0.3.1 and 0.3.2 all read and write the same projects.
->>>>>>> Stashed changes

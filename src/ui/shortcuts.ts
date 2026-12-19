@@ -4,11 +4,7 @@
  */
 
 export const SHORTCUTS: [string, string][] = [
-<<<<<<< Updated upstream
   ['Space', 'Play / pause'], ['Left / Right', 'Previous / next frame'], ['Home / End', 'Go to start / end'],
-=======
-  ['Space', 'Play / pause, or play / stop (Settings › Space bar during playback)'], ['Left / Right', 'Previous / next frame'], ['Home / End', 'Go to start / end'],
->>>>>>> Stashed changes
   ['F2', 'Rename the active track'], ['S', 'Split at cursor'], ['Delete', 'Delete selected events'], ['Ctrl+C / Ctrl+X / Ctrl+V', 'Copy / cut / paste at cursor'],
   ['Ctrl+D', 'Duplicate'], ['Ctrl+Z / Ctrl+Y', 'Undo / redo'], ['Ctrl+A', 'Select all events'], ['G / U', 'Group / ungroup'],
   ['Alt+Enter', 'Event properties (nothing selected: Project Properties)'],

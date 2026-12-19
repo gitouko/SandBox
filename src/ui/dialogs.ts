@@ -855,18 +855,16 @@ export async function replaceMediaDialog(app: App, chosen: Asset | Asset[]): Pro
   const discardProbe = () => { probed.media.input?.dispose(); probed.media.image?.close(); };
   if (session !== app.session || entries.some((a) => !app.project.assets[a.id])) { discardProbe(); return; }
   const plans = entries.map((a) => app.planReplacement(a.id, probed.asset));
-  // What the file has but this browser cannot decode, named (0.3.2): a refusal then says why.
-  const cannot = [probed.undecodable?.video && `This browser cannot decode the ${probed.undecodable.video} video of ${probed.asset.name}.`, probed.undecodable?.audio && `This browser cannot decode the ${probed.undecodable.audio} audio of ${probed.asset.name}.`].filter((x): x is string => !!x);
   const plan = {
     events: plans.reduce((n, x) => n + x.events, 0),
     errors: [...new Set(plans.flatMap((x) => x.errors))],
-    notes: [...cannot, ...new Set(plans.flatMap((x) => x.notes))],
+    notes: [...new Set(plans.flatMap((x) => x.notes))],
     tooShort: plans.find((x) => x.tooShort)?.tooShort ?? null,
   };
   const found = probed.asset;
   const describe = (a: Asset) => [
-    a.video ? `${a.kind === 'image' ? 'image' : 'video'} ${a.video.width}×${a.video.height}` : a === found && probed.undecodable?.video ? 'a picture this browser cannot decode' : 'no picture',
-    a.audio ? `audio ${(a.audio.sampleRate / 1000).toFixed(1)} kHz` : a === found && probed.undecodable?.audio ? 'sound this browser cannot decode' : 'no sound',
+    a.video ? `${a.kind === 'image' ? 'image' : 'video'} ${a.video.width}×${a.video.height}` : 'no picture',
+    a.audio ? `audio ${(a.audio.sampleRate / 1000).toFixed(1)} kHz` : 'no sound',
     a.kind === 'image' ? '' : formatSeconds(a.duration / TICKS_PER_SECOND),
   ].filter(Boolean).join(' · ');
   const loopBox = checkControl(`Loop ${found.name}`, false, () => update(), 'Repeat the file: events keep their source times, the media is read at those times wrapped into the file. Animation keeps running; it does not restart at each repeat.');

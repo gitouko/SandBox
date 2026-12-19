@@ -44,15 +44,4 @@ ffmpeg -v error -y -i oracle-video.mp4 -i oracle.wav -map 0:v -map 1:a -c:v copy
 python3 ../elst.py oracle-028.mp4 2112 5.005
 cp oracle-028.mp4 oracle-vegas.mp4 && python3 ../elst.py oracle-vegas.mp4 0 stream
 rm oracle-video.mp4
-# 0.3.2 HEVC matrix (check_v032.py H): an H.264 control and HEVC Main (hvc1 and hev1 sample entries),
-# Main 10 and Main in Matroska. Skipped where this ffmpeg has no libx265.
-if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx265; then
-  mkdir -p hevc
-  src=(-f lavfi -i testsrc2=s=640x360:r=30:d=3 -f lavfi -i sine=f=440:d=3:r=48000)
-  ffmpeg -v error -y "${src[@]}" -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest hevc/control-h264.mp4
-  ffmpeg -v error -y "${src[@]}" -c:v libx265 -pix_fmt yuv420p -tag:v hvc1 -x265-params log-level=error -c:a aac -shortest hevc/hevc-main-hvc1.mp4
-  ffmpeg -v error -y "${src[@]}" -c:v libx265 -pix_fmt yuv420p -tag:v hev1 -x265-params log-level=error -c:a aac -shortest hevc/hevc-main-hev1.mp4
-  ffmpeg -v error -y "${src[@]}" -c:v libx265 -pix_fmt yuv420p10le -tag:v hvc1 -x265-params log-level=error -c:a aac -shortest hevc/hevc-main10-hvc1.mp4
-  ffmpeg -v error -y "${src[@]}" -c:v libx265 -pix_fmt yuv420p -x265-params log-level=error -c:a libopus -shortest hevc/hevc-main.mkv
-fi
 echo "Test media written to $(pwd)"

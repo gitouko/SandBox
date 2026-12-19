@@ -9,10 +9,7 @@ or heading that does not exist, a picture missing from `images/`.
 The chapters' order and what each one covers: `docs/help-outline.md`. Pictures go in `images/`
 (nested folders are fine) and are referred to as `images/name.png`; describe the picture in the
 brackets, it is read aloud to people who cannot see it.
-<<<<<<< Updated upstream
 
 The 0.3.1 text was drafted with AI assistance from the owner's description of the product and a
 private sample of the owner's writing, checked against the source of 0.3.1, and is the owner's to
 edit and approve.
-=======
->>>>>>> Stashed changes

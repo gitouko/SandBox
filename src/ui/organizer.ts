@@ -7,14 +7,11 @@
  *
  * Previews are rendered by the real compositor from built-in synthetic
  * pictures, lazily and cached; what a tile shows is what the preset does.
- * A tap or click chooses a preset (0.3.2; the component's first one until
- * then), so a finger can apply any preset exactly. Applying follows the same
- * rules as everywhere else: double-click, Enter, the chosen row's + or the
- * Apply button applies the chosen preset to the selection (effects and pitch
- * to the selected events, transitions to their existing fades, generators at
- * the cursor); dragging a component or preset onto the timeline applies it
- * where it is dropped. Descriptions can be hidden (a preference) to give the
- * list and the presets more room.
+ * Applying follows the same rules as everywhere else: double-click, Enter or
+ * the Apply button applies to the selection (effects and pitch to the
+ * selected events, transitions to their existing fades, generators at the
+ * cursor); dragging a component or preset onto the timeline applies it where
+ * it is dropped.
  */
 
 import type { App } from '../app.ts';
@@ -57,11 +54,8 @@ export class Organizer {
   private list: HTMLElement;
   private presets: HTMLElement;
   private desc: HTMLElement;
-  private foot: HTMLElement;
   private category = 'All';
   private chosen: string | null = null;
-  /** The chosen preset of the chosen component: `f<index>` (factory) or `u<id>` (user preset). */
-  private presetKey = 'f0';
   /** Opens Event FX for an event (after adding an effect or a generator). */
   onOpenEvent: ((id: string, tab?: string) => void) | null = null;
   /** Opens an audio event's Audio Event FX. */
@@ -77,39 +71,27 @@ export class Organizer {
     this.search.addEventListener('keydown', (e) => e.stopPropagation());
     this.cats = h('div', { class: 'org-cats', role: 'tablist', 'aria-label': 'Categories' });
     this.list = h('div', { class: 'org-list', role: 'listbox', 'aria-label': TYPE_LABELS[type] });
-    this.presets = h('div', { class: 'org-presets', role: 'listbox', 'aria-label': 'Presets' });
+    this.presets = h('div', { class: 'org-presets', role: 'list', 'aria-label': 'Presets' });
     this.desc = h('div', { class: 'org-desc' });
-    this.foot = h('div', { class: 'org-foot' });
-    const presets = type === 'video-fx' || type === 'audio-fx';
-    const more = h('button', { type: 'button', class: 'org-more', title: presets ? 'Options: descriptions, user preset backup' : 'Options: descriptions', 'aria-label': `${TYPE_LABELS[type]} options`, 'aria-haspopup': 'true' }, icon('menu', 14));
-    more.addEventListener('click', () => {
-      const r = more.getBoundingClientRect();
-      const show = app.prefs.showEffectDescriptions;
-      showMenu(r.left, r.bottom + 2, [
-        { label: 'Show Descriptions', checked: show, title: 'What each component does, under the list (Settings › Workspace)', run: () => app.setPref('showEffectDescriptions', !show) },
-        ...(presets ? [null,
+    const top = h('div', { class: 'org-top' }, this.search);
+    if (type === 'video-fx' || type === 'audio-fx') {
+      const more = h('button', { type: 'button', class: 'org-more', title: 'User presets: back up or restore', 'aria-label': 'User preset backup' }, icon('menu', 14));
+      more.addEventListener('click', () => {
+        const r = more.getBoundingClientRect();
+        showMenu(r.left, r.bottom + 2, [
           { label: 'Export User Presets…', title: 'Saves every user preset (Video FX, Audio FX and Track Motion) to a file', run: () => exportPresetsFile(app) },
           { label: 'Import User Presets…', title: 'Adds the presets of a backup file (ones with the same name are kept unless you choose to replace them)', run: () => importPresetsFile(app) },
-        ] : []),
-      ], more);
-    });
-    const top = h('div', { class: 'org-top' }, this.search, more);
-    if (presets) onUserPresetsChange(() => this.renderList());
+        ], more);
+      });
+      top.append(more);
+      onUserPresetsChange(() => this.renderList());
+    }
     this.el = h('div', { class: 'organizer', 'data-type': type },
       top,
       this.cats,
       h('div', { class: 'org-main' }, this.list, this.presets),
       this.desc,
-      this.foot,
     );
-    let shown = app.prefs.showEffectDescriptions;
-    this.desc.hidden = !shown;
-    app.subscribe(() => {
-      if (app.prefs.showEffectDescriptions === shown) return;
-      shown = app.prefs.showEffectDescriptions;
-      this.desc.hidden = !shown;
-      this.renderFoot(this.components().find((x) => x.id === this.chosen && this.visible().includes(x)));
-    });
     this.chosen = this.components()[0]?.id ?? null;
     void favoritesLoaded.then(() => this.render());
     this.render();
@@ -145,7 +127,7 @@ export class Organizer {
 
   private renderList(): void {
     const items = this.visible();
-    if (!items.some((c) => c.id === this.chosen)) { this.chosen = items[0]?.id ?? null; this.presetKey = 'f0'; }
+    if (!items.some((c) => c.id === this.chosen)) this.chosen = items[0]?.id ?? null;
     if (!items.length) {
       const q = this.search.value.trim();
       this.list.replaceChildren(h('div', { class: 'org-empty' }, q ? `Nothing matches “${q}”.` : this.category === 'Favorites' ? 'No favorites yet: click a star to keep a component here.' : 'Nothing here.'));
@@ -164,21 +146,11 @@ export class Organizer {
       void store.savePref('organizerFavorites', [...favorites]).catch(() => {});
       this.renderList();
     });
-    const chosen = c.id === this.chosen;
-    const el = h('div', { class: `org-item${chosen ? ' on' : ''}`, role: 'option', 'aria-selected': String(chosen), tabindex: '0', draggable: 'true', title: c.description }, star, h('span', { class: 'org-name' }, c.name));
-    if (chosen) {
-      const p = this.preset(c);
-      const add = h('button', { type: 'button', class: 'org-add', title: `Apply ${c.name}: ${p.name}`, 'aria-label': `Apply ${c.name}, preset ${p.name}` }, icon('plus', 14));
-      // Its own clicks only: the row's click and double-click must not apply a second time. The preset
-      // is read when tapped: choosing another one does not rebuild the row.
-      add.addEventListener('click', (e) => { e.stopPropagation(); if (e.detail <= 1) this.apply(c, this.preset(c)); });
-      add.addEventListener('dblclick', (e) => { e.stopPropagation(); e.preventDefault(); });
-      el.append(add);
-    }
-    el.addEventListener('click', () => { if (this.chosen !== c.id) { this.chosen = c.id; this.presetKey = 'f0'; this.renderList(); } });
-    el.addEventListener('dblclick', () => this.apply(c, this.preset(c)));
+    const el = h('div', { class: `org-item${c.id === this.chosen ? ' on' : ''}`, role: 'option', 'aria-selected': String(c.id === this.chosen), tabindex: '0', draggable: 'true', title: c.description }, star, h('span', { class: 'org-name' }, c.name));
+    el.addEventListener('click', () => { this.chosen = c.id; this.renderList(); });
+    el.addEventListener('dblclick', () => this.apply(c, c.presets[0]));
     el.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); this.apply(c, this.preset(c)); }
+      if (e.key === 'Enter') { e.preventDefault(); this.apply(c, c.presets[0]); }
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         const next = (e.key === 'ArrowDown' ? el.nextElementSibling : el.previousElementSibling) as HTMLElement | null;
@@ -190,64 +162,17 @@ export class Organizer {
     return el;
   }
 
-  /** The chosen preset of `c` (its first factory preset unless another was chosen). */
-  private preset(c: Component): Preset {
-    const k = this.presetKey;
-    if (k.startsWith('u')) {
-      const u = this.userPresets(c).find((x) => x.id === k.slice(1));
-      if (u) return { name: u.name, params: u.params };
-    }
-    return c.presets[Number(k.slice(1))] ?? c.presets[0];
-  }
-
-  /** Chooses a preset in place: tiles are not rebuilt, so a double-click on the same tile still lands on it. */
-  private choosePreset(c: Component, key: string): void {
-    this.presetKey = key;
-    for (const t of this.presets.querySelectorAll<HTMLElement>('.org-preset')) {
-      const on = t.dataset.key === key;
-      t.classList.toggle('on', on);
-      t.setAttribute('aria-selected', String(on));
-    }
-    const p = this.preset(c);
-    const add = this.list.querySelector<HTMLElement>('.org-item.on .org-add');
-    if (add) { add.title = `Apply ${c.name}: ${p.name}`; add.setAttribute('aria-label', `Apply ${c.name}, preset ${p.name}`); }
-    this.renderFoot(c);
-  }
-
-  private renderFoot(c: Component | undefined): void {
-    if (!c) { this.foot.replaceChildren(); return; }
-    const p = this.preset(c);
-    const apply = h('button', { type: 'button', class: 'primary org-apply', title: `Apply ${c.name}: ${p.name}. ${HINTS[this.type]}`, 'aria-label': `Apply ${c.name}, preset ${p.name}` }, icon('plus', 14), 'Apply');
-    apply.addEventListener('click', (e) => { if (e.detail <= 1) this.apply(c, p); });
-    // With descriptions shown the chosen preset leads the row and the hint follows, as one row did before;
-    // without them the row names the component too, since nothing else on screen does.
-    const label = this.app.prefs.showEffectDescriptions
-      ? h('span', { class: 'org-foot-name wrap' }, h('b', {}, p.name), h('span', { class: 'hint' }, ` · ${HINTS[this.type]}`))
-      : h('span', { class: 'org-foot-name', title: `${c.name}: ${p.name}` }, h('b', {}, c.name), h('span', { class: 'hint' }, ` · ${p.name}`));
-    this.foot.replaceChildren(label, apply);
-  }
-
   private renderPresets(): void {
     const c = this.components().find((x) => x.id === this.chosen && this.visible().includes(x));
     if (!c) {
       this.presets.replaceChildren();
       this.desc.replaceChildren(h('span', { class: 'hint' }, HINTS[this.type]));
-      this.renderFoot(undefined);
       return;
     }
     const users = this.userPresets(c);
-    // A chosen user preset may have been deleted meanwhile.
-    const k0 = this.presetKey;
-    const key = k0.startsWith('u') ? (users.some((u) => `u${u.id}` === k0) ? k0 : 'f0') : c.presets[Number(k0.slice(1))] ? k0 : 'f0';
-    this.presetKey = key;
-    const tileOf = (k: string, attrs: Record<string, string>, ...children: (Node | string)[]) => {
-      const tile = h('div', { class: `org-preset${k === key ? ' on' : ''}${k.startsWith('u') ? ' user' : ''}`, role: 'option', 'aria-selected': String(k === key), tabindex: '0', draggable: 'true', 'data-key': k, ...attrs }, ...children);
-      tile.addEventListener('click', () => { if (this.presetKey !== k) this.choosePreset(c, k); });
-      return tile;
-    };
     this.presets.replaceChildren(...c.presets.map((p, i) => {
       const canvas = h('canvas', { class: 'org-thumb', width: String(THUMB[0]), height: String(THUMB[1]), 'aria-hidden': 'true' });
-      const tile = tileOf(`f${i}`, { title: `${c.name}: ${p.name}` }, canvas, h('span', { class: 'org-preset-name' }, p.name));
+      const tile = h('div', { class: 'org-preset', role: 'listitem', tabindex: '0', draggable: 'true', title: `${c.name}: ${p.name}` }, canvas, h('span', { class: 'org-preset-name' }, p.name));
       tile.addEventListener('dblclick', () => this.apply(c, p));
       tile.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.apply(c, p); } });
       tile.addEventListener('dragstart', (e) => this.drag(e, c, i));
@@ -257,7 +182,7 @@ export class Organizer {
       // User presets (0.2.2): after the factory ones, marked, dragged by their stable id.
       const p: Preset = { name: u.name, params: u.params };
       const canvas = h('canvas', { class: 'org-thumb', width: String(THUMB[0]), height: String(THUMB[1]), 'aria-hidden': 'true' });
-      const tile = tileOf(`u${u.id}`, { 'data-preset': u.id, title: `${c.name}: ${u.name} (user preset; right-click or long-press to rename or delete)` }, canvas, h('span', { class: 'org-preset-name' }, h('span', { class: 'org-user-mark', 'aria-label': 'User preset' }, 'U'), u.name));
+      const tile = h('div', { class: 'org-preset user', role: 'listitem', tabindex: '0', draggable: 'true', 'data-preset': u.id, title: `${c.name}: ${u.name} (user preset; right-click to rename or delete)` }, canvas, h('span', { class: 'org-preset-name' }, h('span', { class: 'org-user-mark', 'aria-label': 'User preset' }, 'U'), u.name));
       tile.addEventListener('dblclick', () => this.apply(c, p));
       tile.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.apply(c, p); } });
       tile.addEventListener('dragstart', (e) => this.drag(e, c, 0, u.id));
@@ -272,8 +197,8 @@ export class Organizer {
       requestAnimationFrame(() => drawPreview(canvas, c, p, `${c.id}#u:${u.id}:${JSON.stringify(u.params)}`));
       return tile;
     }));
-    this.desc.replaceChildren(h('div', { class: 'org-desc-name' }, c.name, h('span', { class: 'hint' }, ` · ${c.category}`)), h('div', {}, c.description));
-    this.renderFoot(c);
+    const apply = h('button', { type: 'button', class: 'primary', onclick: () => this.apply(c, c.presets[0]) }, icon('plus', 14), 'Apply');
+    this.desc.replaceChildren(h('div', { class: 'org-desc-name' }, c.name, h('span', { class: 'hint' }, ` · ${c.category}`)), h('div', {}, c.description), h('div', { class: 'org-desc-row' }, h('span', { class: 'hint' }, HINTS[this.type]), apply));
   }
 
   private drag(e: DragEvent, c: Component, preset: number, user?: string): void {

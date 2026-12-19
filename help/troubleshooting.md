@@ -20,15 +20,7 @@ If you run SandBox from its source code yourself, install it with `npm ci` and s
 
 **Not connected** means the project points to a file that is not where it was, or that this browser cannot reopen by itself after a reload. Choose **Reconnect** in the notice (Chrome and Edge remember files you picked) or **Locate…**, or use **File › Locate Missing Media…** with **Search a Folder…**. Details are in [Media](media.md#when-media-is-missing).
 
-<<<<<<< Updated upstream
 If a file is connected but shows nothing or plays silence, the browser probably cannot decode its codec. Check **Help › Reference › This browser**. Converting the file to H.264 video with AAC sound in an MP4 almost always fixes it.
-=======
-If a file is connected but shows nothing or plays silence, the browser probably cannot decode its codec; the message when it was imported names the codec (HEVC is the usual one). Check **Help › Reference › This browser**. Converting the file to H.264 video with AAC sound in an MP4 almost always fixes it (see [Media](media.md#if-a-file-will-not-decode)).
-
-## Sliders or controls look wrong
-
-In SandBox 0.3.1, Firefox drew the effect and track sliders without their track, so only a loose round handle showed. 0.3.2 draws them in Firefox as in other browsers. If a control still looks wrong or overlaps another one, note the browser, device and the **Control size** setting and report it (below); typed fields next to every slider always take exact values.
->>>>>>> Stashed changes
 
 ## The sound is out of sync
 

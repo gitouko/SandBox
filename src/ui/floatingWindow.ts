@@ -1,10 +1,8 @@
 /**
  * A movable, resizable, maximizable window inside the page. Its geometry is
  * presentation state only: it never touches the project or the undo history.
- * The window is kept reachable: while it is dragged its title bar stays inside
- * the viewport; whenever it is shown or the viewport changes (a smaller
- * window, a rotated tablet, a layout saved on a larger screen, page zoom) the
- * whole window is brought back inside, title, close button and grips included.
+ * The window is kept reachable: its title bar always stays inside the
+ * viewport, also after the browser window shrinks or the page zoom changes.
  */
 
 import { store } from '../persist/store.ts';
@@ -19,8 +17,6 @@ type Edge = (typeof EDGES)[number];
 /** Part of the title bar that must stay on screen, in CSS pixels. */
 const KEEP_VISIBLE = 96;
 const TITLE_HEIGHT = 30;
-/** With touch-sized controls (styles.css). */
-const TOUCH_TITLE_HEIGHT = 40;
 
 export class FloatingWindow {
   /** The restored geometry the user chose; shown clamped to the viewport. */
@@ -32,9 +28,6 @@ export class FloatingWindow {
   private readonly prefKey: string;
   private readonly min: [number, number];
   private readonly defaultRect: () => WindowRect;
-  /** A drag of the title or a grip is running: the looser clamp applies. */
-  private dragging = false;
-  private readonly onResize = () => { if (!this.el.hidden) this.apply(); };
 
   constructor(el: HTMLElement, titleBar: HTMLElement, prefKey: string, min: [number, number], defaultRect: () => WindowRect) {
     this.el = el;
@@ -48,7 +41,7 @@ export class FloatingWindow {
     }
     this.dragTitle(titleBar);
     titleBar.addEventListener('dblclick', (e) => { if (!(e.target as HTMLElement).closest('button')) this.toggleMaximize(); });
-    window.addEventListener('resize', this.onResize);
+    window.addEventListener('resize', () => { if (!el.hidden) this.apply(); });
     void store.loadPref<Saved>(prefKey).then((s) => {
       if (!s?.rect || ![s.rect.left, s.rect.top, s.rect.width, s.rect.height].every(Number.isFinite)) return;
       this.rect ??= s.rect;
@@ -71,11 +64,6 @@ export class FloatingWindow {
     this.onChange?.();
   }
 
-  /** For a window that is removed for good: stops following the viewport. */
-  dispose(): void {
-    window.removeEventListener('resize', this.onResize);
-  }
-
   toggleMaximize(): void {
     this.maximized = !this.maximized;
     this.apply();
@@ -87,10 +75,8 @@ export class FloatingWindow {
     const vh = window.innerHeight;
     const width = Math.min(vw, Math.max(Math.min(this.min[0], vw), r.width));
     const height = Math.min(vh, Math.max(Math.min(this.min[1], vh), r.height));
-    if (!this.dragging) return { left: Math.min(vw - width, Math.max(0, r.left)), top: Math.min(vh - height, Math.max(0, r.top)), width, height };
-    const title = document.documentElement.dataset.density === 'touch' ? TOUCH_TITLE_HEIGHT : TITLE_HEIGHT;
     const left = Math.min(vw - Math.min(KEEP_VISIBLE, width), Math.max(Math.min(0, KEEP_VISIBLE - width), r.left));
-    const top = Math.min(vh - title, Math.max(0, r.top));
+    const top = Math.min(vh - TITLE_HEIGHT, Math.max(0, r.top));
     return { left, top, width, height };
   }
 
@@ -103,10 +89,8 @@ export class FloatingWindow {
     const x0 = e.clientX;
     const y0 = e.clientY;
     target.setPointerCapture(e.pointerId);
-    this.dragging = true;
     const onMove = (ev: PointerEvent) => move(ev.clientX - x0, ev.clientY - y0);
     const done = () => {
-      this.dragging = false;
       target.removeEventListener('pointermove', onMove);
       target.removeEventListener('pointerup', done);
       target.removeEventListener('pointercancel', done);

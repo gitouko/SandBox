@@ -43,13 +43,7 @@ textarea { height: auto; padding: 6px; resize: vertical; width: 100%; font-famil
 input[type='range'] { -webkit-appearance: none; appearance: none; background: transparent; min-width: 0; height: 16px; }
 input[type='range']::-webkit-slider-runnable-track { height: 4px; background: var(--line); }
 input[type='range']::-webkit-slider-thumb { -webkit-appearance: none; width: 9px; height: 14px; margin-top: -5px; background: var(--text); border: 1px solid #101214; }
-/* Gecko draws its own pseudo-elements: without these Firefox shows no track and a round thumb.
-   Kept in rules of their own, since a selector list with another engine's pseudo-element is dropped whole. */
-input[type='range']::-moz-range-track { height: 4px; background: var(--line); border: none; }
-input[type='range']::-moz-range-progress { height: 4px; background: var(--line); }
-input[type='range']::-moz-range-thumb { box-sizing: content-box; width: 9px; height: 14px; background: var(--text); border: 1px solid #101214; border-radius: 0; }
 input[type='range']:focus-visible { outline: 2px solid var(--accent); }
-input[type='range']:disabled { opacity: 0.45; cursor: default; }
 input[type='color'] { width: 40px; height: 24px; padding: 0 2px; background: var(--input); border: 1px solid var(--line); }
 input[type='checkbox'] { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; margin: 0; flex: none; background: var(--input); border: 1px solid #59616c; display: inline-grid; place-content: center; cursor: pointer; }
 input[type='checkbox']:checked { background: var(--accent-fill); border-color: var(--accent); }
@@ -77,12 +71,7 @@ progress::-moz-progress-bar { background: var(--accent-fill); }
 /* Layout */
 .workspace {
   display: grid; height: 100vh; height: 100dvh;
-<<<<<<< Updated upstream
   grid-template-rows: 36px var(--upper-height, 50vh) 5px minmax(120px, 1fr);
-=======
-  /* minmax: a stored split larger than the window (rotation, a smaller screen) gives way before the timeline does. */
-  grid-template-rows: 36px minmax(120px, var(--upper-height, 50vh)) 5px minmax(120px, 1fr);
->>>>>>> Stashed changes
 }
 .topbar { display: flex; align-items: center; gap: 6px; padding: 0 8px; background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0; }
 .brand { display: flex; align-items: center; margin-right: 6px; flex: none; }
@@ -97,8 +86,8 @@ progress::-moz-progress-bar { background: var(--accent-fill); }
 .render-btn { background: transparent; border-color: var(--line); }
 .doc-title { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 30vw; }
 
-.upper { display: grid; grid-template-columns: minmax(220px, var(--side-width, 360px)) 5px minmax(320px, 1fr); min-height: 0; }
-.upper.with-master { grid-template-columns: minmax(220px, var(--side-width, 360px)) 5px minmax(320px, 1fr) 5px minmax(96px, var(--master-width, 150px)); }
+.upper { display: grid; grid-template-columns: var(--side-width, 360px) 5px minmax(320px, 1fr); min-height: 0; }
+.upper.with-master { grid-template-columns: var(--side-width, 360px) 5px minmax(320px, 1fr) 5px var(--master-width, 150px); }
 .upper > [hidden] { display: none !important; }
 .panel { background: var(--panel); min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .panel-title { height: 26px; display: flex; align-items: center; padding: 0 10px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
@@ -146,14 +135,12 @@ progress::-moz-progress-bar { background: var(--accent-fill); }
 
 /* Timeline */
 .timeline-panel { border-top: 1px solid var(--line); min-height: 0; }
-/* The track headers' width, shared by the toolbar under them so both columns line up. */
-.timeline-panel { --tl-head: 208px; }
-.timeline { display: grid; grid-template-columns: var(--tl-head) 1fr 12px; grid-template-rows: minmax(0, 1fr) 12px; flex: 1; min-height: 0; }
+.timeline { display: grid; grid-template-columns: 208px 1fr 12px; grid-template-rows: minmax(0, 1fr) 12px; flex: 1; min-height: 0; }
 .timeline-left { display: grid; grid-template-rows: 44px 1fr; min-height: 0; border-right: 1px solid var(--line); background: var(--panel); }
 .tl-corner-fill { border-top: 1px solid var(--line); border-right: 1px solid var(--line); background: var(--panel); }
 .timeline-panel { display: flex; flex-direction: column; }
 /* Bottom timeline toolbar: zoom under the headers, then transport, editing, switches and time fields. */
-.timeline-bar { display: grid; grid-template-columns: var(--tl-head) minmax(0, 1fr); height: 30px; flex: none; border-top: 1px solid var(--line); background: var(--panel); }
+.timeline-bar { display: grid; grid-template-columns: 208px minmax(0, 1fr); height: 30px; flex: none; border-top: 1px solid var(--line); background: var(--panel); }
 .timeline-bar-left { display: flex; align-items: center; border-right: 1px solid var(--line); min-width: 0; overflow: hidden; }
 .timeline-bar-main { display: flex; align-items: center; gap: 1px; padding: 0 6px; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .timeline-bar-main::-webkit-scrollbar { display: none; }
@@ -329,53 +316,36 @@ progress::-moz-progress-bar { background: var(--accent-fill); }
 .param-row.vector { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
 
 /* Organizer: Video FX, Audio FX, Transitions, Media Generators */
-/* The list and presets keep room of their own; the description gives way (and scrolls), and the Apply
-   row always shows (0.3.2: in a short pane the description used to take everything). */
-.organizer { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow-y: auto; }
+.organizer { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .org-top { padding: 6px 8px 4px; }
 .org-search { width: 100%; background: var(--input); border: 1px solid var(--line); height: 24px; padding: 0 6px; }
-.org-cats { display: flex; flex-wrap: wrap; gap: 3px; padding: 2px 8px 6px; border-bottom: 1px solid var(--line); flex: none; }
+.org-cats { display: flex; flex-wrap: wrap; gap: 3px; padding: 2px 8px 6px; border-bottom: 1px solid var(--line); }
 .org-cat { height: 20px; padding: 0 6px; font-size: 11px; background: var(--input); }
 .org-cat.on { background: rgba(var(--accent-rgb), 0.2); border-color: var(--accent); }
-<<<<<<< Updated upstream
 .org-main { display: grid; grid-template-columns: minmax(118px, 38%) minmax(0, 1fr); flex: 1; min-height: 0; }
-=======
-.org-main { display: grid; grid-template-columns: minmax(118px, 38%) minmax(0, 1fr); flex: 1 0 auto; height: 0; min-height: 132px; }
->>>>>>> Stashed changes
 .org-list { overflow: auto; border-right: 1px solid var(--line); min-height: 0; }
 .org-item { display: flex; align-items: center; gap: 4px; padding: 3px 6px; cursor: grab; border-bottom: 1px solid #2a2e33; }
 .org-item:hover { background: var(--panel-2); }
 .org-item.on { background: rgba(var(--accent-rgb), 0.2); }
-<<<<<<< Updated upstream
 .org-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-=======
-.org-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.org-add { flex: none; width: 22px; height: 20px; padding: 0; justify-content: center; color: var(--accent); }
->>>>>>> Stashed changes
 .star { width: 18px; height: 18px; padding: 0; justify-content: center; background: none; border: none; color: var(--dim); flex: none; }
 .star.on { color: var(--warn); }
 .org-presets { overflow: auto; padding: 6px; display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; align-content: start; min-height: 0; }
 .org-preset { display: flex; flex-direction: column; gap: 2px; cursor: grab; border: 1px solid transparent; padding: 2px; }
 .org-preset:hover, .org-preset:focus-visible { border-color: var(--accent); }
-.org-preset.on { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.14); }
-.org-preset.on .org-preset-name { color: var(--text); }
 .org-thumb { width: 100%; aspect-ratio: 16 / 9; display: block; background: #111316; }
 .org-preset-name { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 0.2.2: user presets (after the factory ones), the preset bar, the backup menu. */
 .org-preset.user .org-preset-name { color: var(--text); }
 .org-user-mark { display: inline-block; margin-right: 4px; padding: 0 3px; font-size: 9px; font-weight: 700; color: #10141a; background: #c9a85a; }
-.org-top { display: flex; gap: 4px; align-items: center; flex: none; }
+.org-top { display: flex; gap: 4px; align-items: center; }
 .org-top .org-search { flex: 1; min-width: 0; }
 .org-more { flex: none; width: 24px; height: 24px; padding: 0; }
 .preset-bar { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
 .preset-bar .preset-select { flex: 1; min-width: 120px; }
-.org-desc { border-top: 1px solid var(--line); padding: 6px 8px 2px; display: flex; flex-direction: column; gap: 3px; flex: 0 1 auto; min-height: 0; max-height: 40%; overflow-y: auto; }
+.org-desc { border-top: 1px solid var(--line); padding: 6px 8px; display: flex; flex-direction: column; gap: 3px; min-height: 64px; }
 .org-desc-name { font-weight: 600; }
-.org-foot { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 8px 6px; border-top: 1px solid var(--line); min-width: 0; }
-.org-desc:not([hidden]) + .org-foot { border-top: none; }
-.org-foot-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.org-foot-name.wrap { white-space: normal; }
-.org-foot-name.wrap .hint { font-size: 11px; }
+.org-desc-row { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
 .org-empty { padding: 10px; color: var(--dim); }
 .dialog.properties { width: min(460px, calc(100vw - 32px)); }
 .dialog.properties .field-label { min-width: 84px; }
@@ -643,7 +613,6 @@ body.unsupported-page { overflow: auto; }
 [data-density='touch'] input[type='checkbox']:checked::after { width: 10px; height: 5px; }
 [data-density='touch'] input[type='range'] { height: 30px; }
 [data-density='touch'] input[type='range']::-webkit-slider-thumb { width: 18px; height: 26px; margin-top: -11px; }
-<<<<<<< Updated upstream
 [data-density='touch'] .menubar-item { height: 40px; padding: 0 12px; }
 [data-density='touch'] .menu-item { min-height: 40px; }
 [data-density='touch'] .tab { height: 36px; padding: 0 12px; }
@@ -653,48 +622,6 @@ body.unsupported-page { overflow: auto; }
 [data-density='touch'] .upper.with-master { grid-template-columns: var(--side-width, 360px) 14px minmax(320px, 1fr) 14px var(--master-width, 150px); }
 [data-density='touch'] .settings-nav-item, [data-density='touch'] .help-toc-item { min-height: 40px; }
 [data-density='touch'] .window-title { height: 40px; }
-=======
-[data-density='touch'] input[type='range']::-moz-range-thumb { width: 18px; height: 26px; }
-[data-density='touch'] .menubar-item { height: 40px; padding: 0 12px; }
-[data-density='touch'] .menu-item { min-height: 40px; }
-[data-density='touch'] .tab { height: 36px; padding: 0 12px; }
-[data-density='touch'] .org-cat { height: 30px; padding: 0 8px; flex: none; }
-/* One row of categories that scrolls sideways: wrapped rows of touch-sized chips took the list's room. */
-[data-density='touch'] .org-cats { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
-[data-density='touch'] .org-item { min-height: 40px; }
-[data-density='touch'] .org-main { grid-template-columns: minmax(140px, 46%) minmax(0, 1fr); }
-/* The mouse hints (double-click, drag) are long and say nothing to a finger; the description keeps that room. */
-[data-density='touch'] .org-foot-name.wrap .hint { display: none; }
-[data-density='touch'] .star { width: 28px; height: 28px; }
-[data-density='touch'] .org-add { width: 36px; height: 32px; }
-[data-density='touch'] .workspace { grid-template-rows: auto minmax(120px, var(--upper-height, 50vh)) 14px minmax(140px, 1fr); padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
-[data-density='touch'] .topbar { min-height: 46px; }
-[data-density='touch'] .splitter.vertical { min-width: 14px; }
-[data-density='touch'] .upper { grid-template-columns: minmax(220px, var(--side-width, 360px)) 14px minmax(320px, 1fr); }
-[data-density='touch'] .upper.with-master { grid-template-columns: minmax(220px, var(--side-width, 360px)) 14px minmax(320px, 1fr) 14px minmax(96px, var(--master-width, 150px)); }
-[data-density='touch'] .settings-nav-item, [data-density='touch'] .help-toc-item { min-height: 40px; }
-[data-density='touch'] .window-title { height: 40px; }
-/* Touch-sized track headers (0.3.2): three rows of 30 px controls in the taller rows the timeline gives
-   them (timeline.ts, TOUCH_TRACK_HEIGHT), so a header's controls never reach into the next track. */
-[data-density='touch'] .timeline-panel { --tl-head: 224px; }
-[data-density='touch'] .track-header .toggle { width: 30px; height: 30px; flex: none; }
-[data-density='touch'] .track-header .composite-btn { height: 30px; font-size: 12px; min-width: 0; flex: 0 1 auto; }
-[data-density='touch'] .track-header .track-level-field input[type='text'] { width: 52px; height: 30px; font-size: 12px; }
-[data-density='touch'] .track-header .track-level-field .field-label, [data-density='touch'] .track-header .track-level-field .unit { font-size: 11px; }
-[data-density='touch'] .track-group-bar .toggle { width: 24px; height: 22px; }
-[data-density='touch'] .timeline-zoom .tl-view-field .field-label { display: none; }
-[data-density='touch'] .timeline-zoom .tl-view-field input[type='text'] { width: calc(5ch + 16px); }
-[data-density='touch'] .timeline-bar .icon-btn { width: 34px; height: 34px; }
-[data-density='touch'] .timeline-bar .drop-btn { width: 20px; }
-[data-density='touch'] .timeline-bar .timeline-zoom .icon-btn { width: 28px; }
-.timeline-bar .pitch-btn .btn-label { display: none; }
-[data-density='touch'] .timeline-bar .pitch-btn { width: auto; padding: 0 8px 0 6px; gap: 4px; }
-[data-density='touch'] .timeline-bar .pitch-btn .btn-label { display: inline; }
-[data-density='touch'] .preview-title { height: auto; min-height: 34px; flex-wrap: wrap; }
-[data-density='touch'] .preview-title .icon-btn { width: 32px; height: 32px; }
-[data-density='touch'] .transport { height: auto; min-height: 40px; flex-wrap: wrap; }
-.transport .preview-stats { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
->>>>>>> Stashed changes
 /* No double-tap zoom delay on controls; canvases keep touch-action: none and handle their own gestures. */
 button, a, select, input { touch-action: manipulation; }
 .workspace { -webkit-touch-callout: none; }
@@ -706,17 +633,6 @@ button, a, select, input { touch-action: manipulation; }
   .toolbar::-webkit-scrollbar { display: none; }
   .doc-title { display: none; }
 }
-<<<<<<< Updated upstream
-=======
-/* Touch-sized controls on a tablet-sized window (0.3.2): the toolbars wrap onto another row instead of
-   hiding commands past the edge. Phones and narrow windows keep their own layout (below). */
-@media (min-width: 721px) and (min-height: 521px), (min-width: 1001px) {
-  [data-density='touch'] .topbar { flex-wrap: wrap; padding-top: env(safe-area-inset-top); }
-  [data-density='touch'] .toolbar { flex-wrap: wrap; overflow: visible; flex: 1 1 auto; }
-  [data-density='touch'] .timeline-bar { height: auto; min-height: 36px; }
-  [data-density='touch'] .timeline-bar-main { flex-wrap: wrap; overflow: visible; padding: 1px 6px; }
-}
->>>>>>> Stashed changes
 @media (max-width: 900px) {
   .render-label { display: none; }
   .brand .brand-title { display: none; }
@@ -727,13 +643,8 @@ button, a, select, input { touch-action: manipulation; }
    Master Bus open over the preview from the top bar; windows fill the screen. */
 @media (max-width: 720px), (max-height: 520px) and (max-width: 1000px) {
   .narrow-only { display: inline-flex !important; }
-<<<<<<< Updated upstream
   .workspace { grid-template-rows: auto var(--upper-height, 42dvh) 14px minmax(120px, 1fr); padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   [data-density='touch'] .workspace { grid-template-rows: auto var(--upper-height, 42dvh) 14px minmax(120px, 1fr); }
-=======
-  .workspace { grid-template-rows: auto minmax(120px, var(--upper-height, 42dvh)) 14px minmax(120px, 1fr); padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
-  [data-density='touch'] .workspace { grid-template-rows: auto minmax(120px, var(--upper-height, 42dvh)) 14px minmax(120px, 1fr); }
->>>>>>> Stashed changes
   .topbar { flex-wrap: nowrap; overflow: hidden; padding-top: env(safe-area-inset-top); gap: 2px; }
   .menubar { overflow-x: auto; scrollbar-width: none; flex: none; max-width: 52vw; }
   .menubar::-webkit-scrollbar { display: none; }
@@ -746,12 +657,7 @@ button, a, select, input { touch-action: manipulation; }
   .upper > .master { right: 0; width: min(240px, 70vw); display: none !important; }
   .workspace.side-open .upper > .side { display: flex; }
   .workspace.master-open .upper > .master { display: flex !important; }
-<<<<<<< Updated upstream
   .timeline { grid-template-columns: 132px 1fr 12px; }
-=======
-  .timeline-panel, [data-density='touch'] .timeline-panel { --tl-head: 132px; }
-  [data-density='touch'] .track-header .toggle { width: 22px; }
->>>>>>> Stashed changes
   .floating-window { left: 0 !important; top: 0 !important; width: 100vw !important; height: 100dvh !important; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   .floating-window .resize-grip { display: none; }
   .dialog, .dialog.settings-window, .dialog.welcome-window, .dialog.properties, .dialog.report-dialog, .dialog.feedback-dialog { width: calc(100vw - 12px); max-height: calc(100dvh - 12px); }
@@ -769,17 +675,3 @@ button, a, select, input { touch-action: manipulation; }
   .notices { left: 6px; right: 6px; top: calc(48px + env(safe-area-inset-top)); bottom: auto; max-width: none; }
 }
 .about-logo { display: block; width: 224px; height: auto; margin: 0 auto 4px; }
-<<<<<<< Updated upstream
-=======
-
-/* Event Pitch (0.3.2) */
-.pitch-window .window-body { gap: 8px; }
-.pitch-info { margin: 0; }
-.pitch-steps { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.pitch-steps button { justify-content: center; font-family: var(--mono); }
-.pitch-set { display: flex; align-items: center; gap: 6px; }
-.pitch-set .pitch-field { flex: 1; min-width: 0; }
-.pitch-sign { flex: none; width: 34px; justify-content: center; font-size: 14px; }
-[data-density='touch'] .pitch-steps button, [data-density='touch'] .pitch-sign { height: 40px; }
-[data-density='touch'] .pitch-sign { width: 44px; }
->>>>>>> Stashed changes

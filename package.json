@@ -1,10 +1,6 @@
 {
   "name": "sandbox-editor",
-<<<<<<< Updated upstream
   "version": "0.3.1",
-=======
-  "version": "0.3.2",
->>>>>>> Stashed changes
   "description": "Free, open-source, browser-based nonlinear video editor for YTP, YTPMV and general creative editing.",
   "license": "GPL-3.0-or-later",
   "private": true,

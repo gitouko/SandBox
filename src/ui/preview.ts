@@ -80,9 +80,6 @@ export class PreviewView {
   private stats: HTMLElement;
   private loopBtn: HTMLButtonElement;
   private playBtn: HTMLButtonElement;
-  private stopBtn: HTMLButtonElement;
-  /** Space bar mode (0.3.2): Play/Pause or Play/Stop, the same preference as in Settings. */
-  private spaceBtn: HTMLButtonElement;
   private quality: HTMLSelectElement;
   private display: [number, number] = [0, 0];
   private drag: { handle: Handle; base: Project; geo: Geometry; p0: [number, number] } | null = null;
@@ -133,18 +130,14 @@ export class PreviewView {
     this.quality.addEventListener('change', () => app.setPref('previewQuality', this.quality.value as PreviewQuality));
     this.loopBtn = iconButton('loop', 'Loop playback of the time selection (Q)', () => app.setLoopPlayback(!app.loopPlayback));
     this.loopBtn.classList.add('toggle-btn');
-    this.stopBtn = iconButton('stop', 'Stop: back to where playback started', () => app.stopPlayback());
-    this.spaceBtn = iconButton('spacePause', '', () => app.setPref('spaceAction', app.prefs.spaceAction === 'stop' ? 'pause' : 'stop'));
-    this.spaceBtn.classList.add('toggle-btn', 'space-mode');
     const transport = h('div', { class: 'transport' },
       iconButton('start', 'Go to start (Home)', () => app.seek(0)),
       iconButton('prev', 'Previous frame (Left)', () => app.step(-1)),
       this.playBtn,
-      this.stopBtn,
+      iconButton('stop', 'Stop and return to start', () => { app.player.pause(); app.seek(0); }),
       iconButton('next', 'Next frame (Right)', () => app.step(1)),
       iconButton('end', 'Go to end (End)', () => app.seek(projectEnd(app.project))),
       this.loopBtn,
-      this.spaceBtn,
       this.timecode,
       h('span', { class: 'spacer' }),
       this.stats,
@@ -249,20 +242,9 @@ export class PreviewView {
     this.extBtn.classList.toggle('on', this.externalOpen());
     this.timecode.title = `Project ${p.settings.width}×${p.settings.height}, ${rateLabel(p.settings.rate)} fps`;
     const playing = app.player.playing;
-    const stops = app.prefs.spaceAction === 'stop';
     this.playBtn.replaceChildren(icon(playing ? 'pause' : 'play'));
-    this.playBtn.title = playing ? (stops ? 'Pause' : 'Pause (Space)') : 'Play (Space)';
+    this.playBtn.title = playing ? 'Pause (Space)' : 'Play (Space)';
     this.playBtn.setAttribute('aria-label', this.playBtn.title);
-    this.stopBtn.disabled = !app.player.active;
-    this.stopBtn.title = stops ? 'Stop: back to where playback started (Space)' : 'Stop: back to where playback started';
-    this.stopBtn.setAttribute('aria-label', this.stopBtn.title);
-    this.spaceBtn.replaceChildren(icon(stops ? 'spaceStop' : 'spacePause'));
-    this.spaceBtn.classList.toggle('on', stops);
-    this.spaceBtn.setAttribute('aria-pressed', String(stops));
-    this.spaceBtn.title = stops
-      ? 'Space bar: Play/Stop. Space stops playback and returns to where it started. Click for Play/Pause'
-      : 'Space bar: Play/Pause. Space pauses where playback is. Click for Play/Stop (back to where playback started)';
-    this.spaceBtn.setAttribute('aria-label', stops ? 'Space bar plays and stops' : 'Space bar plays and pauses');
     this.quality.value = app.prefs.previewQuality;
     const scale = app.previewScale();
     this.stats.textContent = `${Math.round(p.settings.width * scale)}×${Math.round(p.settings.height * scale)}  ${app.player.lastRenderMs.toFixed(1)} ms${playing && app.player.droppedFrames ? `  ${app.player.droppedFrames} dropped` : ''}${playing && app.player.audioMissing ? '  preparing audio…' : ''}`;

@@ -36,7 +36,6 @@ export function toolWindow(key: string, title: string, min: [number, number], si
   w.close = () => {
     if (closed) return;
     closed = true;
-    fw.dispose();
     el.remove();
     if (open.get(key) === w) open.delete(key);
     w.onClose?.();
