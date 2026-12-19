@@ -24,6 +24,9 @@ export interface ParamControl {
   readonly busy: boolean;
 }
 
+/** A number with all its digits ("1.000"), never "-0.0". */
+export const fixedDigits = (digits: number) => (v: number) => (Math.abs(v) < 0.5 * 10 ** -digits ? 0 : v).toFixed(digits);
+
 const hex = (c: number[]) => '#' + c.slice(0, 3).map((v) => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0')).join('');
 const fromHex = (v: string) => [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 16) / 255);
 
@@ -37,8 +40,10 @@ export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) =
   let current: ParamValue = reset ?? 0;
   if (d.type === 'number') {
     const k = d.scale ?? 1;
-    const field = numberControl(d.label, 0, { step: d.step * k, min: d.min * k, max: d.max * k, digits: d.digits ?? 3, unit: d.unit, title: d.help, onInput: (v, f) => set(v / k, f), onCancel: cancel });
-    const slider = h('input', { type: 'range', min: String(d.min), max: String(d.max), step: String(d.step), 'aria-label': d.label, title: 'Double-click to reset' });
+    const field = numberControl(d.label, 0, { step: d.step * k, min: d.min * k, max: d.max * k, digits: d.digits ?? 3, unit: d.unit, title: d.help, short: d.short, ...(d.fixed ? { format: fixedDigits(d.digits ?? 3) } : {}), onInput: (v, f) => set(v / k, f), onCancel: cancel });
+    // 0.3.3: a slider over the usual values where the typed range is wider (VEGAS's display range).
+    const [lo, hi] = d.slider ?? [d.min, d.max];
+    const slider = h('input', { type: 'range', min: String(lo), max: String(hi), step: String(d.step), 'aria-label': d.label, title: 'Double-click to reset' });
     slider.addEventListener('pointerdown', () => { sliding = true; });
     slider.addEventListener('input', () => set(Number(slider.value), false));
     slider.addEventListener('change', () => { sliding = false; set(Number(slider.value), true); });

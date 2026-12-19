@@ -30,7 +30,8 @@ import { COMPOSITE_HELP, COMPOSITE_LABELS, COMPOSITE_MENU, canMakeChild, canMake
 import { dbField, fmt, h, icon, iconButton, numberControl, parseNumber, type NumberControl } from './dom.ts';
 import { TrackMeters } from './trackMeters.ts';
 import { PAN_MODES, PAN_MODE_LABELS } from '../core/audioEffects.ts';
-import { showMenu, type MenuItem } from './menu.ts';
+import { closedMenu, showMenu, type MenuItem } from './menu.ts';
+import { anchorAt, anchoredRange, resolveAnchor, type SelectionAnchor } from '../core/selection.ts';
 import { ENVELOPE_COLORS, activeCompositor, envelopeFromUnit, envelopePointDialog, envelopeUnit, envelopeValueAt, formatEnvelopeValue, trackMenuItems } from './trackUi.ts';
 import { COMPOSITOR_INFO, COMPOSITOR_KINDS, compositorKindOf, createCompositor } from '../core/compositors.ts';
 import { ENVELOPE_INFO, addEnvelopePoint, createEnvelope, envelopeAt, removeEnvelopePoints, setEnvelopeInterp, setEnvelopePoint, type EnvelopeKind } from '../core/envelopes.ts';
@@ -219,6 +220,18 @@ type Drag =
   /** An event's opacity (video) or gain (audio) line (0.2.2): every selected event of its type follows. */
   | { kind: 'level'; base: Project; ids: Id[]; video: boolean; y0: number; u0: number; gain0: number; span: number; anchor: TimelineEvent; started: boolean };
 
+/**
+ * The timeline's two tools (0.3.3). The Edit tool edits as the timeline always has. With the Selection
+ * tool, one finger (or a click) on the event lanes only selects: a tap adds or takes out an event
+ * (Ctrl+click), a drag from anywhere draws the selection box (the band; Ctrl's with Add), and with
+ * Range a first and a last tap select everything between (Shift+click; Ctrl+Shift+click with Add).
+ */
+export type TimelineTool = 'edit' | 'select';
+
+/** How far a press may move and still be a tap (CSS pixels): a finger, or a mouse or pen. */
+const TAP_SLOP = 10;
+const CLICK_SLOP = 4;
+
 export class TimelineView {
   /** Zoom controls, shown by the timeline toolbar under the track headers. */
   readonly zoomBar: HTMLElement;
@@ -250,9 +263,24 @@ export class TimelineView {
   private vTrack: HTMLElement;
   private vThumb: HTMLElement;
   private viewField: NumberControl;
+  /** The tool in use. Workspace state: never saved, no undo step, the Edit tool again for another project. */
+  private tool: TimelineTool = 'edit';
+  /** Selection tool: a range or a box adds to the selection instead of replacing it. */
+  private toolAdd = true;
+  /** Selection tool: taps give a range's first and last events instead of adding or taking out one. */
+  private toolRange = false;
+  private toolSession: number;
+  /**
+   * A press with the Selection tool, decided when it ends: a tap, or (once it moved) the band. `before`
+   * is the selection to restore if the press is cancelled after the band began.
+   */
+  private pick: { pointerId: number; session: number; x0: number; y0: number; at: number; slop: number; moved: boolean; dismissed: boolean; before: { ids: Set<Id>; anchor: SelectionAnchor | null } } | null = null;
+  /** When the timeline last opened a context menu: the press that opened it is not also a tap. */
+  private menuAt = -Infinity;
 
   constructor(app: App) {
     this.app = app;
+    this.toolSession = app.session;
     this.headers = h('div', { class: 'track-headers' });
     this.meters = new TrackMeters(app, this.headers);
     this.canvas = h('canvas', { class: 'timeline-canvas', tabindex: '0', 'aria-label': 'Timeline' });
@@ -293,13 +321,18 @@ export class TimelineView {
     );
     new ResizeObserver(() => this.draw()).observe(this.canvas);
     // Control size can change by itself (Automatic, when a mouse or trackpad comes or goes): rows follow.
-    onAppearance(() => { this.headerSig = ''; this.render(); });
+    // Row heights change with it, so a band being drawn would no longer cover what it shows.
+    onAppearance(() => { this.pickCancel(); this.headerSig = ''; this.render(); });
     // Touch first (0.3.0): fingers pan and pinch where a mouse would draw a selection band.
     this.canvas.addEventListener('pointerdown', (e) => { if (!this.touchDown(e)) this.pointerDown(e); });
     this.canvas.addEventListener('pointermove', (e) => { if (!this.touchMove(e)) this.pointerMove(e); });
     this.canvas.addEventListener('pointerup', (e) => { if (!this.touchUp(e)) this.pointerUp(e); });
     this.canvas.addEventListener('pointercancel', (e) => { if (!this.touchUp(e)) this.cancelDrag(); });
-    this.canvas.addEventListener('dblclick', (e) => { if (performance.now() - this.lastDoubleTap > 500) this.doubleClick(e); });
+    // A press that loses its pointer (the system took it, the window lost focus) is no tap and no band.
+    this.canvas.addEventListener('lostpointercapture', (e) => { if (this.pick?.pointerId === e.pointerId) this.pickCancel(); });
+    window.addEventListener('blur', () => this.pickCancel());
+    // Quick taps with the Selection tool are taps, never a double-click that opens an event's effects.
+    this.canvas.addEventListener('dblclick', (e) => { if (performance.now() - this.lastDoubleTap > 500 && !(this.selecting && this.local(e)[1] >= RULER)) this.doubleClick(e); });
     this.canvas.addEventListener('contextmenu', (e) => this.contextMenu(e));
     this.canvas.addEventListener('wheel', (e) => this.wheel(e), { passive: false });
     this.canvas.addEventListener('dragover', (e) => this.dragOver(e));
@@ -652,22 +685,159 @@ export class TimelineView {
    */
   private selectRange(trackIndex: number, t0: Ticks, t1: Ticks, add: boolean): void {
     const app = this.app;
-    const anchor = app.selectionAnchor;
     const p = app.project;
-    const a = anchor && p.tracks[anchor.trackIndex] ? anchor : { trackIndex, start: t0, end: t1 };
-    const [i0, i1] = [Math.min(a.trackIndex, trackIndex), Math.max(a.trackIndex, trackIndex)];
-    const [s0, s1] = [Math.min(a.start, t0), Math.max(a.end, t1)];
-    const ids: Id[] = [];
-    for (let i = i0; i <= i1; i++) for (const e of eventsInRange(p.tracks[i], s0, s1)) if (e.start < s1 && eventEnd(e) > s0) ids.push(e.id);
-    const keep = add ? [...app.selection] : [];
-    app.select([...keep, ...ids]);
-    if (!anchor) app.selectionAnchor = { trackIndex, start: t0, end: t1 };
+    const anchor = resolveAnchor(p, app.selectionAnchor);
+    const ids = anchoredRange(p, anchor, trackIndex, t0, t1);
+    app.select(add ? [...app.selection, ...ids] : ids);
+    const track = p.tracks[trackIndex];
+    app.selectionAnchor = anchor ?? (track ? { trackId: track.id, trackIndex, start: t0, end: t1 } : null);
+  }
+
+  // The Edit and Selection tools (0.3.3)
+
+  get timelineTool(): TimelineTool {
+    return this.tool;
+  }
+
+  private get selecting(): boolean {
+    return this.tool === 'select';
+  }
+
+  get selectAdd(): boolean {
+    return this.toolAdd;
+  }
+
+  get rangeTaps(): boolean {
+    return this.toolRange;
+  }
+
+  /** Range has its first event: the next tap is the last. */
+  get rangeStarted(): boolean {
+    return !!resolveAnchor(this.app.project, this.app.selectionAnchor);
+  }
+
+  /** Changes the tool; the selection stays as it is. The Selection tool starts with Add on and Range off. */
+  setTimelineTool(tool: TimelineTool): void {
+    if (tool === this.tool) return;
+    this.cancelDrag();
+    this.tool = tool;
+    this.toolAdd = true;
+    this.toolRange = false;
+    this.lastTap = null;
+    this.canvas.classList.toggle('selecting', tool === 'select');
+    this.canvas.style.cursor = 'default';
+    this.canvas.title = '';
+    this.hoverLevel = null;
+    this.app.changed();
+  }
+
+  setSelectAdd(on: boolean): void {
+    this.toolAdd = on;
+    this.app.changed();
+  }
+
+  setRangeTaps(on: boolean): void {
+    this.toolRange = on;
+    this.app.changed();
+  }
+
+  /** No events selected and no range start; the time selection, the cursor and the project stay. */
+  clearSelection(): void {
+    this.pickCancel();
+    this.app.selectionAnchor = null;
+    this.app.clearSelection();
+    this.app.changed();
+  }
+
+  /** Range: the next tap is a new first end. */
+  newRangeStart(): void {
+    this.app.selectionAnchor = null;
+    this.app.changed();
+  }
+
+  private pickDown(e: PointerEvent, x: number, y: number): void {
+    this.canvas.setPointerCapture(e.pointerId);
+    this.pick = {
+      pointerId: e.pointerId, session: this.app.session, x0: x, y0: y, at: performance.now(),
+      slop: e.pointerType === 'mouse' ? CLICK_SLOP : TAP_SLOP, moved: false, dismissed: closedMenu(e),
+      before: { ids: new Set(this.app.selection), anchor: this.app.selectionAnchor },
+    };
+  }
+
+  private pickMove(x: number, y: number): void {
+    const g = this.pick;
+    if (!g) return;
+    // A move queued before another project opened (browsers deliver moves with the next frame) is the old project's.
+    if (g.session !== this.app.session) {
+      this.pick = null;
+      if (this.drag?.kind === 'band') this.drag = null;
+      return;
+    }
+    if (!g.moved) {
+      if (Math.hypot(x - g.x0, y - g.y0) <= g.slop) return;
+      g.moved = true;
+      // The desktop band, from where the press began: on an event or not, nothing under it is edited.
+      const additive = this.toolAdd;
+      if (!additive) this.app.selectionAnchor = null;
+      this.drag = { kind: 'band', x0: g.x0, y0: g.y0, x1: g.x0, y1: g.y0, additive, base: additive ? new Set(this.app.selection) : new Set() };
+    }
+    if (this.drag?.kind === 'band') this.moveBand(this.drag, x, y);
+    this.draw();
+  }
+
+  /** The end of a press: a band stays as drawn; a press that stayed put (and opened no menu) is a tap. */
+  private pickUp(e: PointerEvent): void {
+    const g = this.pick;
+    if (!g) return;
+    if (e.type !== 'pointerup') { this.pickCancel(); return; }
+    this.pick = null;
+    const band = this.drag?.kind === 'band';
+    if (band) this.drag = null;
+    if (!band && g.session === this.app.session && !g.moved && !g.dismissed && longPressedAt() < g.at && this.menuAt < g.at) this.pickTap(g.x0, g.y0);
+    this.draw();
+  }
+
+  /** A cancelled press (a second finger, Esc, a lost pointer): its band is undone. A press is never decided in another project than its own. */
+  private pickCancel(): void {
+    const g = this.pick;
+    if (!g) return;
+    this.pick = null;
+    if (this.drag?.kind === 'band') {
+      this.drag = null;
+      // Never into another project: its selection started empty.
+      if (g.session === this.app.session) {
+        this.app.selection = g.before.ids;
+        this.app.selectionAnchor = g.before.anchor;
+      }
+      this.app.changed();
+    }
+    this.draw();
+  }
+
+  private pickTap(x: number, y: number): void {
+    const app = this.app;
+    const row = this.rowAt(y);
+    const hit = this.hit(x, y);
+    if (row) app.activeTrack = row.track.id;
+    const p = app.project;
+    const index = (t: Track) => p.tracks.findIndex((q) => q.id === t.id);
+    if (this.toolRange) {
+      if (hit) this.selectRange(index(hit.track), hit.event.start, eventEnd(hit.event), this.toolAdd);
+      // An empty place on a track ends the range there, as Shift+click does.
+      else if (row && this.rangeStarted) { const t = this.t(x); this.selectRange(index(row.track), t, t, this.toolAdd); }
+      else app.seek(app.place(Math.max(0, this.t(x))));
+      return;
+    }
+    if (hit) {
+      app.toggleSelect(hit.event.id);
+      app.selectionAnchor = anchorAt(p, hit.track, hit.event);
+    } else app.seek(app.place(Math.max(0, this.t(x))));
   }
 
   /** The last pointer was a finger: edges are easier to catch. */
   private coarse = false;
   private touches = new Map<number, { x: number; y: number }>();
-  private touchGesture: { kind: 'pan'; x0: number; y0: number; t0: Ticks; s0: number; tap: Id | null; at: number } | { kind: 'pinch'; dist: number; mid: [number, number] } | { kind: 'wait' } | null = null;
+  private touchGesture: { kind: 'pan'; x0: number; y0: number; t0: Ticks; s0: number; tap: Id | null; at: number; moved: boolean } | { kind: 'pinch'; dist: number; mid: [number, number] } | { kind: 'pick' } | { kind: 'wait' } | null = null;
   private lastTap: { at: number; x: number; y: number } | null = null;
   private lastDoubleTap = 0;
 
@@ -675,8 +845,9 @@ export class TimelineView {
    * A finger on the timeline: one finger on empty rows, or on an event that is not selected, pans
    * (a tap selects the event, as a click does); on a selected event or a handle it edits as a mouse
    * does. Two fingers pinch to zoom and pan; a double tap acts as a double-click. So a finger moving
-   * across a full timeline scrolls it instead of dragging whatever it touched first. True when the
-   * touch layer took the event.
+   * across a full timeline scrolls it instead of dragging whatever it touched first. With the
+   * Selection tool, one finger on the event lanes only selects (`pickDown`). True when the touch layer
+   * took the event.
    */
   private touchDown(e: PointerEvent): boolean {
     this.coarse = e.pointerType === 'touch' || e.pointerType === 'pen';
@@ -692,6 +863,12 @@ export class TimelineView {
       return true;
     }
     if (this.touches.size > 2) return true;
+    if (this.selecting && y >= RULER) {
+      this.lastTap = null;
+      this.pickDown(e, x, y);
+      this.touchGesture = { kind: 'pick' };
+      return true;
+    }
     const now = performance.now();
     const tap = this.lastTap;
     if (tap && now - tap.at < 350 && Math.hypot(tap.x - x, tap.y - y) < 24) {
@@ -707,7 +884,7 @@ export class TimelineView {
     const loose = !!hit && hit.zone === 'body' && !this.app.selection.has(hit.event.id) && !handle;
     if (y < RULER || handle || (hit && !loose)) return false;
     this.canvas.setPointerCapture(e.pointerId);
-    this.touchGesture = { kind: 'pan', x0: x, y0: y, t0: this.scrollT, s0: this.scrollY, tap: loose ? hit!.event.id : null, at: performance.now() };
+    this.touchGesture = { kind: 'pan', x0: x, y0: y, t0: this.scrollT, s0: this.scrollY, tap: loose ? hit!.event.id : null, at: performance.now(), moved: false };
     return true;
   }
 
@@ -717,11 +894,13 @@ export class TimelineView {
     this.touches.set(e.pointerId, { x, y });
     const g = this.touchGesture;
     if (!g) return false;
-    if (g.kind === 'pan') {
+    if (g.kind === 'pick') this.pickMove(x, y);
+    else if (g.kind === 'pan') {
       this.scrollT = Math.max(0, g.t0 - (x - g.x0) / this.pxPerTick);
       const maxY = Math.max(0, this.contentHeight() - (this.canvas.clientHeight - RULER) + 20);
       this.scrollY = Math.min(maxY, Math.max(0, g.s0 - (y - g.y0)));
-      if (Math.hypot(x - g.x0, y - g.y0) > 10) this.lastTap = null;
+      // A finger that went further than a tap stays a pan, even if it comes back.
+      if (!g.moved && Math.hypot(x - g.x0, y - g.y0) > TAP_SLOP) { g.moved = true; this.lastTap = null; }
       this.draw();
     } else if (g.kind === 'pinch' && this.touches.size >= 2) {
       const [a, b] = [...this.touches.values()];
@@ -743,15 +922,19 @@ export class TimelineView {
     this.touches.delete(e.pointerId);
     const g = this.touchGesture;
     if (!this.touches.size) this.touchGesture = null;
+    if (g?.kind === 'pick') this.pickUp(e);
     // A tap on empty rows does what a click there does: clears the selection and moves the cursor.
-    if (g?.kind === 'pan' && !this.touches.size) {
+    else if (g?.kind === 'pan' && !this.touches.size) {
       const [x, y] = this.local(e);
       // A finger held still long enough opened a context menu: lifting it is not also a tap.
-      if (e.type === 'pointerup' && Math.hypot(x - g.x0, y - g.y0) < 10 && longPressedAt() < g.at) {
+      if (e.type === 'pointerup' && !g.moved && Math.hypot(x - g.x0, y - g.y0) < TAP_SLOP && longPressedAt() < g.at && this.menuAt < g.at) {
+        const f = g.tap ? findEvent(this.app.project, g.tap) : null;
         if (g.tap) {
           this.app.select([g.tap]);
           const row = this.rowAt(y);
           if (row) this.app.activeTrack = row.track.id;
+          // The anchor of a range, as a click sets it.
+          if (f) this.app.selectionAnchor = anchorAt(this.app.project, f.track, f.event);
         } else {
           this.app.clearSelection();
           this.app.selectionAnchor = null;
@@ -775,6 +958,7 @@ export class TimelineView {
       this.rulerDown(e, x, y);
       return;
     }
+    if (this.selecting) { this.pickDown(e, x, y); return; }
     const app = this.app;
     const row = this.rowAt(y);
     if (row) app.activeTrack = row.track.id;
@@ -826,7 +1010,6 @@ export class TimelineView {
       this.drag = { kind: 'band', x0: x, y0: y, x1: x, y1: y, additive, base: new Set(app.selection) };
       return;
     }
-    const trackIndex = app.project.tracks.indexOf(hit.track);
     // Time Stretch/Compress: Ctrl+drag an edge (VEGAS), or any edge drag with the tool on.
     if (hit.zone !== 'body' && !e.shiftKey && (ctrl || app.prefs.stretchTool)) {
       const toggle = ctrl && !app.prefs.stretchTool;
@@ -840,7 +1023,7 @@ export class TimelineView {
     if (!shiftClick) {
       if (ctrl) app.toggleSelect(hit.event.id);
       else if (!app.selection.has(hit.event.id)) app.select([hit.event.id]);
-      app.selectionAnchor = { trackIndex, start: hit.event.start, end: eventEnd(hit.event) };
+      app.selectionAnchor = anchorAt(app.project, hit.track, hit.event);
       if (!app.selection.has(hit.event.id)) return;
     }
     const ids = app.selection.has(hit.event.id) ? [...app.selection] : [...expandGroups(app.project, [hit.event.id])];
@@ -866,7 +1049,15 @@ export class TimelineView {
   private pointerMove(e: PointerEvent): void {
     if (e.pointerType === 'mouse') this.coarse = false;
     const [x, y] = this.local(e);
+    if (this.pick) { this.pickMove(x, y); return; }
     const d = this.drag;
+    if (!d && this.selecting && y >= RULER) {
+      // Nothing on the lanes is a handle for the Selection tool.
+      this.canvas.style.cursor = 'default';
+      this.canvas.title = '';
+      if (this.hoverLevel) { this.hoverLevel = null; this.draw(); }
+      return;
+    }
     if (!d) {
       const button = y >= RULER ? this.buttonAt(x, y) : null;
       if (button) {
@@ -984,16 +1175,7 @@ export class TimelineView {
     if (d.kind === 'scrub') {
       this.app.seek(this.app.place(Math.max(0, this.t(x))));
     } else if (d.kind === 'band') {
-      d.x1 = x;
-      d.y1 = y;
-      const [t0, t1] = [this.t(Math.min(d.x0, x)), this.t(Math.max(d.x0, x))];
-      const ids = new Set(d.base);
-      for (const r of this.rows()) {
-        if (r.y + r.h < Math.min(d.y0, y) || r.y > Math.max(d.y0, y)) continue;
-        for (const ev of eventsInRange(r.track, t0, t1)) ids.add(ev.id);
-      }
-      this.app.selection = ids;
-      this.app.changed();
+      this.moveBand(d, x, y);
     } else if (d.kind === 'fade') {
       const a = d.anchor;
       const [s0, s1] = this.spanOf(a);
@@ -1053,6 +1235,23 @@ export class TimelineView {
     this.draw();
   }
 
+  /**
+   * The band's selection: its base and every event intersecting its time span on the rows it touches,
+   * recomputed from the base on every move (the events themselves, as they are: no group expansion).
+   */
+  private moveBand(d: Extract<Drag, { kind: 'band' }>, x: number, y: number): void {
+    d.x1 = x;
+    d.y1 = y;
+    const [t0, t1] = [this.t(Math.min(d.x0, x)), this.t(Math.max(d.x0, x))];
+    const ids = new Set(d.base);
+    for (const r of this.rows()) {
+      if (r.y + r.h < Math.min(d.y0, y) || r.y > Math.max(d.y0, y)) continue;
+      for (const ev of eventsInRange(r.track, t0, t1)) ids.add(ev.id);
+    }
+    this.app.selection = ids;
+    this.app.changed();
+  }
+
   private trackOf(id: Id): Id {
     return findEvent(this.app.project, id)?.track.id ?? '';
   }
@@ -1063,6 +1262,7 @@ export class TimelineView {
   }
 
   private pointerUp(e: PointerEvent): void {
+    if (this.pick) { this.pickUp(e); return; }
     const d = this.drag;
     this.drag = null;
     this.snapHit = null;
@@ -1119,6 +1319,7 @@ export class TimelineView {
   }
 
   private cancelDrag(): void {
+    this.pickCancel();
     const d = this.drag;
     if (d && (d.kind === 'trim' || d.kind === 'fade' || ((d.kind === 'move' || d.kind === 'marker' || d.kind === 'stretch' || d.kind === 'env' || d.kind === 'velocity' || d.kind === 'level') && d.started))) this.app.cancel();
     if (d?.kind === 'range' && d.started) this.app.setTimeSelection(d.base);
@@ -1128,11 +1329,11 @@ export class TimelineView {
     this.draw();
   }
 
-  /** Esc during a drag restores the state from before it. */
+  /** Esc during a drag restores the state from before it; otherwise the Selection tool gives way to the Edit tool (the selection stays). */
   escape(): boolean {
-    if (!this.drag) return false;
-    this.cancelDrag();
-    return true;
+    if (this.drag || this.pick) { this.cancelDrag(); return true; }
+    if (this.selecting) { this.setTimelineTool('edit'); return true; }
+    return false;
   }
 
   private doubleClick(e: MouseEvent): void {
@@ -1550,6 +1751,11 @@ export class TimelineView {
 
   private contextMenu(e: MouseEvent): void {
     e.preventDefault();
+    // A long press (the browser's or touch.ts's) ends what that finger was doing: lifting it is no tap,
+    // and moving it afterwards neither pans nor draws a band.
+    this.menuAt = performance.now();
+    this.pickCancel();
+    if (this.touchGesture?.kind === 'pick' || this.touchGesture?.kind === 'pan') this.touchGesture = { kind: 'wait' };
     const [x, y] = this.local(e);
     if (y < MARKER_BAR) { this.markerMenu(e, x); return; }
     if (y < RULER) { this.rulerMenu(e); return; }
@@ -1582,7 +1788,8 @@ export class TimelineView {
       );
     }
     if (hit) {
-      if (!app.selection.has(hit.event.id)) app.select([hit.event.id]);
+      // The Selection tool keeps what it built: the event joins the selection the menu acts on.
+      if (!app.selection.has(hit.event.id)) app.select([hit.event.id], this.selecting);
       const video = hit.event.type === 'video';
       const vEvent = video ? hit.event as VideoEvent : null;
       const velocityItems: (MenuItem | null)[] = vEvent && vEvent.source.kind === 'media' ? [{
@@ -1820,6 +2027,15 @@ export class TimelineView {
   // Rendering
 
   render(): void {
+    // Another project starts with the Edit tool; what a press of the old one began is forgotten.
+    if (this.toolSession !== this.app.session) {
+      this.toolSession = this.app.session;
+      if (this.selecting) {
+        this.pick = null;
+        this.drag = null;
+        this.setTimelineTool('edit');
+      }
+    }
     // Headers rebuild only when what they show changes, and never during an edit: that
     // would replace the slider, field or header being dragged. The end of the edit renders again.
     const sig = this.app.project.tracks.map((t) => `${t.id}|${t.type}|${t.name}|${t.mute}|${t.solo}|${t.volume}|${t.compositeMode}|${t.parentMode}|${trackDepth(t)}|${[...(t.videoEffects ?? t.audioEffects ?? []), ...(t.postEffects ?? [])].map((f) => `${f.kind}${f.bypass ? '-' : ''}`).join()}|${t.pan ?? 0}|${t.panType ?? ''}|${t.invertPhase ? 1 : 0}|${t.color ?? ''}|${t.groupId ?? ''}|${(t.envelopes ?? []).map((e) => e.kind + (e.hidden ? '-' : '')).join()}|${isNeutralMotion(t.motion) ? 0 : 1}|${isNeutralMotion(t.parentMotion) ? 0 : 1}`).join('/') + `|${this.app.prefs.audioTrackMeters ? 'm' : ''}|${touchDensity() ? 't' : ''}|${this.app.activeTrack}|${(this.app.project.trackGroups ?? []).map((g) => `${g.id}:${g.name}:${g.collapsed ? 1 : 0}`).join()}`;
@@ -2193,6 +2409,18 @@ export class TimelineView {
       const y = RULER - this.scrollY + p.tracks.slice(0, this.trackDrag.to).reduce((sum, t) => sum + this.rowH(t), 0);
       g.fillStyle = C.accent;
       g.fillRect(0, y - 1, w, 2);
+    }
+    // Range's first end, so the next tap's meaning is visible.
+    const anchor = this.selecting && this.toolRange ? resolveAnchor(this.app.project, this.app.selectionAnchor) : null;
+    const ar = anchor && this.rows().find((r) => r.track.id === anchor.trackId);
+    if (anchor && ar) {
+      const ax0 = this.x(anchor.start);
+      g.save();
+      g.setLineDash([5, 3]);
+      g.lineWidth = 2;
+      g.strokeStyle = C.accent;
+      g.strokeRect(Math.round(ax0) + 1, ar.y + 1, Math.max(3, this.x(anchor.end) - ax0 - 2), ar.h - 3);
+      g.restore();
     }
     if (this.drag?.kind === 'band') {
       const d = this.drag;

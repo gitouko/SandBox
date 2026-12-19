@@ -157,6 +157,9 @@ export class Workspace {
         { label: 'Trim Start', key: 'Alt+[', run: () => app.trimToCursor('start'), disabled: !app.selection.size },
         { label: 'Trim End', key: 'Alt+]', run: () => app.trimToCursor('end'), disabled: !app.selection.size },
         { label: 'Select All', key: 'Ctrl+A', run: () => app.selectAll() },
+        { label: 'Edit Tool', checked: this.timeline.timelineTool === 'edit', title: 'Move, trim and change events (the Edit button in the timeline toolbar)', run: () => this.timeline.setTimelineTool('edit') },
+        { label: 'Selection Tool', checked: this.timeline.timelineTool === 'select', title: 'Select events by tapping them or dragging a box, without a keyboard; nothing is moved or trimmed (the Select button in the timeline toolbar)', run: () => this.timeline.setTimelineTool('select') },
+        { label: 'Clear Selection', run: () => this.timeline.clearSelection(), disabled: !app.selection.size },
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selection.size },
         null,
@@ -326,7 +329,7 @@ export class Workspace {
     const upper = h('div', { class: 'upper' }, left, vSplit, this.preview.el, mSplit, this.master.el);
     this.masterSplit = mSplit;
     this.upper = upper;
-    this.bar = new TimelineBar(app, this.timeline.zoomBar, { toggleCrossfades: () => this.toggleCrossfades(), trim: (edge) => app.trimToCursor(edge), pitch: () => eventPitchWindow(app) });
+    this.bar = new TimelineBar(app, this.timeline.zoomBar, { toggleCrossfades: () => this.toggleCrossfades(), trim: (edge) => app.trimToCursor(edge), pitch: () => eventPitchWindow(app), tools: this.timeline });
     const timelineSection = h('section', { class: 'timeline-panel panel', 'aria-label': 'Timeline' }, this.timeline.el, this.bar.el);
     this.el = h('div', { class: 'workspace' },
       h('header', { class: 'topbar' },

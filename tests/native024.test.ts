@@ -73,18 +73,17 @@ test('OFX mappings read VEGAS\'s parameter names, choice orders and lower-left p
   assert.deepEqual([bd.params.type, bd.params.size, bd.params.angle], ['beveled', 1, 240]);
 });
 
-test('Secondary Color Corrector: corrections read directly; limits off select everything, on become the selection', () => {
+test('Secondary Color Corrector: every control read directly into 0.3.3\'s version, in VEGAS\'s units; EnableLimit* decide', () => {
+  // X Goes Crazy's record (VEGAS's Invert Color preset): Limit* 0, EnableLimit* 1, as VEGAS's (Default) stores them.
   const base = { Chrominance: [0, 0], RotateHue: 180, Saturation: 1, Gamma: 1, Gain: 1, Offset: 0, Alpha: 1, ShowMask: 0, InvertMask: 0, LimitLuminance: 0, EnableLimitLuminance: 1, LimitLuminanceLow: 0, LimitLuminanceHigh: 255, LimitLuminanceSmooth: 0, LimitSaturation: 0, EnableLimitSaturation: 1, LimitSaturationLow: 0, LimitSaturationHigh: 162, LimitSaturationSmooth: 0, LimitHue: 0, EnableLimitHue: 1, LimitHueCenter: 180, LimitHueWidth: 360, LimitHueSmooth: 0 };
   const notes: MapNote[] = [];
-  const all = mv(ofx('com.sonycreativesoftware:colorcorrectorsecondary', base), 'color-corrector-secondary', notes);
-  assert.equal(all.params.hueShift, 180);
-  assert.deepEqual([all.params.hueRange, all.params.satMin, all.params.satMax, all.params.lumMin, all.params.lumMax], [180, 0, 1, 0, 1]);
+  const all = mv(ofx('com.sonycreativesoftware:colorcorrectorsecondary', base), 'color-corrector-secondary-2', notes);
+  assert.deepEqual(all.params, { chrominance: [0, 0], rotateHue: 180, saturation: 1, gamma: 1, gain: 1, offset: 0, alpha: 1, showMask: false, invertMask: false, lumaEnable: true, lumaLow: 0, lumaHigh: 255, lumaSmooth: 0, satEnable: true, satLow: 0, satHigh: 162, satSmooth: 0, hueEnable: true, hueCenter: 180, hueWidth: 360, hueSmooth: 0 });
   assert.ok(!notes.some((n) => n.code === 'fx-param-unmapped'), notes.map((n) => n.native).join());
-  const lim = mv(ofx('com.sonycreativesoftware:colorcorrectorsecondary', { ...base, LimitHue: 1, LimitHueCenter: 120, LimitHueWidth: 60, LimitSaturation: 1, LimitSaturationLow: 51, LimitSaturationHigh: 204 }), 'color-corrector-secondary', []);
-  assert.equal(lim.params.hueRange, 30);
-  const sel = lim.params.select as number[];
-  assert.ok(sel[1] > 0.99 && sel[0] < 0.01 && sel[2] < 0.01, `green selected: ${sel}`);
-  assert.deepEqual([lim.params.satMin, lim.params.satMax], [0.2, 0.8]);
+  const lim = mv(ofx('com.sonycreativesoftware:colorcorrectorsecondary', { ...base, Chrominance: [241, 0.3], Offset: -12.5, Alpha: 0.4, InvertMask: 1, LimitHue: 1, EnableLimitHue: 0, LimitHueCenter: 120, LimitHueWidth: 60, LimitSaturationLow: 51, LimitSaturationHigh: 140, LimitSaturationSmooth: 9 }), 'color-corrector-secondary-2', []);
+  assert.deepEqual([lim.params.chrominance, lim.params.offset, lim.params.alpha, lim.params.invertMask], [[241, 0.3], -12.5, 0.4, true]);
+  assert.deepEqual([lim.params.hueEnable, lim.params.hueCenter, lim.params.hueWidth], [false, 120, 60], 'the switch is EnableLimitHue; LimitHue is the group\'s open state');
+  assert.deepEqual([lim.params.satLow, lim.params.satHigh, lim.params.satSmooth], [51, 140, 9]);
 });
 
 test('Legacy Border: type, size, angle and color from the record and its keyframes', () => {

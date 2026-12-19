@@ -34,6 +34,7 @@ import { KeyframeView, type Row } from './keyframes.ts';
 import { showMenu } from './menu.ts';
 import { paramRows, type ParamAccess } from './params.ts';
 import { effectSpace, trackMatrix } from '../core/pipEdit.ts';
+import { mediaInput, outputInput, trackInput } from '../core/pickInput.ts';
 
 export type ChainOwner = { kind: 'track'; trackId: Id } | { kind: 'output' } | { kind: 'event'; eventId: Id } | { kind: 'media'; assetId: Id } | { kind: 'master' } | { kind: 'compositor'; trackId: Id };
 
@@ -257,6 +258,18 @@ export class ChainWindow {
     return ref && ref.event.type === 'video' && ref.event.source.kind === 'media' && ref.event.source.assetId === o.assetId ? effectSpace(p, ref.event, ref.track.id, true, this.app.time) : null;
   }
 
+  /** The picture one of this chain's effects gets at the cursor, drawn alone, for picks on the preview (0.3.3). */
+  private input(fxId: Id): { project: Project; transparent: boolean } | null {
+    const p = this.app.project;
+    const o = this.owner;
+    if (o?.kind === 'output') { const project = outputInput(p, fxId); return project && { project, transparent: false }; }
+    if (o?.kind === 'track' && !this.audio()) { const project = trackInput(p, o.trackId, fxId); return project && { project, transparent: true }; }
+    if (o?.kind !== 'media') return null;
+    const ref = this.app.focusEvent();
+    const project = ref ? mediaInput(p, o.assetId, ref.event.id, fxId) : null;
+    return project && { project, transparent: true };
+  }
+
   private ownerName(): string {
     if (this.owner?.kind === 'output') return 'Video Output FX';
     if (this.owner?.kind === 'master') return 'Master Audio FX';
@@ -294,6 +307,7 @@ export class ChainWindow {
         const host: ChainHost = {
           event: () => this.event(),
           space: () => this.space(),
+          input: (fxId) => this.input(fxId),
           remove: (id) => this.commit(`Remove ${effectInfo(chain.find((f) => f.id === id)?.kind ?? '').name}`, this.chainOf(this.app.project).filter((f) => f.id !== id)),
           where: this.owner?.kind === 'compositor' ? (this.track() && isCompositingParent(this.app.project, this.track()!.id) ? 'in place of the compositing mode: this track\'s picture guides its children\'s group, in project time (the track\'s Level mixes the result with the group)' : 'in place of the compositing mode: this track\'s picture guides the tracks below it, in project time (the track\'s Level mixes the result with them)')
             : this.owner?.kind === 'output' ? 'on the finished frame, in project time'

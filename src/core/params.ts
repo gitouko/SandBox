@@ -38,6 +38,8 @@ interface Base {
   fixed?: boolean;
   /** A heading the effect's window puts it under (0.2.6). */
   group?: string;
+  /** The label beside its control where its heading says the rest (0.3.3: VEGAS's "Low" under "Limit luminance"); `label` everywhere else. */
+  short?: string;
 }
 
 export interface NumberDef extends Base {
@@ -51,11 +53,17 @@ export interface NumberDef extends Base {
   scale?: number;
   /** Angles and hue: the ends of the range are the same; interpolation stays numeric. */
   cyclic?: boolean;
+  /** The slider's ends where they are narrower than the range (0.3.3: VEGAS's display range); the typed field takes the whole range. */
+  slider?: [number, number];
+  /** Every digit shown, as VEGAS's fields show them ("1.000"), where others leave off the trailing zeros (0.3.3). */
+  fixed?: boolean;
 }
 
 export interface VectorDef extends Base {
   type: 'vector';
   components: { label: string; min: number; max: number; step: number; unit?: string; digits?: number; scale?: number }[];
+  /** An angle in degrees and a magnitude 0–1, drawn as a color wheel with its typed fields (0.3.3: VEGAS's Chrominance). */
+  wheel?: boolean;
 }
 
 /** Straight RGBA, each 0..1. */

@@ -10,12 +10,12 @@ That also means two browsers can both "run SandBox" and still differ. A common e
 
 ## Support at a glance
 
-The table describes SandBox 0.3.2. "Not tested yet" means nobody has run SandBox on that combination for real, which is not the same as "does not work": treat it as experimental and keep backups.
+The table describes SandBox 0.3.3. "Not tested yet" means nobody has run SandBox on that combination for real, which is not the same as "does not work": treat it as experimental and keep backups.
 
 | Browser and device | Status |
 |---|---|
 | Chrome and Edge on Windows | **Recommended.** The main platform SandBox is developed and checked on: editing, VEGAS imports and renders. MP4 renders carry AAC sound. |
-| Safari on an M1 iPad (iPadOS 27.2.1) | **Highly recommended** for what it was tested with: a real VEGAS project was opened there, its media replaced, edited and rendered. 0.3.2 makes the touch layout fit better (track headers, toolbars, the effect browsers, pitch without a keyboard); some layout details are still being improved. Other iPad models and iPadOS versions are not tested yet. |
+| Safari on an M1 iPad (iPadOS 27.2.1) | **Highly recommended** for what it was tested with: a real VEGAS project was opened there, its media replaced, edited and rendered. 0.3.2 makes the touch layout fit better (track headers, toolbars, the effect browsers, pitch without a keyboard), and 0.3.3 adds the **Selection Tool** for selecting several events without a keyboard; some layout details are still being improved. Other iPad models and iPadOS versions are not tested yet. |
 | Safari on iPhone (iOS 27.2, iPhone 16 Pro) | **Not recommended for now** for full editing. The editor opens, but its controls are cramped on a phone screen. A layout made for phones is planned for a later version. |
 | Firefox on a computer | The sliders that showed without a track in Firefox are fixed in 0.3.2 (checked in Firefox's own engine). Editing and renders on Firefox are otherwise not checked on real hardware yet. MP4 renders carry Opus sound and are downloaded. Firefox does not decode HEVC (H.265) video here (see [Media](media.md#if-a-file-will-not-decode)). |
 | Chrome on Linux | Checked in automated tests. There is no AAC encoder, so MP4 renders carry Opus sound. |
@@ -40,6 +40,7 @@ On iPhone and iPad, downloaded files usually land in the Downloads folder of the
 The timeline has a full touch layer:
 
 - **Tap** an event to select it, just like a click.
+- To select **several events**, tap **Select** at the start of the timeline toolbar (the Selection Tool). Then each tap adds or removes an event, and moving your finger across the timeline selects everything in the box it draws. **Range** selects everything from a first to a last tapped event, **Add** keeps what was already selected, **All** and **Clear** do what they say, and **Edit** goes back to editing with the selection kept. Two fingers scroll and zoom meanwhile. [The timeline](timeline.md#selecting-events) explains each option.
 - **One finger** on empty rows, or on an event that is *not* selected, scrolls the timeline. On a *selected* event or its edges, it moves and trims as a mouse would. That way, swiping across a full timeline scrolls it instead of grabbing the first thing you touched.
 - **Two fingers** pinch to zoom and move the view.
 - **Double tap** acts like a double-click (it opens an event's effects, for example).
@@ -56,7 +57,8 @@ To change an audio event's own pitch without a keyboard, select it and tap **Pit
 Being upfront about these saves you some frustration:
 
 - **Phones** are not recommended for full editing yet: on a phone screen the workspace is cramped even with touch-sized controls. Opening, importing and saving work, but a layout designed for phones is still to come.
-- The detailed editors (Pan/Crop, masks, the keyframe view, Track Motion and curves) work with one finger, but their handles are sized for a mouse and they have no pinch zoom. Typed values in those windows are the reliable way to get exact results on a small screen.
+- The detailed editors (Pan/Crop, masks, the keyframe view, Track Motion and curves) work with one finger, but their handles are sized for a mouse and they have no pinch zoom. Typed values in those windows are the reliable way to get exact results on a small screen. Selecting several keyframes or mask points still needs Shift or Ctrl there; the Selection Tool is for timeline events.
+- On a **phone**, the timeline toolbar does not wrap: with the Selection Tool, scroll the toolbar sideways for Add, All and Clear (Edit and Select stay first).
 - **External Video Preview** opens a pop-up window, which is not designed for phones and tablets.
 - Long or high-resolution renders need a lot of memory and free storage. A phone may stop a big render that a computer finishes easily; keep renders short there, or render on a computer.
 - SandBox is not an installable offline app: it needs its site to load.

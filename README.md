@@ -2,7 +2,7 @@
 
 SandBox is a free, open-source video editor that runs in your browser, made for YouTube Poops, YTPMVs, logo edits and pretty much any other kind of creative editing. If you know VEGAS Pro, a lot of it will feel familiar on purpose (tracks and events, Pan/Crop, FX chains, compositing, keyframes), and it can open your old `.veg` projects too. There is nothing to install and no account, and your media is **never uploaded**: SandBox reads your files where they are and renders on your own computer.
 
-**Status: public alpha, 0.3.2.** It works well on real projects, but it is still changing, so save your projects to files and keep your original media. The hosted editor is at **https://sandbox-editor.pages.dev/**, and you can also run it yourself (below).
+**Status: public alpha, 0.3.3.** It works well on real projects, but it is still changing, so save your projects to files and keep your original media. The hosted editor is at **https://sandbox-editor.pages.dev/**, and you can also run it yourself (below).
 
 Join Our Official Discord Server for more info: https://discord.gg/SsmKWc9YEn
 
@@ -22,7 +22,7 @@ SandBox measures what your browser can actually do instead of guessing from its 
 | Browser | Status |
 |---|---|
 | Chrome and Edge on Windows | **Recommended.** The main platform: editing, VEGAS imports and renders. |
-| Safari on an M1 iPad | **Highly recommended** for what was tested there: a VEGAS project opened, its media replaced, edited and rendered (iPadOS 27.2.1). Other iPads are not tested yet. |
+| Safari on an M1 iPad | **Highly recommended** for what was tested there: a VEGAS project opened, its media replaced, edited and rendered (iPadOS 27.2.1). Its Selection Tool (0.3.3) selects several events without a keyboard. Other iPads are not tested yet. |
 | Safari on iPhone | **Not recommended for now:** it opens, but the controls are cramped on a phone (tested on an iPhone 16 Pro). A phone layout is planned. |
 | Firefox on a computer | Sliders fixed in 0.3.2; otherwise not tested on real hardware yet. Renders are downloaded, MP4 sound is Opus, and HEVC video does not decode. |
 | Chrome on Linux | Checked by the automated browser tests; MP4 sound is Opus there. |

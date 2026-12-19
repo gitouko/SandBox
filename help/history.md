@@ -30,4 +30,6 @@ The 0.1 releases built the editor itself, feature by feature, with older project
 
 - **0.3.2:** the first update shaped by the community. The effect and track sliders show properly in Firefox; the iPad layout fits better (track headers stay inside their rows, the toolbars wrap instead of hiding buttons, the effect browsers keep room for their lists, windows come back on screen after rotating); **Event Pitch** changes an audio event's own pitch without a keyboard; **Space** can pause or stop and go back to where playback started; effect descriptions can be hidden and any preset applied with a tap; and a file whose video the browser cannot decode (often HEVC) now says exactly which codec and profile, and what was kept.
 
-Project files have been at format 14 since 0.2.8, so 0.2.8, 0.3.0, 0.3.1 and 0.3.2 all read and write the same projects.
+- **0.3.3:** an urgent fix for editing on an iPad: the timeline toolbar has an **Edit** and a **Selection Tool**. The Selection Tool selects several events without a keyboard, by tapping them, by moving a finger across them or by a range, and the Edit Tool edits them as before. **Color Corrector (Secondary)** now has all of VEGAS's controls, its layout, its six presets and picking on the Video Preview.
+
+Project files were at format 14 from 0.2.8 to 0.3.2. 0.3.3 writes format 15 (for the new Color Corrector (Secondary)), which earlier versions do not open; 0.3.3 opens every earlier format.

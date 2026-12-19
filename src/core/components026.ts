@@ -85,6 +85,14 @@ export const VIDEO_026: readonly Entry026[] = [
     { name: 'Ricoh Theta V', params: { fov: 191, orientLeft: '90', orientRight: '-90', falloffUse: true, falloffFactor: 20, falloffRange: 30, center: 0, narrowing: 100, rotation: 0 } },
     { name: 'Ricoh Theta S', params: { fov: 194, orientLeft: '90', orientRight: '-90', falloffUse: true, falloffFactor: 12, falloffRange: 30, center: 2.25, narrowing: 96, rotation: 0 } },
     { name: 'Ricoh Theta', params: { fov: 191, orientLeft: '90', orientRight: '90', falloffUse: true, falloffFactor: 35, falloffRange: 44, center: 0, narrowing: 97, rotation: 0 } }] },
+  // 0.3.3: VEGAS's six factory presets, as BananaV lists them (the owner's inventory names the same six).
+  { kind: 'color-corrector-secondary-2', category: 'Color', description: 'Corrects only the colors it picks: a range of brightness, of saturation and of hue, each with a soft edge. A color added from a wheel, the hue turned, saturation, gamma, gain, offset and alpha; the picked colors can be chosen on the Video Preview. VEGAS\'s controls and arithmetic, as BananaV measured them.', presets: [
+    p('Invert Color', { rotateHue: 180 }),
+    p('Desaturate All but Reds', { saturation: 0, hueCenter: 283.5, hueWidth: 300, hueSmooth: 15 }),
+    p('Desaturate Highs', { saturation: 0, lumaLow: 192, lumaSmooth: 96 }),
+    p('Boost Mids', { saturation: 1.25, gamma: 1.25, lumaLow: 128, lumaHigh: 128, lumaSmooth: 128 }),
+    p('Darken Mids', { saturation: 1, gamma: 0.85, lumaLow: 128, lumaHigh: 128, lumaSmooth: 128 }),
+    p('Saturate Greens', { saturation: 2.5, hueCenter: 240.7, hueWidth: 30, hueSmooth: 30 })] },
   { kind: 'tiny-planet', category: 'Distort', description: 'A 360° picture (2:1) shown as a little planet, or as a tunnel of sky.', presets: many('latitude', [['Tiny Planet', 0], ['Tiny Sky', 180], ['Flat Horizon', 90]]) },
   { kind: 'add-noise', category: 'Stylize', description: 'Random noise, gray or colored, still or new in every frame.', presets: [p('Medium', {}), p('Grainy', { level: 0.07, gaussian: true }), p('Extreme', { level: 0.84, gaussian: true }), p('Color', { level: 1, monochromatic: false }), p('Screen', { level: 0.214, monochromatic: false })] },
   { kind: 'film-grain', category: 'Stylize', description: 'Grain of any size, stronger on lighter parts as on film. The same frame always has the same grain.', presets: [p('Subtle', {}), p('Extreme', { amount: 0.74, granularity: 0.384 }), p('Color', { amount: 0.74, granularity: 0.652, chromaticity: 1 })] },

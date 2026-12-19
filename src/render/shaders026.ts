@@ -261,6 +261,33 @@ float f(float v) {
   float y = k.x;
   if (u_p[7] != 1.0) { float v = pow(y < 0.018 ? 4.5 * max(0.0, y) : 1.099 * pow(y, 0.45) - 0.099, u_p[7]); y = v < 0.081 ? v / 4.5 : pow((v + 0.099) / 1.099, 1.0 / 0.45); }
   c = fromYuv(vec3(u_p[8] * y + u_p[9], (k.y + dot(w, vec3(u_p[0], u_p[2], u_p[4]))) * u_p[6], (k.z + dot(w, vec3(u_p[1], u_p[3], u_p[5]))) * u_p[6]));`),
+  // Color Corrector (Secondary), 0.3.3: core/secondary.ts's secondaryColor, step by step.
+  secondary: MAIN(`
+  vec4 s = straight(own(u_in0));
+  if (s.a <= 0.0) { o = vec4(0.0); return; }
+  vec3 k = yuv(s.rgb);
+  float e = 1.0;
+  if (u_p[0] > 0.5) e *= smooth01(ramp(clamp(k.x, 0.0, 1.0), u_p[1], u_p[2], u_p[3]));
+  float chroma = length(k.yz);
+  if (u_p[4] > 0.5) e *= smooth01(ramp(min(chroma, 162.0 / 255.0), u_p[5], u_p[6], u_p[7]));
+  if (u_p[8] > 0.5) {
+    float hue = chroma < 1e-6 ? 0.0 : degrees(atan(k.z, k.y));
+    e *= ramp(abs(mod(hue - u_p[9] + 180.0, 360.0) - 180.0), 0.0, u_p[10], u_p[11]);
+  }
+  float m = e * e;
+  if (u_p[12] > 0.5) m = 1.0 - m;
+  if (u_p[13] > 0.5) { o = premul(vec3(m), s.a); return; }
+  float u1 = (k.y * u_p[14] - k.z * u_p[15] + u_p[16]) * u_p[18];
+  float v1 = (k.y * u_p[15] + k.z * u_p[14] + u_p[17]) * u_p[18];
+  float y = k.x;
+  if (u_p[19] != 1.0) { float g = pow(y < 0.018 ? 4.5 * max(0.0, y) : 1.099 * pow(y, 0.45) - 0.099, u_p[19]); y = g < 0.081 ? g / 4.5 : pow((g + 0.099) / 1.099, 1.0 / 0.45); }
+  vec3 to = vec3(u_p[20] * y + u_p[21], u1, v1);
+  o = premul(fromYuv(k + m * (to - k)), s.a * (1.0 + m * (u_p[22] - 1.0)));`, `
+float ramp(float x, float lo, float hi, float soft) {
+  float d = max(lo - x, x - hi);
+  return d <= 0.0 ? 1.0 : soft <= 0.0 ? 0.0 : max(0.0, 1.0 - d / soft);
+}
+float smooth01(float t) { return t * t * (3.0 - 2.0 * t); }`),
   key: MAIN(`
   vec4 s = straight(own(u_in0));
   vec3 h = hsl(s.rgb);

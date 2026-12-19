@@ -8,6 +8,9 @@
  * its handles take the box's place and edit that effect's own settings. All
  * of this is drawn on a canvas above the picture, so no snapshot or render
  * ever has it.
+ *
+ * 0.3.3: while an effect window waits for a pick (`app.pickTarget`: the Secondary's eyedroppers and Select
+ * effect range), a click or a dragged rectangle goes to it instead, with a crosshair; Esc gives it up.
  */
 
 import { theme } from './theme.ts';
@@ -87,6 +90,8 @@ export class PreviewView {
   private display: [number, number] = [0, 0];
   private drag: { handle: Handle; base: Project; geo: Geometry; p0: [number, number] } | null = null;
   private pipDrag: PipDrag | null = null;
+  /** A pick being made (0.3.3): where it started and where the pointer is, in display pixels. */
+  private pickDrag: { pointerId: number; from: [number, number]; to: [number, number] } | null = null;
   private readonly app: App;
   /** Opens the Video Output FX. */
   onOutputFx: (() => void) | null = null;
@@ -168,10 +173,16 @@ export class PreviewView {
     new ResizeObserver(() => this.layout()).observe(this.stage);
     this.overlay.addEventListener('pointerdown', (e) => this.pointerDown(e));
     this.overlay.addEventListener('pointermove', (e) => this.pointerMove(e));
-    this.overlay.addEventListener('pointerup', () => this.pointerUp());
-    this.overlay.addEventListener('pointercancel', () => { if (this.pipDrag) this.cancelPip(); else if (this.drag) { this.drag = null; app.cancel(); } });
-    // Esc gives up a drag of a Picture in Picture handle.
-    window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && this.pipDrag) { e.preventDefault(); e.stopPropagation(); this.cancelPip(); } }, true);
+    this.overlay.addEventListener('pointerup', (e) => this.pointerUp(e));
+    this.overlay.addEventListener('pointercancel', () => { if (this.pickDrag) { this.pickDrag = null; this.drawOverlay(); } else if (this.pipDrag) this.cancelPip(); else if (this.drag) { this.drag = null; app.cancel(); } });
+    this.overlay.addEventListener('lostpointercapture', () => { if (this.pickDrag) { this.pickDrag = null; this.drawOverlay(); } });
+    // Esc gives up a drag of a Picture in Picture handle, or a pick that waits (0.3.3).
+    window.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (this.pipDrag) { e.preventDefault(); e.stopPropagation(); this.cancelPip(); return; }
+      const pick = app.pickTarget;
+      if (pick) { e.preventDefault(); e.stopPropagation(); this.pickDrag = null; app.pickTarget = null; pick.cancel(); app.changed(); }
+    }, true);
   }
 
   private layout(): void {
@@ -426,6 +437,7 @@ export class PreviewView {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, this.overlay.width, this.overlay.height);
     this.drawGuides(g);
+    if (this.app.pickTarget) { this.drawPick(g); return; }
     const pip = this.pip();
     if (pip) { this.drawPip(g, pip); return; }
     const geo = this.geometry();
@@ -455,6 +467,27 @@ export class PreviewView {
       g.fill();
       g.stroke();
     }
+  }
+
+  /** A pick that waits (0.3.3): what to do, and the rectangle being dragged (dark under light, as BananaV's). */
+  private drawPick(g: CanvasRenderingContext2D): void {
+    const pick = this.app.pickTarget!;
+    this.overlay.style.cursor = 'crosshair';
+    g.save();
+    g.font = '12px sans-serif';
+    const text = pick.hint;
+    const w = Math.min(this.display[0] - 8, g.measureText(text).width + 12);
+    g.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    g.fillRect(4, 4, w, 20);
+    g.fillStyle = '#e5e7ea';
+    g.fillText(text, 10, 18, w - 12);
+    const d = this.pickDrag;
+    if (d && pick.mode === 'range' && Math.hypot(d.to[0] - d.from[0], d.to[1] - d.from[1]) >= 3) {
+      const [x, y] = [Math.min(d.from[0], d.to[0]), Math.min(d.from[1], d.to[1])];
+      const [rw, rh] = [Math.abs(d.to[0] - d.from[0]), Math.abs(d.to[1] - d.from[1])];
+      for (const [color, width] of [['rgba(0, 0, 0, 0.8)', 3], ['#ffffff', 1.2]] as const) { g.strokeStyle = color; g.lineWidth = width; g.strokeRect(x, y, rw, rh); }
+    }
+    g.restore();
   }
 
   private drawPip(g: CanvasRenderingContext2D, pip: PipGeometry): void {
@@ -526,6 +559,13 @@ export class PreviewView {
   private pointerDown(e: PointerEvent): void {
     if (e.button !== 0) return;
     const p = this.local(e);
+    if (this.app.pickTarget) {
+      if (this.pickDrag) return;
+      this.overlay.setPointerCapture(e.pointerId);
+      this.pickDrag = { pointerId: e.pointerId, from: p, to: p };
+      this.drawOverlay();
+      return;
+    }
     const pip = this.pip();
     if (pip) {
       const handle = this.pipHandleAt(pip, p);
@@ -552,6 +592,8 @@ export class PreviewView {
 
   private pointerMove(e: PointerEvent): void {
     const p = this.local(e);
+    if (this.pickDrag) { if (e.pointerId === this.pickDrag.pointerId) { this.pickDrag.to = p; this.drawOverlay(); } return; }
+    if (this.app.pickTarget) { this.overlay.style.cursor = 'crosshair'; return; }
     if (this.pipDrag) { this.movePip(p, e.shiftKey); return; }
     const d = this.drag;
     const pip = d ? null : this.pip();
@@ -610,7 +652,25 @@ export class PreviewView {
     app.update(updateEvent<VideoEvent>(d.base, ev.id, (x) => ({ ...x, panCrop: writePanAt(x.panCrop, at, next, src) })));
   }
 
-  private pointerUp(): void {
+  private pointerUp(e: PointerEvent): void {
+    const pick = this.pickDrag;
+    if (pick) {
+      if (e.pointerId !== pick.pointerId) return;
+      this.pickDrag = null;
+      const target = this.app.pickTarget;
+      const to = this.local(e);
+      if (!target) { this.drawOverlay(); return; }
+      // Into the frame's pixels; a point where the pointer hardly moved, or where one point is waited for.
+      const k = this.display[0] / this.app.project.settings.width;
+      const one = target.mode === 'point' || Math.hypot(to[0] - pick.from[0], to[1] - pick.from[1]) < 3;
+      const a: [number, number] = one ? [to[0] / k, to[1] / k] : [pick.from[0] / k, pick.from[1] / k];
+      const b: [number, number] = [to[0] / k, to[1] / k];
+      this.app.pickTarget = null;
+      this.overlay.style.cursor = 'default';
+      target.done(a, b);
+      this.app.changed();
+      return;
+    }
     if (this.pipDrag) { this.endPip(); return; }
     if (!this.drag) return;
     const label = this.drag.handle === 'move' ? 'Move picture' : this.drag.handle === 'rotate' ? 'Rotate picture' : 'Scale picture';

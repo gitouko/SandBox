@@ -23,6 +23,11 @@ export interface MenuOptions {
 }
 
 let open: { el: HTMLElement; close: () => void } | null = null;
+/** The press outside the last menu that closed it. */
+let dismissedBy: Event | null = null;
+
+/** Whether `e` is the press that closed a menu: it closes the menu and does nothing else where a tap is decided on release. */
+export const closedMenu = (e: Event): boolean => e === dismissedBy;
 
 export function closeMenu(): void {
   open?.close();
@@ -97,7 +102,7 @@ export function showMenu(x: number, y: number, items: (MenuItem | null)[], owner
   };
   const onDown = (e: PointerEvent) => {
     const t = e.target as Node;
-    if (!main.el.contains(t) && !sub?.el.contains(t) && t !== owner) closeMenu();
+    if (!main.el.contains(t) && !sub?.el.contains(t) && t !== owner) { dismissedBy = e; closeMenu(); }
   };
   const close = () => {
     opts.onClose?.();

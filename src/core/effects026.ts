@@ -19,6 +19,7 @@ import { applyLut, lutOf } from './lut.ts';
 import { MAX_FEATHER, affineAbout, anchor, ellipsePath, maskCoverage, newPath, rectanglePath, transformPath, type MaskState } from './mask.ts';
 import type { MaskPath } from './model.ts';
 import { r250 } from './r250.ts';
+import { secondaryColor, secondaryNumbers } from './secondary.ts';
 import type { Params } from './params.ts';
 import type { Rate } from './time.ts';
 
@@ -349,6 +350,7 @@ export function plan026(kind: Kind026, q: Params, w: number, h: number): Pass026
       const rest = [num(q.saturation, 1), correctorPower(num(q.gamma, 1)), num(q.gain, 1), num(q.offset) / 255];
       return shifts.every((v) => v === 0) && rest[0] === 1 && num(q.gamma, 1) === 1 && rest[2] === 1 && rest[3] === 0 ? [] : one('corrector', [...shifts, ...rest]);
     }
+    case 'color-corrector-secondary-2': { const p = secondaryNumbers(q); return p ? one('secondary', p) : []; }
     case 'chroma-keyer-2': {
       const k = vec(q.color, 4, 0).slice(0, 3);
       const [low, high] = [num(q.low), num(q.high, 1)];
@@ -787,6 +789,12 @@ const RUN: Record<string, Fn> = {
     const k = wheelWeights(y);
     return fromYuv(p[8] * correctorGamma(y, p[7]) + p[9], (u + k[0] * p[0] + k[1] * p[2] + k[2] * p[4]) * p[6], (v + k[0] * p[1] + k[1] * p[3] + k[2] * p[5]) * p[6]);
   }),
+  secondary: (c, x, y) => {
+    const s = straight(own(c, x, y));
+    if (s[3] <= 0) return NONE;
+    const r = secondaryColor(c.p, s);
+    return premul(r, r[3]);
+  },
   key: (c, x, y) => {
     const { p } = c;
     const s = straight(own(c, x, y));

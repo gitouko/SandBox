@@ -242,6 +242,11 @@ const q026: [string, Effect[], number?][] = [
   ['Levels (0.2.6): alpha', [fx('levels-2', { channel: 'alpha', outputStart: 0.3 })]],
   ['Color Corrector (0.2.6): wheels, gamma, gain, offset', [fx('color-corrector-2', { lowAngle: 347.1, lowMagnitude: 0.6, midAngle: 103.5, midMagnitude: 0.5, highAngle: 240, highMagnitude: 0.7, saturation: 1.4, gamma: 1.5, gain: 0.9, offset: 8 })]],
   ['Color Corrector (0.2.6): gamma 0.5, gray', [fx('color-corrector-2', { gamma: 0.5, saturation: 0 })]],
+  // 0.3.3: VEGAS's Color Corrector (Secondary): its presets, then every control at once.
+  ...VIDEO_026.find((c) => c.kind === 'color-corrector-secondary-2')!.presets.map((pr): [string, Effect[]] => [`Color Corrector (Secondary) (0.3.3): ${pr.name}`, [fx('color-corrector-secondary-2', pr.params)]]),
+  ['Color Corrector (Secondary) (0.3.3): every control', [fx('color-corrector-secondary-2', { chrominance: [241, 0.45], rotateHue: 37, saturation: 1.6, gamma: 0.7, gain: 1.2, offset: -12, alpha: 0.6, lumaLow: 40, lumaHigh: 200, lumaSmooth: 30, satLow: 20, satHigh: 140, satSmooth: 25, hueCenter: 120, hueWidth: 140, hueSmooth: 40 })]],
+  ['Color Corrector (Secondary) (0.3.3): inverted, limits off but hue', [fx('color-corrector-secondary-2', { invertMask: true, lumaEnable: false, satEnable: false, hueCenter: 300, hueWidth: 60, hueSmooth: 20, saturation: 0, offset: 30 })]],
+  ['Color Corrector (Secondary) (0.3.3): Show mask', [fx('color-corrector-secondary-2', { showMask: true, lumaLow: 60, lumaHigh: 180, lumaSmooth: 50, satLow: 10, satSmooth: 30 })]],
   ['Chroma Keyer (0.2.6): blue', [fx('chroma-keyer-2', { color: [0, 0, 1, 1], low: 0.2, high: 0.6 })]],
   ['Chroma Keyer (0.2.6): green mask, blurred', [fx('chroma-keyer-2', { color: [0, 1, 0, 1], low: 0.2, high: 0.5, blur: 0.2, showMask: true })]],
   ['Sharpen (0.2.6): heavy', [fx('sharpen-2', { amount: 1 })]],

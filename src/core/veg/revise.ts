@@ -184,7 +184,9 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
         const found: MapNote[] = [];
         const now = read(record, found);
         if (!now || now.kind !== (audio ? REVISED_AUDIO[fx.kind as AudioEffect['kind']] : currentKind(fx.kind))) return fx;
-        if (!untouched(fx, now)) { left('effects'); return fx; }
+        // 0.2.4's Secondary had other settings: an untouched one has exactly what 0.2.4's rules read from the record.
+        const then = fx.kind === 'color-corrector-secondary' ? (mapVideoFx(fromRecord(record), 'color-corrector-secondary', []) as unknown as AnyFx | null) : null;
+        if (fx.kind === 'color-corrector-secondary' ? !then || !alike(fx, then) : !untouched(fx, now)) { left('effects'); return fx; }
         notes.push(...found);
         did('effects', record.name);
         any = true;

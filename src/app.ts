@@ -47,8 +47,9 @@ import { rippleDelete, rippleInsert, rippleTrim, type RippleScope } from './core
 import { readVeg } from './core/veg/read.ts';
 import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
+import type { SelectionAnchor } from './core/selection.ts';
 
-export const APP_VERSION = '0.3.2';
+export const APP_VERSION = '0.3.3';
 
 export type { PreviewQuality, Prefs } from './persist/prefs.ts';
 export { DEFAULT_PREFS } from './persist/prefs.ts';
@@ -90,6 +91,20 @@ export interface PipTarget {
   cancel: () => void;
 }
 
+/**
+ * A pick on the Video Preview that an effect window waits for (0.3.3: Color Corrector (Secondary)'s
+ * eyedroppers and Select effect range). While one waits, the preview's clicks go to it: one point, or
+ * (`range`) a point or a rectangle dragged. The points are the project frame's pixels.
+ */
+export interface PickTarget {
+  mode: 'point' | 'range';
+  /** What the preview says while it waits. */
+  hint: string;
+  done: (from: [number, number], to: [number, number]) => void;
+  /** Esc on the preview, another pick, or the window closing. */
+  cancel: () => void;
+}
+
 /** A change a window proposes before it is applied: a function of the committed project. */
 export interface Proposal {
   owner: object;
@@ -117,7 +132,7 @@ export class App {
   readonly player: Player;
   selection = new Set<Id>();
   /** Where Shift+click ranges start: the track and time span of the last clicked event (selection-only state). */
-  selectionAnchor: { trackIndex: number; start: Ticks; end: Ticks } | null = null;
+  selectionAnchor: SelectionAnchor | null = null;
   /** Track that receives pastes and inserts. */
   activeTrack: Id | null = null;
   clipboard: Clipboard | null = null;
@@ -154,6 +169,8 @@ export class App {
   private proposed: { base: Project; result: Project } | null = null;
   /** The open effect window's Picture in Picture, for the preview's handles. */
   pipTarget: PipTarget | null = null;
+  /** The pick the preview's clicks go to (0.3.3); null when none waits. */
+  pickTarget: PickTarget | null = null;
   private listeners = new Set<() => void>();
   private pending = false;
   private autosaveTimer = 0;
@@ -832,7 +849,8 @@ export class App {
    * project's full resolution; `transparent` keeps the frame's alpha instead
    * of black. Returns straight (unpremultiplied) RGBA, top row first.
    */
-  async captureFrame(scale: number, transparent: boolean, p: Project = this.project): Promise<ImageData> {
+  /** `internal` (0.3.3): the values effects work on, without a studio-levels project's spread to full range. */
+  async captureFrame(scale: number, transparent: boolean, p: Project = this.project, internal = false): Promise<ImageData> {
     const t = floorToFrame(this.time, p.settings.rate);
     const w = Math.max(1, Math.round(p.settings.width * scale));
     const h = Math.max(1, Math.round(p.settings.height * scale));
@@ -840,7 +858,7 @@ export class App {
     try {
       const built = await buildFrame(p, t, this.library, this.frames, 'exact', false, 'snapshot');
       try {
-        comp.render(built.tracks, [p.settings.width, p.settings.height], scale, { output: built.output, quality: p.settings.quality, studio: p.settings.videoLevels === 'studio', transparent, capture: true });
+        comp.render(built.tracks, [p.settings.width, p.settings.height], scale, { output: built.output, quality: p.settings.quality, studio: !internal && p.settings.videoLevels === 'studio', transparent, capture: true });
       } finally {
         built.release();
       }

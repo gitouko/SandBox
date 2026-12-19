@@ -11,7 +11,7 @@ export const SHORTCUTS: [string, string][] = [
   ['Click / Shift+click', 'Select an event / select every event from the anchor to here'],
   ['Ctrl+click / Ctrl+Shift+click', 'Add or remove one event / add the range from the anchor'],
   ['Drag on empty timeline', 'Select events in the rectangle (Ctrl: add to the selection)'],
-  ['Esc', 'Cancel a drag, close the top window, or clear the selection'],
+  ['Esc', 'Cancel a drag, go back to the Edit Tool, close the top window, or clear the selection'],
   ['M', 'Insert a marker at the cursor (also during playback)'],
   ['R', 'Insert a region over the time selection (or the selected events)'],
   ['Alt+T / Alt+Shift+T', 'Next or previous take of the selected events'],

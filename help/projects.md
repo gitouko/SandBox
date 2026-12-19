@@ -36,7 +36,7 @@ Now and then the editor checks the site for a newer version and tells you when t
 
 ## Project files from other versions
 
-Project files carry a format number. SandBox opens every older format with the meaning it had, and **opening a project never rewrites it**. If you save over a file that an older SandBox wrote, SandBox asks first, because the newer format will not open in that older version; choosing Cancel saves a copy under a new name instead. A project saved by a *newer* SandBox than yours is refused with a message rather than opened wrongly. SandBox 0.3.1 writes project format 14, the same as 0.2.8 and 0.3.0.
+Project files carry a format number. SandBox opens every older format with the meaning it had, and **opening a project never rewrites it**. If you save over a file that an older SandBox wrote, SandBox asks first, because the newer format will not open in that older version; choosing Cancel saves a copy under a new name instead. A project saved by a *newer* SandBox than yours is refused with a message rather than opened wrongly. SandBox 0.3.3 writes project format 15; 0.2.8 to 0.3.2 wrote format 14.
 
 ## Project Properties
 

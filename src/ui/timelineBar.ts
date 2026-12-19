@@ -1,9 +1,9 @@
 /**
- * The toolbar along the bottom of the timeline, as in VEGAS: transport,
- * editing commands, the editing switches (snapping, automatic crossfades,
- * Auto Ripple with its mode, Ignore Event Grouping, Bypass All Audio FX), and
- * typed fields for the cursor and the time selection. The timeline zoom
- * controls sit under the track headers.
+ * The toolbar along the bottom of the timeline, as in VEGAS: the Edit and
+ * Selection tools (0.3.3) first, transport, editing commands, the editing
+ * switches (snapping, automatic crossfades, Auto Ripple with its mode, Ignore
+ * Event Grouping, Bypass All Audio FX), and typed fields for the cursor and
+ * the time selection. The timeline zoom controls sit under the track headers.
  */
 
 import type { App } from '../app.ts';
@@ -11,8 +11,22 @@ import { projectEnd } from '../core/model.ts';
 import { RIPPLE_SCOPES } from '../core/ripple.ts';
 import { formatRuler, parseRuler } from '../core/timing.ts';
 import { framesToTicks, longestFrame, ticksToFrames, type Ticks } from '../core/time.ts';
-import { h, iconButton, numberControl, type NumberControl } from './dom.ts';
+import { h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
 import { showMenu } from './menu.ts';
+import type { TimelineTool } from './timeline.ts';
+
+/** The timeline's tools, as the toolbar shows and changes them. */
+export interface TimelineToolHost {
+  readonly timelineTool: TimelineTool;
+  readonly selectAdd: boolean;
+  readonly rangeTaps: boolean;
+  readonly rangeStarted: boolean;
+  setTimelineTool(tool: TimelineTool): void;
+  setSelectAdd(on: boolean): void;
+  setRangeTaps(on: boolean): void;
+  clearSelection(): void;
+  newRangeStart(): void;
+}
 
 export class TimelineBar {
   readonly el: HTMLElement;
@@ -24,9 +38,48 @@ export class TimelineBar {
   private readonly selStart: NumberControl;
   private readonly selEnd: NumberControl;
   private readonly selLength: NumberControl;
+  private readonly tools: TimelineToolHost;
+  private readonly toolBtns: [HTMLButtonElement, TimelineTool][] = [];
+  private readonly selectBtn: HTMLButtonElement;
+  private readonly selectCount: HTMLElement;
+  private readonly transport: HTMLElement;
+  private readonly selectGroup: HTMLElement;
+  private readonly rangeBtn: HTMLButtonElement;
+  private readonly addBtn: HTMLButtonElement;
+  private readonly restartBtn: HTMLButtonElement;
+  private readonly selectHint: HTMLElement;
+  private selectSig = '';
 
-  constructor(app: App, zoom: HTMLElement, hooks: { toggleCrossfades: () => void; trim: (edge: 'start' | 'end') => void; pitch: () => void }) {
+  constructor(app: App, zoom: HTMLElement, hooks: { toggleCrossfades: () => void; trim: (edge: 'start' | 'end') => void; pitch: () => void; tools: TimelineToolHost }) {
     this.app = app;
+    const tools = hooks.tools;
+    this.tools = tools;
+    // Labelled text buttons, the same at every control size and with or without a mouse: no tooltip needed.
+    const textBtn = (label: string, title: string, run: () => void, cls = '') => {
+      const b = h('button', { type: 'button', class: cls, title }, label);
+      b.addEventListener('click', (e) => { e.preventDefault(); run(); });
+      return b;
+    };
+    const toolBtn = (tool: TimelineTool, iconName: string, label: string, title: string, extra?: HTMLElement) => {
+      const b = h('button', { type: 'button', class: 'tool-btn toggle-btn', title }, icon(iconName), h('span', { class: 'btn-label' }, label), extra ?? null);
+      b.addEventListener('click', (e) => { e.preventDefault(); tools.setTimelineTool(tool); });
+      this.toolBtns.push([b, tool]);
+      return b;
+    };
+    this.selectCount = h('span', { class: 'select-count', hidden: true });
+    const editBtn = toolBtn('edit', 'editTool', 'Edit', 'Edit Tool: move, trim, fade and change events (a finger on empty rows or an unselected event scrolls)');
+    this.selectBtn = toolBtn('select', 'select', 'Select', 'Selection Tool: tap events to add or remove them, or drag a box across them; nothing is moved or trimmed. Two fingers scroll and zoom', this.selectCount);
+    this.rangeBtn = textBtn('Range', 'Range: tap a first and a last event; everything between them is selected, on their tracks and those between (Shift+click)', () => tools.setRangeTaps(!tools.rangeTaps), 'toggle-btn');
+    this.addBtn = textBtn('Add', 'Add: a box or a range adds to the selection (Ctrl+drag, Ctrl+Shift+click); off, it replaces it', () => tools.setSelectAdd(!tools.selectAdd), 'toggle-btn');
+    this.restartBtn = textBtn('New start', 'Range: the next tap is a new first event', () => tools.newRangeStart());
+    this.selectHint = h('span', { class: 'select-hint', 'aria-live': 'polite' });
+    this.selectGroup = h('span', { class: 'select-tool', role: 'group', 'aria-label': 'Selection Tool options', hidden: true },
+      this.rangeBtn,
+      this.addBtn,
+      textBtn('All', 'Select all events (Ctrl+A)', () => app.selectAll()),
+      textBtn('Clear', 'Select no events (the time selection stays)', () => tools.clearSelection()),
+      this.restartBtn,
+      this.selectHint);
     const toggle = (name: string, label: string, on: () => boolean, run: () => void) => {
       const b = iconButton(name, label, run);
       b.classList.add('toggle-btn');
@@ -66,19 +119,24 @@ export class TimelineBar {
     const pitchBtn = iconButton('pitch', 'Event Pitch…: the selected audio events\' own pitch, by steps or a typed value', () => hooks.pitch());
     pitchBtn.classList.add('pitch-btn');
     pitchBtn.append(h('span', { class: 'btn-label' }, 'Pitch'));
+    this.transport = h('span', { class: 'tl-transport' },
+      toggle('loop', 'Loop Playback of the time selection (Q)', () => app.loopPlayback, () => app.setLoopPlayback(!app.loopPlayback)),
+      // A seek while playing (or starting) restarts from there; only a stopped player needs starting.
+      iconButton('playStart', 'Play from Start', () => { app.seek(0); if (!app.player.active) void app.player.play(); }),
+      this.playBtn,
+      this.stopBtn,
+      iconButton('start', 'Go to Start (Home)', () => app.seek(0)),
+      iconButton('end', 'Go to End (End)', () => app.seek(projectEnd(app.project))),
+      iconButton('prev', 'Previous Frame (Left)', () => app.step(-1)),
+      iconButton('next', 'Next Frame (Right)', () => app.step(1)),
+      sep());
     this.el = h('div', { class: 'timeline-bar', role: 'toolbar', 'aria-label': 'Timeline toolbar' },
       h('div', { class: 'timeline-bar-left' }, zoom),
       h('div', { class: 'timeline-bar-main' },
-        toggle('loop', 'Loop Playback of the time selection (Q)', () => app.loopPlayback, () => app.setLoopPlayback(!app.loopPlayback)),
-        // A seek while playing (or starting) restarts from there; only a stopped player needs starting.
-        iconButton('playStart', 'Play from Start', () => { app.seek(0); if (!app.player.active) void app.player.play(); }),
-        this.playBtn,
-        this.stopBtn,
-        iconButton('start', 'Go to Start (Home)', () => app.seek(0)),
-        iconButton('end', 'Go to End (End)', () => app.seek(projectEnd(app.project))),
-        iconButton('prev', 'Previous Frame (Left)', () => app.step(-1)),
-        iconButton('next', 'Next Frame (Right)', () => app.step(1)),
+        h('span', { class: 'tool-pick', role: 'group', 'aria-label': 'Timeline tool' }, editBtn, this.selectBtn),
+        this.selectGroup,
         sep(),
+        this.transport,
         iconButton('trash', 'Delete (Del)', () => app.deleteSelection()),
         iconButton('trimStart', 'Trim Start: the selected events start at the cursor (Alt+[)', () => hooks.trim('start')),
         iconButton('trimEnd', 'Trim End: the selected events end at the cursor (Alt+])', () => hooks.trim('end')),
@@ -103,6 +161,7 @@ export class TimelineBar {
 
   render(): void {
     const app = this.app;
+    this.renderSelect();
     const rate = app.project.settings.rate;
     const fr = (t: Ticks) => ticksToFrames(t, rate);
     for (const [b, on] of this.switches) {
@@ -130,5 +189,34 @@ export class TimelineBar {
       this.selEnd.setMixed('none');
       this.selLength.setMixed('none');
     }
+  }
+
+  /** Runs on every refresh (playback included): the DOM changes only when what it shows does. */
+  private renderSelect(): void {
+    const t = this.tools;
+    const tool = t.timelineTool;
+    const n = this.app.selection.size;
+    const range = t.rangeTaps;
+    const started = range && t.rangeStarted;
+    const sig = `${tool}|${n}|${t.selectAdd}|${range}|${started}`;
+    if (sig === this.selectSig) return;
+    this.selectSig = sig;
+    for (const [b, x] of this.toolBtns) { b.classList.toggle('on', x === tool); b.setAttribute('aria-pressed', String(x === tool)); }
+    this.selectBtn.setAttribute('aria-label', `Selection Tool${n ? `, ${n} event${n === 1 ? '' : 's'} selected` : ''}`);
+    this.selectCount.textContent = String(n);
+    this.selectCount.hidden = !n;
+    const selecting = tool === 'select';
+    this.selectGroup.hidden = !selecting;
+    // While selecting, the tool's options take the transport's place (the preview has its own),
+    // so the toolbar keeps its rows and the timeline its height.
+    this.transport.hidden = selecting;
+    if (!selecting) return;
+    this.rangeBtn.classList.toggle('on', range);
+    this.rangeBtn.setAttribute('aria-pressed', String(range));
+    this.addBtn.classList.toggle('on', t.selectAdd);
+    this.addBtn.setAttribute('aria-pressed', String(t.selectAdd));
+    this.restartBtn.hidden = !range;
+    this.restartBtn.disabled = !started;
+    this.selectHint.textContent = !range ? 'Tap or drag to select' : started ? 'Tap the last event' : 'Tap the first event';
   }
 }

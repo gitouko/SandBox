@@ -14,7 +14,7 @@
 
 import { theme } from './theme.ts';
 import type { App } from '../app.ts';
-import type { GeneratedSource, Id, VideoEvent } from '../core/model.ts';
+import type { GeneratedSource, Id, Project, VideoEvent } from '../core/model.ts';
 import { findEvent } from '../core/model.ts';
 import { removeEffect } from '../core/edit.ts';
 import { animateEffect, effectInfo, effectParams, isAnimated, isEffectKind, setEffectParamsAt, stopAnimation, type Effect, type EffectParams } from '../core/effects.ts';
@@ -38,6 +38,10 @@ import type { PipTarget } from '../app.ts';
 import { SYNCS, syncedValue } from '../core/tempo.ts';
 import { peqResponse } from '../core/audioFx025.ts';
 import { REVISED_AUDIO, isRevisedAudio, upgradeAudioEffect, type AudioEffect } from '../core/audioEffects.ts';
+import type { PickTarget } from '../app.ts';
+import { secondaryPanel, wheelControl, type PickWhich, type WheelControl } from './controls033.ts';
+import { spanOfFlat, spanParams, wheelFor } from '../core/secondary.ts';
+import { colorsIn, eventInput, meanColor } from '../core/pickInput.ts';
 
 type Edit = (label: string, fn: (e: VideoEvent) => VideoEvent, final: boolean) => void;
 
@@ -49,6 +53,8 @@ export interface ChainHost {
   where: string;
   /** The picture the chain works on at the cursor and where it is in the frame, for handles on the preview; null when it shows nothing there. */
   space?: () => { size: [number, number]; toFrame: Affine } | null;
+  /** 0.3.3: a project drawing only the picture this effect of the chain gets, for picks on the preview; whether what is outside it is transparent. */
+  input?: (fxId: Id) => { project: Project; transparent: boolean } | null;
 }
 
 /** Groups folded or opened by the user, for the session; those that start folded. */
@@ -80,6 +86,9 @@ export class EffectEditor {
   private graph: HTMLCanvasElement | null = null;
   private graphKey = '';
   private tempo: HTMLElement | null = null;
+  /** Color Corrector (Secondary)'s wheel, Select effect range's button and what it says (0.3.3). */
+  private secondary: { wheel: WheelControl; range: HTMLButtonElement; note: HTMLElement } | null = null;
+  private picking: { which: PickWhich; target: PickTarget } | null = null;
 
   constructor(app: App, keys: KeyframeView, eventId: Id, fxId: Id, edit: Edit, cancel: () => void, move: (dir: -1 | 1) => void, host: ChainHost | null = null) {
     this.host = host;
@@ -98,13 +107,17 @@ export class EffectEditor {
       this.curves = colorCurvesControl(curveDefs, (patch, label, final) => this.edit(label, (fx, at) => setEffectParamsAt(fx, at, patch as Partial<EffectParams>), final), () => this.cancel(), info.defaults as Record<string, ParamValue>);
     }
     const rows = info.params.filter((d) => !curveDefs.includes(d as CurveDef)).map((d) => {
-      const c = paramControl(d, (v, final) => this.setParam(d.label, d.id, v, final), () => this.cancel(), info.defaults[d.id], () => { const e = this.event(); const f = this.fx(); return e && f ? effectParams(f, this.keys.at(e)) as unknown as Params : info.defaults; });
+      const set = (v: ParamValue, final: boolean) => this.setParam(d.label, d.id, v, final);
+      // 0.3.3: a wheel where the definition has one (Color Corrector (Secondary)'s Chrominance).
+      const c = d.type === 'vector' && d.wheel ? wheelControl(d, set, () => this.cancel(), info.defaults[d.id], (which) => this.startPick(which))
+        : paramControl(d, set, () => this.cancel(), info.defaults[d.id], () => { const e = this.event(); const f = this.fx(); return e && f ? effectParams(f, this.keys.at(e)) as unknown as Params : info.defaults; });
       this.controls.set(d.id, c);
       return c.el;
     });
-    // Effects with many settings have them under headings that fold (0.2.6).
+    // Effects with many settings have them under headings that fold (0.2.6); the Secondary is laid out as VEGAS's (0.3.3).
     const defs = info.params.filter((d) => !curveDefs.includes(d as CurveDef));
-    if (defs.some((d) => d.group)) {
+    if (this.kind === 'color-corrector-secondary-2') rows.splice(0, rows.length, this.secondaryPanel());
+    else if (defs.some((d) => d.group)) {
       const grouped: HTMLElement[] = [];
       let open: { name: string; el: HTMLDetailsElement } | null = null;
       defs.forEach((d, i) => {
@@ -242,6 +255,92 @@ export class EffectEditor {
     return this.event()?.effects.find((f) => f.id === this.fxId) ?? null;
   }
 
+  /** Color Corrector (Secondary)'s window, as VEGAS's Custom tab (0.3.3). */
+  private secondaryPanel(): HTMLElement {
+    const c = (id: string) => this.controls.get(id)!.el;
+    const range = h('button', { type: 'button', class: 'icon-btn', 'aria-pressed': 'false', title: 'Select effect range: click a color on the Video Preview, or drag a rectangle across the colors, to set the limits to them', 'aria-label': 'Select effect range', onclick: () => this.startPick('range') }, icon('eyedropper', 14));
+    const note = h('p', { class: 'hint sec-note', role: 'status' }, 'The eyedroppers and Select effect range read the picture as it enters this effect, at the cursor.');
+    this.secondary = { wheel: this.controls.get('chrominance') as WheelControl, range, note };
+    const select = h('div', { class: 'sec-select' }, h('span', { class: 'field-label' }, 'Select effect range'), range);
+    return secondaryPanel(c, this.secondary.wheel.el, select, note);
+  }
+
+  /** Waits for a click (or Select effect range's rectangle) on the Video Preview; the same button again gives it up. */
+  private startPick(which: PickWhich): void {
+    const app = this.app;
+    const again = this.picking?.which === which;
+    this.stopPick();
+    if (again) return;
+    const old = app.pickTarget;
+    app.pickTarget = null;
+    old?.cancel();
+    const target: PickTarget = {
+      mode: which === 'range' ? 'range' : 'point',
+      hint: which === 'range' ? 'Select effect range: click a color, or drag across the colors (Esc gives up)' : which === 'color' ? 'Effect color: click a color (Esc gives up)' : 'Complementary color: click the color to take away (Esc gives up)',
+      done: (a, b) => { this.picking = null; this.showPicking(); void this.picked(which, a, b); },
+      cancel: () => { if (this.picking?.target === target) { this.picking = null; this.showPicking(); } },
+    };
+    this.picking = { which, target };
+    app.pickTarget = target;
+    this.showPicking();
+    if (this.secondary) this.secondary.note.textContent = `${target.hint.replace(/ \(Esc gives up\)$/, '')} on the Video Preview. Esc or the same button gives up.`;
+    app.changed();
+  }
+
+  private stopPick(): void {
+    const p = this.picking;
+    if (!p) return;
+    this.picking = null;
+    if (this.app.pickTarget === p.target) { this.app.pickTarget = null; this.app.changed(); }
+    this.showPicking();
+  }
+
+  private showPicking(): void {
+    const s = this.secondary;
+    if (!s) return;
+    const which = this.picking?.which ?? null;
+    s.wheel.picking(which);
+    s.range.setAttribute('aria-pressed', String(which === 'range'));
+    s.range.classList.toggle('on', which === 'range');
+  }
+
+  /** The picture this effect gets at the cursor, drawn alone: this event's with the effects before this one, or the chain's. */
+  private input(): { project: Project; transparent: boolean } | null {
+    if (this.host) return this.host.input?.(this.fxId) ?? null;
+    const project = eventInput(this.app.project, this.eventId, this.fxId);
+    return project ? { project, transparent: true } : null;
+  }
+
+  /** A pick's colors read and set: the limits they span, or the wheel's color from their mean. */
+  private async picked(which: PickWhich, from: [number, number], to: [number, number]): Promise<void> {
+    const note = this.secondary?.note;
+    const say = (t: string) => { if (note) note.textContent = t; };
+    const input = this.input();
+    if (!input) { say('There is no picture here to pick from: the cursor is outside what this effect works on.'); return; }
+    const s = this.app.project.settings;
+    const scale = Math.min(1, 2048 / Math.max(s.width, s.height));
+    let colors: Float64Array;
+    try {
+      // The values effects work on: a studio-levels project's are not spread out here.
+      const img = await this.app.captureFrame(scale, input.transparent, input.project, true);
+      colors = colorsIn(img, from, to, scale);
+    } catch (e) { say(`The picture could not be read: ${(e as Error).message}.`); return; }
+    if (!this.fx()) return;
+    if (!colors.length) { say('Nothing is drawn there in the picture this effect gets.'); return; }
+    if (which === 'range') {
+      const span = spanOfFlat(colors)!;
+      this.edit('Select effect range', (fx, at) => setEffectParamsAt(fx, at, spanParams(span) as Partial<EffectParams>), true);
+      const n = colors.length / 3;
+      const f = (v: number) => (Math.round(v * 10) / 10).toFixed(1);
+      say(`Limits set from ${n.toLocaleString()} pixel${n === 1 ? '' : 's'}: luminance ${f(span.luma[0])}–${f(span.luma[1])}, saturation ${f(span.saturation[0])}–${f(span.saturation[1])}, ${span.hue ? `hue ${f(span.hue[0])}° wide ${f(span.hue[1])}°` : 'hue left as it was (only grays)'}.`);
+      return;
+    }
+    const mean = meanColor(colors)!;
+    const chrominance = wheelFor(mean, which === 'complement');
+    this.edit(which === 'complement' ? 'Chrominance: complementary color' : 'Chrominance: effect color', (fx, at) => setEffectParamsAt(fx, at, { chrominance } as Partial<EffectParams>), true);
+    say(chrominance[1] ? `Chrominance ${chrominance[0].toFixed(1)}°, ${chrominance[1].toFixed(3)}: ${which === 'complement' ? 'across from' : 'the hue of'} the color picked.` : 'The color picked is gray: the wheel is back in the middle.');
+  }
+
   /** Applies `change` to the effect as it was when the edit began. */
   private edit(label: string, change: (fx: Effect, at: number) => Effect, final: boolean): void {
     this.editEvent(label, (e) => ({ ...e, effects: e.effects.map((f) => (f.id === this.fxId ? change(f, this.keys.at(e)) : f)) }), final);
@@ -360,6 +459,7 @@ export class EffectEditor {
 
   destroy(): void {
     if (this.pip && this.app.pipTarget === this.pip) { this.app.pipTarget = null; this.app.changed(); }
+    this.stopPick();
     this.presets.destroy();
   }
 }

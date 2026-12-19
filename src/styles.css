@@ -667,6 +667,18 @@ body.unsupported-page { overflow: auto; }
 .timeline-bar .pitch-btn .btn-label { display: none; }
 [data-density='touch'] .timeline-bar .pitch-btn { width: auto; padding: 0 8px 0 6px; gap: 4px; }
 [data-density='touch'] .timeline-bar .pitch-btn .btn-label { display: inline; }
+/* The Edit and Selection tools (0.3.3): labelled at every control size, first in the toolbar so they never scroll out of reach. */
+.timeline-bar .tool-pick { display: inline-flex; gap: 1px; flex: none; }
+.timeline-bar .tool-btn, .timeline-bar .select-tool button { height: 24px; padding: 0 7px; gap: 4px; flex: none; font-size: 12px; }
+.timeline-bar .select-tool { display: inline-flex; align-items: center; gap: 3px; flex: none; margin-left: 3px; }
+.timeline-bar .select-count { min-width: 2ch; padding: 0 3px; background: var(--accent-fill); color: var(--accent-on); font: 11px/16px var(--mono); text-align: center; }
+.timeline-bar .select-hint { color: var(--dim); font-size: 11px; white-space: nowrap; padding: 0 4px; }
+.timeline-bar .tl-transport { display: contents; }
+[data-density='touch'] .timeline-bar .tool-btn, [data-density='touch'] .timeline-bar .select-tool button { height: 34px; padding: 0 10px; font-size: 13px; }
+[data-density='touch'] .timeline-bar .select-count { font-size: 12px; line-height: 18px; }
+/* With the Selection Tool the lanes say so: a drag there selects instead of moving or trimming. */
+/* An outline, not an inset shadow: a canvas paints its content over its own shadow. */
+.timeline-canvas.selecting, .timeline-canvas.selecting:focus-visible { outline: 2px solid rgba(var(--accent-rgb), 0.6); outline-offset: -2px; }
 [data-density='touch'] .preview-title { height: auto; min-height: 34px; flex-wrap: wrap; }
 [data-density='touch'] .preview-title .icon-btn { width: 32px; height: 32px; }
 [data-density='touch'] .transport { height: auto; min-height: 40px; flex-wrap: wrap; }
@@ -744,3 +756,40 @@ button, a, select, input { touch-action: manipulation; }
 .pitch-sign { flex: none; width: 34px; justify-content: center; font-size: 14px; }
 [data-density='touch'] .pitch-steps button, [data-density='touch'] .pitch-sign { height: 40px; }
 [data-density='touch'] .pitch-sign { width: 44px; }
+
+/* Color Corrector (Secondary) (0.3.3): VEGAS's Custom tab; its columns stack in a narrow window. */
+.secondary { container-type: inline-size; display: flex; flex-direction: column; gap: 10px; }
+.sec-top, .sec-bottom { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 18px; align-items: start; }
+.sec-bottom { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@container (max-width: 520px) { .sec-top, .sec-bottom { grid-template-columns: minmax(0, 1fr); } .sec-wheel { justify-self: center; } }
+.sec-sliders, .sec-col, .sec-limit { display: flex; flex-direction: column; gap: 6px; }
+.sec-col { gap: 8px; }
+.sec-rule { border-top: 1px solid var(--line); }
+.secondary .param-row { display: grid; grid-template-columns: 6.5em minmax(56px, 1fr) 4.6em 1.1em; gap: 6px; align-items: center; }
+.secondary .param-row > .field { display: contents; }
+.secondary .param-row .field-label { grid-column: 1; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.secondary .param-row input[type='range'] { grid-column: 2; grid-row: 1; min-width: 0; width: 100%; }
+.secondary .param-row input[type='text'] { grid-column: 3; grid-row: 1; width: 100%; min-width: 0 !important; font-family: var(--mono); }
+.secondary .param-row .unit { grid-column: 4; grid-row: 1; }
+.sec-limit .param-row { grid-template-columns: 4.2em minmax(56px, 1fr) 4.6em 1.1em; padding-left: 18px; }
+.sec-limit-head .check span, .sec-select .field-label { color: var(--text); }
+.sec-select { display: flex; align-items: center; gap: 6px; }
+.sec-select .field-label { min-width: 0; cursor: default; }
+.sec-select .icon-btn.on, .wheel-pick.on { color: var(--accent); background: rgba(var(--accent-rgb), 0.14); border-color: rgba(var(--accent-rgb), 0.4); }
+.sec-note { margin: 0; }
+/* VEGAS's labels end with a colon; the accessible names stay without. */
+.secondary .param-row .field-label::after, .wheel-title::after, .wheel-fields .field-label::after, .sec-select .field-label::after { content: ':'; }
+.wheel-control { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.wheel-title { color: var(--dim); align-self: center; }
+.wheel-box { position: relative; width: 172px; height: 152px; }
+.chroma-wheel { position: absolute; left: 12px; top: 0; width: 148px; height: 148px; touch-action: none; cursor: crosshair; }
+.wheel-pick { position: absolute; bottom: 0; background: var(--input); border-color: var(--line); }
+.wheel-pick.left { left: 0; }
+.wheel-pick.right { right: 0; }
+.wheel-fields { display: flex; gap: 10px; }
+.wheel-fields .field-label { min-width: 0; }
+.wheel-fields input[type='text'] { width: 4.6em; flex: none; }
+[data-density='touch'] .secondary .param-row input[type='range'] { height: 28px; }
+[data-density='touch'] .wheel-pick, [data-density='touch'] .sec-select .icon-btn { width: 34px; height: 34px; }
+[data-density='touch'] .wheel-box { width: 188px; height: 156px; }
+[data-density='touch'] .chroma-wheel { left: 20px; }

@@ -20,6 +20,21 @@ The track menu holds the rest:
 
 Click an event to select it. **Shift+click** selects every event from the first one you clicked to this one, **Ctrl+click** adds or removes a single event, and dragging on an empty part of the timeline draws a rectangle that selects everything inside it (hold Ctrl to add to the selection). **Ctrl+A** selects all events, and **Esc** clears the selection.
 
+Without a keyboard, switch tools. The timeline toolbar starts with two: **Edit** and **Select** (also **Edit › Edit Tool** and **Edit › Selection Tool**).
+
+- The **Edit Tool** is the timeline as it always worked: you move, trim and change events, and one finger on empty rows or on an unselected event scrolls.
+- The **Selection Tool** only selects, so nothing gets moved or trimmed by accident. **Tap** an event to add it to the selection, and tap it again to take it out, like Ctrl+click. Tapping an edge, a fade handle or the FX button selects the event too. **Move your finger** across the timeline, starting anywhere, even on an event, and everything inside the box you draw is selected, like dragging on empty timeline with a mouse.
+
+The Selection Tool has a few options next to it:
+
+- **Range:** taps then mark a first and a last event, and everything between them is selected, on their tracks and the tracks in between, like Shift+click. The first event gets a dashed outline. Tap another last event to change the range, or **New start** to begin a new one. Tapping an empty place on a track ends the range there.
+- **Add** (on by default) makes a box or a range add to what is already selected. Turn it off to replace the selection instead. Taps always add or remove.
+- **All** selects every event and **Clear** selects none (the time selection stays).
+
+With the Selection Tool, two fingers scroll and pinch to zoom, so you can select a few events, move to another part of the project and add more. The number on the Select button is how many events are selected, grouped ones included. While it is in use, the toolbar's own play buttons give their place to its options; the preview's transport still works.
+
+When the selection is ready, tap **Edit**. The selection stays, and you edit it the usual way: drag one of the selected events to move them all, trim, split, delete, duplicate, group, change the pitch, or apply an effect. Esc also goes back to the Edit Tool. Selecting never changes the project and adds no undo steps, and a new project or a reload starts with the Edit Tool.
+
 Events can be **grouped** (select them and press **G**; **U** ungroups). A video event and its own audio usually arrive grouped, so moving one moves the other and they stay in sync. When you need to move just one part, turn on **Options › Ignore Event Grouping** (Ctrl+Shift+U) for a moment; the groups are kept for later.
 
 ## Moving, trimming, splitting and slipping
@@ -65,4 +80,4 @@ With **Auto Ripple** on (Ctrl+L, or the toolbar), deleting, cutting, pasting, in
 
 Every action is one undo step (**Ctrl+Z**, **Ctrl+Y**), and the Edit menu says what the next undo will undo. Windows that change something, like Event Properties or a transition, show their changes live in the preview and timeline before you apply them; Cancel throws them away. That is **Live Preview**, and you can turn it off in Options if you prefer.
 
-On a touch screen, a tap selects an event, one finger on empty rows or on an unselected event scrolls the timeline, and on a selected event or its edges it edits as a mouse would. Two fingers pinch to zoom, a double tap acts like a double-click, and a long press opens the same menu a right-click does. [Devices and browsers](devices.md#touch-screens) has the details. Zoom with **=** and **-** (when no audio is selected), Ctrl+wheel or pinch; the `\` key fits the whole project in view.
+On a touch screen, a tap selects an event, one finger on empty rows or on an unselected event scrolls the timeline, and on a selected event or its edges it edits as a mouse would. Two fingers pinch to zoom, a double tap acts like a double-click, and a long press opens the same menu a right-click does. To select several events, switch to the **Selection Tool** (above). [Devices and browsers](devices.md#touch-screens) has the details. Zoom with **=** and **-** (when no audio is selected), Ctrl+wheel or pinch; the `\` key fits the whole project in view.

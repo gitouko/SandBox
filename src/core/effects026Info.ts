@@ -13,7 +13,8 @@
 
 import type { ParamDef, Params } from './params.ts';
 import { INFO_024, type Info024 } from './effects024Info.ts';
-import { amountFor, neutralOf, temperatureOf } from './colorMath026.ts';
+import { amountFor, neutralOf, temperatureOf, yuv } from './colorMath026.ts';
+import { SATURATION_MAX } from './secondary.ts';
 
 export const KINDS_026 = [
   'tv-simulator-3', 'levels-2', 'color-corrector-2', 'chroma-keyer-2', 'sharpen-2', 'newsprint-2', 'film-effects-2',
@@ -25,8 +26,10 @@ export const KINDS_026 = [
 ] as const;
 /** 0.2.7's Video FX, drawn the same way (format 13). */
 export const VIDEO_KINDS_027 = ['scene-rotation', 'stitching'] as const;
-export type Kind026 = (typeof KINDS_026)[number] | (typeof VIDEO_KINDS_027)[number];
-export const isKind026 = (k: string): k is Kind026 => (KINDS_026 as readonly string[]).includes(k) || (VIDEO_KINDS_027 as readonly string[]).includes(k);
+/** 0.3.3's, drawn the same way (format 15): VEGAS's Color Corrector (Secondary). */
+export const VIDEO_KINDS_033 = ['color-corrector-secondary-2'] as const;
+export type Kind026 = (typeof KINDS_026)[number] | (typeof VIDEO_KINDS_027)[number] | (typeof VIDEO_KINDS_033)[number];
+export const isKind026 = (k: string): k is Kind026 => (KINDS_026 as readonly string[]).includes(k) || (VIDEO_KINDS_027 as readonly string[]).includes(k) || (VIDEO_KINDS_033 as readonly string[]).includes(k);
 
 /** Effects whose picture changes by itself: they get the seconds since their event's start, the ruler's time and the frame rate. */
 export const CLOCK_KINDS: readonly string[] = ['tv-simulator-3', 'film-effects-2', 'add-noise', 'film-grain', 'timecode', 'flicker-control'];
@@ -38,6 +41,8 @@ export const REVISED_026: Readonly<Record<string, Kind026>> = {
   // Compared with the owner's VEGAS render of THE EPICNESS OF FLIPPY, frame by frame (docs/veg-format.md).
   swirl: 'swirl-2', 'pinch-punch': 'pinch-punch-2', spherize: 'spherize-2', 'gradient-map': 'gradient-map-2', wave: 'wave-2', 'bump-map': 'bump-map-2', 'cookie-cutter': 'cookie-cutter-2',
   border: 'border-2', 'lens-flare': 'lens-flare-2', 'unsharp-mask': 'unsharp-mask-2',
+  // 0.3.3: VEGAS's controls and BananaV's measured processing, where 0.2.4's was SandBox's own HSL selection.
+  'color-corrector-secondary': 'color-corrector-secondary-2',
 };
 
 const N = (id: string, label: string, min: number, max: number, digits: number, help?: string, extra: Partial<ParamDef> = {}): ParamDef =>
@@ -350,6 +355,41 @@ export const INFO_026: Record<Kind026, Info024> = {
     ],
     defaults: { model: 'ptlens', center: [0.5, 0.5], k1: 0, k2: 0, k3: 0, scale: 1, show: false },
   },
+  'color-corrector-secondary-2': {
+    name: 'Color Corrector (Secondary)',
+    // Its fields show every digit, as VEGAS's do.
+    params: ([
+      { id: 'chrominance', label: 'Chrominance', type: 'vector', wheel: true, help: 'The color added to what the limits pick: its hue (the angle, as a vectorscope shows it: red at 103°, green at 241°, blue at 347°) and how much of it (the magnitude)',
+        components: [{ label: 'Angle', min: 0, max: 360, step: 0.1, digits: 1, unit: '°' }, { label: 'Magnitude', min: 0, max: 1, step: 0.001, digits: 3 }] },
+      N('rotateHue', 'Rotate hue', 0, 360, 1, 'Turns the hues of what the limits pick, in degrees around the vectorscope', HUE),
+      N('saturation', 'Saturation', 0, 10, 3, 'The strength of the picked colors: 0 leaves grays, 1 the colors as they are', { slider: [0, 3] }),
+      N('gamma', 'Gamma', 0.01, 10, 3, 'The brightness of what the limits pick: above 1 brighter, below 1 darker', { slider: [0.01, 2] }),
+      N('gain', 'Gain', 0, 10, 3, 'Multiplies the light of what the limits pick', { slider: [0, 2] }),
+      N('offset', 'Offset', -254, 254, 1, 'Adds to the brightness of what the limits pick, in 8-bit steps'),
+      N('alpha', 'Alpha', 0, 1, 3, 'How opaque what the limits pick stays: 0 makes it see-through'),
+      BOOL('showMask', 'Show mask', 'Shows what the limits pick in white, the rest in black'),
+      BOOL('invertMask', 'Invert mask', 'Corrects what the limits leave out instead'),
+      ...G('Limit luminance',
+        BOOL('lumaEnable', 'Limit luminance', 'Picks by brightness'),
+        N('lumaLow', 'Luminance low', 0, 255, 1, 'The darkest luminance picked (0–255)', { short: 'Low' }),
+        N('lumaHigh', 'Luminance high', 0, 255, 1, 'The lightest luminance picked (0–255)', { short: 'High' }),
+        N('lumaSmooth', 'Luminance smooth', 0, 255, 1, 'How far beyond the range the pick fades away', { short: 'Smooth' })),
+      ...G('Limit saturation',
+        BOOL('satEnable', 'Limit saturation', 'Picks by how saturated the colors are'),
+        N('satLow', 'Saturation low', 0, SATURATION_MAX, 1, 'The least saturation picked (162: pure red\'s)', { short: 'Low' }),
+        N('satHigh', 'Saturation high', 0, SATURATION_MAX, 1, 'The most saturation picked (162: pure red\'s)', { short: 'High' }),
+        N('satSmooth', 'Saturation smooth', 0, SATURATION_MAX, 1, 'How far beyond the range the pick fades away', { short: 'Smooth' })),
+      ...G('Limit hue',
+        BOOL('hueEnable', 'Limit hue', 'Picks by hue'),
+        N('hueCenter', 'Hue center', 0, 360, 1, 'The hue in the middle of the range, in degrees around the vectorscope', { ...HUE, short: 'Center' }),
+        N('hueWidth', 'Hue width', 0, 360, 1, 'How wide the range of hues is, in degrees', { ...DEG, short: 'Width' }),
+        N('hueSmooth', 'Hue smooth', 0, 180, 1, 'How many degrees beyond the range the pick fades away', { ...DEG, short: 'Smooth' })),
+    ] as ParamDef[]).map((d) => (d.type === 'number' ? { ...d, fixed: true } : d)),
+    defaults: {
+      chrominance: [0, 0], rotateHue: 0, saturation: 1, gamma: 1, gain: 1, offset: 0, alpha: 1, showMask: false, invertMask: false,
+      lumaEnable: true, lumaLow: 0, lumaHigh: 255, lumaSmooth: 0, satEnable: true, satLow: 0, satHigh: SATURATION_MAX, satSmooth: 0, hueEnable: true, hueCenter: 180, hueWidth: 360, hueSmooth: 0,
+    },
+  },
   'scene-rotation': {
     name: 'Scene Rotation',
     params: [
@@ -593,10 +633,36 @@ export function remesh(mesh: readonly number[], nx: number, ny: number, mx: numb
   return out;
 }
 
+/**
+ * 0.2.4's Color Corrector (Secondary) in VEGAS's controls: its selected color's hue (Y′UV's angle) with
+ * its HSL hue range doubled as the width, its HSL saturation and lightness ranges on VEGAS's scales, its
+ * one smoothness spread as it was (a sixth of a turn of hue, a tenth of the other ranges), its corrections
+ * (Offset from fractions to 8-bit steps). The two select by different measures, so this is near, not equal.
+ */
+function secondaryFrom024(q: Params): Params {
+  const n = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+  const sm = Math.min(1, Math.max(0, n(q.smoothness, 0.3)));
+  const sel = Array.isArray(q.select) ? q.select.map((v) => n(v, 0)) : [1, 0, 0];
+  const [, u, v] = yuv(sel);
+  const range = Math.min(180, Math.max(0, n(q.hueRange, 25)));
+  const r1 = (x: number) => Math.round(x * 10) / 10;
+  const hue: Params = Math.hypot(u, v) > 1e-6 ? { hueEnable: true, hueCenter: r1(((Math.atan2(v, u) * 180) / Math.PI + 360) % 360), hueWidth: r1(2 * range), hueSmooth: r1(Math.min(180, 60 * sm)) } : { hueEnable: false };
+  const band = (lo: unknown, hi: unknown, scale: number, d: [number, number]) => [r1(Math.min(1, Math.max(0, n(lo, d[0]))) * scale), r1(Math.min(1, Math.max(0, n(hi, d[1]))) * scale), r1(0.1 * sm * scale)];
+  const [lumaLow, lumaHigh, lumaSmooth] = band(q.lumMin, q.lumMax, 255, [0.05, 0.95]);
+  const [satLow, satHigh, satSmooth] = band(q.satMin, q.satMax, SATURATION_MAX, [0.15, 1]);
+  return {
+    chrominance: [0, 0], rotateHue: r1((((n(q.hueShift, 0) % 360) + 360) % 360)), saturation: Math.min(10, Math.max(0, n(q.saturation, 1))), gamma: Math.min(10, Math.max(0.01, n(q.gamma, 1))),
+    gain: Math.min(10, Math.max(0, n(q.gain, 1))), offset: r1(Math.min(254, Math.max(-254, n(q.offset, 0) * 255))), alpha: 1, showMask: q.showMask === true, invertMask: q.invert === true,
+    lumaEnable: true, lumaLow, lumaHigh, lumaSmooth, satEnable: true, satLow, satHigh, satSmooth, ...hue,
+  };
+}
+
 /** A retired effect's settings for its 0.2.6 version; the controls are the same ones except where noted. */
 export function upgraded026(kind: string, q: Params): { kind: Kind026; params: Params; keys: boolean } | null {
   const to = REVISED_026[kind];
   if (!to) return null;
+  // 0.2.4's Secondary picked by HSL near a chosen color: the nearest limits in VEGAS's, without keyframes.
+  if (kind === 'color-corrector-secondary') return { kind: to, keys: false, params: secondaryFrom024(q) };
   // 0.2.4's TV Simulator had other controls: the nearest values, without keyframes.
   if (kind === 'tv-simulator') return { kind: to, keys: false, params: { interlacing: num(q.stripes), static: num(q.noise), lineSync: Math.max(0, 1 - num(q.jitter)), verticalSync: Math.max(0, 1 - Math.abs(num(q.roll)) / 2), phosphorescence: num(q.glow), apertureGrill: 0, scanPhasing: 0 } };
   if (kind === 'film-effects') {

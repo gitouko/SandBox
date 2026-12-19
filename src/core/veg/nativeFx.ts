@@ -61,7 +61,7 @@ export interface MapNote {
 }
 
 export type SandboxVideoKind = Extract<EffectKind, 'hsl' | 'invert' | 'color-curves' | 'convolution' | 'mirror' | 'spherize-2' | 'bump-map-2' | 'gaussian-blur' | 'linear-blur'
-  | 'cookie-cutter-2' | 'radial-pixelate' | 'unsharp-mask-2' | 'pixelate' | 'glow' | 'color-corrector-secondary' | 'sepia' | 'lens-flare-2' | 'border-2'
+  | 'cookie-cutter-2' | 'radial-pixelate' | 'unsharp-mask-2' | 'pixelate' | 'glow' | 'color-corrector-secondary' | 'color-corrector-secondary-2' | 'sepia' | 'lens-flare-2' | 'border-2'
   | 'picture-in-picture' | 'starburst-2' | 'newsprint-2' | 'crop' | 'levels-2' | 'brightness-contrast' | 'chroma-keyer-2' | 'channel-blend' | 'black-white' | 'chroma-blur' | 'sharpen-2' | 'radial-blur' | 'color-corrector-2'
   | 'scene-rotation' | 'stitching'
   | 'add-noise' | 'black-bar-fill' | 'black-restore' | 'broadcast-colors' | 'color-balance' | 'defocus' | 'fill-light' | 'lab-adjust' | 'mask-generator' | 'median' | 'min-max' | 'quick-blur' | 'saturation-adjust' | 'timecode' | 'white-balance'
@@ -111,9 +111,10 @@ const UI_ONLY: Record<string, string[]> = {
   spherize: ['Scaling'],
   bumpmapfilter: ['Location'],
   gaussianblur: ['Channels'],
-  // 0.2.4. The Secondary Color Corrector's Enable* flags enable its limit controls in VEGAS's dialog (the
-  // Limit* switches decide); Border's color_rgb is the RGB view of its RGBA color.
-  colorcorrectorsecondary: ['EnableLimitLuminance', 'EnableLimitSaturation', 'EnableLimitHue'],
+  // 0.3.3. The Secondary Color Corrector's Limit* are its three groups' open state; their EnableLimit* are the
+  // check boxes that decide (VEGAS's (Default) shows the boxes ticked and stores EnableLimit* 1, Limit* 0; 0.2.4
+  // read them the other way round). Border's color_rgb is the RGB view of its RGBA color.
+  colorcorrectorsecondary: ['LimitLuminance', 'LimitSaturation', 'LimitHue'],
   border: ['color_rgb'],
 };
 
@@ -121,7 +122,6 @@ const UI_ONLY: Record<string, string[]> = {
 const NEUTRAL: Record<string, Record<string, number | number[]>> = {
   cookiecutter: { StereoscopicDepth: 0 },
   sepia: { BlendingFalloff: 0 },
-  colorcorrectorsecondary: { Alpha: 1, Chrominance: [0, 0] },
 };
 
 /** What a mapping's units rest on, reported once per mapped effect (0.2.4). */
@@ -131,7 +131,7 @@ const UNIT_NOTES: Partial<Record<SandboxVideoKind, string>> = {
   'unsharp-mask-2': 'Unsharp Mask: every control read directly, with BananaV\'s measurements of VEGAS\'s blur',
   pixelate: 'Pixelate: horizontal and vertical pixelization read on SandBox\'s block-size scale (VEGAS\'s units are not established)',
   glow: 'Glow: Glow percent read as the glow\'s reach and Suppression as its threshold (inferred from the names; not compared with VEGAS renders)',
-  'color-corrector-secondary': 'Secondary Color Corrector: corrections read directly; its Limit luminance/saturation/hue switches and ranges read as SandBox\'s selection (0–255 ranges as fractions, hue width as ± half; inferred)',
+  'color-corrector-secondary-2': 'Color Corrector (Secondary): every control read directly, in VEGAS\'s units (luminance 0–255, saturation 0–162, hue and Rotate hue in degrees, Offset in 8-bit steps, Chrominance as angle and magnitude); the EnableLimit switches decide each limit; BananaV\'s measured arithmetic, not compared with a VEGAS render by SandBox',
   sepia: 'Sepia: Color and Blending strength read directly',
   'lens-flare-2': 'Lens Flare: every control read directly; each lens\'s reflections are where VEGAS puts them (BananaV\'s tables), their shapes\' profiles and the star\'s rays are near to VEGAS\'s, not the same',
   'border-2': 'Border: every control read directly, with BananaV\'s measurements of VEGAS\'s sizes and light',
@@ -172,6 +172,7 @@ const RULES: Partial<Record<SandboxVideoKind, Record<string, Rule>>> = {
   'unsharp-mask-2': { Amount: scalar('amount'), Radius: scalar('radius'), Threshold: scalar('threshold') },
   pixelate: { HorizontalPixelization: scalar('horizontal'), VerticalPixelization: scalar('vertical') },
   glow: { GlowPercent: scalar('radius'), Intensity: scalar('intensity'), Suppression: scalar('threshold'), Color: rgb('color') },
+  // 0.2.4's reading, kept so that Re-evaluate can tell an import of 0.2.4 that was never edited (imports use the next).
   'color-corrector-secondary': {
     RotateHue: scalar('hueShift'), Saturation: scalar('saturation'), Gamma: scalar('gamma'), Gain: scalar('gain'), Offset: scalar('offset'),
     ShowMask: flag('showMask'), InvertMask: flag('invert'),
@@ -179,6 +180,14 @@ const RULES: Partial<Record<SandboxVideoKind, Record<string, Rule>>> = {
     LimitLuminance: { id: '', read: () => undefined }, LimitLuminanceLow: { id: '', read: () => undefined }, LimitLuminanceHigh: { id: '', read: () => undefined }, LimitLuminanceSmooth: { id: '', read: () => undefined },
     LimitSaturation: { id: '', read: () => undefined }, LimitSaturationLow: { id: '', read: () => undefined }, LimitSaturationHigh: { id: '', read: () => undefined }, LimitSaturationSmooth: { id: '', read: () => undefined },
     LimitHue: { id: '', read: () => undefined }, LimitHueCenter: { id: '', read: () => undefined }, LimitHueWidth: { id: '', read: () => undefined }, LimitHueSmooth: { id: '', read: () => undefined },
+  },
+  // 0.3.3: VEGAS's names and units are the effect's own.
+  'color-corrector-secondary-2': {
+    Chrominance: vector('chrominance', 2), RotateHue: scalar('rotateHue'), Saturation: scalar('saturation'), Gamma: scalar('gamma'), Gain: scalar('gain'), Offset: scalar('offset'), Alpha: scalar('alpha'),
+    ShowMask: flag('showMask'), InvertMask: flag('invertMask'),
+    EnableLimitLuminance: flag('lumaEnable'), LimitLuminanceLow: scalar('lumaLow'), LimitLuminanceHigh: scalar('lumaHigh'), LimitLuminanceSmooth: scalar('lumaSmooth'),
+    EnableLimitSaturation: flag('satEnable'), LimitSaturationLow: scalar('satLow'), LimitSaturationHigh: scalar('satHigh'), LimitSaturationSmooth: scalar('satSmooth'),
+    EnableLimitHue: flag('hueEnable'), LimitHueCenter: scalar('hueCenter'), LimitHueWidth: scalar('hueWidth'), LimitHueSmooth: scalar('hueSmooth'),
   },
   sepia: { Color: rgb('color'), BlendingStrength: scalar('amount') },
   'lens-flare-2': {

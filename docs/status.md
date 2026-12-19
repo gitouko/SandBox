@@ -1,7 +1,75 @@
 # Status and continuation
 
-Updated: 2026-12-19, at the end of the 0.3.2 session ("Community Feedback, Browser Compatibility & iPad
-Usability"). The 0.3.0 status and earlier ones follow below it, unchanged.
+Updated: 2026-12-19, at the end of the 0.3.3 session (emergency patch: touch multiselection of timeline
+events). The 0.3.2 status, the 0.3.0 status and earlier ones follow below it, unchanged.
+
+## Where things stand (0.3.3)
+
+- **Version:** 0.3.3. **A local candidate on branch `0.3.3`: not accepted by the owner, not pushed, not
+  published.** Production stays 0.3.2 until the owner approves the exact commit through Release Control.
+- **Base:** `main` = `release` at `f4efd7c` (0.3.2 and the Search Console verification tag, kept).
+- **Scope:** selecting several timeline events without a keyboard, and Color Corrector (Secondary) with
+  all of VEGAS's controls (`core/secondary.ts`, `ui/controls033.ts`, picks on the preview through
+  `core/pickInput.ts`; its VEG import and Re-evaluate). Project format 15 for that one new effect kind;
+  no dependency added. The other mobile gaps are a backlog only (below).
+
+## What 0.3.3 changes
+
+- **Cause:** the touch layer (`touchDown`/`touchUp` in `ui/timeline.ts`) turned one finger into a pan or a
+  replacing tap, and a selected event's body or a handle into a mouse edit. Ctrl+click, Shift+click and the
+  band needed a keyboard or a mouse; a tap also never set the Shift+click anchor.
+- **Two tools** (timeline toolbar, first: **Edit** and **Select**; Edit › Edit Tool and Selection Tool; the
+  owner's design). The Edit Tool is the timeline as before. With the Selection Tool, one finger or a click on
+  the event lanes only selects: a **tap** toggles (`App.toggleSelect`, as Ctrl+click) and a **drag from
+  anywhere**, an event included, draws the desktop band (`moveBand`, the same code; Ctrl's base with **Add**).
+  Options: **Range** (taps are Shift+click, Ctrl+Shift+click with Add, from a first tap drawn dashed; **New
+  start**), **Add**, **All**, **Clear** (ids and anchor; the time selection stays). **Edit** goes back with
+  the selection kept. Taps resolve on release within 10 px (4 px for a mouse); a press that moved is a box; a
+  press that a long press or menu took, or that closed a menu, is nothing. Two fingers pan and pinch as before;
+  a second finger, a cancel, a lost pointer, Esc, a density change or another project cancel a box and restore
+  the selection from before it (never into another project). The toolbar's transport yields its place while
+  selecting.
+- **Shared range code:** `core/selection.ts` (`anchoredRange`, `resolveAnchor`, `anchorAt`): Shift+click and
+  Range use it. The anchor now carries its track's id, so a moved track keeps it and a deleted one ends it
+  (0.3.2 kept a bare index, which pointed at whatever track took that place).
+- **Normal touch:** a tap sets the anchor a click sets; a finger that went beyond the tap distance and came
+  back is no longer a tap; a long press's lift is no tap after the browser's own long-press menu either.
+- **Tool state** lives in `TimelineView` (not a preference, not in the project, not in history); a new
+  project and a reload start with the Edit Tool.
+- **Docs:** Help (timeline, devices, history), README, the shortcut Reference's Esc, AGENTS.md.
+
+## Verified here (Linux VM; executed this session)
+
+- Node 22.18.0 (pinned). See the handoff for the exact counts of `npm test`, `check_v033.py` and the
+  regressions run.
+
+## Mobile parity backlog (findings only; not in 0.3.3)
+
+- Keyframe multiselection (`ui/keyframes.ts`, `ui/trackMotionWindow.ts`: Shift/Ctrl selection, modifier wheel).
+- Mask editing (`ui/maskEditor.ts`: Shift adds/removes anchors, Alt splits handles, Shift/Ctrl transforms).
+- Pan/Crop and Track Motion precision modifiers (constraints, aspect, rotation snapping).
+- Timeline conveniences: Shift's snapping inversion while dragging, Shift's 10-frame steps, Shift+click on
+  the ruler to extend the time selection (fields and menus do the same jobs).
+- Gesture ergonomics in the detailed editors (handle sizes, pinch zoom); phone layout (deferred).
+- Platform limits: External Video Preview's pop-up, file picking and saving, codecs and render capacity.
+
+## For the owner: what is needed to conclude 0.3.3
+
+1. The M1 iPad acceptance run without keyboard or mouse (the handoff's checklist).
+2. Review of the drafted Help wording, then Release Control verify → preview → go-live.
+
+## Decisions taken without the owner's guidance (reversible)
+
+1. Add is on whenever the Selection Tool is chosen, so a box or a range extends what taps built; off, they
+   replace (as a plain band and Shift+click do).
+2. Range stays an option of the Selection Tool (taps mark its ends; a drag is still a box), so Shift+click
+   has a touch equivalent.
+3. The toolbar's transport is hidden while selecting, so tablet toolbars keep their rows (the preview's
+   transport stays). The Edit/Select pair costs 12 px of timeline height in iPad landscape (60 → 72 px).
+4. A tap on an empty lane moves the cursor and leaves the selection alone; toggling an event does not move
+   the cursor (Ctrl+click does when it adds).
+5. With the Selection Tool the mouse follows it too (clicks toggle, drags draw a box from anywhere).
+6. A long press with the Selection Tool adds the event to the selection for its menu instead of replacing it.
 
 ## Where things stand (0.3.2)
 

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { createProject, eventPictureTime, eventSoundPeriod, isRetimed, loopPeriod, sourceBase, sourceTime, type Asset, type AudioEvent, type Project, type TimelineEvent, type VideoEvent } from '../src/core/model.ts';
 import { addTake, splitEvents, switchTake } from '../src/core/edit.ts';
 import { chainOf } from '../src/core/timeline.ts';
-import { parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
+import { FORMAT_VERSION, parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
 import { TICKS_PER_SECOND as S, frameStart, snapToFrame } from '../src/core/time.ts';
 import { frameAligned, importVeg } from '../src/core/veg/import.ts';
 import { readVeg } from '../src/core/veg/read.ts';
@@ -143,9 +143,9 @@ test('Takes keep whether they play a subclip: switching away clears it, switchin
   const back = p.tracks[0].events[0];
   assert.equal(back.subclip, true);
   assert.equal(sourceBase(back), 10 * S);
-  // Saved and read again, in format 14.
+  // Saved and read again, in the current format (14 when written; 15 since 0.3.3).
   const again = parseProjectFile(serializeProject(p, 'test'));
-  assert.equal(again.version, 14);
+  assert.equal(again.version, FORMAT_VERSION);
   assert.equal(again.project.tracks[0].events[0].subclip, true);
   assert.equal(again.project.tracks[0].events[0].takes?.[0].subclip, undefined);
   const third = parseProjectFile(serializeProject(addTake(again.project, ['e'], 'n', true, 0), 'test')).project.tracks[0].events[0];
@@ -158,8 +158,8 @@ test('Format 13 files mean what they meant: a subclip mark in one is not read', 
   const doc = JSON.parse(serializeProject(p, 'test'));
   doc.version = 13;
   assert.equal(parseProjectFile(JSON.stringify(doc)).project.tracks[0].events[0].subclip, undefined);
-  doc.version = 15;
-  assert.throws(() => parseProjectFile(JSON.stringify(doc)), /newer SandBox \(format 15\)/);
+  doc.version = FORMAT_VERSION + 1;
+  assert.throws(() => parseProjectFile(JSON.stringify(doc)), new RegExp(`newer SandBox \\(format ${FORMAT_VERSION + 1}\\)`));
   doc.version = 14;
   doc.project.tracks[0].events[0].subclip = 'yes';
   assert.throws(() => parseProjectFile(JSON.stringify(doc)));

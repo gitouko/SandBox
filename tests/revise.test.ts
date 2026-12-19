@@ -157,6 +157,22 @@ test('A Swirl whose center 0.2.5 read the other way round is corrected, not take
   assert.equal(reviseNative(at([0.6, 0.4]), { parts: ALL }).edited.get('effects'), 1, 'one moved by the user stays');
 });
 
+test('0.2.4\'s Secondary becomes VEGAS\'s from its record; one whose selection was edited stays', () => {
+  const params = { Chrominance: [0, 0], RotateHue: 180, Saturation: 1, Gamma: 1, Gain: 1, Offset: 0, Alpha: 1, ShowMask: 0, InvertMask: 0, LimitLuminance: 0, EnableLimitLuminance: 1, LimitLuminanceLow: 0, LimitLuminanceHigh: 255, LimitLuminanceSmooth: 0, LimitSaturation: 0, EnableLimitSaturation: 1, LimitSaturationLow: 0, LimitSaturationHigh: 162, LimitSaturationSmooth: 0, LimitHue: 0, EnableLimitHue: 1, LimitHueCenter: 180, LimitHueWidth: 360, LimitHueSmooth: 0 };
+  const record = { kind: 'video-fx', plugin: 'com.vegascreativesoftware:colorcorrectorsecondary', layout: 'ofx', name: 'Color Corrector (Secondary)', position: 1, params };
+  const then = mapVideoFx(fromRecord(record as never), 'color-corrector-secondary', [])!;
+  const at = (over = {}) => project([video(0, 1, 0, { rate: undefined, sourceStart: undefined, offset: 0, effects: [{ ...createEffect('color-corrector-secondary', { ...then.params, ...over } as never), id: 'fx' }], native: { id: '7', records: [{ ...record, mapped: 'fx' }] } as never })]);
+  const r = reviseNative(at(), { parts: ALL });
+  const fx = ev(r.project).effects[0];
+  assert.deepEqual([fx.kind, fx.id, (fx.params as Record<string, unknown>).rotateHue, (fx.params as Record<string, unknown>).satHigh], ['color-corrector-secondary-2', 'fx', 180, 162]);
+  for (const over of [{ hueRange: 40 }, { lumMin: 0.2 }, { select: [0, 1, 0, 1] }, { smoothness: 0.5 }, { hueShift: 90 }]) {
+    const mine = at(over);
+    const kept = reviseNative(mine, { parts: ALL });
+    assert.equal(kept.project, mine, JSON.stringify(over));
+    assert.equal(kept.edited.get('effects'), 1);
+  }
+});
+
 test('Framing and media: replaced pictures fill their frame, loops and AAC sound follow VEGAS', () => {
   const pan = { ...defaultPanCrop([480, 360], [640, 480]), keepAspect: false, ref: [480, 360] as [number, number] };
   const p = project([video(0, 1, 0, { rate: undefined, sourceStart: undefined, offset: 0, panCrop: pan })], asset({ loop: true }));

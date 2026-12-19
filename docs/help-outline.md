@@ -17,6 +17,10 @@ audio, video-effects, preview-and-render, settings, troubleshooting, getting-sta
 the same way and awaiting the owner's review: the support table's owner-tested labels, touch editing of
 pitch and effects, the Space bar modes, descriptions, and HEVC with its workaround.
 
+**0.3.3:** timeline (Selecting events: the Edit and Selection tools, the options, what stays), devices (touch screens,
+the iPad row, phone and detailed-editor limits) and history, drafted the same way, awaiting the owner's
+review.
+
 ## Chapters
 
 | File | Title | Covers |
@@ -32,7 +36,7 @@ pitch and effects, the Space bar modes, descriptions, and HEVC with its workarou
 | `settings.md` | Settings and configurations | Reach of settings, the eight groups, accent and control size, layouts, setups and defaults, profiles, backup and restore, resets, per-address storage. |
 | `devices.md` | Devices and browsers | Measured capabilities, the support table (tested / not tested yet / cannot run), files and downloads per device, touch gestures, mobile limits, moving between devices. |
 | `troubleshooting.md` | Troubleshooting | Failed or slow start, unsupported browser, running from source, missing or undecodable media, sync, failed renders, lost graphics, storage, versions, updating safely, maintenance, privacy, reporting. |
-| `history.md` | History | One line or two per release from 0.1 to 0.3.2, linking the roadmap and status. |
+| `history.md` | History | One line or two per release from 0.1 to 0.3.3, linking the roadmap and status. |
 
 ## Coverage: features → where they are explained
 

@@ -72,7 +72,7 @@ const OFX: Record<string, VideoFxIdentity> = {
   lensflare: { name: 'Lens Flare', source: 'host', sandbox: 'lens-flare-2' },
   pixelate: { name: 'Pixelate', source: 'file', sandbox: 'pixelate' },
   glow: { name: 'Glow', source: 'file', sandbox: 'glow' },
-  colorcorrectorsecondary: { name: 'Secondary Color Corrector', source: 'file', sandbox: 'color-corrector-secondary' },
+  colorcorrectorsecondary: { name: 'Secondary Color Corrector', source: 'file', sandbox: 'color-corrector-secondary-2' },
   sepia: { name: 'Sepia', source: 'file', sandbox: 'sepia' },
   border: { name: 'Border', source: 'host', sandbox: 'border-2' },
   newsprint: { name: 'Newsprint', source: 'host', sandbox: 'newsprint-2' },

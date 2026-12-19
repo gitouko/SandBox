@@ -6,6 +6,9 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 15 (SandBox 0.3.3) adds one video effect, VEGAS's Color Corrector (Secondary)
+ * (`color-corrector-secondary-2`); 0.2.4's version of it is retired, still read and drawn as before.
+ *
  * Version 14 (SandBox 0.2.8) adds events that play a VEGAS subclip (`event.subclip`, and
  * `take.subclip` for a take that does): their media is not repeated for them. Older files have none
  * and keep what they showed: such events read looping media round again.
@@ -156,7 +159,7 @@ import { MASTER_MAX_GAIN } from './master.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 14;
+export const FORMAT_VERSION = 15;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {

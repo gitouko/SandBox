@@ -109,7 +109,7 @@ export interface EffectInfo {
 export const STRAIGHT_CURVE = [0, 0, -0.2, 0, 0.2, 0.2, 1, 1, -0.2, -0.2, 0.2, 0];
 
 /** The format version that introduced each video effect (0.2.1's five are format 7). */
-export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8, ...Object.fromEntries(Object.keys(INFO_024).map((k) => [k, 10])), ...Object.fromEntries(Object.keys(INFO_025).map((k) => [k, 11])), ...Object.fromEntries(Object.keys(INFO_026).map((k) => [k, 12])), 'scene-rotation': 13, stitching: 13 };
+export const EFFECT_SINCE: Partial<Record<EffectKind, number>> = { 'color-curves': 7, convolution: 7, mirror: 7, spherize: 7, 'bump-map': 7, 'gaussian-blur': 8, 'linear-blur': 8, deform: 8, ...Object.fromEntries(Object.keys(INFO_024).map((k) => [k, 10])), ...Object.fromEntries(Object.keys(INFO_025).map((k) => [k, 11])), ...Object.fromEntries(Object.keys(INFO_026).map((k) => [k, 12])), 'scene-rotation': 13, stitching: 13, 'color-corrector-secondary-2': 15 };
 
 export const EFFECT_INFO: Record<EffectKind, EffectInfo> = {
   hsl: {

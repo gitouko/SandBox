@@ -58,6 +58,10 @@ const PATHS: Record<string, string> = {
   maximize: 'M3 3h10v10H3zM3 5.5h10',
   restore: 'M5.5 3h7.5v7.5M3 5.5h7.5V13H3z',
   fit: 'M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10',
+  /** The timeline's Edit Tool (0.3.3): a pointer. */
+  editTool: 'M4 2.5l8 5.5-3.5.8 2 3.7-1.6.9-2-3.7L4 12z',
+  /** The Selection Tool (0.3.3): a dashed band around an event. */
+  select: 'M2 4.5V2h2.5M7 2h2M11.5 2H14v2.5M14 7v2M14 11.5V14h-2.5M9 14H7M4.5 14H2v-2.5M2 9V7M5 6h6v4H5z',
   grid: 'M2.5 2.5h11v11h-11zM6.2 2.5v11M9.8 2.5v11M2.5 6.2h11M2.5 9.8h11',
   zoomIn: 'M6.5 2a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM9.8 9.8L14 14M4.5 6.5h4M6.5 4.5v4',
   zoomOut: 'M6.5 2a4.5 4.5 0 100 9 4.5 4.5 0 000-9zM9.8 9.8L14 14M4.5 6.5h4',
@@ -73,6 +77,9 @@ const PATHS: Record<string, string> = {
   metronome: 'M6 2.5h4l2.5 11h-9zM8 11l3.5-7M4.5 9.5h7',
   marker: 'M4 2.5h8v6l-4 3-4-3zM8 11.5v3',
   camera: 'M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2.5 2.5 0 100 5 2.5 2.5 0 000-5z',
+  // 0.3.3: the Secondary's eyedroppers; the complement's has VEGAS's minus.
+  eyedropper: 'M2.5 13.5l.7-2.6L9 5.1l1.9 1.9-5.8 5.8zM8.4 4.5l1.3-1.3a1.3 1.3 0 011.8 0l1.3 1.3a1.3 1.3 0 010 1.8l-1.3 1.3zM7.8 3.9l4.3 4.3',
+  eyedropperMinus: 'M2.5 13.5l.7-2.6L9 5.1l1.9 1.9-5.8 5.8zM8.4 4.5l1.3-1.3a1.3 1.3 0 011.8 0l1.3 1.3a1.3 1.3 0 010 1.8l-1.3 1.3zM7.8 3.9l4.3 4.3M1 2.5h5',
   monitor: 'M1.5 2.5h13v8.5h-13zM6 14h4M8 11v3',
   loop: 'M3 6.5A3.5 3.5 0 016.5 3h5L10 1.5M13 9.5A3.5 3.5 0 019.5 13h-5L6 14.5',
   playStart: 'M3.5 3.5v9M6.5 3.5v9l6.5-4.5z',
