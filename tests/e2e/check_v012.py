@@ -354,8 +354,10 @@ with sync_playwright() as p:
     evs0 = [e for t in original['tracks'] for e in t['events']]
     evs1 = [e for t in pr['tracks'] for e in t['events']]
     same = all({**a, 'source': None, 'panCrop': None} == {**b, 'source': None, 'panCrop': None} for a, b in zip(evs0, evs1) if a['source'].get('kind') == 'media')
-    keys_same = all(a['panCrop']['keys'] == b['panCrop']['keys'] for a, b in zip(evs0, evs1) if a['type'] == 'video')
-    refs = {tuple(b['panCrop'].get('ref', [])) for b in evs1 if b['type'] == 'video' and b['source']['kind'] == 'media'}
+    # (Since 0.2.7, as in VEGAS, a picture shown whole, without a key of its own, shows the new picture whole: no reference, the box round all of it.)
+    whole = lambda b: 'ref' not in b['panCrop'] and len(b['panCrop']['keys']) == 1 and (b['panCrop']['keys'][0]['x'], b['panCrop']['keys'][0]['y']) == (320, 240) and b['panCrop']['keys'][0]['w'] >= 640 and b['panCrop']['keys'][0]['h'] >= 480
+    keys_same = all(a['panCrop']['keys'] == b['panCrop']['keys'] or whole(b) for a, b in zip(evs0, evs1) if a['type'] == 'video')
+    refs = {tuple(b['panCrop'].get('ref', [])) for b in evs1 if b['type'] == 'video' and b['source']['kind'] == 'media' and not whole(b)}
     # 0.2.1: a media entry keeps its identity when its file is replaced (it now reads clipB.webm).
     check('11. replacing keeps every event\'s timing, offsets, effects, pitch, gain and keyframes', not new_id and old_id in pr['assets'] and pr['assets'][old_id]['name'] == 'clipB.webm' and same and keys_same and all(e['source'].get('assetId') in (None, old_id) for e in evs1 if e['source']['kind'] == 'media'))
     check('11. Pan/Crop keeps its keys in the old picture\'s coordinates (reference size recorded)', refs == {(624, 352)}, str(refs))

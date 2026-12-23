@@ -14,9 +14,13 @@ A `.veg` names the media files by where they were on the original computer, ofte
 
 ## What comes across
 
-The import carries over a lot of a typical project: tracks (with their names, colors, switches, volume, pan and compositing), events and takes, groups, subclips, generated media such as text and solid colors, Pan/Crop with its keyframes and masks, fades and crossfades with their curves, transitions, playback rate and reverse, pitch, velocity envelopes, compositing modes and parent tracks, Track Motion, track envelopes, Video and Audio FX that SandBox has, the Video Output FX, the Master Bus faders, markers, regions and the ruler settings.
+The import carries over a lot of a typical project: tracks (with their names, colors, switches, volume, pan and compositing), events and takes, groups, subclips (listed in Project Media, also the ones no event uses), generated media such as text and solid colors, Pan/Crop with its keyframes and masks, fades and crossfades with their curves, transitions, playback rate and reverse, pitch, velocity envelopes, Normalize, resample modes and the undersample rate, compositing modes and parent tracks, Track Motion, track envelopes, Video and Audio FX that SandBox has, the Video Output FX, the Master Bus faders, markers, regions and the ruler settings.
 
 Effects are matched by their plug-in identity, never by their preset name, and only VEGAS's own plug-ins are mapped to SandBox's versions. Anything SandBox reads but cannot render, such as a plug-in it does not have or a third-party effect, is **kept in the project as a native record**. It is saved with the `.sbx` and listed in the report, so nothing is quietly lost, and a later SandBox may be able to carry it over (see Re-evaluate below).
+
+Projects from **old versions** keep some things differently, and 0.3.4 learned one of them: the audio track effects of VEGAS 5 (and versions around it) were missed before, and now come in with their settings. If you imported such a project with an earlier SandBox, **Re-evaluate Native Compatibility** (below) adds them when you give it the original `.veg`. Only a VEGAS 5 project was available to check this with, so if one from VEGAS 4, 6 or 7 misses something, a report helps.
+
+**Stretched audio** comes in with the right length and pitch, processed with SandBox's own method, because VEGAS's (élastique) is a commercial library that SandBox does not have. Event Properties shows which method number the project had for each event.
 
 ## The Native Compatibility Report
 
@@ -62,6 +66,7 @@ Keep in mind that matching VEGAS's *timing* is not the same as matching every *p
 ## Known limits
 
 - Some legacy VEGAS effects and third-party plug-ins (NewBlue and others) are kept as records, or drawn close to VEGAS but not exactly.
+- An event's own Mute, Lock and Loop switches are not read from a `.veg` yet, and neither is what a stretch method's number stands for: the project keeps what the file said and shows it in Event Properties.
 - 3D Track Motion, busses and the mixing console, Smart Zoom, video stabilization and scripting are not part of SandBox.
 - SandBox cannot render MP3, WMV or AVI (see [Preview and render](preview-and-render.md#formats)).
 - Media has to be on the computer you are editing on; SandBox never fetches it from anywhere else.

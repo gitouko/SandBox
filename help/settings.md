@@ -10,7 +10,7 @@ The search box at the top finds a setting by any word in its name or description
 
 | Group | What is in it |
 |---|---|
-| Appearance | The accent color and the control size. |
+| Appearance | The theme, the background and accent colors, and the control size. |
 | General | The Welcome window at startup, update notices, and Live Preview of proposed changes. |
 | Editing | Quantize to frames, free audio-only edits, snapping and what it snaps to, Ignore Event Grouping, Auto Ripple and its mode, the Time Stretch/Compress tool, velocity envelopes, the Project Media view, and the Pan/Crop box aspect lock. |
 | Preview & Performance | What Space does while playing (Play/Pause or Play/Stop), preview quality, status bar, grid and safe areas, and a table of what this browser can decode and do with files. |
@@ -19,9 +19,18 @@ The search box at the top finds a setting by any word in its name or description
 | Workspace | Whether the effect browsers show their descriptions, whether the Master Bus panel shows, and your window layouts. |
 | Storage & Recovery | The state of the browser's storage, recoverable projects, settings profiles, backup and restore, and resets. |
 
-## Accent color and control size
+## Theme, accent color and control size
 
-The **accent color** is the color of selections, focus outlines, active switches and primary buttons. Pick any color with the picker, type it as `#rrggbb`, `#rgb` or three numbers from 0 to 255, or choose one of the suggested accents; **Reset** brings back the default blue. The window previews it on sample controls as you go. It only ever changes the interface: pictures, effects, renders and track colors never change with it. Very dark or dull colors are automatically lightened where they are drawn as thin lines, so selections stay visible against the dark panels.
+SandBox is dark unless you say otherwise. **Theme** in Settings › Appearance has four choices:
+
+- **Dark**, the look it always had.
+- **Light**.
+- **Custom background**: any color you want. Pick it with the picker, type it as `#rrggbb`, `#rgb` or three numbers from 0 to 255, or start from one of the suggestions. You only choose the background; the panels, fields, lines and text are worked out from it so that everything stays readable, whether you go for light gray, pure black or bright pink. You see it at once while you try colors, **Undo** goes back to what you had when you opened the window, and the color is remembered when you switch to another theme.
+- **Same as this device** follows the light or dark setting of your computer, phone or tablet.
+
+The theme only changes the editor. Your pictures, effects and renders are the same in every theme, and so are the colors of tracks and events. The area right around the preview picture stays a neutral gray even with a colorful background, because a colored frame around a picture changes how you see its colors.
+
+The **accent color** is the color of selections, focus outlines, active switches and primary buttons. Pick any color with the picker, type it as `#rrggbb`, `#rgb` or three numbers from 0 to 255, or choose one of the suggested accents; **Reset** brings back the default blue. The window previews it on sample controls as you go. It only ever changes the interface: pictures, effects, renders and track colors never change with it. Colors that would get lost against the background are made lighter or darker where they are drawn as thin lines or text, so selections stay visible.
 
 **Control size** has three options. **Compact** suits a mouse and gives the timeline the most room. **Touch** makes buttons, fields and menus larger for fingers and pens. **Automatic** picks Touch when the device has no mouse, which is usually right.
 

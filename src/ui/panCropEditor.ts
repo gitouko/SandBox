@@ -25,6 +25,7 @@ import { SUPERSEDED } from '../media/frames.ts';
 import { store } from '../persist/store.ts';
 import { rasterizeText } from '../render/text.ts';
 import { checkControl, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
+import { Held, enableFingers, handleSize, nearest, reach } from './fingers.ts';
 import type { KeyframeView } from './keyframes.ts';
 import { MaskEditor } from './maskEditor.ts';
 
@@ -80,6 +81,8 @@ export class PanCropEditor {
   private frameRequest = '';
   private drawQueued = false;
   private spaceDown = false;
+  /** For fingers: what Shift does with a mouse (the box's aspect and center have switches of their own). */
+  private readonly held = new Held('Pan/Crop movement', [{ id: 'straight', label: 'Straight', title: 'moves go straight across or down, and turns in steps of 15°' }]);
   private resize: ResizeObserver;
   private destroyed = false;
   /** Mask mode (0.2.3): the mask tools and properties in place of the box's. */
@@ -188,19 +191,20 @@ export class PanCropEditor {
     const props = h('div', { class: 'pancrop-props' }, this.positionProps, this.mask.props);
     this.positionTools = h('span', { class: 'pancrop-position-tools' },
       h('span', { class: 'hint' }, 'Move'),
-      h('span', { class: 'segmented' }, this.axisButtons.free, this.axisButtons.x, this.axisButtons.y),
+      h('span', { class: 'segmented' }, this.axisButtons.free, this.axisButtons.x, this.axisButtons.y), this.held.el,
     );
     const toolbar = h('div', { class: 'pancrop-tools', role: 'toolbar', 'aria-label': 'Pan/Crop workspace' },
       h('span', { class: 'segmented' }, this.modeButtons.position, this.modeButtons.mask),
       h('span', { class: 'sep' }),
       this.positionTools,
-      this.mask.tools,
+      this.mask.tools, this.mask.held.el,
       h('span', { class: 'sep' }),
       iconButton('fit', 'Fit the box and source in view', () => { this.autoFit = true; this.fit(); }),
       h('button', { type: 'button', title: 'One source pixel per screen pixel', onclick: () => this.setZoom(1 / (window.devicePixelRatio || 1)) }, '1:1'),
       this.zoomLabel,
       h('span', { class: 'spacer' }),
-      h('span', { class: 'hint' }, 'Wheel: zoom · Space or middle drag: pan · Shift: constrain · Esc: cancel'),
+      h('span', { class: 'hint fine-only' }, 'Wheel: zoom · Space or middle drag: pan · Shift: constrain · Esc: cancel'),
+      h('span', { class: 'hint touch-only' }, 'Two fingers: zoom and pan'),
     );
     this.el = h('div', { class: 'pancrop' },
       props,
@@ -316,6 +320,7 @@ export class PanCropEditor {
     this.positionTools.hidden = masking;
     this.mask.props.hidden = !masking;
     this.mask.tools.hidden = !masking;
+    this.mask.held.el.hidden = !masking;
     this.requestDraw();
   }
 
@@ -498,7 +503,7 @@ export class PanCropEditor {
     const g = this.g;
     const cam = this.camera;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = '#131517';
+    g.fillStyle = theme.s.stage;
     g.fillRect(0, 0, vw, vh);
     const src = sourceSize(this.app.project, e);
     const { state } = this.state(e);
@@ -511,14 +516,16 @@ export class PanCropEditor {
       g.imageSmoothingEnabled = cam.zoom * dpr < 2;
       g.drawImage(img, sx, sy, sw, sh);
     }
-    g.strokeStyle = '#5b636e';
+    g.strokeStyle = theme.s.stageLine;
     g.lineWidth = 1;
     g.strokeRect(Math.round(sx) + 0.5, Math.round(sy) + 0.5, Math.round(sw), Math.round(sh));
     const geo = this.geometry(state);
+    g.save();
+    theme.rim(g);
     if (tools.mode === 'mask') {
       // Mask mode: the masks over the source; the box as a thin outline for orientation.
       this.mask.draw(g, false);
-      g.strokeStyle = theme.tint(0.5);
+      g.strokeStyle = theme.stage;
       g.lineWidth = 1;
       g.setLineDash([5, 4]);
       g.beginPath();
@@ -526,23 +533,27 @@ export class PanCropEditor {
       g.closePath();
       g.stroke();
       g.setLineDash([]);
+      g.restore();
       this.drawZoomLabel();
       return;
     }
     // Dim everything the box does not sample.
-    g.fillStyle = 'rgba(10, 11, 13, 0.6)';
+    g.fillStyle = `rgba(${theme.shade}, 0.6)`;
     g.beginPath();
     g.rect(0, 0, vw, vh);
     geo.corners.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
     g.closePath();
+    g.save();
+    g.shadowColor = 'transparent';
     g.fill('evenodd');
+    g.restore();
     // Edge crop: the part of the source the box may show.
     const [l, t, r, b] = state.crop;
     if (l || t || r || b) {
       const [cx0, cy0] = this.toView(cam, l * src[0], t * src[1]);
       const [cx1, cy1] = this.toView(cam, (1 - r) * src[0], (1 - b) * src[1]);
       g.setLineDash([4, 3]);
-      g.strokeStyle = '#d9ad66';
+      g.strokeStyle = theme.onStage('#d9ad66');
       g.strokeRect(cx0, cy0, cx1 - cx0, cy1 - cy0);
       g.setLineDash([]);
     }
@@ -552,7 +563,7 @@ export class PanCropEditor {
       const k = Math.min(W / state.w, H / state.h);
       const ext = this.corners({ ...state, w: W / k, h: H / k });
       g.setLineDash([2, 4]);
-      g.strokeStyle = 'rgba(229, 231, 234, 0.45)';
+      g.strokeStyle = theme.stageVeil(0.45);
       g.beginPath();
       ext.forEach(([x, y], i) => { const v = this.toView(cam, x, y); return i ? g.lineTo(...v) : g.moveTo(...v); });
       g.closePath();
@@ -561,11 +572,11 @@ export class PanCropEditor {
     }
     for (const [axis, v] of [['x', this.snapGuides.x], ['y', this.snapGuides.y]] as const) {
       if (v === null) continue;
-      g.fillStyle = theme.ink;
+      g.fillStyle = theme.stage;
       if (axis === 'x') g.fillRect(Math.round(this.toView(cam, v, 0)[0]), 0, 1, vh);
       else g.fillRect(0, Math.round(this.toView(cam, 0, v)[1]), vw, 1);
     }
-    g.strokeStyle = theme.ink;
+    g.strokeStyle = theme.stage;
     g.lineWidth = 1.5;
     g.beginPath();
     geo.corners.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
@@ -587,7 +598,7 @@ export class PanCropEditor {
     g.translate(...geo.center);
     g.rotate((state.rotation * Math.PI) / 180);
     g.scale(state.flipH ? -1 : 1, state.flipV ? -1 : 1);
-    g.fillStyle = theme.ink;
+    g.fillStyle = theme.stage;
     g.font = 'bold 13px system-ui, sans-serif';
     g.textBaseline = 'top';
     g.fillText('F', -(state.w / 2) * cam.zoom + 6, -(state.h / 2) * cam.zoom + 5);
@@ -595,16 +606,18 @@ export class PanCropEditor {
     g.lineWidth = 1;
     g.strokeStyle = '#101214';
     g.fillStyle = '#e5e7ea';
+    const big = handleSize(HANDLE_PX);
     for (const { p } of geo.handles) {
-      g.fillRect(p[0] - HANDLE_PX, p[1] - HANDLE_PX, HANDLE_PX * 2, HANDLE_PX * 2);
-      g.strokeRect(p[0] - HANDLE_PX + 0.5, p[1] - HANDLE_PX + 0.5, HANDLE_PX * 2 - 1, HANDLE_PX * 2 - 1);
+      g.fillRect(p[0] - big, p[1] - big, big * 2, big * 2);
+      g.strokeRect(p[0] - big + 0.5, p[1] - big + 0.5, big * 2 - 1, big * 2 - 1);
     }
     g.beginPath();
-    g.arc(geo.rotate[0], geo.rotate[1], HANDLE_PX + 0.5, 0, Math.PI * 2);
+    g.arc(geo.rotate[0], geo.rotate[1], big + 0.5, 0, Math.PI * 2);
     g.fill();
     g.stroke();
     // The event's masks, faintly, so their place shows while the box is edited.
     this.mask.draw(g, true);
+    g.restore();
     this.drawZoomLabel();
   }
 
@@ -626,7 +639,7 @@ export class PanCropEditor {
     const step = this.gridStep();
     const x0 = cam.cx - vw / 2 / cam.zoom;
     const y0 = cam.cy - vh / 2 / cam.zoom;
-    g.fillStyle = 'rgba(229, 231, 234, 0.06)';
+    g.fillStyle = theme.stageVeil(0.06);
     for (let x = Math.ceil(x0 / step) * step; x < x0 + vw / cam.zoom; x += step) g.fillRect(Math.round(this.toView(cam, x, 0)[0]), 0, 1, vh);
     for (let y = Math.ceil(y0 / step) * step; y < y0 + vh / cam.zoom; y += step) g.fillRect(0, Math.round(this.toView(cam, 0, y)[1]), vw, 1);
   }
@@ -640,8 +653,12 @@ export class PanCropEditor {
 
   private hit(p: Pt, s: PanState): 'move' | 'rotate' | Handle | null {
     const geo = this.geometry(s);
-    if (Math.hypot(p[0] - geo.rotate[0], p[1] - geo.rotate[1]) <= HANDLE_PX + 4) return 'rotate';
+    // A finger reaches further, but never so far that a small box has no middle to move it by.
+    const far = Math.max(HANDLE_PX + 3, Math.min(reach(HANDLE_PX + 3), (Math.min(s.w, s.h) * this.camera.zoom) / 3));
+    if (Math.hypot(p[0] - geo.rotate[0], p[1] - geo.rotate[1]) <= reach(HANDLE_PX + 4)) return 'rotate';
     for (const { handle, p: q } of geo.handles) if (Math.abs(p[0] - q[0]) <= HANDLE_PX + 3 && Math.abs(p[1] - q[1]) <= HANDLE_PX + 3) return handle;
+    const near = far > HANDLE_PX + 3 ? nearest(geo.handles, (x) => x.p, p, far) : null;
+    if (near) return near.handle;
     let inside = false;
     const c = geo.corners;
     for (let i = 0, j = 3; i < 4; j = i++) if ((c[i][1] > p[1]) !== (c[j][1] > p[1]) && p[0] < ((c[j][0] - c[i][0]) * (p[1] - c[i][1])) / (c[j][1] - c[i][1]) + c[i][0]) inside = !inside;
@@ -671,6 +688,15 @@ export class PanCropEditor {
       if (this.gesture) return;
       this.setZoom(this.camera.zoom * Math.exp(-ev.deltaY * 0.0015), this.local(ev));
     }, { passive: false });
+    enableFingers(c, {
+      zoom: (k, at) => this.setZoom(this.camera.zoom * k, at),
+      pan: (dx, dy) => {
+        this.camera = { ...this.camera, cx: this.camera.cx - dx / this.camera.zoom, cy: this.camera.cy - dy / this.camera.zoom };
+        this.autoFit = false;
+        this.requestDraw();
+      },
+      cancel: () => { this.cancelGesture(false); },
+    });
     c.addEventListener('keydown', (ev) => {
       if (ev.key === ' ') { this.spaceDown = true; ev.preventDefault(); ev.stopPropagation(); return; }
       if (tools.mode !== 'mask' || this.gesture) return;
@@ -739,7 +765,7 @@ export class PanCropEditor {
       return;
     }
     const q = g.toSource(...p);
-    const next = g.mode === 'move' ? this.moved(g, q, ev.shiftKey) : g.mode === 'rotate' ? this.rotated(g, q, ev.shiftKey) : this.resized(g, g.mode, q, ev.shiftKey, ev.altKey);
+    const next = g.mode === 'move' ? this.moved(g, q, this.held.has('straight', ev, 'shift')) : g.mode === 'rotate' ? this.rotated(g, q, this.held.has('straight', ev, 'shift')) : this.resized(g, g.mode, q, ev.shiftKey, ev.altKey);
     const src = g.src;
     this.edit(this.gestureLabel(g), (e) => ({ ...e, panCrop: writePanAt(e.panCrop, g.at, next, src) }), false);
   }

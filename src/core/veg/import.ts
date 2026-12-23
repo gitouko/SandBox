@@ -18,12 +18,13 @@
  */
 
 import type { Asset, AudioEvent, FadeCurve, Id, Interp, Marker, NativeRecord, PanCrop, PanKey, ProcessingCounts, Project, ProjectSettings, RulerFormat, TimelineEvent, Track, VideoEvent } from '../model.ts';
-import { MAX_TAKES, type Take } from '../model.ts';
+import { MAX_NORMALIZE, MAX_SUBCLIPS, MAX_TAKES, clipEnds, sourceRange, type Subclip, type Take } from '../model.ts';
+import { clipRef } from '../subclips.ts';
 import { DEFAULT_SETTINGS, MAX_OFX_NUMBERS, newId, sortEvents, type NativeEnvelope } from '../model.ts';
 import { MAX_VELOCITY_POINTS, VELOCITY_RANGE, type VelocityPoint } from '../velocity.ts';
-import { frameStart, framesToTicks, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
+import { frameStart, framesToTicks, longestFrame, PROJECT_RATES, rateProblem, reduceRate, type Rate, type Ticks } from '../time.ts';
 import { EFFECT_INFO, type Effect } from '../effects.ts';
-import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, neutralEffect, type AudioEffect } from '../audioEffects.ts';
+import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, isPitchFx, neutralEffect, type AudioEffect } from '../audioEffects.ts';
 import { TRANSITION_INFO } from '../transitions.ts';
 import { mapTransition, progressOf } from './nativeTransitions.ts';
 import { COMPOSITE_LABELS, normalizeCompositing, type CompositeMode } from '../compositing.ts';
@@ -44,6 +45,7 @@ import { COMPARED, legacyKind } from './legacyFx.ts';
 import { processingCounts, readingOf } from './summary.ts';
 import { MAX_MOTION_KEYS, MAX_NATIVE_DATA, MAX_NATIVE_POINTS, MAX_NATIVE_RECORDS, MAX_NATIVE_TEXT, MAX_RATE, MIN_RATE } from '../projectFile.ts';
 import { MAX_OFX_KEYS } from '../model.ts';
+import { MAX_PITCH, MIN_PITCH } from '../edit.ts';
 import { audioFxKind, mapAudioFx, mapVideoFx, type MapNote, type NativeFx, type NativeParamKey, type NativeValue } from './nativeFx.ts';
 
 export type CompatStatus = 'verified' | 'implemented' | 'partial' | 'inferred' | 'preserved' | 'unsupported' | 'unreadable';
@@ -209,6 +211,8 @@ interface Context {
   defaults: Set<Id>;
   /** Some event resamples its frames. */
   smart?: boolean;
+  /** The project's subclips by the media entry of the file they come from (0.3.4). */
+  subclips: Map<number, Subclip>;
 }
 
 function noteOn(e: TimelineEvent, code: string): void {
@@ -346,8 +350,12 @@ const DEFORM_CASES: Record<ReturnType<typeof deformCase>, [CompatStatus, string]
   combined: ['implemented', 'several shape settings together, or a negative one: read, and drawn by the same rules, which the owner\'s VEGAS render of twelve such events bears out (0.2.6)'],
 };
 
+/** Layout of a kept audio record whose data is the whole item as the file holds it, because it could not be read. */
+export const UNREAD_ITEM = 'item-unread';
+
 function audioRecord(a: VegAudioFx, position: number, mapped?: string, read?: NativeRecord['read']): NativeRecord {
-  const r: NativeRecord = { kind: 'audio-fx', plugin: a.plugin, name: audioFxName(a.plugin, a.name), layout: 'chain', position };
+  const r: NativeRecord = { kind: 'audio-fx', plugin: a.plugin, name: audioFxName(a.plugin, a.name), layout: a.unread ? UNREAD_ITEM : a.item ? 'item' : 'chain', position };
+  if (a.item?.words.some((w) => w)) r.params = { word08: a.item.words[0], word10: a.item.words[1] };
   if (mapped) r.mapped = mapped;
   if (read) r.read = read;
   if (a.bypass) r.bypass = true;
@@ -410,6 +418,47 @@ function assetFor(ctx: Context, path: string, type: 'video' | 'audio'): Asset {
   return a;
 }
 
+/**
+ * The project's media with each subclip's length as VEGAS had it (0.3.4). The entry's second field is
+ * the length (VEGAS's own scripting interface makes a subclip of a start, a length and a direction),
+ * and every take says how long its media is, as the time before and after its place at the event's
+ * rate: exactly the subclip's length in the corpus. That subclip starts at 0, where a length and an
+ * end are the same number, so the takes decide: where all of them say the field is an end, it is.
+ */
+function rangedMedia(doc: VegDocument): VegMedia[] {
+  const said = new Map<number, number[]>();
+  for (const t of doc.tracks) for (const e of t.events) for (const k of e.takes) if (k.remain > 0n) said.set(k.mediaId, [...(said.get(k.mediaId) ?? []), Number(k.offset + k.remain) * (e.rate || 1)]);
+  const near = (a: number, b: bigint) => Math.abs(a - Number(b)) <= 10_000;
+  return doc.media.map((m) => {
+    const sc = m.subclip;
+    const all = said.get(m.id);
+    if (!sc || !all || sc.start <= 0n || sc.length <= sc.start || !all.every((x) => near(x, sc.length - sc.start))) return m;
+    return { ...m, subclip: { ...sc, length: sc.length - sc.start } };
+  });
+}
+
+/**
+ * A native subclip entry as a subclip of Project Media (0.3.4), or null when it states no range. Each
+ * entry stays one of its own, also where several are parts of one file or the same part of it; the
+ * name is the first take's that plays it, since the entry itself has none.
+ */
+function subclipFor(ctx: Context, m: VegMedia, type: 'video' | 'audio', name = ''): Subclip | null {
+  const sc = m.subclip;
+  if (!sc || sc.length <= 0n || sc.start < 0n) return null;
+  const parent = assetFor(ctx, sc.path, type);
+  if (parent.kind === 'image') return null;
+  let s = ctx.subclips.get(m.id);
+  if (!s) {
+    if (ctx.subclips.size >= MAX_SUBCLIPS) return null;
+    // Its ends lie on frames as a picture's places do, so that an event over all of it ends exactly with it.
+    const [from, to] = [frameAligned(sc.start, ctx.rate, EDGE_UNITS), frameAligned(sc.start + sc.length, ctx.rate, EDGE_UNITS)];
+    s = { id: newId(), name: '', assetId: parent.id, start: from, length: Math.max(1, to - from), ...(sc.reverse ? { reverse: true as const } : {}), native: { path: m.path.slice(0, 4096) } };
+    ctx.subclips.set(m.id, s);
+  }
+  if (!s.name && name) s.name = name.slice(0, 200);
+  return s;
+}
+
 /** Event envelope kinds (BananaV's numbers; 202 confirmed on the owner's VEGAS render of New MAD VEG 3 Remake). */
 export const NATIVE_VELOCITY = 202;
 const NATIVE_PROGRESS = 200;
@@ -460,6 +509,11 @@ function resampleOf(ctx: Context, e: VideoEvent, flags: number, where: CompatLoc
   if (flags & 0x800) ctx.report.add('resample-flow', 'partial', 'processing', 'Optical flow resampling is drawn as a mix of the two neighbouring frames', where);
 }
 
+/** What the flags of nearly every event of every project here are; no meaning is claimed for its bits. */
+const USUAL_FLAGS = 0x30010100;
+/** The bits of a video event's flags that are read: Maintain aspect ratio and the resample modes. */
+const READ_PICTURE_FLAGS = 0xe81;
+
 /** One VEGAS event as a SandBox event (null when it cannot be represented at all). */
 function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex: number): TimelineEvent | null {
   const rate = ctx.rate;
@@ -502,15 +556,20 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
       ctx.report.add('subclip', 'implemented', 'timing', 'Subclips read their file directly; looping media is not repeated for them (as for reversed subclips in VEGAS; not compared for forward ones)', where);
     }
   }
+  const clip = subclipFor(ctx, media, type, take.name || v.name);
   const velocity = type === 'video' ? velocityFrom(ctx, v, offset, where) : undefined;
   if (velocity) retime ??= { sourceStart: offset };
   const base = {
     id, start, length: end - start, offset, groupId: ctx.groups.get(v.id) ?? null,
     // A subclip's file is not repeated for it (0.2.8, `EventBase.subclip`).
     ...(media.subclip ? { subclip: true as const } : {}),
+    ...(clip ? { clip: clipRef(clip) } : {}),
     native: {
       id: v.id.toString(), ...(v.name ? { name: v.name } : {}),
       take: { offset: take.offset.toString(), ...(v.rate !== 1 ? { rate: v.rate } : {}), start: retime?.sourceStart ?? offset },
+      ...((v.flags >>> 0) !== USUAL_FLAGS ? { flags: v.flags >>> 0 } : {}),
+      ...(v.audio && type === 'audio' ? { sound: { method: v.audio.method, flags: v.audio.flags, ...(v.audio.lockToStretch !== undefined ? { lock: v.audio.lockToStretch } : {}), ...(v.audio.rest && /[1-9a-f]/.test(v.audio.rest) && v.audio.rest.length <= 512 ? { rest: v.audio.rest } : {}) } } : {}),
+      ...(v.video && type === 'video' && (v.video.flags & ~READ_PICTURE_FLAGS || v.video.undersample !== 1) ? { picture: { flags: v.video.flags >>> 0, ...(v.video.undersample !== 1 ? { undersample: v.video.undersample } : {}) } } : {}),
     } as NonNullable<TimelineEvent['native']>,
     ...(retime ?? {}),
   };
@@ -522,12 +581,19 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   }));
   if (v.takes.length > 1) {
     // 0.2.7: the others are takes the event can switch to, each its own media entry.
+    // Where one of them plays backward, each says which way it goes.
+    const ways = v.takes.some((t) => ctx.media.get(t.mediaId)?.subclip?.reverse);
     const takes = v.takes.flatMap((t, i): Take[] => {
       if (i === active) return [];
       const m = ctx.media.get(t.mediaId);
-      if (!m || m.generated || m.subclip) return [];
-      const a = assetFor(ctx, m.path, type);
-      return [{ assetId: a.id, start: v.rate !== 1 ? placeInFile(t.offset, v.rate) : frameAligned(t.offset, rate, near), ...(t.name ? { name: t.name.slice(0, 200) } : {}) }];
+      if (!m || (m.generated && !m.subclip)) return [];
+      const sc = m.subclip;
+      const a = assetFor(ctx, sc?.path ?? m.path, type);
+      // A subclip's take (0.3.4) starts within its range, at the range's end when it is reversed.
+      const place = (u: bigint) => (v.rate !== 1 ? placeInFile(u, v.rate) : frameAligned(u, rate, near));
+      const start = !sc ? place(t.offset) : v.rate !== 1 ? unitsToTicks(sc.reverse ? sc.start + sc.length : sc.start) + (sc.reverse ? -1 : 1) * placeInFile(t.offset, v.rate) : frameAligned(sc.reverse ? sc.start + sc.length - t.offset : sc.start + t.offset, rate, near);
+      const own = subclipFor(ctx, m, type, t.name);
+      return [{ assetId: a.id, start, ...(t.name ? { name: t.name.slice(0, 200) } : {}), ...(sc ? { subclip: true as const } : {}), ...(own ? { clip: clipRef(own) } : {}), ...(ways ? { reverse: !!sc?.reverse } : {}) }];
     }).slice(0, MAX_TAKES);
     if (takes.length) (base as { takes?: Take[] }).takes = takes;
     base.native.takes = v.takes.map((t) => ({ path: ctx.media.get(t.mediaId)?.path ?? `media ${t.mediaId}`, offset: unitsToTicks(t.offset), ...(t.name ? { name: t.name } : {}) }));
@@ -551,12 +617,13 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
     const asset = assetFor(ctx, path, 'audio');
     ctx.uses.set(asset.id, (ctx.uses.get(asset.id) ?? 0) + 1);
     let gain = v.level;
-    if (v.normalize) { gain *= v.normalize; ctx.report.add('normalize', 'implemented', 'processing', 'Normalized events keep their normalize gain', where); }
+    const normalize = v.normalize ? Math.min(MAX_NORMALIZE, v.normalize) : undefined;
+    if (normalize) ctx.report.add('normalize', 'implemented', 'processing', 'Normalized events keep the gain VEGAS measured, as the event\'s Normalize switch', where);
     if (gain > 16) { ctx.report.add('gain-range', 'partial', 'processing', 'Event gains above +24 dB were limited', where); gain = 16; }
     const cents = Math.round((v.audio?.pitch ?? 0) * 100);
-    if (Math.abs(cents) > 2400) ctx.report.add('pitch-range', 'partial', 'processing', 'Pitch changes beyond two octaves were limited', where);
+    if (Math.abs(cents) > MAX_PITCH) ctx.report.add('pitch-range', 'partial', 'processing', 'Pitch changes beyond three octaves were limited', where);
     if (v.audio && Math.abs(v.audio.pitch * 100 - cents) > 1e-6) ctx.report.add('pitch-cents', 'partial', 'processing', 'Pitch changes were rounded to whole cents', where);
-    const e: AudioEvent = { ...base, type: 'audio', source: { kind: 'media', assetId: asset.id }, gain, pitch: Math.max(-2400, Math.min(2400, cents)) };
+    const e: AudioEvent = { ...base, type: 'audio', source: { kind: 'media', assetId: asset.id }, gain, ...(normalize ? { normalize } : {}), pitch: Math.max(MIN_PITCH, Math.min(MAX_PITCH, cents)) };
     if (fin) { e.fadeIn = fin; e.fadeInCurve = fadeIn(v.curves[0]); }
     if (fout) { e.fadeOut = fout; e.fadeOutCurve = fadeOutAudio(v.curves[1]); }
     if ((fin && v.curves[0] === 4) || (fout && v.curves[1] === 4)) ctx.report.add('fade-smooth-audio', 'partial', 'processing', 'Smooth audio fades use SandBox\'s S curve (VEGAS: constant-power sine)', where);
@@ -669,6 +736,10 @@ function mapEvent(ctx: Context, v: VegEvent, type: 'video' | 'audio', trackIndex
   const e: VideoEvent = { ...base, type: 'video', source, panCrop, effects, opacity: Math.max(0, Math.min(1, v.level)) };
   if (velocity) e.velocity = velocity;
   if (asset && asset.kind !== 'image' && v.video) resampleOf(ctx, e, v.video.flags, where);
+  if (asset && asset.kind !== 'image' && v.video && v.video.undersample < 1) {
+    e.undersample = v.video.undersample;
+    ctx.report.add('undersample', 'inferred', 'timing', 'Undersample rate: only that share of the source\'s frames is shown, each held until the next (which frames VEGAS picks has not been compared)', where, { native: String(v.video.undersample) });
+  }
   if (panCropIndex) e.panCropIndex = panCropIndex;
   if (fin) { e.fadeIn = fin; e.transition = { kind: 'dissolve', interp: fadeIn(v.curves[0]) as Interp, params: {} }; }
   if (fout) { e.fadeOut = fout; e.transitionOut = { kind: 'dissolve', interp: fadeOutVideo(v.curves[1]), params: {} }; }
@@ -979,14 +1050,22 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
     t.audioFx.forEach((a, i) => {
       const name = audioFxName(a.plugin, a.name);
       const kind = audioFxKind(a.plugin);
+      if (a.unread) {
+        records.push(audioRecord(a, i, undefined, 'unread'));
+        ctx.report.add('track-audio-fx-item-unread', 'unreadable', 'binary', `Audio Track FX ${name}: its record could not be read and is kept as stored`, { track: index }, { native: a.unread });
+        return;
+      }
+      if (a.item?.missing) ctx.report.add('track-audio-fx-short', 'inferred', 'binary', `Audio Track FX ${name}: the file ends its settings ${a.item.missing} byte${a.item.missing === 1 ? '' : 's'} early (as VEGAS wrote them); what is there is used, and nothing is filled in`, { track: index }, { native: `${a.settings.length} of ${a.settings.length + a.item.missing} bytes` });
+      if (a.item?.words.some((w) => w)) ctx.report.add('track-audio-fx-words', 'preserved', 'structure', `Audio Track FX ${name}: numbers whose meaning is not known were kept with it (one of them may be its bypass)`, { track: index }, { native: a.item.words.map((w) => `0x${w.toString(16)}`).join(', ') });
       if (kind && !EVENT_ONLY_AUDIO_FX.includes(kind)) {
         const notes: MapNote[] = [];
         const fx = mapAudioFx(a.plugin, a.settings, a.bypass, notes);
         if (fx) {
           mappedFx.push(fx);
-          records.push(audioRecord(a, i, fx.id, readingOf(notes)));
+          records.push(audioRecord(a, i, fx.id, readingOf(notes, !!a.item?.missing)));
           noteAll(ctx, notes, { track: index });
           if (neutralEffect(fx)) ctx.report.add('track-audio-fx-neutral', 'implemented', 'processing', `Audio Track FX ${name} at settings that change nothing (VEGAS's defaults): carried over and skipped while neutral`, { track: index }, { native: name });
+          else if (isPitchFx(fx.kind)) ctx.report.add('track-audio-fx-pitched', 'inferred', 'processing', `Audio Track FX ${name}: the track's mixed sound is transposed in its place in the chain${(fx.params as { preserve?: boolean }).preserve ? '' : '; without Preserve duration it is read faster or slower from where each stretch of sound begins (how VEGAS does that on a track is not known)'}`, { track: index }, { native: name });
           else ctx.report.add('track-audio-fx-mapped', 'implemented', 'processing', `Audio Track FX ${name} (SandBox's own processing; VEGAS parity not yet compared)`, { track: index }, { native: name });
           return;
         }
@@ -997,6 +1076,7 @@ function mapTrack(ctx: Context, t: VegTrack, index: number): Track | null {
       else ctx.report.add('track-audio-fx', 'preserved', 'processing', `Audio Track FX ${name}: kept, not processed`, { track: index }, { native: name });
     });
     if (mappedFx.length) track.audioEffects = [...mappedFx, ...(track.audioEffects ?? [])];
+    if (t.audioFxOlder) ctx.report.add('track-audio-fx-older', 'preserved', 'structure', 'The file holds this track\'s Audio Track FX twice, in the form of VEGAS 5 and in the later one: the later one is used', { track: index }, { native: t.audioFxOlder.map((a) => audioFxName(a.plugin, a.name)).join(', ') });
     if (t.audioFxUnread) ctx.report.add('track-audio-fx-unread', 'unreadable', 'binary', 'An Audio Track FX chain could not be read', { track: index });
   }
   const unreadEnvelopes: string[] = [];
@@ -1025,7 +1105,7 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
   const settings = settingsOf(doc, report);
   const ctx: Context = {
     doc, rate: settings.rate, frame: [settings.width, settings.height], report,
-    media: new Map(doc.media.map((m) => [m.id, m])), assets: new Map(), uses: new Map(), sizes: new Map(), groups: new Map(), defaults: new Set(),
+    media: new Map(rangedMedia(doc).map((m) => [m.id, m])), assets: new Map(), uses: new Map(), sizes: new Map(), groups: new Map(), defaults: new Set(), subclips: new Map(),
   };
   for (const ids of doc.groups) {
     if (ids.length < 2) continue;
@@ -1035,6 +1115,25 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
   for (const issue of doc.issues) report.add('read-issue', 'unreadable', 'binary', 'Records that did not fit their layout were left out', undefined, { native: `${issue.where}: ${issue.message}` });
   const tracks: Track[] = [];
   doc.tracks.forEach((t, i) => { const tr = mapTrack(ctx, t, tracks.length); if (tr) tracks.push(tr); else void i; });
+
+  // Subclips no event plays are kept too, in the file's order (0.3.4).
+  let ranged = 0;
+  for (const m of ctx.media.values()) {
+    if (!m.subclip) continue;
+    if (!ctx.subclips.has(m.id)) subclipFor(ctx, m, AUDIO_EXT.has(extension(m.subclip.path)) ? 'audio' : 'video');
+    if (ctx.subclips.has(m.id)) ranged++;
+    else report.add('subclip-unranged', 'preserved', 'media', 'Subclip entries whose range could not be read are not in Project Media; their events play what they read', undefined, { native: m.path });
+  }
+  const subclips = doc.media.flatMap((m) => ctx.subclips.get(m.id) ?? []);
+  const named = new Set<string>();
+  for (const s of subclips) {
+    const base = (s.name || `${fileName(doc.media.find((m) => ctx.subclips.get(m.id) === s)!.subclip!.path)} subclip`).slice(0, 190);
+    let name = base;
+    for (let n = 2; named.has(name); n++) name = `${base} (${n})`;
+    named.add(name);
+    s.name = name;
+  }
+  if (ranged) report.add('subclips', 'implemented', 'media', 'Subclips are in Project Media, each with its own range and direction, also the ones no event plays (read from the subclip\'s media path)', undefined, { native: `${ranged} subclip${ranged === 1 ? '' : 's'}` });
 
   // Each asset's picture size is what its Pan/Crop records were made in (else the frame), and its
   // duration what its events read; both are replaced by the file's own when it is located.
@@ -1056,6 +1155,20 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
       a.duration = Math.max(a.duration, reach);
     }
   }
+  // An event longer than its subclip repeats it in VEGAS (0.3.4), unless its own Loop switch is off. Which bit that is in the
+  // file is not known, so what VEGAS does by itself is taken. Up to a frame over is how an event ends on a frame.
+  let repeats = 0;
+  const most = longestFrame(settings.rate);
+  for (const t of tracks) for (const e of t.events) {
+    const own = clipEnds(e);
+    if (!own) continue;
+    const [lo, hi] = sourceRange(e);
+    if (Math.max(own[0] - lo, hi - own[1]) <= most * (e.rate ?? 1)) continue;
+    e.loop = true;
+    repeats++;
+  }
+  if (repeats) report.add('subclip-repeats', 'inferred', 'timing', 'Events longer than their subclip repeat it, as VEGAS does unless the event\'s Loop switch is off; the file\'s switch is not read, so turn Loop off in the event\'s Switches where the picture should stand still and the sound end instead', undefined, { native: `${repeats} event${repeats === 1 ? '' : 's'}` });
+  for (const s of subclips) if (assets[s.assetId]) assets[s.assetId].duration = Math.max(assets[s.assetId].duration, s.start + s.length);
   // Pan/Crop references: an event's keys are in its native media size; record it where it differs from the
   // asset's. Events without a native Pan/Crop show the whole media: VEGAS's default box, made in the asset's size.
   for (const t of tracks) {
@@ -1098,6 +1211,7 @@ export function importVeg(doc: VegDocument, file: string): { project: Project; r
   }).sort((a, b) => a.time - b.time);
   const project: Project = { settings, assets, tracks: normalizeCompositing(tracks) };
   if (markers.length) project.markers = markers;
+  if (subclips.length) project.subclips = subclips;
   const outputRecords: NativeRecord[] = [];
   for (const m of doc.markers) {
     if (!m.region) continue;

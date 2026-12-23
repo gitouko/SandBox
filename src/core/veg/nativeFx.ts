@@ -21,7 +21,7 @@
 import type { Interp, NativeRecord } from '../model.ts';
 import type { Ticks } from '../time.ts';
 import { createEffect, EFFECT_INFO, type Effect, type EffectKind } from '../effects.ts';
-import { createAudioEffect, type AudioEffect } from '../audioEffects.ts';
+import { AUDIO_EFFECT_INFO, createAudioEffect, type AudioEffect } from '../audioEffects.ts';
 import { sanitizeCurve, type Channels, type CurveDef, type ParamKey, type ParamValue, type Params } from '../params.ts';
 import { decodeColorCurves, fromBase64 } from './colorCurves.ts';
 import { componentById } from '../components.ts';
@@ -517,13 +517,21 @@ export function audioFxKind(plugin: string): AudioEffect['kind'] | null {
 export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean, notes: MapNote[]): AudioEffect | null {
   const kind = audioFxKind(plugin);
   if (!kind || settings.length < 16 + 4) return null;
+  // A number past the end of its control is held there, and said so (0.3.4): never changed without a word.
+  const make = (k: AudioEffect['kind'], params: Partial<Params>): AudioEffect => {
+    const e = createAudioEffect(k, params);
+    const info = AUDIO_EFFECT_INFO[k];
+    const beyond = info.params.flatMap((d) => (d.type === 'number' && typeof params[d.id] === 'number' && params[d.id] !== (e.params as Params)[d.id] ? [`${d.label} ${params[d.id]}`] : []));
+    if (beyond.length) notes.push({ code: 'audio-range', status: 'partial', title: `${info.name}: a value beyond its control's range is used at the range's end`, native: beyond.join(', ') });
+    return e;
+  };
   if (isAudio026(kind) && kind !== 'pitch-shift-2') {
     const read = readAudio026(plugin, settings);
     if (!read) return null;
     const name = AUDIO_INFO_026[kind].name;
     notes.push({ code: 'audio-layout', status: 'inferred', title: `${name}: its settings are read by BananaV's layout, which no project here has exercised`, native: name });
     if (read.synced) notes.push({ code: 'tempo-sync', status: 'inferred', title: `${name} synced to the tempo: the notes are carried over and follow this project's tempo (VEGAS's project tempo is not read from the file yet)`, native: name });
-    const e = createAudioEffect(kind, read.params);
+    const e = make(kind, read.params);
     e.bypass = bypass || read.bypass;
     return e;
   }
@@ -548,7 +556,7 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     // Attack (ms), release (ms), threshold (tenths of dB), the plug-in's own bypass word (BananaV's layout; the corpus holds VEGAS's defaults).
     const [attack, release, thr] = [r(0), r(1), r(2)];
     if (attack === undefined || release === undefined || thr === undefined) return null;
-    fx = createAudioEffect(kind, { threshold: thr / 10, attack, release });
+    fx = make(kind, { threshold: thr / 10, attack, release });
     // Every record ends with a −1 word; the bypass word exists only before it (not in VEGAS 8's shorter record).
     if (words >= 5 && (r(3) ?? 0) !== 0) fx.bypass = true;
   } else if (kind === 'track-compressor') {
@@ -556,7 +564,7 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     const v = [0, 1, 2, 3, 4, 5].map(f32);
     if (v.some((x) => x === undefined || !Number.isFinite(x))) return null;
     const [input, output, threshold, ratio, attack, release] = v as number[];
-    fx = createAudioEffect(kind, { input, output, threshold, ratio, attack, release, autoGain: (r(6) ?? 1) !== 0, smooth: (r(7) ?? 0) !== 0 });
+    fx = make(kind, { input, output, threshold, ratio, attack, release, autoGain: (r(6) ?? 1) !== 0, smooth: (r(7) ?? 0) !== 0 });
   } else if (kind === 'track-eq') {
     // Per band (words 0–3 gain ×10, 4–7 bandwidth ×10, 8–11 frequency, 12–15 mode + 1, 16–19 rolloff + 1, 20–23 on), bypass at word 25.
     if (words < 24) return null;
@@ -571,7 +579,7 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
       params[`b${n}rolloff`] = ['6', '12', '18', '24'][r(16 + b)! - 1] ?? '12';
       params[`b${n}on`] = r(20 + b)! !== 0;
     }
-    fx = createAudioEffect(kind, params);
+    fx = make(kind, params);
     if (words >= 27 && (r(25) ?? 0) !== 0) fx.bypass = true;
     if (words < 27 && params.b1on !== undefined) notes.push({ code: 'track-eq-legacy', status: 'inferred', title: 'Track EQ from an older record layout (VEGAS 8): its rolloff words read as in later releases (inferred)', native: 'Track EQ' });
     if (words >= 32 && [26, 27, 28, 29, 30, 31].some((i) => r(i) === 0)) notes.push({ code: 'track-eq-channels', status: 'partial', title: 'Track EQ channel switches are not applied (every channel is processed)', native: 'Track EQ' });
@@ -579,21 +587,21 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     // Dry, reverb and early out (tenths of dB), mode, early style, decay (tenths of s), pre-delay (ms),
     // bass cut on and its frequency, high cut on and its frequency; the plug-in's bypass word (11).
     if (words < 11) return null;
-    fx = createAudioEffect(kind, {
+    fx = make(kind, {
       dry: r(0)! / 10, wet: r(1)! / 10, early: r(2)! / 10, mode: String(r(3)), style: String(r(4)), decay: r(5)! / 10, predelay: r(6)!,
       bassCut: r(7) !== 0, bassFreq: r(8)!, highCut: r(9) !== 0, highFreq: r(10)!,
     });
     if ((r(11) ?? 0) > 0) fx.bypass = true;
   } else if (kind === 'smooth-enhance') {
     if (words < 1) return null;
-    fx = createAudioEffect(kind, { operation: r(0)! });
+    fx = make(kind, { operation: r(0)! });
     if (words >= 3 && (r(1) ?? 0) > 0) fx.bypass = true;
   } else if (kind === 'chorus-2') {
     // Input, dry, chorus out (tenths of dB), size, feedback (%), invert, delay (tenths of ms), rate (mHz),
     // depth (%), attenuate, its frequency, invert feedback, bypass word, then tempo sync's period,
     // multiplier (thousandths) and switch.
     if (words < 12) return null;
-    fx = createAudioEffect(kind, {
+    fx = make(kind, {
       input: r(0)! / 10, dry: r(1)! / 10, wet: r(2)! / 10, size: r(3)!, feedback: r(4)! / 100, invert: r(5) !== 0, delay: r(6)! / 10,
       rate: r(7)! / 1000, depth: r(8)! / 100, attenuate: r(9) !== 0, cutoff: r(10)!, invertFeedback: r(11) !== 0,
     });
@@ -606,7 +614,7 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     const n = Math.min(32, Math.max(0, r(8)!));
     const graph: number[] = [];
     for (let k = 0; k < n; k++) { const x = r(9 + 2 * k); const y = r(10 + 2 * k); if (x === undefined || y === undefined) break; graph.push(x, y); }
-    fx = createAudioEffect(kind, {
+    fx = make(kind, {
       lowFreq: r(0)!, lowPass: r(1) !== 0, pan: r(2)! / 100, blend: r(3) !== 0, amplitude: r(4)! / 10, frequency: r(5)! / 1000, wet: r(6)! / 10, dry: r(7)! / 10, ...(graph.length >= 4 ? { graph } : {}),
     });
     if ((r(73) ?? 0) > 0) fx.bypass = true;
@@ -614,20 +622,20 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
   } else if (kind === 'simple-delay') {
     // Multiple, time (ms), decay (tenths of s), delay out, dry out (tenths of dB), bypass, then the time's and the decay's tempo sync.
     if (words < 5) return null;
-    fx = createAudioEffect(kind, { multiple: r(0) !== 0, time: r(1)! / 1000, decay: r(2)! / 10, wet: r(3)! / 10, dry: r(4)! / 10 });
+    fx = make(kind, { multiple: r(0) !== 0, time: r(1)! / 1000, decay: r(2)! / 10, wet: r(3)! / 10, dry: r(4)! / 10 });
     if ((r(5) ?? 0) > 0) fx.bypass = true;
     sync(fx, '', 6, 7, 8, 'Simple Delay');
     sync(fx, 'decay', 9, 10, 11, 'Simple Delay');
   } else if (kind === 'parametric-eq') {
     // Style, frequency (Hz), width (tenths of octaves), amount and output (tenths of dB), accuracy.
     if (words < 5) return null;
-    fx = createAudioEffect(kind, {
+    fx = make(kind, {
       style: PEQ_STYLES[r(0)!]?.[0] ?? 'band', frequency: r(1)!, width: r(2)! / 10, amount: r(3)! / 10, output: r(4)! / 10, accuracy: PEQ_ACCURACY[r(5) ?? 1]?.[0] ?? 'medium',
     });
   } else if (kind === 'gapper-snipper') {
     // Frequency and length (ten-thousandths of Hz and s), fade (%), effect (0 inserts, 1 cuts).
     if (words < 4) return null;
-    fx = createAudioEffect(kind, { frequency: r(0)! / 10000, length: r(1)! / 10000, fade: r(2)!, effect: r(3) === 1 ? 'snipper' : 'gapper' });
+    fx = make(kind, { frequency: r(0)! / 10000, length: r(1)! / 10000, fade: r(2)!, effect: r(3) === 1 ? 'snipper' : 'gapper' });
   } else if (kind === 'vibrato') {
     // Blend edges, semitones (hundredths), frequency (mHz), output (tenths of dB), the wave's point
     // count and its points (position 0–1000, speed −100–100); the bypass word at byte 276.
@@ -635,29 +643,29 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     const n = Math.min(32, Math.max(0, r(4)!));
     const graph: number[] = [];
     for (let k = 0; k < n; k++) { const x = r(5 + 2 * k); const y = r(6 + 2 * k); if (x === undefined || y === undefined) break; graph.push(x, y); }
-    fx = createAudioEffect(kind, { blend: r(0) !== 0, semitones: r(1)! / 100, frequency: r(2)! / 1000, output: r(3)! / 10, ...(graph.length >= 4 ? { graph } : {}) });
+    fx = make(kind, { blend: r(0) !== 0, semitones: r(1)! / 100, frequency: r(2)! / 1000, output: r(3)! / 10, ...(graph.length >= 4 ? { graph } : {}) });
     if ((r(69) ?? 0) > 0) fx.bypass = true;
   } else if (kind === 'express-delay') {
     // Mix (thousandths), delay (tenths of ms), decay (thousandths).
     if (words < 3) return null;
-    fx = createAudioEffect(kind, { mix: r(0)! / 1000, delay: r(1)! / 10, decay: r(2)! / 1000 });
+    fx = make(kind, { mix: r(0)! / 1000, delay: r(1)! / 10, decay: r(2)! / 1000 });
   } else if (kind === 'express-chorus-2') {
     // Size, rate (mHz), depth (%), mix (thousandths).
     if (words < 4) return null;
-    fx = createAudioEffect(kind, { size: r(0)!, rate: r(1)! / 1000, depth: r(2)! / 100, mix: r(3)! / 1000 });
+    fx = make(kind, { size: r(0)!, rate: r(1)! / 1000, depth: r(2)! / 100, mix: r(3)! / 1000 });
   } else if (kind === 'express-flange-2') {
     // Effect (0 flange, 2 wah-wah), rate (mHz, word 3), depth (%, word 4), mix (thousandths, word 7).
     if (words < 8) return null;
-    fx = createAudioEffect(kind, { effect: r(0)! / 2 >= 0.5 ? 'wah' : 'flange', rate: r(3)! / 1000, depth: r(4)! / 100, mix: r(7)! / 1000 });
+    fx = make(kind, { effect: r(0)! / 2 >= 0.5 ? 'wah' : 'flange', rate: r(3)! / 1000, depth: r(4)! / 100, mix: r(7)! / 1000 });
   } else if (kind === 'express-distortion-2') {
     const [d, s, h, m] = [r(0), r(1), r(2), r(3)];
     if (d === undefined || s === undefined || h === undefined || m === undefined) return null;
-    fx = createAudioEffect(kind, { distortion: d / 1000, slew: s / 1000, hard: h !== 0, mix: m / 1000 });
+    fx = make(kind, { distortion: d / 1000, slew: s / 1000, hard: h !== 0, mix: m / 1000 });
   } else if (kind === 'pitch-shift-2') {
     const [semi, cents, acc, preserve, mode] = [r(0), r(1), r(2), r(3), r(4)];
     if (semi === undefined || cents === undefined) return null;
     const anti = r(8);
-    fx = createAudioEffect(kind, { semitones: semi, cents, accuracy: acc ?? 2, preserve: !!preserve, mode: `a${String(Math.min(19, Math.max(1, (mode ?? 0) + 1))).padStart(2, '0')}`, antiAlias: !!anti });
+    fx = make(kind, { semitones: semi, cents, accuracy: acc ?? 2, preserve: !!preserve, mode: `a${String(Math.min(19, Math.max(1, (mode ?? 0) + 1))).padStart(2, '0')}`, antiAlias: !!anti });
     if (preserve && (semi || cents)) notes.push({ code: 'pitch-preserve-method', status: 'inferred', title: 'Pitch Shift with Preserve duration is put together from pieces as long as VEGAS\'s stretch mode takes (measured for mode A19); which places VEGAS joins at is not known', native: 'Pitch Shift' });
   } else {
     // Distortion: low-pass on, its frequency, dry and wet (tenths of dB), slew on, slew amount;
@@ -677,7 +685,7 @@ export function mapAudioFx(plugin: string, settings: Uint8Array, bypass: boolean
     const neg = half(73);
     const [lp, freq, dry, wet, slew, amount] = [r(0), r(1), r(2), r(3), r(4), r(5)];
     if (dry === undefined || wet === undefined || !pos) return null;
-    fx = createAudioEffect(kind, {
+    fx = make(kind, {
       dry: dry / 10, wet: wet / 10, positive: pos, negative: neg ?? pos,
       slew: !!slew, slewAmount: amount ?? 100, lowPass: !!lp, lowFreq: freq ?? 400,
     });

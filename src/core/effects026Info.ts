@@ -133,6 +133,9 @@ const LIKE_VEGAS_LEVELS: ParamDef[] = [
   N('gamma', 'Gamma', 0.45, 5, 3, 'The curve between them: above 1 brighter, below 1 darker, straight near black as VEGAS\'s'),
 ];
 
+/** Settings of the Mesh Warp's own editor, not of its picture. */
+const DRAG_AID = 'It only says how the mesh follows a point you drag; the picture has nothing of it';
+
 export const INFO_026: Record<Kind026, Info024> = {
   'tv-simulator-3': {
     name: 'TV Simulator',
@@ -384,7 +387,7 @@ export const INFO_026: Record<Kind026, Info024> = {
         N('hueCenter', 'Hue center', 0, 360, 1, 'The hue in the middle of the range, in degrees around the vectorscope', { ...HUE, short: 'Center' }),
         N('hueWidth', 'Hue width', 0, 360, 1, 'How wide the range of hues is, in degrees', { ...DEG, short: 'Width' }),
         N('hueSmooth', 'Hue smooth', 0, 180, 1, 'How many degrees beyond the range the pick fades away', { ...DEG, short: 'Smooth' })),
-    ] as ParamDef[]).map((d) => (d.type === 'number' ? { ...d, fixed: true } : d)),
+    ] as ParamDef[]).map((d) => (d.type === 'number' ? { ...d, digitsKept: true } : d)),
     defaults: {
       chrominance: [0, 0], rotateHue: 0, saturation: 1, gamma: 1, gain: 1, offset: 0, alpha: 1, showMask: false, invertMask: false,
       lumaEnable: true, lumaLow: 0, lumaHigh: 255, lumaSmooth: 0, satEnable: true, satLow: 0, satHigh: SATURATION_MAX, satSmooth: 0, hueEnable: true, hueCenter: 180, hueWidth: 360, hueSmooth: 0,
@@ -503,9 +506,9 @@ export const INFO_026: Record<Kind026, Info024> = {
     name: 'Mesh Warp',
     params: [
       { id: 'mesh', label: 'Mesh', type: 'mesh', help: 'Drag a point; the picture follows. Double-click puts a point back' },
-      N('gridX', 'Grid size in X', 1, MESH_MOST, 0, 'Cells across (a change puts the mesh on the new grid)', { fixed: true }), N('gridY', 'Grid size in Y', 1, MESH_MOST, 0, 'Cells down', { fixed: true }),
+      N('gridX', 'Grid size in X', 1, MESH_MOST, 0, 'Cells across (a change puts the mesh on the new grid)', { steps: true }), N('gridY', 'Grid size in Y', 1, MESH_MOST, 0, 'Cells down', { steps: true }),
       BOOL('enable', 'Enable warp effect'),
-      { ...N('elasticity', 'Elasticity', 0, 3, 3, 'How strongly a dragged point pulls the others along (by their distance)'), fixed: true }, { ...BOOL('fixedBorder', 'Fixed border points', 'The border\'s points stay where they are'), fixed: true },
+      { ...N('elasticity', 'Elasticity', 0, 3, 3, 'How strongly a dragged point pulls the others along (by their distance)'), fixed: DRAG_AID }, { ...BOOL('fixedBorder', 'Fixed border points', 'The border\'s points stay where they are'), fixed: DRAG_AID },
     ],
     defaults: { mesh: meshAtRest(8, 8), gridX: 8, gridY: 8, enable: true, elasticity: 0, fixedBorder: false },
   },
@@ -538,7 +541,7 @@ export const INFO_026: Record<Kind026, Info024> = {
     name: 'Flicker Control',
     params: [
       CHOICE('mode', 'Mode', [['reduction', 'Reduction'], ['addition', 'Addition']], 'Take a flicker away by mixing neighbouring frames, or add one'),
-      { ...N('window', 'Analysis window', 0, 8, 0, 'How many frames round each frame are mixed in (Reduction). VEGAS allows 60; each one is read and drawn again here'), fixed: true },
+      N('window', 'Analysis window', 0, 8, 0, 'How many frames round each frame are mixed in (Reduction). VEGAS allows 60; each one is read and drawn again here', { steps: true } as Partial<ParamDef>),
       N('sensitivity', 'Sensitivity', 0, 1, 3, 'Reduction: how much the frames round it count. Addition: how strong the flicker is'),
       N('frequency', 'Flicker frequency', 0, 120, 3, 'Addition: how many times a second the light pulses; 1 and below a random flicker', { unit: 'Hz' } as Partial<ParamDef>),
       CHOICE('type', 'Type', ALL_TONES, 'The tones it works on'), BOOL('mask', 'Show mask only', 'How much it changed: white a fifth of the range or more'),
@@ -612,6 +615,27 @@ export function linked026(kind: string, before: Params, patch: Params): Params {
     return { ...patch, gridX: nx, gridY: ny, mesh: remesh(before.mesh as number[], num(before.gridX, 8), num(before.gridY, 8), nx, ny) };
   }
   return patch;
+}
+
+/**
+ * A mesh on a grid of nx × ny cells: itself where it has that many points, else read off its own grid,
+ * which is the one of its number of points whose shape at rest it is nearest to (0.3.4: a grid with
+ * keyframes of its own).
+ */
+export function fitMesh(mesh: readonly number[], nx: number, ny: number): readonly number[] {
+  const points = mesh.length / 2;
+  if (points === (nx + 1) * (ny + 1)) return mesh;
+  let best: [number, number] | null = null;
+  let least = Infinity;
+  for (let a = 1; a < points; a++) {
+    if (points % (a + 1)) continue;
+    const b = points / (a + 1) - 1;
+    if (b < 1) continue;
+    const rest = meshAtRest(a, b);
+    const off = rest.reduce((s, v, i) => s + (v - mesh[i]) ** 2, 0);
+    if (off < least) { least = off; best = [a, b]; }
+  }
+  return best ? remesh(mesh, best[0], best[1], nx, ny) : mesh;
 }
 
 /** A mesh of nx × ny cells read off another: each new point where the old mesh puts it. */

@@ -25,15 +25,17 @@ export const isAudio026 = (k: string): k is AudioKind026 => (AUDIO_KINDS_026 as 
 /** Those that change how long the sound is: Audio Event FX only. */
 export const STRETCHES_026: readonly AudioKind026[] = ['time-stretch', 'express-time-stretch', 'pitch-shift-2'];
 
-type O = { step?: number; digits?: number; fixed?: boolean; group?: string };
+/** Settings of VEGAS's plug-ins that SandBox keeps and its own processing has no use for. */
+export const KEPT_FOR_VEGAS = 'It is kept for VEGAS projects and changes nothing in SandBox, animated or not';
+type O = { step?: number; digits?: number; fixed?: string; group?: string };
 const num = (id: string, label: string, min: number, max: number, unit: string, help: string, o: O = {}): ParamDef =>
-  ({ id, label, type: 'number', min, max, step: o.step ?? (max - min > 400 ? 1 : 0.1), digits: o.digits ?? (max - min > 400 ? 0 : 1), ...(unit ? { unit } : {}), ...(help ? { help } : {}), ...(o.fixed ? { fixed: true } : {}), ...(o.group ? { group: o.group } : {}) }) as ParamDef;
+  ({ id, label, type: 'number', min, max, step: o.step ?? (max - min > 400 ? 1 : 0.1), digits: o.digits ?? (max - min > 400 ? 0 : 1), ...(unit ? { unit } : {}), ...(help ? { help } : {}), ...(o.fixed ? { fixed: o.fixed } : {}), ...(o.group ? { group: o.group } : {}) }) as ParamDef;
 const db = (id: string, label: string, min: number, max: number, help: string, o: O = {}): ParamDef => num(id, label, min, max, 'dB', help, { step: 0.1, digits: 1, ...o });
 const pct = (id: string, label: string, help: string, o: O & { min?: number; max?: number } = {}): ParamDef =>
   ({ id, label, type: 'number', min: o.min ?? 0, max: o.max ?? 1, step: 0.001, digits: o.digits ?? 1, unit: '%', scale: 100, help, ...(o.group ? { group: o.group } : {}) }) as ParamDef;
-const bool = (id: string, label: string, help = '', o: O = {}): ParamDef => ({ id, label, type: 'bool', ...(help ? { help } : {}), ...(o.fixed ? { fixed: true } : {}), ...(o.group ? { group: o.group } : {}) }) as ParamDef;
+const bool = (id: string, label: string, help = '', o: O = {}): ParamDef => ({ id, label, type: 'bool', ...(help ? { help } : {}), ...(o.fixed ? { fixed: o.fixed } : {}), ...(o.group ? { group: o.group } : {}) }) as ParamDef;
 const choice = (id: string, label: string, options: readonly (readonly [string, string])[], help: string, o: O = {}): ParamDef =>
-  ({ id, label, type: 'choice', fixed: true, options: options.map(([value, text]) => ({ value, label: text })), help, ...(o.group ? { group: o.group } : {}) }) as ParamDef;
+  ({ id, label, type: 'choice', options: options.map(([value, text]) => ({ value, label: text })), help, ...(o.group ? { group: o.group } : {}) }) as ParamDef;
 const hz = (id: string, label: string, min: number, max: number, help: string, o: O = {}): ParamDef => num(id, label, min, max, 'Hz', help, { step: max > 100 ? 1 : 0.01, digits: max > 100 ? 0 : 2, ...o });
 const ms = (id: string, label: string, min: number, max: number, help: string, o: O = {}): ParamDef => num(id, label, min, max, 'ms', help, { step: max > 1000 ? 1 : 0.1, digits: max > 1000 ? 0 : 1, ...o });
 
@@ -65,9 +67,9 @@ export const EXPRESS_BANDS = [28, 56, 113, 225, 450, 900, 1800, 3600, 7200, 1500
 export const TAPS_026 = 8;
 
 /** Graphic Dynamics' curve: level in to level out. */
-export const DYNAMICS_CURVE: CurveDef = { id: 'curve', label: 'Graph', type: 'curve', fixed: true, stride: 2, x: [-84, 0], y: [-84, 0], minPoints: 2, maxPoints: 16, pinned: true, xUnit: 'dB in', yUnit: 'dB out', digits: 1, help: 'What each level comes out as; the diagonal changes nothing, the bottom is silence' };
+export const DYNAMICS_CURVE: CurveDef = { id: 'curve', label: 'Graph', type: 'curve', stride: 2, x: [-84, 0], y: [-84, 0], minPoints: 2, maxPoints: 16, pinned: true, xUnit: 'dB in', yUnit: 'dB out', digits: 1, help: 'What each level comes out as; the diagonal changes nothing, the bottom is silence' };
 /** Graphic EQ's curve: gain by frequency, on octaves. */
-export const EQ_CURVE: CurveDef = { id: 'curve', label: 'Graph', type: 'curve', fixed: true, stride: 2, x: [20, 20000], y: [-60, 24], minPoints: 2, maxPoints: 32, pinned: true, log: true, xUnit: 'Hz', yUnit: 'dB', digits: 1, help: 'The gain at each frequency, straight between the points along the octaves; the bottom removes it' };
+export const EQ_CURVE: CurveDef = { id: 'curve', label: 'Graph', type: 'curve', stride: 2, x: [20, 20000], y: [-60, 24], minPoints: 2, maxPoints: 32, pinned: true, log: true, xUnit: 'Hz', yUnit: 'dB', digits: 1, help: 'The gain at each frequency, straight between the points along the octaves; the bottom removes it' };
 
 const accuracy = choice('accuracy', 'Accuracy', ACCURACIES, 'How finely the curve is followed: low frequencies need High');
 const gateOf = (label: boolean): ParamDef[] => [
@@ -84,7 +86,7 @@ const sideChain = (): ParamDef[] => [
 ];
 const stretchDefs = (): ParamDef[] => [
   choice('mode', 'Mode', STRETCH_MODES_026.map(([v, l]) => [v, l] as const), 'How long the pieces are that the sound is put together from: long ones for music, short ones for speech and drums'),
-  num('length', 'Final length', 50, 500, '%', 'The sound\'s new length; the event keeps its own (a longer sound is cut at its end, a shorter one is followed by silence)', { step: 0.1, digits: 1, fixed: true }),
+  num('length', 'Final length', 50, 500, '%', 'The sound\'s new length; the event keeps its own (a longer sound is cut at its end, a shorter one is followed by silence)', { step: 0.1, digits: 1 }),
 ];
 
 const n4 = [1, 2, 3, 4];
@@ -138,9 +140,9 @@ const defs: Record<AudioKind026, Omit<AudioInfo026, 'defaults' | 'order'> & { or
   'wave-hammer': {
     name: 'Wave Hammer Surround', category: 'Dynamics', description: `A compressor followed by a volume maximizer that looks ahead, each with its own bypass. SandBox's sound is stereo: the center, surround and LFE switches of VEGAS's are not shown. ${BY}`,
     params: [bool('bypass', 'Bypass compressor', '', { group: 'Compressor' }), db('threshold', 'Threshold', -60, 0, 'Levels above this are compressed', { group: 'Compressor' }), num('ratio', 'Ratio (x:1)', 1, 50, '', 'At 50 it is a limiter', { step: 0.1, digits: 1, group: 'Compressor' }), db('output', 'Output gain', -30, 30, 'Level after the compressor', { group: 'Compressor' }),
-      choice('scan', 'Scan mode', SCANS, 'What the compressor follows: the peaks or the power', { group: 'Compressor' }), bool('autoGain', 'Auto gain compensate', 'Gives back most of what the compressor takes', { group: 'Compressor' }), bool('lookAhead', 'Use longer look-ahead', '5 ms instead of 1.5 ms', { group: 'Compressor', fixed: true }), bool('smooth', 'Smooth saturation', 'Rounds peaks off just below full scale', { group: 'Compressor' }),
+      choice('scan', 'Scan mode', SCANS, 'What the compressor follows: the peaks or the power', { group: 'Compressor' }), bool('autoGain', 'Auto gain compensate', 'Gives back most of what the compressor takes', { group: 'Compressor' }), bool('lookAhead', 'Use longer look-ahead', '5 ms instead of 1.5 ms', { group: 'Compressor' }), bool('smooth', 'Smooth saturation', 'Rounds peaks off just below full scale', { group: 'Compressor' }),
       ms('attack', 'Attack time', 0, 500, 'How fast it follows rising sound', { group: 'Compressor' }), ms('release', 'Release time', 0, 1000, 'How fast it follows falling sound', { group: 'Compressor', step: 0.1, digits: 1 }), num('smart', 'Smart release', 0, 100, '', 'Lets go sooner after short bursts', { step: 1, digits: 0, group: 'Compressor' }),
-      bool('maxBypass', 'Bypass volume maximizer', '', { group: 'Volume maximizer' }), db('maxThreshold', 'Maximizer threshold', -60, 0, 'Peaks are held under this, then raised to the output level', { group: 'Volume maximizer' }), db('maxOutput', 'Output level', -30, 0, 'The highest level of the result', { group: 'Volume maximizer' }), bool('maxLookAhead', 'Maximizer longer look-ahead', '5 ms instead of 1.5 ms', { group: 'Volume maximizer', fixed: true }), ms('maxRelease', 'Maximizer release time', 0, 1000, 'How fast it lets go', { group: 'Volume maximizer', step: 0.1, digits: 1 }),
+      bool('maxBypass', 'Bypass volume maximizer', '', { group: 'Volume maximizer' }), db('maxThreshold', 'Maximizer threshold', -60, 0, 'Peaks are held under this, then raised to the output level', { group: 'Volume maximizer' }), db('maxOutput', 'Output level', -30, 0, 'The highest level of the result', { group: 'Volume maximizer' }), bool('maxLookAhead', 'Maximizer longer look-ahead', '5 ms instead of 1.5 ms', { group: 'Volume maximizer' }), ms('maxRelease', 'Maximizer release time', 0, 1000, 'How fast it lets go', { group: 'Volume maximizer', step: 0.1, digits: 1 }),
       bool('controlL', 'Control: left', 'The left side steers it', { group: 'Channels' }), bool('controlR', 'Control: right', 'The right side steers it', { group: 'Channels' }), bool('affectL', 'Affect: left', 'It works on the left side', { group: 'Channels' }), bool('affectR', 'Affect: right', 'It works on the right side', { group: 'Channels' })],
     // VEGAS's twelve channel switches, of which a stereo sound has four.
     order: ['bypass', 'threshold', 'ratio', 'output', 'scan', 'autoGain', 'lookAhead', 'smooth', 'attack', 'release', 'smart', 'maxBypass', 'maxThreshold', 'maxOutput', 'maxLookAhead', 'maxRelease', 'controlL', 'controlR', '', '', '', '', 'affectL', 'affectR', '', '', '', ''],
@@ -178,7 +180,7 @@ const defs: Record<AudioKind026, Omit<AudioInfo026, 'defaults' | 'order'> & { or
   'studio-gate': {
     name: 'Studio Gate', category: 'Dynamics', description: `Lowers the sound by a range while it is below the threshold, held open a while, steered by a filtered copy of itself and looking a little ahead. ${BY}`,
     params: [...inOut(), db('threshold', 'Threshold', -90, 0, 'Sound below this is lowered'), db('range', 'Range', 0, 90, 'By how much; 90 dB is silence'), ms('attack', 'Attack', 0.05, 100, 'How fast it opens', { step: 0.01, digits: 2 }), ms('release', 'Release', 10, 2500, 'How fast it closes'), choice('hold', 'Hold', HOLDS, 'How long it stays open: 10, 50 or 150 ms'), bool('softKnee', 'Soft knee', 'Lowers it gradually over 12 dB below the threshold'),
-      ms('lookAhead', 'Look ahead', 0, 5, 'How early it sees the sound, so a note\'s start is not cut', { step: 0.01, digits: 2, fixed: true }), ...sideChain(), hz('highPass', 'Input high-pass', 0, 500, 'Removes what lies below from the sound itself; 0 is off')],
+      ms('lookAhead', 'Look ahead', 0, 5, 'How early it sees the sound, so a note\'s start is not cut', { step: 0.01, digits: 2 }), ...sideChain(), hz('highPass', 'Input high-pass', 0, 500, 'Removes what lies below from the sound itself; 0 is off')],
   },
   deesser: {
     name: 'DeEsser', category: 'Dynamics', description: `Turns a band of hissing "s" sounds down while it stands out from the rest. ${BY}`,
@@ -186,7 +188,7 @@ const defs: Record<AudioKind026, Omit<AudioInfo026, 'defaults' | 'order'> & { or
   },
   'studio-limiter': {
     name: 'Studio Limiter', category: 'Dynamics', description: `Holds the sound under its threshold, looking ahead, brings it back up, then pushes it into a clipper. ${BY}`,
-    params: [db('input', 'Input', -24, 24, 'Level of the sound going in'), db('output', 'Output', -24, 0, 'The highest level of the result'), db('threshold', 'Threshold', -30, 0, 'The sound is held under this'), ms('release', 'Release', 1, 1000, 'How fast it lets go', { step: 0.1, digits: 1 }), db('clipGain', 'Clip gain', -12, 12, 'How hard the clipper is driven'), ms('attack', 'Attack', 1, 100, 'How far it looks ahead', { group: 'Tweak', fixed: true }),
+    params: [db('input', 'Input', -24, 24, 'Level of the sound going in'), db('output', 'Output', -24, 0, 'The highest level of the result'), db('threshold', 'Threshold', -30, 0, 'The sound is held under this'), ms('release', 'Release', 1, 1000, 'How fast it lets go', { step: 0.1, digits: 1 }), db('clipGain', 'Clip gain', -12, 12, 'How hard the clipper is driven'), ms('attack', 'Attack', 1, 100, 'How far it looks ahead', { group: 'Tweak' }),
       pct('adaptive', 'Adaptive release', 'Lets go more slowly after long, hard passages', { group: 'Tweak', digits: 0 }), pct('peakRms', 'Peak vs. RMS', 'What it follows: 0 % the peaks, 100 % the power', { group: 'Tweak', digits: 0 }), bool('makeup', 'Auto makeup', 'Raises the threshold back to full scale', { group: 'Tweak' }), hz('lowCut', 'Input low cut', 0, 100, 'Removes what lies below from the sound; 0 is off', { group: 'Tweak', step: 1, digits: 0 }), hz('sideLowCut', 'Side chain low cut', 0, 500, 'Removes it from what steers the limiter; 0 is off', { group: 'Tweak' }), pct('shape', 'Clip shape', '0 % a soft curve, 100 % hard', { group: 'Tweak', digits: 0 })],
   },
   'tremolo-pan': {
@@ -222,15 +224,15 @@ const defs: Record<AudioKind026, Omit<AudioInfo026, 'defaults' | 'order'> & { or
   },
   'stereo-delay': {
     name: 'Stereo Delay', category: 'Ambience', description: `A delay for each side, in milliseconds or notes of the project's tempo: digital, analog (darker, rounded off) or a bucket-brigade line with its own band, squeeze, drift and noise. ${BY}`,
-    params: [choice('mode', 'Mode', DELAYS, 'What kind of line'), ...shares(), ms('left', 'Delay left', 13.9, 4108, 'The time between the left echoes', { step: 1, digits: 1 }), ms('right', 'Delay right', 13.9, 4108, 'The time between the right echoes', { step: 1, digits: 1 }), bool('sync', 'Tempo sync', 'Takes both times from the project\'s tempo (Project Properties, Ruler)', { fixed: true }),
+    params: [choice('mode', 'Mode', DELAYS, 'What kind of line'), ...shares(), ms('left', 'Delay left', 13.9, 4108, 'The time between the left echoes', { step: 1, digits: 1 }), ms('right', 'Delay right', 13.9, 4108, 'The time between the right echoes', { step: 1, digits: 1 }), bool('sync', 'Tempo sync', 'Takes both times from the project\'s tempo (Project Properties, Ruler)'),
       ...(['left', 'right'] as const).map((s) => choice(`${s}Note`, `${s[0].toUpperCase()}${s.slice(1)} note`, NOTES.slice(0, 18).map((n) => [n.id, n.label] as const), 'Used while synced')),
       pct('feedback', 'Feedback', 'How much of each echo comes again', { digits: 0 }), pct('damping', 'Damping', 'How fast the highs fade', { digits: 0 }), hz('lowCut', 'Feedback low cut', 10, 1000, 'Removes what lies below from the echoes going round'), pct('mix', 'Mix', 'Share of the echoes', { digits: 0 }),
       num('stages', 'Stages', 1, 4, '', 'More stages make the line darker', { step: 1, digits: 0, group: 'Bucket brigade' }), num('compander', 'Compander', 0, 10, '', 'Squeezes the sound into the line and opens it after', { step: 0.1, digits: 1, group: 'Bucket brigade' }), pct('drift', 'Clock drift', 'How far the line\'s speed wanders', { group: 'Bucket brigade' }), db('noise', 'Noise', -100, -40, 'The line\'s own noise; −100 dB is none', { group: 'Bucket brigade' })],
   },
   'pitch-shift-2': {
-    name: 'Pitch Shift', category: 'Pitch', description: 'VEGAS\'s Pitch Shift plug-in as an Audio Event FX: transposes the sound in the event\'s chain, either like a tape (faster and higher, slower and lower; the event keeps its length) or with Preserve duration, then put together from short pieces as VEGAS\'s stretch mode does (measured on a VEGAS render in mode A19). Separate from the event\'s own pitch (the Pitch entry here and in the event window).',
-    params: [num('semitones', 'Semitones', -50, 50, 'st', '', { step: 1, digits: 0, fixed: true }), num('cents', 'Cents', -100, 100, 'ct', '', { step: 0.1, digits: 1, fixed: true }), num('accuracy', 'Accuracy', 1, 3, '', 'VEGAS\'s interpolation quality (1–3). SandBox always reads the sound with its band-limited filter; the value is kept', { step: 1, digits: 0, fixed: true }),
-      bool('antiAlias', 'Apply an anti-alias filter during pitch shift', 'Raised sound is band-limited either way in SandBox; kept for VEGAS projects', { fixed: true }), bool('preserve', 'Preserve duration', 'On: the sound keeps its length. Off: it plays faster or slower like a tape, shorter or longer than before (the event keeps its length: silence after a shorter sound, the rest of a longer one cut)', { fixed: true }),
+    name: 'Pitch Shift', category: 'Pitch', description: 'VEGAS\'s Pitch Shift plug-in, on an audio event or on a whole audio track: transposes the sound at its place in the chain, either like a tape (faster and higher, slower and lower; the event keeps its length, and on a track each stretch of sound starts from its own beginning) or with Preserve duration, then put together from short pieces as VEGAS\'s stretch mode does (measured on a VEGAS render in mode A19). Separate from the event\'s own pitch (the Pitch entry here and in the event window).',
+    params: [num('semitones', 'Semitones', -50, 50, 'st', '', { step: 1, digits: 0 }), num('cents', 'Cents', -100, 100, 'ct', '', { step: 0.1, digits: 1 }), num('accuracy', 'Accuracy', 1, 3, '', 'VEGAS\'s interpolation quality (1–3). SandBox always reads the sound with its band-limited filter; the value is kept', { step: 1, digits: 0, fixed: KEPT_FOR_VEGAS }),
+      bool('antiAlias', 'Apply an anti-alias filter during pitch shift', 'Raised sound is band-limited either way in SandBox; kept for VEGAS projects', { fixed: KEPT_FOR_VEGAS }), bool('preserve', 'Preserve duration', 'On: the sound keeps its length. Off: it plays faster or slower like a tape, shorter or longer than before (the event keeps its length: silence after a shorter sound, the rest of a longer one cut)'),
       choice('mode', 'Stretch mode', STRETCH_MODES_026.map(([v, l]) => [v, l] as const), 'With Preserve duration: how long the pieces are that the sound is put together from')],
   },
   'time-stretch': { name: 'Time Stretch', category: 'Special', description: `Makes the sound longer or shorter without changing its pitch, in VEGAS's nineteen modes (how long the pieces are it is put together from). It moves what follows, so it is an Audio Event FX only; the event keeps its length. ${BY}`, params: stretchDefs() },

@@ -6,6 +6,17 @@
  * scripts, shaders or code of any kind; component kinds are names of
  * SandBox's own built-in components).
  *
+ * Version 16 (SandBox 0.3.4) adds: event switches (`mute`, `locked`, `loop`, `reduceInterlace`,
+ * `undersample`, `invertPhase`, `normalize`, the `force` resample mode); subclips of the project
+ * (`subclips`) and which one an event or take was made from (`clip`; a take's own `reverse`); how an
+ * audio event is stretched (`stretch`: method, pieces, formants) and pitch up to three octaves each
+ * way; Pitch Shift on audio tracks; keyframes of settings that had none (switches, choices, texts,
+ * tables, gradients, curves of audio effects); and what a `.veg` said of an event beyond what is
+ * played (`native.flags`, `sound`, `picture`). Older files have none of it and keep what they
+ * showed. Three settings that nothing read before 0.3.4 work from this version on, so files of an
+ * older one are read with them at rest, as they looked and sounded: Color Grading's HSL curves,
+ * Chorus's tempo switch, Studio Limiter's Adaptive release.
+ *
  * Version 15 (SandBox 0.3.3) adds one video effect, VEGAS's Color Corrector (Secondary)
  * (`color-corrector-secondary-2`); 0.2.4's version of it is retired, still read and drawn as before.
  *
@@ -127,21 +138,23 @@
  * crossfade setting) were set; grouped effect keys become one channel per
  * parameter with the same times, curves and spans; Pan/Crop is first in the
  * chain; text becomes the text generator; pitch 0 and no looping before
- * version 2. They are never rewritten by opening. Saving writes version 13,
+ * version 2. They are never rewritten by opening. Saving writes version 16,
  * which older SandBox versions refuse rather than misread.
  */
 
+import { HSL_CURVES } from './effects026Info.ts';
 import type { Asset, AudioEvent, MasterBus, Crop, MaskAnchor, MaskKey, MaskPath, PanMask, FadeCurve, GeneratedSource, GridSpacing, Id, Marker, NativeEventInfo, NativeProjectInfo, NativeRecord, PanCrop, PanKey, Project, ProjectSettings, RulerSettings, Span, TimelineEvent, Track, TrackGroup, VideoEvent, VideoSource, NativeMask, OriginalFinding, OriginalImport } from './model.ts';
 import type { NativeEnvelope } from './model.ts';
 import { LUT_PREFIX, MAX_LUT_TEXT } from './lut.ts';
 import { MAX_VELOCITY_POINTS, VELOCITY_RANGE } from './velocity.ts';
 import { GENERATED_SIZE, MAX_LEAD, MAX_OFX_KEYS, MAX_OFX_NUMBERS, MAX_RATE, MIN_RATE, eventEnd, sortEvents, withClock } from './model.ts';
-import { MAX_TAKES, type Take } from './model.ts';
+import { MAX_NORMALIZE, MAX_SUBCLIPS, MAX_TAKES, type ClipRef, type Subclip, type Take } from './model.ts';
 import { isKind027 } from './transitions027.ts';
 import { MAX_CHAIN_STOPS } from './missingPlugins.ts';
 import { AUDIO_KINDS_027 } from './audioFx027.ts';
-import { AUDIO_KINDS_026 } from './audioFx026Info.ts';
-import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
+import { AUDIO_KINDS_026, STRETCH_MODES_026 } from './audioFx026Info.ts';
+import { MAX_FORMANT_SHIFT, STRETCH_METHODS, cleanStretch } from './stretch.ts';
+import { AUDIO_EFFECT_INFO, EVENT_ONLY_AUDIO_FX, PAN_MODES, isPitchFx, isAudioEffectKind, sanitizeAudioChannels, sanitizeAudioEffectParams, type AudioEffect } from './audioEffects.ts';
 import { MAX_COMPOSITE_DEPTH, V5_COMPOSITE_MODES, isCompositeMode, normalizeCompositing } from './compositing.ts';
 import type { TrackDefaults } from './edit.ts';
 import { MASK_LIMITS } from './veg/read.ts';
@@ -159,7 +172,7 @@ import { MASTER_MAX_GAIN } from './master.ts';
 import { ENVELOPE_INFO, envelopeKindsFor, type EnvelopeKind, type TrackEnvelope } from './envelopes.ts';
 
 export const FORMAT = 'sandbox-project';
-export const FORMAT_VERSION = 15;
+export const FORMAT_VERSION = 16;
 
 /** Editing-session information saved with a project but not part of it (no undo, no effect on rendering). */
 export interface SessionInfo {
@@ -325,7 +338,7 @@ function validateSettings(v: unknown, version: number): ProjectSettings {
   return out;
 }
 
-const resampleModes = (version: number) => (version >= 12 ? (['disable', 'frame-blend', 'smart'] as const) : (['disable', 'frame-blend'] as const));
+const resampleModes = (version: number) => (version >= 16 ? (['disable', 'frame-blend', 'smart', 'force'] as const) : version >= 12 ? (['disable', 'frame-blend', 'smart'] as const) : (['disable', 'frame-blend'] as const));
 
 function validateRuler(v: unknown): RulerSettings {
   const r = obj(v, 'settings.ruler');
@@ -552,7 +565,8 @@ function validateChannels(v: unknown, path: string, version: number): Channels {
       const ko = obj(k, `${path}.${name}[${i}]`);
       const value = ko.value;
       if (!(typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string' || (Array.isArray(value) && value.length <= (version >= 12 ? 2048 : 16) && value.every((x) => typeof x === 'number')))) fail(`${path}.${name}[${i}].value`, 'expected a number, a list of numbers, true/false or text');
-      if (typeof value === 'string' && value.length > 1000) fail(`${path}.${name}[${i}].value`, 'text too long');
+      // (Tables and gradient pictures have keyframes since format 16.)
+      if (typeof value === 'string' && value.length > (version >= 16 ? MAX_LUT_TEXT : 1000)) fail(`${path}.${name}[${i}].value`, 'text too long');
       return { ...validateKeyBase(ko, `${path}.${name}[${i}]`, version), value, ...(version >= 13 && ko.handles !== undefined ? { handles: oneOf(ko.handles, `${path}.${name}[${i}].handles`, ['share'] as const) } : {}) };
     });
     out[name] = sortedKeys(keys, `${path}.${name}`);
@@ -570,6 +584,13 @@ function validateEffect(v: unknown, path: string, version: number): Effect {
     const up = splitVectorParams(kind, raw, rawAnim === undefined ? undefined : obj(rawAnim, `${path}.anim`));
     raw = up.params;
     rawAnim = up.anim;
+  }
+  // Before format 16 Color Grading's HSL curves were read by nothing: such a project keeps the picture it had.
+  if (kind === 'color-grading' && version < 16) {
+    const curves = new Set<string>(HSL_CURVES.map(([c]) => c));
+    const without = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).filter(([k]) => !curves.has(k)));
+    raw = without(raw);
+    if (rawAnim !== undefined) rawAnim = without(obj(rawAnim, `${path}.anim`));
   }
   const params = sanitizeEffectParams(kind, version < 3 ? upgradeParams(kind, raw) : raw);
   const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params } as Effect;
@@ -604,11 +625,17 @@ const AUDIO_FX_SINCE: Partial<Record<string, number>> = { eq: 5, distortion: 7, 
 
 function validateAudioEffect(v: unknown, path: string, version: number, scope: 'track' | 'event' | 'master' = 'track'): AudioEffect {
   const f = obj(v, path);
-  const allowed = (k: string) => version >= (AUDIO_FX_SINCE[k] ?? 0) && (scope === 'event' || !EVENT_ONLY_AUDIO_FX.includes(k as AudioEffect['kind']));
+  const allowed = (k: string) => version >= (AUDIO_FX_SINCE[k] ?? 0) && (scope === 'event' || (!EVENT_ONLY_AUDIO_FX.includes(k as AudioEffect['kind']) && (!isPitchFx(k) || (scope === 'track' && version >= 16))));
   const kind = isAudioEffectKind(f.kind) && allowed(f.kind) ? f.kind : fail(`${path}.kind`, `expected one of ${Object.keys(AUDIO_EFFECT_INFO).filter(allowed).join(', ')}`);
   const fx = { id: id(f.id, `${path}.id`), kind, bypass: f.bypass === true, params: sanitizeAudioEffectParams(kind, obj(f.params, `${path}.params`)) } as AudioEffect;
+  // Before format 16 nothing read this Chorus's tempo switch: such a project keeps the sound it had, at the rate that is set.
+  if (kind === 'chorus-2' && version < 16) (fx.params as Record<string, unknown>).sync = false;
+  // Nor did this limiter's Adaptive release do anything that could be heard.
+  const idle = kind === 'studio-limiter' && version < 16;
+  if (idle) (fx.params as Record<string, unknown>).adaptive = 0;
   if (f.anim !== undefined) {
-    const anim = sanitizeAudioChannels(kind, validateChannels(f.anim, `${path}.anim`, version));
+    const { adaptive, ...rest } = validateChannels(f.anim, `${path}.anim`, version);
+    const anim = sanitizeAudioChannels(kind, idle || adaptive === undefined ? rest : { ...rest, adaptive });
     if (anim) fx.anim = anim;
   }
   return fx;
@@ -992,6 +1019,19 @@ function validateNativeEvent(v: unknown, path: string, version: number): NativeE
       out.envelopes = list.map((x, i) => validateNativeEnvelope(x, `${path}.envelopes[${i}]`, version));
     }
   }
+  if (version >= 16) {
+    const word = (x: unknown, q: string) => int(x, q, 0, 0xffffffff);
+    if (o.flags !== undefined) out.flags = word(o.flags, `${path}.flags`);
+    if (o.sound !== undefined) {
+      const s = obj(o.sound, `${path}.sound`);
+      out.sound = { method: word(s.method, `${path}.sound.method`), flags: word(s.flags, `${path}.sound.flags`), ...(s.lock !== undefined ? { lock: word(s.lock, `${path}.sound.lock`) } : {}) };
+      if (s.rest !== undefined) { out.sound.rest = str(s.rest, `${path}.sound.rest`, 512); if (!/^([0-9a-f]{2})*$/.test(out.sound.rest)) fail(`${path}.sound.rest`, 'expected bytes in hex'); }
+    }
+    if (o.picture !== undefined) {
+      const s = obj(o.picture, `${path}.picture`);
+      out.picture = { flags: word(s.flags, `${path}.picture.flags`), ...(s.undersample !== undefined ? { undersample: num(s.undersample, `${path}.picture.undersample`, 0, 1) } : {}) };
+    }
+  }
   return out;
 }
 
@@ -1002,6 +1042,32 @@ function validateNativeProject(v: unknown): NativeProjectInfo {
   if (o.notes !== undefined) out.notes = nativeNotes(o.notes, 'native.notes');
   if (o.original !== undefined) out.original = validateOriginal(o.original, 'native.original');
   return out;
+}
+
+/** A subclip's identity and range as an event or take keeps it. */
+function clipOf(v: unknown, path: string): ClipRef {
+  const o = obj(v, path);
+  return { id: id(o.id, `${path}.id`), start: int(o.start, `${path}.start`, 0), length: int(o.length, `${path}.length`, 1) };
+}
+
+/** Project Media's subclips (format 16): each in an entry that is there, within bounds, with an id of its own. */
+function validateSubclips(v: unknown, assets: Record<string, Asset>): Subclip[] {
+  const list = arr(v, 'subclips');
+  if (list.length > MAX_SUBCLIPS) fail('subclips', 'too many subclips');
+  const seen = new Set<string>();
+  return list.map((x, i) => {
+    const path = `subclips[${i}]`;
+    const o = obj(x, path);
+    const s: Subclip = { id: id(o.id, `${path}.id`), name: str(o.name, `${path}.name`, 200), assetId: id(o.assetId, `${path}.assetId`), start: int(o.start, `${path}.start`, 0), length: int(o.length, `${path}.length`, 1) };
+    if (seen.has(s.id)) fail(`${path}.id`, 'a subclip with this id is there already');
+    seen.add(s.id);
+    if (!assets[s.assetId]) fail(`${path}.assetId`, 'the media entry is not in the project');
+    if (assets[s.assetId].kind === 'image') fail(`${path}.assetId`, 'a still picture has no subclips');
+    if (o.reverse !== undefined && bool(o.reverse, `${path}.reverse`)) s.reverse = true;
+    if (o.stream !== undefined) s.stream = oneOf(o.stream, `${path}.stream`, ['video', 'audio'] as const);
+    if (o.native !== undefined) s.native = { path: str(obj(o.native, `${path}.native`).path, `${path}.native.path`, 4096) };
+    return s;
+  });
 }
 
 function validateEvent(v: unknown, path: string, type: Track['type'], assets: Record<string, Asset>, settings: ProjectSettings, version: number, flags: Map<Id, Flags>): TimelineEvent {
@@ -1015,6 +1081,12 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
   };
   if (version >= 5 && e.continues !== undefined && bool(e.continues, `${path}.continues`)) base.continues = true;
   if (version >= 14 && e.subclip !== undefined && bool(e.subclip, `${path}.subclip`)) base.subclip = true;
+  if (version >= 16) {
+    if (e.clip !== undefined) base.clip = clipOf(e.clip, `${path}.clip`);
+    if (e.loop !== undefined) base.loop = bool(e.loop, `${path}.loop`);
+    if (e.mute !== undefined && bool(e.mute, `${path}.mute`)) base.mute = true;
+    if (e.locked !== undefined && bool(e.locked, `${path}.locked`)) base.locked = true;
+  }
   if (version >= 6) {
     const rate = e.rate === undefined ? 1 : num(e.rate, `${path}.rate`, MIN_RATE, MAX_RATE);
     const reverse = e.reverse !== undefined && bool(e.reverse, `${path}.reverse`);
@@ -1031,7 +1103,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
       const t = obj(x, `${path}.takes[${i}]`);
       const assetId = id(t.assetId, `${path}.takes[${i}].assetId`);
       if (!assets[assetId]) fail(`${path}.takes[${i}].assetId`, 'unknown media');
-      return { assetId, start: int(t.start, `${path}.takes[${i}].start`), ...(t.name !== undefined ? { name: str(t.name, `${path}.takes[${i}].name`, 200) } : {}), ...(version >= 14 && t.subclip !== undefined && bool(t.subclip, `${path}.takes[${i}].subclip`) ? { subclip: true as const } : {}) };
+      return { assetId, start: int(t.start, `${path}.takes[${i}].start`), ...(t.name !== undefined ? { name: str(t.name, `${path}.takes[${i}].name`, 200) } : {}), ...(version >= 14 && t.subclip !== undefined && bool(t.subclip, `${path}.takes[${i}].subclip`) ? { subclip: true as const } : {}), ...(version >= 16 && t.clip !== undefined ? { clip: clipOf(t.clip, `${path}.takes[${i}].clip`) } : {}), ...(version >= 16 && t.reverse !== undefined ? { reverse: bool(t.reverse, `${path}.takes[${i}].reverse`) } : {}) };
     });
     if (takes.length) base.takes = takes;
   }
@@ -1052,7 +1124,7 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
   if (type === 'audio') {
     const source = validateSource(e.source, `${path}.source`, assets, version);
     if (source.kind !== 'media' || !assets[source.assetId].audio) fail(`${path}.source`, 'audio events need media with sound');
-    const pitch = version >= 2 ? int(e.pitch, `${path}.pitch`, -2400, 2400) : 0;
+    const pitch = version >= 2 ? int(e.pitch, `${path}.pitch`, version >= 16 ? -3600 : -2400, version >= 16 ? 3600 : 2400) : 0;
     const audio: AudioEvent = { ...base, type: 'audio', source, gain: num(e.gain, `${path}.gain`, 0, 16), pitch };
     if (version >= 4) {
       for (const key of ['fadeIn', 'fadeOut'] as const) {
@@ -1064,6 +1136,19 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
     }
     if (version >= 6 && e.channels !== undefined) audio.channels = oneOf(e.channels, `${path}.channels`, ['left', 'right', 'combine', 'swap'] as const);
     if (version >= 7 && e.preservePitch !== undefined && !bool(e.preservePitch, `${path}.preservePitch`)) audio.preservePitch = false;
+    if (version >= 16 && e.normalize !== undefined) audio.normalize = num(e.normalize, `${path}.normalize`, 0, MAX_NORMALIZE);
+    if (version >= 16 && e.invertPhase !== undefined && bool(e.invertPhase, `${path}.invertPhase`)) audio.invertPhase = true;
+    if (version >= 16 && e.stretch !== undefined) {
+      const s = obj(e.stretch, `${path}.stretch`);
+      const at = `${path}.stretch`;
+      const got = cleanStretch({
+        ...(s.method !== undefined ? { method: oneOf(s.method, `${at}.method`, STRETCH_METHODS.map((m) => m.value)) } : {}),
+        ...(s.mode !== undefined ? { mode: oneOf(s.mode, `${at}.mode`, STRETCH_MODES_026.map((m) => m[0])) } : {}),
+        ...(s.keepFormants !== undefined && bool(s.keepFormants, `${at}.keepFormants`) ? { keepFormants: true as const } : {}),
+        ...(s.formantShift !== undefined ? { formantShift: int(s.formantShift, `${at}.formantShift`, -MAX_FORMANT_SHIFT, MAX_FORMANT_SHIFT) } : {}),
+      });
+      if (got) audio.stretch = got;
+    }
     if (version >= 7 && e.effects !== undefined) {
       const fx = chain(e.effects, `${path}.effects`, (x, q) => validateAudioEffect(x, q, version, 'event'));
       if (fx.length) audio.effects = fx;
@@ -1096,6 +1181,10 @@ function validateEvent(v: unknown, path: string, type: Track['type'], assets: Re
   }
   if (version >= 12) {
     if (e.resample !== undefined) out.resample = oneOf(e.resample, `${path}.resample`, resampleModes(version));
+    if (version >= 16) {
+      if (e.undersample !== undefined) { const u = num(e.undersample, `${path}.undersample`, 0, 1); if (u > 0 && u < 1) out.undersample = u; }
+      if (e.reduceInterlace !== undefined && bool(e.reduceInterlace, `${path}.reduceInterlace`)) out.reduceInterlace = true;
+    }
     if (e.velocity !== undefined) {
       const list = arr(e.velocity, `${path}.velocity`);
       if (list.length > MAX_VELOCITY_POINTS) fail(`${path}.velocity`, 'too many points');
@@ -1241,6 +1330,10 @@ export function validateProject(v: unknown, version: number = FORMAT_VERSION): P
   if (version >= 10 && p.master !== undefined) {
     const m = validateMaster(p.master, version);
     if (Object.keys(m).length) project.master = m;
+  }
+  if (version >= 16 && p.subclips !== undefined) {
+    const list = validateSubclips(p.subclips, project.assets);
+    if (list.length) project.subclips = list;
   }
   if (version >= 8 && p.trackGroups !== undefined) {
     const groups = arr(p.trackGroups, 'trackGroups');

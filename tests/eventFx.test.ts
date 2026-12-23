@@ -182,7 +182,7 @@ test('Pitch Shift with Preserve duration is prepared ahead and plays silent unti
   assert.ok(l.every((x, i) => Math.abs(x - plain[i]) < 1e-6), 'the stand-in leaves the sound as it was');
 });
 
-test('format 7 keeps Audio Event FX; Pitch Shift is refused on tracks', () => {
+test('format 7 keeps Audio Event FX; Pitch Shift on a track needs format 16, and never runs on the master', () => {
   const p = project(chainWithMemory().concat(createAudioEffect('pitch-shift-fx', { semitones: -7 })));
   const back = parseProject(serializeProject(p, 'test'));
   const e = back.tracks.find((t) => t.type === 'audio')!.events[0] as AudioEvent;
@@ -190,7 +190,11 @@ test('format 7 keeps Audio Event FX; Pitch Shift is refused on tracks', () => {
   assert.deepEqual((e.effects?.[1].params as { positive?: number[] }).positive, [-84, -84, -30, -24, 0, -3]);
   const track = back.tracks.find((t) => t.type === 'audio')!;
   const bad = setTrack(back, track.id, { audioEffects: [createAudioEffect('pitch-shift-fx', { semitones: 2 })] });
-  assert.throws(() => parseProject(serializeProject(bad, 'test')), /audioEffects\[0\]\.kind/);
+  const text = serializeProject(bad, 'test');
+  assert.deepEqual(parseProject(text).tracks.find((t) => t.type === 'audio')!.audioEffects?.map((f) => f.kind), ['pitch-shift-fx']);
+  assert.throws(() => parseProject(JSON.stringify({ ...JSON.parse(text), version: 15 })), /audioEffects\[0\]\.kind/);
+  for (const kind of ['vibrato', 'gapper-snipper', 'time-stretch'] as const) assert.throws(() => parseProject(serializeProject(setTrack(back, track.id, { audioEffects: [createAudioEffect(kind)] }), 'test')), /audioEffects\[0\]\.kind/, kind);
+  assert.throws(() => parseProject(serializeProject({ ...back, master: { effects: [createAudioEffect('pitch-shift-2', { semitones: 2 })] } as never }, 'test')), /master\.effects\[0\]\.kind/);
   // Curves are sanitized: sorted, ends pinned to the edges.
   const raw = JSON.parse(serializeProject(p, 'test'));
   raw.project.tracks.find((t: { type: string }) => t.type === 'audio').events[0].effects[1].params.positive = [0, -2, -40, -50, -70, -84];

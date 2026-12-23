@@ -38,9 +38,23 @@ export function cutEffects(e: VideoEvent, stops: readonly string[] | undefined):
 }
 
 /** An event's chain as it is shown: whole, or without what comes after a missing plug-in. */
+/**
+ * Reduce interlace flicker (0.3.4): before everything else each line of the source becomes a
+ * quarter of the one above, half of itself and a quarter of the one below. A detail one line high,
+ * which an interlaced screen shows every second field only, then lies on two lines at least.
+ */
+const LINE_BLEND: Effect = {
+  id: 'reduce-interlace', kind: 'convolution', bypass: false,
+  params: { r1c1: 0, r1c2: 1, r1c3: 0, r2c1: 0, r2c2: 2, r2c3: 0, r3c1: 0, r3c2: 1, r3c3: 0, rotation: 0, scale: 1, offset: 0, normalize: true },
+} as unknown as Effect;
+
 export function shownChain(p: Project, e: VideoEvent): { effects: Effect[]; panCropIndex: number } {
   const at = Math.min(e.effects.length, e.panCropIndex ?? 0);
   const cut = cutEffects(e, p.settings.chainStop);
+  if (e.reduceInterlace) {
+    const own = shownChain(p, { ...e, reduceInterlace: undefined });
+    return { effects: [LINE_BLEND, ...own.effects], panCropIndex: own.panCropIndex + 1 };
+  }
   if (!cut) return { effects: e.effects, panCropIndex: at };
   return { effects: e.effects.filter((fx) => !cut.has(fx.id)), panCropIndex: e.effects.slice(0, at).filter((fx) => !cut.has(fx.id)).length };
 }

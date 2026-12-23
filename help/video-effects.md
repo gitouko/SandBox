@@ -30,7 +30,9 @@ Each effect has its controls, all with typed fields, and a **preset bar**: facto
 
 ## Keyframes
 
-Almost any number can be animated. The keyframe view at the bottom of the window shows one row per parameter; set a value at the cursor and a key is written there, only for the parameter you changed. **Ins** adds and **Del** removes keyframes, **Page Up/Page Down** jumps between them and **Up/Down** moves between rows. Between two keys the value follows one of six curves: **Linear**, **Fast**, **Slow**, **Smooth**, **Sharp** or **Hold**. Keys are anchored to the media's content, so splitting, trimming or moving an event never moves its animation off the picture it belongs to.
+Every setting can be animated, not only numbers: colors, positions, curves, switches, choices, look-up tables, gradients, and the text of a title. The keyframe view at the bottom of the window shows one row per parameter; set a value at the cursor and a key is written there, only for the parameter you changed. What cannot sit halfway, such as a switch, a choice or a text, holds until its next key and then changes at once. A few settings move others along (a crop moves its Location to keep the anchor in place, White Balance's neutral color sets its temperature and tint), so they get keyframes together. The handful of settings without a check box in the keyframe view are the ones that do not change the picture at all, and their help says so. **Ins** adds and **Del** removes keyframes, **Page Up/Page Down** jumps between them and **Up/Down** moves between rows. Between two keys the value follows one of six curves: **Linear**, **Fast**, **Slow**, **Smooth**, **Sharp** or **Hold**. Keys are anchored to the media's content, so splitting, trimming or moving an event never moves its animation off the picture it belongs to.
+
+On a touch screen the keyframe view has a **Select** button: with it on, tapping keyframes adds them to the selection or takes them out, and dragging draws a box around several, on every row it crosses. Dragging one of the selected keys moves them all. Two fingers zoom and scroll in time.
 
 ## Pan/Crop
 
@@ -38,7 +40,7 @@ Pan/Crop decides which part of the source fills the frame: zoom, move, rotate an
 
 ## Masks
 
-Switch the Pan/Crop window to **Mask** mode to cut shapes out of the picture. Draw with the **pen** (click for corners, drag for curves, close the path to make it cut), or start from a **rectangle** or **ellipse**. Anchors can be dragged, added and removed, and their tangents made smooth, corner or split. A mask can be positive or negative, have its own opacity, feather inwards, outwards or both, and be moved, scaled and rotated as a whole; one event can hold several paths. Masks have their own keyframe lane, so they can follow something moving. **Apply to FX** limits the event's effects to the masked area instead of cutting the picture, which is how you blur a face or recolor one object.
+Switch the Pan/Crop window to **Mask** mode to cut shapes out of the picture. Draw with the **pen** (click for corners, drag for curves, close the path to make it cut), or start from a **rectangle** or **ellipse**. Anchors can be dragged, added and removed, and their tangents made smooth, corner or split. Without a keyboard, **Add points**, **Split**, **Even** and **Centered** beside the tools do what Shift, Alt and Ctrl do with a mouse. A mask can be positive or negative, have its own opacity, feather inwards, outwards or both, and be moved, scaled and rotated as a whole; one event can hold several paths. Masks have their own keyframe lane, so they can follow something moving. **Apply to FX** limits the event's effects to the masked area instead of cutting the picture, which is how you blur a face or recolor one object.
 
 ## Color Corrector (Secondary)
 

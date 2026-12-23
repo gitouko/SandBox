@@ -62,6 +62,11 @@ EXPORT(ss_set_transpose) void ss_set_transpose(Instance *s, float factor, float 
 	s->stretch.setTransposeFactor(factor, tonalityLimit);
 }
 
+/** Moves the formants by `factor`; with `keep`, from where they are in the input, whatever the transposition (0.3.4). */
+EXPORT(ss_set_formant) void ss_set_formant(Instance *s, float factor, int keep) {
+	s->stretch.setFormantFactor(factor, keep != 0);
+}
+
 EXPORT(ss_seek) void ss_seek(Instance *s, int inputSamples) {
 	s->stretch.seek(s->in(), inputSamples, 1.0);
 }

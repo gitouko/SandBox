@@ -19,13 +19,18 @@
  */
 
 import { History } from './core/history.ts';
-import type { Asset, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
-import { assetMismatch, createProject, DEFAULT_SETTINGS, entryName, findEvent, newId, projectEnd, sourceRange } from './core/model.ts';
+import type { Asset, AudioEvent, Id, Project, ProjectSettings, TimelineEvent, Track } from './core/model.ts';
+import { assetMismatch, createProject, DEFAULT_SETTINGS, entryName, eventSoundLoop, findEvent, newId, projectEnd, sourceRange } from './core/model.ts';
 import { COMPOSITOR_INFO, createCompositor, type CompositorKind } from './core/compositors.ts';
-import { grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, copyAssetEffects, removeAsset, removeAssets, replaceAssets, replacementPlan, resolveAsset, setAssetLead, setAssetLoop, setAssetsLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, getNewTrackDefaults, setNewTrackDefaults, type TrackDefaults, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { addTrack, grouping, trimEvents, addAsset, addEffect, addEventAudioEffects, addMarker, adjustPitch, copyEvents, deleteEvents, deleteMarkers, dropTransition, duplicateEvents, expandGroups, groupEvents, insertGenerator, insertMedia, pasteEvents, copyAssetEffects, removeAsset, removeAssets, replaceAssets, replacementPlan, resolveAsset, setAssetLead, setAssetLoop, setAssetsLoop, setPitch, setTrack, splitEvents, transitionSelection, ungroupEvents, updateMarkers, getNewTrackDefaults, setNewTrackDefaults, type TrackDefaults, type Clipboard, type ReplacementPlan, type TransitionTarget } from './core/edit.ts';
+import { hasLocked, lockedChanges } from './core/locks.ts';
+import { addStream, closeGaps, eventsAfter, eventsToEnd, healEvents, missingStream, synchronize, pasteAttributes, setSwitch, type AttributeId, type SwitchValues } from './core/switches.ts';
+import { addSubclip, counterpart, freeName, insertSubclip, rangeOfEvent, subclipById } from './core/subclips.ts';
+import { activeEvents } from './core/timeline.ts';
+import { normalizeGain, peakOf } from './audio/normalize.ts';
 import { makeCompositingChild, makeCompositingParent, type CompositeMode, COMPOSITE_LABELS } from './core/compositing.ts';
 import { EFFECT_INFO, type EffectKind, type EffectParams } from './core/effects.ts';
-import { AUDIO_EFFECT_INFO, createAudioEffect, type AudioEffectKind } from './core/audioEffects.ts';
+import { AUDIO_EFFECT_INFO, TRACK_AUDIO_FX, createAudioEffect, type AudioEffectKind } from './core/audioEffects.ts';
 import { GENERATOR_INFO, type GeneratorKind } from './core/generators.ts';
 import type { Params } from './core/params.ts';
 import type { Affine } from './core/motion.ts';
@@ -38,6 +43,8 @@ import { EventFxCache } from './audio/eventFx.ts';
 import { FrameProvider } from './media/frames.ts';
 import { MediaLibrary, closeMedia, physicalKey, probeFile, ImportError, type LoadedMedia, type ProbedMedia } from './media/library.ts';
 import { Compositor } from './render/compositor.ts';
+import { failureText } from './render/programs.ts';
+import { drawnName } from './render/names.ts';
 import { buildFrame } from './engine/frame.ts';
 import { Player } from './engine/player.ts';
 import { onStoredElsewhere, store, requestPersistence, setStorageFailureHandler, storageStatus } from './persist/store.ts';
@@ -49,7 +56,7 @@ import { importVeg, type ImportReport } from './core/veg/import.ts';
 import { originalImport } from './core/veg/current.ts';
 import type { SelectionAnchor } from './core/selection.ts';
 
-export const APP_VERSION = '0.3.3';
+export const APP_VERSION = '0.3.4';
 
 export type { PreviewQuality, Prefs } from './persist/prefs.ts';
 export { DEFAULT_PREFS } from './persist/prefs.ts';
@@ -111,6 +118,9 @@ export interface Proposal {
   label: string;
   apply: (p: Project) => Project;
 }
+
+/** What the undo list calls each switch. */
+const SWITCH_NAMES: Readonly<Record<keyof SwitchValues, string>> = { mute: 'Mute event', locked: 'Lock event', loop: 'Loop event', invertPhase: 'Invert phase', normalize: 'Normalize', reduceInterlace: 'Reduce interlace flicker', keepAspect: 'Maintain aspect ratio', undersample: 'Undersample rate' };
 
 export interface Notice {
   id: number;
@@ -223,6 +233,11 @@ export class App {
     this.compositor = new Compositor(previewCanvas);
     this.compositor.onLost = () => this.notify('The graphics context was lost; waiting for the browser to restore it.', 'warn');
     this.compositor.onRestored = () => { this.notify('Graphics restored.'); this.player.requestRender(); };
+    this.compositor.onMissing = (what, failure) => {
+      this.logError(`shader: ${failureText(failure)}`);
+      this.notify(`This device's graphics driver cannot draw ${drawnName(what)}. The preview leaves it out; a render of this project here stops and says so instead of leaving it out. Help › Report a Bug has the details that help fix it.`, 'warn', [{ label: 'Try again', run: () => this.retryGraphics() }], true);
+    };
+    this.compositor.onFailed = () => { this.logError(`shader: ${failureText(this.compositor.failure!)}`); this.changed(); };
     this.player = new Player({
       project: () => this.playProject(this.viewProject),
       metronome: () => (this.prefs.metronome ? { volume: this.prefs.metronomeVolume, accent: this.prefs.metronomeAccent } : null),
@@ -241,6 +256,7 @@ export class App {
     this.savedProject = this.history.present;
     this.player.onTime = () => this.changed();
     this.player.onState = () => this.changed();
+    this.player.onProblem = (message) => this.notify(message, 'error');
     this.library.onChange = () => this.changed();
   }
 
@@ -300,7 +316,9 @@ export class App {
     if (!pr || !this.prefs.livePreview) return this.project;
     if (this.proposed?.base !== this.project) {
       try {
-        this.proposed = { base: this.project, result: pr.apply(this.project) };
+        const result = pr.apply(this.project);
+        // A change to a locked event is not shown either; applying it says why.
+        this.proposed = { base: this.project, result: lockedChanges(this.project, result).length ? this.project : result };
       } catch (e) {
         // The proposal no longer applies to the project as it is now (e.g. its event was deleted).
         console.warn('Proposal withdrawn', e);
@@ -410,8 +428,9 @@ export class App {
   private prefsChanged(before: Prefs): void {
     const now = this.prefs;
     grouping.ignored = now.ignoreGrouping;
-    if (now.accent !== before.accent || now.density !== before.density) applyAppearance(now.accent, now.density);
-    if (now.previewQuality !== before.previewQuality || now.livePreview !== before.livePreview || now.bypassAudioFx !== before.bypassAudioFx || now.accent !== before.accent) this.player.requestRender();
+    const look = now.accent !== before.accent || now.theme !== before.theme || now.background !== before.background;
+    if (look || now.density !== before.density) applyAppearance(now);
+    if (now.previewQuality !== before.previewQuality || now.livePreview !== before.livePreview || now.bypassAudioFx !== before.bypassAudioFx || look) this.player.requestRender();
     this.changed();
   }
 
@@ -439,6 +458,13 @@ export class App {
     return id;
   }
 
+  /** Asks the graphics driver once more for what it refused (0.3.4). */
+  retryGraphics(): void {
+    this.compositor.retry();
+    this.player.requestRender();
+    this.changed();
+  }
+
   /** Notices that offer an edit of the open project. */
   private offers: number[] = [];
 
@@ -460,9 +486,28 @@ export class App {
     this.changed();
   }
 
-  edit(label: string, fn: (p: Project) => Project): boolean {
+  /**
+   * `next`, or the project as it is where that would change a locked event (0.3.4, `core/locks.ts`):
+   * said once for a gesture, then quietly for as long as it lasts.
+   */
+  private unlocked(next: Project, before: Project = this.project): Project {
+    if (!hasLocked(before)) return next;
+    const ids = lockedChanges(before, next);
+    if (!ids.length) { this.lockSaid = 0; return next; }
+    if (performance.now() - this.lockSaid > 3000) {
+      const name = (id: Id) => { const e = findEvent(before, id)?.event; return e?.source.kind === 'media' ? before.assets[e.source.assetId]?.name ?? 'an event' : 'an event'; };
+      this.notify(`Not done: it would change ${ids.length === 1 ? `a locked event (${name(ids[0])})` : `${ids.length} locked events`}. Unlock ${ids.length === 1 ? 'it' : 'them'} first (Switches in the event's menu).`, 'warn', [{ label: ids.length === 1 ? 'Show It' : 'Show Them', run: () => this.select(ids) }]);
+    }
+    this.lockSaid = performance.now();
+    return before;
+  }
+  private lockSaid = 0;
+
+  /** `media`: what changes is a media entry, which locked events may read as well as others. */
+  edit(label: string, fn: (p: Project) => Project, media = false): boolean {
     if (this.history.inTransaction) return false;
-    const changed = this.history.commit(fn(this.project), label);
+    const next = fn(this.project);
+    const changed = this.history.commit(media ? next : this.unlocked(next), label);
     if (changed) this.afterEdit();
     return changed;
   }
@@ -473,7 +518,7 @@ export class App {
 
   update(next: Project): void {
     if (!this.history.inTransaction) return;
-    this.history.update(next);
+    this.history.update(this.unlocked(next, this.history.start));
     this.player.requestRender();
     this.changed();
   }
@@ -562,14 +607,127 @@ export class App {
   // Commands
 
   split(): void {
-    const ids = this.selection.size ? [...this.selection] : null;
+    // With nothing selected every event under the cursor is split, except the locked ones.
+    const ids = this.selection.size ? [...this.selection] : hasLocked(this.project) ? this.project.tracks.flatMap((t) => activeEvents(t, this.time)).filter((e) => !e.locked).map((e) => e.id) : null;
     let right: Id[] = [];
     this.edit('Split', (p) => {
       const r = splitEvents(p, ids, this.time);
       right = r.rightIds;
       return r.project;
     });
-    if (right.length && ids) this.select(right);
+    if (right.length && this.selection.size) this.select(right);
+  }
+
+  // Switches, healing, gaps and attributes (0.3.4)
+
+  /** Sets a switch on the selected events it is for (one undo step). */
+  setSwitch<K extends keyof SwitchValues>(key: K, value: SwitchValues[K], ids: readonly Id[] = [...this.selection]): void {
+    const on = value === true ? '' : value === false ? ' off' : '';
+    this.edit(`${SWITCH_NAMES[key]}${on}`, (p) => setSwitch(p, ids, key, value));
+  }
+
+  private normalizing: AbortController | null = null;
+
+  /** Measures and applies Normalize to the selected audio events, or turns it off. A later call takes the place of one still measuring. */
+  async normalize(on: boolean, ids: readonly Id[] = this.selectedAudio()): Promise<void> {
+    this.normalizing?.abort();
+    if (!on) { this.setSwitch('normalize', null, ids); return; }
+    const want = new Set(ids);
+    const events = this.project.tracks.flatMap((t) => t.events).filter((e): e is AudioEvent => e.type === 'audio' && want.has(e.id));
+    if (!events.length) { this.notify('Select one or more audio events first.', 'warn'); return; }
+    const session = this.session;
+    const stop = (this.normalizing = new AbortController());
+    const note = events.length > 3 ? this.notify(`Measuring ${events.length} events…`, 'info', [{ label: 'Stop', run: () => stop.abort() }]) : null;
+    const gains = new Map<Id, number>();
+    const offline = new Set<string>();
+    let silent = 0;
+    // Copies of one part of one file are measured once.
+    const seen = new Map<string, number>();
+    try {
+      for (const e of events) {
+        const a = this.project.assets[e.source.assetId];
+        if (!a) continue;
+        const key = [a.id, ...sourceRange(e), e.channels ?? '', JSON.stringify(eventSoundLoop(a, e))].join('|');
+        let peak = seen.get(key);
+        if (peak === undefined) {
+          try { peak = await peakOf(this.pcm, a, e, stop.signal); } catch (err) { if (stop.signal.aborted) throw err; offline.add(a.name); continue; }
+          seen.set(key, peak);
+        }
+        if (peak <= 0) silent++;
+        gains.set(e.id, normalizeGain(peak));
+      }
+    } catch { return; } finally { if (note !== null) this.dismiss(note); if (this.normalizing === stop) this.normalizing = null; }
+    if (stop.signal.aborted || session !== this.session) return;
+    if (gains.size) this.edit(gains.size > 1 ? `Normalize ${gains.size} events` : 'Normalize', (p) => setSwitch(p, [...gains.keys()], 'normalize', gains));
+    if (offline.size) this.notify(`Not measured, because the media is offline or cannot be decoded here: ${[...offline].slice(0, 3).join(', ')}${offline.size > 3 ? ', …' : ''}.`, 'warn');
+    if (silent) this.notify(`${silent === 1 ? 'One event is' : `${silent} events are`} silent: nothing to bring up.`);
+  }
+
+  heal(): void {
+    let r: ReturnType<typeof healEvents> | null = null;
+    this.edit('Heal split', (p) => (r = healEvents(p, this.selection)).project);
+    const got = r as ReturnType<typeof healEvents> | null;
+    if (!got?.joined) this.notify(got?.why ? `Nothing to join: ${got.why}.` : 'Select the pieces to join: events that touch on one track and go on in their source.', 'warn');
+  }
+
+  closeGaps(): void {
+    let n = 0;
+    this.edit('Close gaps', (p) => { const r = closeGaps(p, this.selection); n = r.closed; return r.project; });
+    if (!n) this.notify(this.selection.size > 1 ? 'There are no gaps among the selected events.' : 'Select the events to bring together.', 'warn');
+  }
+
+  selectToEnd(): void { this.select(eventsToEnd(this.project, this.selection)); }
+  selectAfterCursor(): void { this.select(eventsAfter(this.project, this.time)); }
+
+  /** Pastes the chosen attributes of the copied events onto the selection. */
+  pasteAttributes(which: ReadonlySet<AttributeId>): void {
+    if (!this.edit('Paste event attributes', (p) => pasteAttributes(p, this.clipboard, this.selection, which, newId))) this.notify('Nothing was pasted: copy an event of the same type (video or audio) first, and choose what to take from it.', 'warn');
+  }
+
+  /** Adds the stream an event's file has beside the one it plays, linked and in step with it. */
+  addStream(id: Id): void {
+    let added: Id | null = null;
+    this.edit('Add missing stream', (p) => {
+      const e = findEvent(p, id)?.event;
+      const type = e && missingStream(p, e);
+      if (!type) return p;
+      const q = p.tracks.some((t) => t.type === type) ? p : addTrack(p, type, type === 'video' ? 0 : p.tracks.length).project;
+      const r = addStream(q, id, (t, x) => counterpart(q, t, x), newId);
+      added = r?.id ?? null;
+      return r?.project ?? p;
+    });
+    if (added) this.select([added, id]);
+    else this.notify('There is no other stream to add: the file has none, or a linked event plays it already.', 'warn');
+  }
+
+  synchronize(slip: boolean): void {
+    if (!this.edit(slip ? 'Synchronize by slipping' : 'Synchronize by moving', (p) => synchronize(p, this.selection, slip))) this.notify('Nothing to synchronize: the selected events are in step with the events they are linked with, or have none that plays the same file at the same speed.');
+  }
+
+  // Subclips (0.3.4)
+
+  /** Makes a subclip of what an event plays; the timeline is not changed. Returns its id. */
+  createSubclip(event: TimelineEvent, name?: string): Id | null {
+    const range = rangeOfEvent(this.project, event);
+    if (!range) { this.notify('A subclip is a part of a video or audio file: this event has none (a still, generated media, or a place past the end of its file).', 'warn'); return null; }
+    const a = this.project.assets[range.assetId];
+    // Linked picture and sound of one file: a subclip of both.
+    const both = event.groupId && this.project.tracks.some((t) => t.events.some((e) => e.groupId === event.groupId && e.type !== event.type && e.source.kind === 'media' && e.source.assetId === a.id && e.start === event.start));
+    let id: Id | null = null;
+    this.edit('Create subclip', (p) => { const r = addSubclip(p, { ...range, ...(both ? { stream: undefined } : {}), name: freeName(p, name ?? `${entryName(a).replace(/\.[^.]+$/, '')} part`) }); id = r?.id ?? null; return r?.project ?? p; });
+    if (id) this.notify(`Subclip "${subclipById(this.project, id)?.name}" is in Project Media. The timeline was not changed.`);
+    return id;
+  }
+
+  insertSubclip(id: Id, at: Ticks, videoTrack?: Id | null, audioTrack?: Id | null): void {
+    let ids: Id[] = [];
+    const scope = this.ripple;
+    this.edit('Add subclip to timeline', (p) => {
+      const r = insertSubclip(p, id, at, videoTrack, audioTrack);
+      ids = r.ids;
+      return scope ? rippleInsert(r.project, ids, scope) : r.project;
+    });
+    if (ids.length) this.select(ids);
   }
 
   /** The ripple scope while Auto Ripple is on, else null. */
@@ -670,6 +828,17 @@ export class App {
     const eventId = target && added.has(target) ? target : this.focusEvent()?.event.id ?? ids[0];
     const fxId = added.get(eventId);
     return fxId ? { eventId, fxId } : null;
+  }
+
+  /** Adds an effect to the end of an audio track's Track FX (0.3.4): its events together, not each on its own. Returns the effect's id. */
+  addTrackAudioEffect(kind: AudioEffectKind, trackId: Id, params?: Params): Id | null {
+    const t = this.project.tracks.find((x) => x.id === trackId);
+    if (t?.type !== 'audio' || !TRACK_AUDIO_FX.includes(kind)) return null;
+    const fx = createAudioEffect(kind, params);
+    const name = AUDIO_EFFECT_INFO[kind].name;
+    this.edit(`Add ${name} to the track`, (p) => setTrack(p, trackId, { audioEffects: [...(t.audioEffects ?? []), fx] }));
+    this.notify(`${name} added to the Track FX of ${t.name || 'the audio track'}: it changes everything on that track.`);
+    return fx.id;
   }
 
   /**
@@ -858,7 +1027,7 @@ export class App {
     try {
       const built = await buildFrame(p, t, this.library, this.frames, 'exact', false, 'snapshot');
       try {
-        comp.render(built.tracks, [p.settings.width, p.settings.height], scale, { output: built.output, quality: p.settings.quality, studio: !internal && p.settings.videoLevels === 'studio', transparent, capture: true });
+        comp.render(built.tracks, [p.settings.width, p.settings.height], scale, { output: built.output, quality: p.settings.quality, studio: !internal && p.settings.videoLevels === 'studio', transparent, capture: true, strict: true });
       } finally {
         built.release();
       }
@@ -1005,9 +1174,11 @@ export class App {
    * Attaches `file` to an existing asset after verifying it is the same media
    * (`assetMismatch`): a different file is refused, never substituted.
    * Returns false when refused, failed, or made obsolete by another project
-   * being opened meanwhile. `quiet` suppresses the mismatch notice.
+   * being opened meanwhile. `quiet` suppresses the mismatch notice; `other`
+   * (0.3.4) gets a different file with the reason, and with it the probed
+   * media, instead of the notice: to ask whether to use it in the entry's place.
    */
-  async relink(asset: Asset, file: File, handle?: FileSystemFileHandle | null, quiet = false): Promise<boolean> {
+  async relink(asset: Asset, file: File, handle?: FileSystemFileHandle | null, quiet = false, other?: (why: string, probed: ProbedMedia) => void): Promise<boolean> {
     const session = this.session;
     let probed: Awaited<ReturnType<typeof probeFile>>;
     try {
@@ -1022,12 +1193,17 @@ export class App {
     if (recorded.unresolved) return this.resolve(recorded, probed, handle ?? null, quiet);
     const mismatch = assetMismatch(recorded, found);
     if (mismatch) {
+      if (other) { other(mismatch, probed); return false; }
       discard(media);
       if (!quiet) this.notify(`${file.name} is not the media ${recorded.name} refers to: ${mismatch}. Locate the original file.`, 'error');
       return false;
     }
-    this.attachMedia(asset.id, media);
-    if (handle) void store.saveHandle(asset.id, handle).catch(() => {});
+    // Every entry still missing that reads this very file is found with it (0.3.4): one file, located once.
+    const key = physicalKey(recorded);
+    for (const a of [recorded, ...this.missingAssets().filter((x) => x.id !== recorded.id && key !== null && physicalKey(x) === key)]) {
+      this.attachMedia(a.id, media);
+      if (handle) void store.saveHandle(a.id, handle).catch(() => {});
+    }
     const cannot = probed.undecodable;
     if (recorded.kind !== 'image' && recorded.video && !media.video) this.notify(`${recorded.name}: this browser cannot decode its ${cannot?.video ? `${cannot.video} ` : ''}video, so its picture will be missing.`, 'warn');
     if (recorded.audio && !media.audio) this.notify(`${recorded.name}: this browser cannot decode its ${cannot?.audio ? `${cannot.audio} ` : ''}audio, so it will be silent.`, 'warn');
@@ -1048,11 +1224,11 @@ export class App {
     const cannot = probed.undecodable;
     if (needPicture && !found.video) return refuse(cannot?.video ? `its events need a picture, and this browser cannot decode its ${cannot.video} video` : 'its events need a picture and it has none');
     if (needSound && !found.audio) return refuse(cannot?.audio ? `its events need sound, and this browser cannot decode its ${cannot.audio} audio` : 'its events need sound and it has none');
-    if (!this.edit(`Locate ${recorded.name}`, (p) => resolveAsset(p, recorded.id, found, probed.unstatedLead))) { discard(media); return false; }
+    if (!this.edit(`Locate ${recorded.name}`, (p) => resolveAsset(p, recorded.id, found, probed.unstatedLead), true)) { discard(media); return false; }
     this.attachMedia(recorded.id, media);
     if (handle) void store.saveHandle(recorded.id, handle).catch(() => {});
     // A subclip's events do not loop (0.2.8): past the file's end they show nothing, as in VEGAS.
-    const needs = Math.max(0, ...using.filter((e) => !e.subclip).map((e) => sourceRange(e)[1]));
+    const needs = Math.max(0, ...using.filter((e) => !e.subclip && e.loop === undefined).map((e) => sourceRange(e)[1]));
     const asset = this.project.assets[recorded.id];
     if (asset.kind !== 'image' && !asset.loop && needs > asset.duration + TICKS_PER_SECOND / 1000 && !quiet) {
       const notice = this.notify(`${asset.name} is ${(asset.duration / TICKS_PER_SECOND).toFixed(2)} s long, but its events read up to ${(needs / TICKS_PER_SECOND).toFixed(2)} s. Past its end a picture holds its last frame and sound is silent.`, 'warn', [
@@ -1093,7 +1269,7 @@ export class App {
     if (!list.length || plans.some((pl) => pl.errors.length || (pl.tooShort && !loop))) { discard(probed.media); return false; }
     const names = list.map((id) => entryName(this.project.assets[id]));
     for (const id of list) { this.frames.forget(id); this.pcm.forget(id); this.pitchRuns.forget(id); }
-    if (!this.edit(list.length === 1 ? `Replace ${names[0]}` : `Replace ${list.length} media entries`, (p) => replaceAssets(p, list, probed.asset, loop, probed.unstatedLead))) {
+    if (!this.edit(list.length === 1 ? `Replace ${names[0]}` : `Replace ${list.length} media entries`, (p) => replaceAssets(p, list, probed.asset, loop, probed.unstatedLead), true)) {
       discard(probed.media);
       return false;
     }

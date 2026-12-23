@@ -41,10 +41,10 @@
  */
 
 import { newId } from './model.ts';
-import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeParams, sanitizeValue } from './params.ts';
+import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeKeys, sanitizeParams, type ParamValue } from './params.ts';
 import { TICKS_PER_SECOND, type Ticks } from './time.ts';
 import { AUDIO_INFO_025, applyAmplitudeModulation, applyLinearEq, applySimpleDelay, drawnFilter, peqAhead, peqFilter, simpleDelayHistory, type AmplitudeModulationParams, type GapperParams, type ParametricEqParams, type SimpleDelayParams } from './audioFx025.ts';
-import { AUDIO_INFO_026, AUDIO_KINDS_026, STRETCHES_026, isAudio026, type AudioKind026 } from './audioFx026Info.ts';
+import { AUDIO_INFO_026, AUDIO_KINDS_026, STRETCHES_026, isAudio026, type AudioKind026, KEPT_FOR_VEGAS } from './audioFx026Info.ts';
 import { NEUTRAL_026, ahead026, graphicTarget, history026, isGraphicEq, run026 } from './audioFx026.ts';
 import { AUDIO_KINDS_027, CORRECTS_027, STAGE_PERIODS, applyChorus2, applyDistortion2, applyFlange2, history027, isAudio027, type AudioKind027, type Chorus2 } from './audioFx027.ts';
 import { syncDefaults, syncDefs } from './tempo.ts';
@@ -109,7 +109,7 @@ export const TRACK_EQ_BANDS: readonly { mode: 'low' | 'band' | 'high'; freq: num
 ];
 
 /** Level curves of Distortion: input level to output level in dB, −84 dB standing for silence. */
-const LEVEL_CURVE = { type: 'curve' as const, fixed: true, stride: 2 as const, x: [-84, 0] as [number, number], y: [-84, 0] as [number, number], minPoints: 2, maxPoints: 32, pinned: true, xUnit: 'dB in', yUnit: 'dB out', digits: 1 };
+const LEVEL_CURVE = { type: 'curve' as const, stride: 2 as const, x: [-84, 0] as [number, number], y: [-84, 0] as [number, number], minPoints: 2, maxPoints: 32, pinned: true, xUnit: 'dB in', yUnit: 'dB out', digits: 1 };
 
 /** VEGAS Time Stretch's modes (Pitch Shift with Preserve duration names one); SandBox's stretch does not use them. */
 const STRETCH_MODES = ['Music 1 (minimum flange, may echo)', 'Music 2', 'Music 3 (less echo)', 'Music 4 (fast, good for bass)', 'Music 5', 'Music 6', 'Speech 1', 'Speech 2', 'Speech 3 (fast)', 'Solo instruments 1', 'Solo instruments 2', 'Solo instruments 3', 'Solo instruments 4 (less echo)', 'Solo instruments 5', 'Solo instruments 6', 'Solo instruments 7 (fast)', 'Drums, unpitched (minimum echo)', 'Drums (better for toms)', 'Drums (tiny echo)'];
@@ -179,12 +179,12 @@ const BASE_INFO: Record<Exclude<AudioEffectKind, AudioKind027>, AudioEffectInfo>
   'pitch-shift-fx': {
     name: 'Pitch Shift (0.2.5)',
     params: [
-      { id: 'semitones', label: 'Semitones', type: 'number', fixed: true, min: -50, max: 50, step: 1, digits: 0, unit: 'st' },
-      { id: 'cents', label: 'Cents', type: 'number', fixed: true, min: -100, max: 100, step: 0.1, digits: 1, unit: 'ct' },
-      { id: 'accuracy', label: 'Accuracy', type: 'number', fixed: true, min: 1, max: 3, step: 1, digits: 0, help: 'VEGAS\'s interpolation quality (1–3). SandBox always resamples with its band-limited filter; the value is kept' },
-      { id: 'antiAlias', label: 'Apply an anti-alias filter during pitch shift', type: 'bool', fixed: true, help: 'Raised sound is band-limited either way in SandBox; kept for VEGAS projects' },
-      { id: 'preserve', label: 'Preserve duration', type: 'bool', fixed: true, help: 'On: the sound keeps its length. Off: it plays faster or slower like a tape, shorter or longer than before (the event keeps its length: silence after a shorter sound, the rest of a longer one cut)' },
-      { id: 'mode', label: 'Stretch mode', type: 'choice', fixed: true, options: STRETCH_MODES.map((label, i) => ({ value: `a${String(i + 1).padStart(2, '0')}`, label })), help: 'VEGAS\'s Time Stretch mode for Preserve duration; SandBox\'s stretch does not use it (kept for VEGAS projects)' },
+      { id: 'semitones', label: 'Semitones', type: 'number', min: -50, max: 50, step: 1, digits: 0, unit: 'st' },
+      { id: 'cents', label: 'Cents', type: 'number', min: -100, max: 100, step: 0.1, digits: 1, unit: 'ct' },
+      { id: 'accuracy', label: 'Accuracy', type: 'number', fixed: KEPT_FOR_VEGAS, min: 1, max: 3, step: 1, digits: 0, help: 'VEGAS\'s interpolation quality (1–3). SandBox always resamples with its band-limited filter; the value is kept' },
+      { id: 'antiAlias', label: 'Apply an anti-alias filter during pitch shift', type: 'bool', fixed: KEPT_FOR_VEGAS, help: 'Raised sound is band-limited either way in SandBox; kept for VEGAS projects' },
+      { id: 'preserve', label: 'Preserve duration', type: 'bool', help: 'On: the sound keeps its length. Off: it plays faster or slower like a tape, shorter or longer than before (the event keeps its length: silence after a shorter sound, the rest of a longer one cut)' },
+      { id: 'mode', label: 'Stretch mode', type: 'choice', fixed: KEPT_FOR_VEGAS, options: STRETCH_MODES.map((label, i) => ({ value: `a${String(i + 1).padStart(2, '0')}`, label })), help: 'VEGAS\'s Time Stretch mode for Preserve duration; SandBox\'s stretch does not use it (kept for VEGAS projects)' },
     ],
     defaults: { semitones: 0, cents: 0, accuracy: 2, antiAlias: false, preserve: false, mode: 'a01' },
   },
@@ -200,8 +200,8 @@ const BASE_INFO: Record<Exclude<AudioEffectKind, AudioKind027>, AudioEffectInfo>
   'track-compressor': {
     name: 'Track Compressor',
     params: [
-      { id: 'input', label: 'Input gain', type: 'number', min: -60, max: 20, step: 0.1, digits: 1, unit: 'dB' },
-      { id: 'output', label: 'Output gain', type: 'number', min: -60, max: 20, step: 0.1, digits: 1, unit: 'dB' },
+      { id: 'input', label: 'Input gain', type: 'number', min: -60, max: 25, step: 0.1, digits: 1, unit: 'dB' },
+      { id: 'output', label: 'Output gain', type: 'number', min: -60, max: 25, step: 0.1, digits: 1, unit: 'dB' },
       { id: 'threshold', label: 'Threshold', type: 'number', min: -60, max: 0, step: 0.1, digits: 1, unit: 'dB', help: 'Levels above this are reduced' },
       { id: 'ratio', label: 'Amount (x:1)', type: 'number', min: 1, max: 500, step: 0.1, digits: 1, help: 'Each this many dB above the threshold come out as 1 dB; 1 changes nothing' },
       { id: 'attack', label: 'Attack', type: 'number', min: 0, max: 500, step: 1, digits: 0, unit: 'ms', help: 'How fast the level detector follows rising sound' },
@@ -229,11 +229,11 @@ const BASE_INFO: Record<Exclude<AudioEffectKind, AudioKind027>, AudioEffectInfo>
   reverb: {
     name: 'Reverb',
     params: [
-      { id: 'mode', label: 'Reverberation mode', type: 'choice', fixed: true, options: REVERB_MODES.map((m, i) => ({ value: String(i), label: m.label })), help: 'The space: its size, brightness and density' },
+      { id: 'mode', label: 'Reverberation mode', type: 'choice', options: REVERB_MODES.map((m, i) => ({ value: String(i), label: m.label })), help: 'The space: its size, brightness and density' },
       DB_LEVEL('dry', 'Dry out', -80, 'Level of the untouched sound'),
       DB_LEVEL('wet', 'Reverb out', -80, 'Level of the reverberation'),
       DB_LEVEL('early', 'Early out', -80, 'Level of the early reflections'),
-      { id: 'style', label: 'Early reflection style', type: 'choice', fixed: true, options: REVERB_STYLES.map((s, i) => ({ value: String(i), label: s.label })), help: 'When the first reflections arrive, and from which side' },
+      { id: 'style', label: 'Early reflection style', type: 'choice', options: REVERB_STYLES.map((s, i) => ({ value: String(i), label: s.label })), help: 'When the first reflections arrive, and from which side' },
       { id: 'decay', label: 'Decay time', type: 'number', min: 0.5, max: 5, step: 0.1, digits: 1, unit: 's', help: 'How long the reverberation takes to fall by 60 dB' },
       { id: 'predelay', label: 'Pre-delay', type: 'number', min: 0, max: 200, step: 1, digits: 0, unit: 'ms', help: 'The time before the reverberation begins' },
       { id: 'bassCut', label: 'Attenuate bass frequencies', type: 'bool' },
@@ -270,11 +270,11 @@ const BASE_INFO: Record<Exclude<AudioEffectKind, AudioKind027>, AudioEffectInfo>
   vibrato: {
     name: 'Vibrato',
     params: [
-      { id: 'semitones', label: 'Semitones', type: 'number', fixed: true, min: 0.01, max: 24, step: 0.01, digits: 2, unit: 'st', help: 'How far the pitch moves at the graph\'s top and bottom' },
-      { id: 'frequency', label: 'Modulation freq.', type: 'number', fixed: true, min: 0.001, max: 1000, step: 0.1, digits: 3, unit: 'Hz', help: 'How many times a second the graph repeats' },
-      { id: 'output', label: 'Output gain', type: 'number', fixed: true, min: -80, max: 24, step: 0.1, digits: 1, unit: 'dB', help: '−80 dB is silence' },
-      { id: 'graph', label: 'Graph', type: 'curve', fixed: true, stride: 2, x: [0, 1000], y: [-100, 100], minPoints: 2, maxPoints: 32, pinned: true, xUnit: 'cycle', yUnit: '%', digits: 0, help: 'The pitch over one cycle: 100 is the semitones up, −100 down, 0 the sound\'s own pitch' },
-      { id: 'blend', label: 'Blend graph edges', type: 'bool', fixed: true, help: 'Smooths the jump where the graph\'s end meets its start' },
+      { id: 'semitones', label: 'Semitones', type: 'number', min: 0.01, max: 24, step: 0.01, digits: 2, unit: 'st', help: 'How far the pitch moves at the graph\'s top and bottom' },
+      { id: 'frequency', label: 'Modulation freq.', type: 'number', min: 0.001, max: 1000, step: 0.1, digits: 3, unit: 'Hz', help: 'How many times a second the graph repeats' },
+      { id: 'output', label: 'Output gain', type: 'number', min: -80, max: 24, step: 0.1, digits: 1, unit: 'dB', help: '−80 dB is silence' },
+      { id: 'graph', label: 'Graph', type: 'curve', stride: 2, x: [0, 1000], y: [-100, 100], minPoints: 2, maxPoints: 32, pinned: true, xUnit: 'cycle', yUnit: '%', digits: 0, help: 'The pitch over one cycle: 100 is the semitones up, −100 down, 0 the sound\'s own pitch' },
+      { id: 'blend', label: 'Blend graph edges', type: 'bool', help: 'Smooths the jump where the graph\'s end meets its start' },
     ],
     defaults: { semitones: 12, frequency: 1, output: 0, graph: [0, 0, 1000, 0], blend: false },
   },
@@ -300,7 +300,7 @@ const BASE_INFO: Record<Exclude<AudioEffectKind, AudioKind027>, AudioEffectInfo>
   'express-flange': {
     name: 'ExpressFX Flange/Wah-Wah',
     params: [
-      { id: 'effect', label: 'Effect', type: 'choice', fixed: true, options: [{ value: 'flange', label: 'Flange' }, { value: 'wah', label: 'Wah-Wah' }] },
+      { id: 'effect', label: 'Effect', type: 'choice', options: [{ value: 'flange', label: 'Flange' }, { value: 'wah', label: 'Wah-Wah' }] },
       RATE('How fast the effect sweeps'),
       { ...DEPTH, help: 'How far it sweeps' },
       SHARE('mix', 'Effect / Original', 'Share of the effect in the result'),
@@ -327,10 +327,13 @@ export function upgradeAudioEffect(fx: AudioEffect): AudioEffect {
 }
 /** The effects there are to add. */
 export const AUDIO_EFFECT_KINDS = (Object.keys(AUDIO_EFFECT_INFO) as AudioEffectKind[]).filter((k) => !isRevisedAudio(k));
-/** Effects that change the sound's length: Audio Event FX only (processed by the event renderer). */
-export const EVENT_ONLY_AUDIO_FX: readonly AudioEffectKind[] = ['pitch-shift-fx', 'vibrato', 'gapper-snipper', ...STRETCHES_026];
-/** Master Audio FX kinds (0.2.4): the track kinds (the master is one continuous stream, so effects that change the sound's length cannot run there). */
-export const MASTER_AUDIO_FX = AUDIO_EFFECT_KINDS.filter((k) => !EVENT_ONLY_AUDIO_FX.includes(k));
+/** Pitch Shift: on events, and since 0.3.4 on tracks (`audio/eventFx.ts` runs both). */
+export const PITCH_AUDIO_FX: readonly AudioEffectKind[] = ['pitch-shift-fx', 'pitch-shift-2'];
+export const isPitchFx = (k: string): k is 'pitch-shift-fx' | 'pitch-shift-2' => k === 'pitch-shift-fx' || k === 'pitch-shift-2';
+/** Effects that put time into the sound or take it out: Audio Event FX only (on a track they would move everything after them away from the picture). */
+export const EVENT_ONLY_AUDIO_FX: readonly AudioEffectKind[] = ['vibrato', 'gapper-snipper', ...STRETCHES_026.filter((k) => !isPitchFx(k))];
+/** Master Audio FX kinds (0.2.4): the track kinds that work on one continuous stream (no pitch: that takes the track renderer). */
+export const MASTER_AUDIO_FX = AUDIO_EFFECT_KINDS.filter((k) => !EVENT_ONLY_AUDIO_FX.includes(k) && !isPitchFx(k));
 /** Audio Track FX kinds. */
 export const TRACK_AUDIO_FX = AUDIO_EFFECT_KINDS.filter((k) => !EVENT_ONLY_AUDIO_FX.includes(k));
 export const isAudioEffectKind = (k: unknown): k is AudioEffectKind => typeof k === 'string' && Object.hasOwn(AUDIO_EFFECT_INFO, k);
@@ -352,7 +355,7 @@ export function sanitizeAudioChannels(kind: AudioEffectKind, anim: Channels): Ch
   for (const d of info.params) {
     const keys = anim[d.id];
     if (!keys?.length || !animatable(d)) continue;
-    out[d.id] = keys.map((k) => ({ ...k, value: sanitizeValue(d, k.value, structuredClone(info.defaults[d.id])) }));
+    out[d.id] = sanitizeKeys(d, keys, info.defaults[d.id]);
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -466,8 +469,14 @@ export function neutralEffect(fx: AudioEffect): boolean {
   return false;
 }
 
+/** The transposition of a Pitch Shift with settings `q`, in cents. */
+export const pitchFxCents = (q: Params): number => Number(q.semitones) * 100 + Number(q.cents);
+/** A chain a track renderer has to run in stages (0.3.4): one with a Pitch Shift that transposes. */
+export const stagedChain = (chain: readonly AudioEffect[] | undefined): boolean =>
+  !!chain && chain.some((fx) => !fx.bypass && isPitchFx(fx.kind) && (pitchFxCents(fx.params as Params) !== 0 || !!fx.anim?.semitones?.length || !!fx.anim?.cents?.length));
+
 /** Effects with memory: their output depends on earlier samples. */
-const hasMemory = (fx: AudioEffect): boolean => LEGACY_MEMORY.has(fx.kind) || LONG_MEMORY.has(fx.kind);
+export const hasMemory = (fx: AudioEffect): boolean => LEGACY_MEMORY.has(fx.kind) || LONG_MEMORY.has(fx.kind);
 /** The effects with memory before 0.2.4: a fixed pre-roll of `LEGACY_HISTORY` seconds settles them (as it always did). */
 const LEGACY_MEMORY = new Set<AudioEffectKind>(['eq', 'distortion', 'track-gate', 'track-compressor', 'track-eq']);
 /** 0.2.4's effects with memory: each states how long its memory lasts (`effectHistory`). */
@@ -528,7 +537,121 @@ export function effectHistory(fx: AudioEffect): number {
 
 /** Samples after a moment that a chain needs for it (0.2.5: Parametric EQ's filters reach forward; 0.2.6: look-aheads; effects in a row add up). */
 export function chainAhead(chain: readonly AudioEffect[] | undefined, sr = 48000): number {
-  return (chain ?? []).reduce((n, fx) => n + (fx.bypass || neutralEffect(fx) ? 0 : fx.kind === 'parametric-eq' || isGraphicEq(fx.kind) ? peqAhead((fx.params as Params).accuracy) : ahead026(fx.kind, fx.params as Params, sr)), 0);
+  return (chain ?? []).reduce((n, fx) => n + (fx.bypass || neutralEffect(fx) ? 0 : effectAhead(fx, sr)), 0);
+}
+
+const aheadOf = (kind: AudioEffectKind, q: Params, sr: number): number => (kind === 'parametric-eq' || isGraphicEq(kind) ? peqAhead(q.accuracy) : ahead026(kind, q, sr));
+/** One effect's look-ahead: the longest any of its keyframes gives it (0.3.4). */
+function effectAhead(fx: AudioEffect, sr: number): number {
+  const own = aheadOf(fx.kind, fx.params as Params, sr);
+  const ids = branchIds(fx);
+  if (!ids) return own;
+  // A look-ahead that glides from one key to the next is never longer than at both.
+  return ids.flatMap((id) => fx.anim![id]).reduce((n, k) => Math.max(n, aheadOf(fx.kind, paramsAt(fx.params as Params, fx.anim, k.time), sr)), own);
+}
+
+// Settings that make an effect another one (0.3.4)
+
+/**
+ * Settings an effect takes once, when it starts, because its structure follows from them: a filter's
+ * order, a room, a number of stages, how far it looks ahead. Their keyframes run the effect once for
+ * each value, all fed the same sound from far enough back to have settled, and go from one to the next
+ * over 10 ms from the key on; a number that glides goes from one value's sound to the next one's all
+ * the time. Everything else an effect reads as it runs, every `AUTOMATION_STEP` samples.
+ */
+const BRANCHES: Partial<Record<AudioEffectKind, readonly string[]>> = {
+  reverb: ['mode', 'style'], 'express-reverb': ['room'], 'express-flange': ['effect'], 'express-flange-2': ['effect'], 'flange-wah-wah': ['effect'],
+  'parametric-eq': ['style', 'accuracy'], 'graphic-eq': ['accuracy'], 'express-graphic-eq': ['accuracy'], dither: ['depth', 'noise', 'shaping'], 'resonant-filter': ['type', 'filterOrder'],
+  'multi-band-dynamics': ['b1type', 'b2type', 'b3type', 'b4type'], 'wave-hammer': ['scan', 'lookAhead', 'maxLookAhead'], 'studio-gate': ['hold', 'lookAhead', 'filterType'], 'studio-limiter': ['attack'],
+  'tube-stage': ['stages', 'class'], 'studio-compressor': ['filterType'], phaser: ['stages'], 'chorus-flanger': ['mode'], 'studio-reverb': ['mode'], 'stereo-delay': ['mode'],
+};
+const BRANCH_FADE = 0.01;
+/** A gliding number's values are taken this many samples apart, on the project's sample grid. */
+const BRANCH_GRID = 4096;
+
+/** The settings of `fx` with keyframes that need branches, or null. */
+export function branchIds(fx: AudioEffect): string[] | null {
+  const ids = fx.anim ? BRANCHES[fx.kind]?.filter((id) => fx.anim![id]?.length) : undefined;
+  return ids?.length ? ids : null;
+}
+
+const branches = new WeakMap<AudioEffect, Map<string, AudioEffect>>();
+/** `fx` with these settings standing still; the same object for the same values, so that what is remembered of its other keyframes is. */
+function branchOf(fx: AudioEffect, ids: readonly string[], values: readonly ParamValue[]): { sig: string; fx: AudioEffect } {
+  const sig = JSON.stringify(values);
+  let own = branches.get(fx);
+  if (!own) branches.set(fx, (own = new Map()));
+  let b = own.get(sig);
+  if (!b) {
+    const anim = { ...fx.anim };
+    for (const id of ids) delete anim[id];
+    const { anim: _a, ...rest } = fx;
+    b = { ...rest, params: { ...(fx.params as Params), ...Object.fromEntries(ids.map((id, i) => [id, values[i]])) }, ...(Object.keys(anim).length ? { anim } : {}) } as AudioEffect;
+    if (own.size > 512) own.clear();
+    own.set(sig, b);
+  }
+  return { sig, fx: b };
+}
+
+interface BranchSpan { a: number; b: number; from: AudioEffect; to: AudioEffect; xf: number }
+
+/** What plays when over project samples [start, end): from one branch to another over `xf` samples from `a` on. */
+function branchSpans(fx: AudioEffect, ids: readonly string[], start: number, end: number, tps: number): BranchSpan[] {
+  const sr = TICKS_PER_SECOND / tps;
+  const at = (s: number) => { const q = paramsAt(fx.params as Params, fx.anim, Math.round(s * tps)); return branchOf(fx, ids, ids.map((id) => (typeof q[id] === 'number' ? Math.round((q[id] as number) * 1e4) / 1e4 : q[id]))); };
+  const keys = [...new Set(ids.flatMap((id) => fx.anim![id].map((k) => Math.ceil(k.time / tps))))].sort((x, y) => x - y);
+  const cuts = [start, ...keys.filter((k) => k > start && k < end), end];
+  const out: BranchSpan[] = [];
+  const fade = Math.round(BRANCH_FADE * sr);
+  // The branch before the first span, for a key that lies on it.
+  let was = at(start - 1);
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const [a, b] = [cuts[i], cuts[i + 1]];
+    const here = at(a);
+    if (at(b - 1).sig === here.sig) { out.push({ a, b, from: was.fx, to: here.fx, xf: was.sig === here.sig ? 0 : fade }); was = here; continue; }
+    // A number on its way: one value's sound into the next one's.
+    let from = here;
+    for (let x = a; x < b;) {
+      const y = Math.min(b, (Math.floor(x / BRANCH_GRID) + 1) * BRANCH_GRID);
+      const to = at(y === b ? b - 1 : y);
+      out.push({ a: x, b: y, from: from.fx, to: to.fx, xf: from.sig === to.sig ? 0 : y - x });
+      from = to;
+      x = y;
+    }
+    was = from;
+  }
+  return out;
+}
+
+/** An effect whose structure is animated, in place (`BRANCHES`). */
+function applyBranches(fx: AudioEffect, ids: readonly string[], start: number, frames: number, tps: number, l: Float32Array, r: Float32Array, origin: number): void {
+  const sr = Math.round(TICKS_PER_SECOND / tps);
+  const spans = branchSpans(fx, ids, start, start + frames, tps);
+  const reach = new Map<AudioEffect, [number, number]>();
+  const need = (b: AudioEffect, x: number, y: number) => { const r0 = reach.get(b); reach.set(b, r0 ? [Math.min(r0[0], x), Math.max(r0[1], y)] : [x, y]); };
+  for (const s of spans) { need(s.to, s.a, s.b); if (s.xf) need(s.from, s.a, Math.min(s.b, s.a + s.xf)); }
+  if (reach.size === 1) { applyOne([...reach.keys()][0], start, frames, tps, l, r, origin); return; }
+  const back = Math.ceil(effectHistory(fx) * sr);
+  const ahead = effectAhead(fx, sr);
+  const made = new Map<AudioEffect, { at: number; l: Float32Array; r: Float32Array }>();
+  for (const [b, [x, y]] of reach) {
+    const from = Math.max(start, x - back);
+    const to = Math.min(start + frames, y + ahead);
+    const [bl, br] = [l.slice(from - start, to - start), r.slice(from - start, to - start)];
+    applyOne(b, from, to - from, tps, bl, br, origin);
+    made.set(b, { at: from, l: bl, r: br });
+  }
+  for (const s of spans) {
+    const to = made.get(s.to)!;
+    const from = made.get(s.from);
+    for (let x = s.a; x < s.b; x++) {
+      const i = x - to.at;
+      let [a, b] = [to.l[i], to.r[i]];
+      if (from && x - s.a < s.xf) { const w = (x - s.a + 0.5) / s.xf; const j = x - from.at; a = from.l[j] + (a - from.l[j]) * w; b = from.r[j] + (b - from.r[j]) * w; }
+      l[x - start] = a;
+      r[x - start] = b;
+    }
+  }
 }
 
 /**
@@ -666,16 +789,23 @@ export function applyAudioChain(chain: readonly AudioEffect[], start: number, fr
     if (run.length) applyMatrices(run, start, frames, tps, l, r);
     run = [];
     if (neutralEffect(fx)) continue;
-    if (fx.kind === 'eq') applyEq(fx, start, frames, tps, l, r);
-    else if (fx.kind === 'track-eq') applyTrackEq(fx, start, frames, tps, l, r);
-    else if (fx.kind === 'track-gate' || fx.kind === 'track-compressor') applyDynamics(fx, start, frames, tps, l, r);
-    else if (fx.kind === 'distortion') applyDistortion(fx, start, frames, tps, l, r);
-    else if (fx.kind === 'express-distortion') applyExpressDistortion(fx, start, frames, tps, l, r);
-    else if (fx.kind === 'express-distortion-2') applyDistortion2((each) => stepParams(fx, start, tps, each, frames), l, r);
-    else if (LONG_MEMORY.has(fx.kind) || fx.kind === 'express-stutter' || fx.kind === 'express-amplitude-modulation') applyLong(fx, start, frames, tps, l, r, origin);
-    // Pitch Shift changes the sound's timing: the event renderer runs it (`audio/eventFx.ts`).
+    const ids = branchIds(fx);
+    if (ids) applyBranches(fx, ids, start, frames, tps, l, r, origin);
+    else applyOne(fx, start, frames, tps, l, r, origin);
   }
   if (run.length) applyMatrices(run, start, frames, tps, l, r);
+}
+
+/** One effect that is not a gain or a pan, in place. */
+function applyOne(fx: AudioEffect, start: number, frames: number, tps: number, l: Float32Array, r: Float32Array, origin: number): void {
+  if (fx.kind === 'eq') applyEq(fx, start, frames, tps, l, r);
+  else if (fx.kind === 'track-eq') applyTrackEq(fx, start, frames, tps, l, r);
+  else if (fx.kind === 'track-gate' || fx.kind === 'track-compressor') applyDynamics(fx, start, frames, tps, l, r);
+  else if (fx.kind === 'distortion') applyDistortion(fx, start, frames, tps, l, r);
+  else if (fx.kind === 'express-distortion') applyExpressDistortion(fx, start, frames, tps, l, r);
+  else if (fx.kind === 'express-distortion-2') applyDistortion2((each) => stepParams(fx, start, tps, each, frames), l, r);
+  else if (LONG_MEMORY.has(fx.kind) || fx.kind === 'express-stutter' || fx.kind === 'express-amplitude-modulation') applyLong(fx, start, frames, tps, l, r, origin);
+  // Pitch Shift changes the sound's timing: the event renderer runs it (`audio/eventFx.ts`).
 }
 
 /** A parameter's values at each automation point of the project's sample grid (held for `AUTOMATION_STEP` samples). */
@@ -750,6 +880,28 @@ function amplitudeTable(t: Float32Array): Float32Array {
   return a;
 }
 
+/** Samples between two drawings of a level curve that is on its way between keys. */
+const CURVE_GRID = 512;
+const QUICK_STEPS = 1024;
+const quickCache = new WeakMap<readonly number[], { level: Float32Array; amp: Float32Array }>();
+/** `amplitudeTable` with an eighth of its steps (0.04 dB apart at −80 dBFS), for curves used for a moment. */
+function quickShape(points: readonly number[]): { level: Float32Array; amp: Float32Array } {
+  let q = quickCache.get(points);
+  if (!q) {
+    const level = levelTable(points);
+    const amp = new Float32Array(QUICK_STEPS + 1);
+    for (let k = 1; k <= QUICK_STEPS; k++) amp[k] = shapeLevel(level, (k / QUICK_STEPS) ** 4);
+    quickCache.set(points, (q = { level, amp }));
+  }
+  return q;
+}
+const quick = (s: { level: Float32Array; amp: Float32Array }, x: number): number => {
+  if (x > 1) return shapeLevel(s.level, x);
+  const pos = Math.sqrt(Math.sqrt(x)) * QUICK_STEPS;
+  const k = Math.min(QUICK_STEPS - 1, Math.floor(pos));
+  return s.amp[k] + (s.amp[k + 1] - s.amp[k]) * (pos - k);
+};
+
 function shapeFast(t: Float32Array, a: Float32Array, x: number): number {
   if (x > 1) return shapeLevel(t, x);
   const pos = Math.sqrt(Math.sqrt(x)) * AMP_STEPS;
@@ -769,11 +921,17 @@ function applyDistortion(fx: AudioEffect, start: number, frames: number, tps: nu
   const sr = Math.round(TICKS_PER_SECOND / tps);
   const last = [0, 0];
   const lp = new Float64Array(8);
+  const drawn = !!(fx.anim?.positive?.length || fx.anim?.negative?.length);
   stepParams(fx, start, tps, (q, from, to) => {
-    const pos = levelTable(q.positive as number[]);
-    const neg = levelTable(q.negative as number[]);
-    const posA = amplitudeTable(pos);
-    const negA = amplitudeTable(neg);
+    // Curves on their way from one key to the next (0.3.4) are drawn every `CURVE_GRID` samples and gone between in a straight line.
+    const slot = drawn ? Math.floor((start + from) / CURVE_GRID) : 0;
+    const [q0, q1] = drawn ? [paramsAt(fx.params as Params, fx.anim, slot * CURVE_GRID * tps), paramsAt(fx.params as Params, fx.anim, (slot + 1) * CURVE_GRID * tps)] : [q, q];
+    const moving = drawn && (q0.positive !== q1.positive || q0.negative !== q1.negative);
+    const near = moving ? [quickShape(q0.positive as number[]), quickShape(q0.negative as number[]), quickShape(q1.positive as number[]), quickShape(q1.negative as number[])] : null;
+    const pos = near ? near[0].level : levelTable(q.positive as number[]);
+    const neg = near ? near[1].level : levelTable(q.negative as number[]);
+    const posA = near ? pos : amplitudeTable(pos);
+    const negA = near ? neg : amplitudeTable(neg);
     const dry = Number(q.dry) <= -60 ? 0 : 10 ** (Number(q.dry) / 20);
     const wet = Number(q.wet) <= -60 ? 0 : 10 ** (Number(q.wet) / 20);
     const slew = q.slew === true;
@@ -784,7 +942,14 @@ function applyDistortion(fx: AudioEffect, start: number, frames: number, tps: nu
       for (let c = 0; c < 2; c++) {
         const ch = c === 0 ? l : r;
         const x = ch[i];
-        let y = x > 0 ? shapeFast(pos, posA, x) : x < 0 ? -shapeFast(neg, negA, -x) : 0;
+        let y: number;
+        if (near && x !== 0) {
+          const w = (start + i - slot * CURVE_GRID) / CURVE_GRID;
+          const [f, g] = x > 0 ? [near[0], near[2]] : [near[1], near[3]];
+          const m = Math.abs(x);
+          const v = (1 - w) * quick(f, m) + w * quick(g, m);
+          y = x > 0 ? v : -v;
+        } else y = x > 0 ? shapeFast(pos, posA, x) : x < 0 ? -shapeFast(neg, negA, -x) : 0;
         if (slew) { y = Math.min(last[c] + maxStep, Math.max(last[c] - maxStep, y)); last[c] = y; }
         if (f) {
           const o = c * 4;

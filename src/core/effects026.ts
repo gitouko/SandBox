@@ -13,7 +13,7 @@ import { curvePoints, curveTable } from './curves.ts';
 import { blurPass, sampleImage, type Picture, type RGBA } from './effects.ts';
 import { hash3 } from './effects024.ts';
 import { sampleOver } from './effects025.ts';
-import { ACROSS, ALL_TONES, BEZIER_MASKS, DOWN, EFFECT_MASKS, FEATHER_STYLES, GLOWS, GRADE_CURVES, GRADE_RANGES, HSL_CURVES, IRISES, LEVELS_CHANNELS, LOOKS, MASK_SOURCES, NEWSPRINTS, PARTICLES, SHADOWS, TONES, WHEELS_026, WRAPS, meshAtRest, type Kind026 } from './effects026Info.ts';
+import { ACROSS, ALL_TONES, BEZIER_MASKS, DOWN, EFFECT_MASKS, FEATHER_STYLES, GLOWS, GRADE_CURVES, GRADE_RANGES, HSL_CURVES, IRISES, LEVELS_CHANNELS, LOOKS, MASK_SOURCES, NEWSPRINTS, PARTICLES, SHADOWS, TONES, WHEELS_026, WRAPS, fitMesh, meshAtRest, type Kind026 } from './effects026Info.ts';
 import { COOKIE_CORNERS, cookieShape, flareRows, gradientRows } from './effects026Tables.ts';
 import { applyLut, lutOf } from './lut.ts';
 import { MAX_FEATHER, affineAbout, anchor, ellipsePath, maskCoverage, newPath, rectanglePath, transformPath, type MaskState } from './mask.ts';
@@ -542,7 +542,8 @@ export function plan026(kind: Kind026, q: Params, w: number, h: number): Pass026
     case 'timecode': return [{ run: 'text', from: [0], p: [index(ACROSS, q.horizontal), index(DOWN, q.vertical), num(q.width, 1), num(q.height, 1)], text: timecodeText(String(q.format ?? ''), num(q.ruler, time), num(q.fps, 30)) }];
     case 'mesh-warp': {
       const [nx, ny] = [Math.round(num(q.gridX, 8)), Math.round(num(q.gridY, 8))];
-      const m = q.mesh as number[] | undefined;
+      // Between two keys the grid may have changed and the mesh not yet: it is then put on the grid.
+      const m = q.mesh ? fitMesh(q.mesh as number[], nx, ny) : undefined;
       if (q.enable === false || !m || m.length !== 2 * (nx + 1) * (ny + 1) || m.every((v, i) => Math.abs(v - meshAtRest(nx, ny)[i]) < 1e-7)) return [];
       return [{ run: 'mesh', from: [0], p: [nx, ny], table: Float32Array.from(m.flatMap((v, i) => (i % 2 ? [] : [v * w, m[i + 1] * h, 0, 0]))) }];
     }
@@ -1382,7 +1383,7 @@ function grade(p: number[], t: Float32Array, s: ArrayLike<number>): number[] {
   const look1 = (at: number, c: number, v: number) => { const x = clamp01(v) * (n - 1); const i = Math.min(n - 2, Math.floor(x)); const a = t[(at + i) * 4 + c]; return a + (t[(at + i + 1) * 4 + c] - a) * (x - i); };
   let c = [s[0], s[1], s[2]];
   const hold = () => { c = c.map(clamp01); };
-  const on = (i: number) => Math.floor(p[34] / 2 ** i) % 2 > 0.5;
+  const on = (i: number) => Math.floor(p[33] / 2 ** i) % 2 > 0.5;
   const WHITE_L = 95.580666;
   if (on(0)) { const [h, a, b] = hsl(c); c = fromHsl(h - (look1(n, 0, h) - 0.5), a, b); hold(); }
   for (let i = 1; i < 6; i++) {

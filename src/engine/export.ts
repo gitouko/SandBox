@@ -24,7 +24,7 @@
 import { TAB_ID, liveTabs } from '../persist/store.ts';
 import { AudioSample, AudioSampleSource, BufferTarget, CanvasSource, FlacOutputFormat, Mp4OutputFormat, Output, StreamTarget, WavOutputFormat, WebMOutputFormat, canEncodeAudio, canEncodeVideo, type StreamTargetChunk, type Target } from 'mediabunny';
 import type { Project } from '../core/model.ts';
-import { VEGAS_AAC_LEAD, projectEnd } from '../core/model.ts';
+import { VEGAS_AAC_LEAD, eventLevel, projectEnd } from '../core/model.ts';
 import { audibleTracks, videoLayers } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, ceilToFrame, frameAt, frameStart, nominalFrameTicks, rateToFps, type Rate, type Ticks } from '../core/time.ts';
 import { outputBox, outputFrames, outputProblem, type OutputPicture } from '../core/output.ts';
@@ -311,7 +311,7 @@ const inRange = (e: { start: Ticks; length: Ticks }, range?: [Ticks, Ticks] | nu
 
 /** True when some audible audio event would contribute to the render (of `range`, when given). */
 export function hasAudibleAudio(p: Project, range?: [Ticks, Ticks] | null): boolean {
-  return audibleTracks(p, 'audio').some((t) => t.volume > 0 && t.events.some((e) => e.type === 'audio' && e.gain > 0 && inRange(e, range)));
+  return audibleTracks(p, 'audio').some((t) => t.volume > 0 && t.events.some((e) => e.type === 'audio' && eventLevel(e) > 0 && inRange(e, range)));
 }
 
 /**
@@ -328,7 +328,7 @@ export function exportProblems(p: Project, library: MediaLibrary, range?: [Ticks
   for (const track of audibleTracks(p, 'video')) {
     if (track.volume <= 0) continue;
     for (const e of track.events) {
-      if (e.type !== 'video' || e.source.kind !== 'media' || !inRange(e, range)) continue;
+      if (e.type !== 'video' || e.mute || e.source.kind !== 'media' || !inRange(e, range)) continue;
       const m = library.get(e.source.assetId);
       if (!m) add(e.source.assetId, 'offline');
       else if (!m.image && !m.video) add(e.source.assetId, 'this browser cannot decode its video');
@@ -337,7 +337,7 @@ export function exportProblems(p: Project, library: MediaLibrary, range?: [Ticks
   for (const track of audibleTracks(p, 'audio')) {
     if (track.volume <= 0) continue;
     for (const e of track.events) {
-      if (e.type !== 'audio' || e.gain <= 0 || !inRange(e, range)) continue;
+      if (e.type !== 'audio' || eventLevel(e) <= 0 || !inRange(e, range)) continue;
       const m = library.get(e.source.assetId);
       if (!m) add(e.source.assetId, 'offline');
       else if (!m.audio) add(e.source.assetId, 'this browser cannot decode its audio');
@@ -472,7 +472,7 @@ export async function runExport(
       await addAudioUntil(t + TICKS_PER_SECOND);
       const built = await buildFrame(p, t, library, frames, 'sequential', true, undefined, rate);
       try {
-        compositor.render(built.tracks, size, box.scale, { output: built.output, quality: p.settings.quality, studio: p.settings.videoLevels === 'studio' });
+        compositor.render(built.tracks, size, box.scale, { output: built.output, quality: p.settings.quality, studio: p.settings.videoLevels === 'studio', strict: true });
       } finally {
         built.release();
       }

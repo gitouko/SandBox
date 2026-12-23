@@ -39,6 +39,7 @@
 
 import type { AudioEvent, FadeCurve, Id, Project, TimelineEvent, Track, VideoEvent } from './model.ts';
 import { eventEnd, sourceBase, sourceDelta, velocityOf } from './model.ts';
+import { stretchKey } from './stretch.ts';
 import type { Ticks } from './time.ts';
 import { ease } from './anim.ts';
 import { compositeTree, playingVideoTracks, trackDepth } from './compositing.ts';
@@ -77,14 +78,14 @@ interface TrackIndex {
 const indexCache = new WeakMap<Track, TrackIndex>();
 
 /** Same source, continuing: `b` could be the right half of a split of `a` (source time continues across the cut). */
-function continuesFrom(a: TimelineEvent, b: TimelineEvent): boolean {
+export function continuesFrom(a: TimelineEvent, b: TimelineEvent): boolean {
   if (a.type !== b.type || eventEnd(a) !== b.start || a.offset + a.length !== b.offset) return false;
   // Both clocks continue: the source at the same rate and direction (within the rounding of one split).
   if ((a.rate ?? 1) !== (b.rate ?? 1) || !!a.reverse !== !!b.reverse) return false;
   const [va, vb] = [velocityOf(a), velocityOf(b)];
   if (va !== vb && JSON.stringify(va) !== JSON.stringify(vb)) return false;
   if (Math.abs(sourceBase(a) + sourceDelta(a, a.length) - sourceBase(b)) > 1) return false;
-  if (a.type === 'audio' && b.type === 'audio' && (a.preservePitch ?? true) !== (b.preservePitch ?? true)) return false;
+  if (a.type === 'audio' && b.type === 'audio' && ((a.preservePitch ?? true) !== (b.preservePitch ?? true) || stretchKey(a) !== stretchKey(b))) return false;
   const sa = a.source;
   const sb = b.source;
   if (sa.kind !== sb.kind) return false;
@@ -435,7 +436,7 @@ export function videoTree(p: Project, t: Ticks): TrackLayers[] {
       if (!playing.has(track.id) || envelopeMuted(track, t)) continue;
       const children = build(n.children);
       const layers: VideoLayer[] = [];
-      if (trackLevelAt(track, t) > 0) for (const e of activeEvents(track, t)) layers.push(videoLayer(track, e as VideoEvent, t));
+      if (trackLevelAt(track, t) > 0) for (const e of activeEvents(track, t)) if (!e.mute) layers.push(videoLayer(track, e as VideoEvent, t));
       if (layers.length || children.length || track.postEffects?.some((fx) => !fx.bypass)) out.push({ track, layers, children });
     }
     return out;
@@ -471,7 +472,7 @@ export function audioParts(p: Project, t0: Ticks, t1: Ticks): AudioPart[] {
   const out: AudioPart[] = [];
   for (const track of audibleTracks(p, 'audio')) {
     if (track.volume <= 0) continue;
-    for (const e of eventsInRange(track, t0, t1)) out.push({ event: e as AudioEvent, track, fades: eventFades(track, e.id) });
+    for (const e of eventsInRange(track, t0, t1)) if (!e.mute) out.push({ event: e as AudioEvent, track, fades: eventFades(track, e.id) });
   }
   return out;
 }

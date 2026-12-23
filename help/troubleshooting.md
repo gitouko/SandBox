@@ -41,6 +41,13 @@ A render stops with a message rather than producing a broken file. Typical reaso
 
 In every one of these cases, **the destination file is left exactly as it was** (or, where the browser had to create it first, left empty so you can delete it). If a render *succeeds* but looks different from the preview, that should not happen, because both use the same path, so please report it with the project's details. One exception to know about: an imported VEGAS project can contain native effects SandBox keeps but does not render, and Render As lists them before you start.
 
+## A message about graphics where the picture should be
+
+SandBox draws with your graphics hardware, through the browser. Some drivers, on phones especially, refuse a piece of that work, and until 0.3.3 one refusal was enough to keep the whole editor from starting. Now the editor starts anyway, and you can open, edit and save your project whatever happens:
+
+- If the driver refuses **one effect** or transition, a notice names it, the preview leaves it out, and a render that needs it stops with a message instead of making a wrong file.
+- If it refuses something every picture needs, the preview says **This device's graphics cannot draw the preview**, with **Try again** (some drivers only refuse once) and **Details**, a short text about your graphics driver and what it refused, without anything about your project or files. **Help › Report a Bug** includes the same details. If you see this, that text is exactly what we need to fix it for your device.
+
 ## The picture went black or frozen
 
 If the graphics driver resets or the computer sleeps, the browser can take away SandBox's graphics context. SandBox says **The graphics context was lost; waiting for the browser to restore it**, and then **Graphics restored** when it comes back. Your project is not affected. If it does not come back, save the project and reload the page.

@@ -12,6 +12,7 @@ import { RIPPLE_SCOPES } from '../core/ripple.ts';
 import { formatRuler, parseRuler } from '../core/timing.ts';
 import { framesToTicks, longestFrame, ticksToFrames, type Ticks } from '../core/time.ts';
 import { h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
+import { stepButton } from './stepButton.ts';
 import { showMenu } from './menu.ts';
 import type { TimelineTool } from './timeline.ts';
 
@@ -127,8 +128,8 @@ export class TimelineBar {
       this.stopBtn,
       iconButton('start', 'Go to Start (Home)', () => app.seek(0)),
       iconButton('end', 'Go to End (End)', () => app.seek(projectEnd(app.project))),
-      iconButton('prev', 'Previous Frame (Left)', () => app.step(-1)),
-      iconButton('next', 'Next Frame (Right)', () => app.step(1)),
+      stepButton(app, -1, 'Previous Frame (Left)'),
+      stepButton(app, 1, 'Next Frame (Right)'),
       sep());
     this.el = h('div', { class: 'timeline-bar', role: 'toolbar', 'aria-label': 'Timeline toolbar' },
       h('div', { class: 'timeline-bar-left' }, zoom),

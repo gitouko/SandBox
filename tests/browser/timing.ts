@@ -7,7 +7,7 @@
  * computed here from the oracle's own definition, never from SandBox.
  */
 import { resolveAsset, setAssetLoop } from '../../src/core/edit.ts';
-import { eventSoundPeriod, projectEnd, sourceTime, type Project } from '../../src/core/model.ts';
+import { eventSoundLoop, projectEnd, sourceTime, type Project } from '../../src/core/model.ts';
 import { TICKS_PER_SECOND as S, frameStart } from '../../src/core/time.ts';
 import { importVeg } from '../../src/core/veg/import.ts';
 import type { VegDocument, VegEvent, VegMedia, VegTrack } from '../../src/core/veg/document.ts';
@@ -157,7 +157,7 @@ for (const [layout, name, wantLead] of [['PCM', 'oracle.wav', undefined], ['AAC,
     for (const [i, e] of events.entries()) {
       const s0 = Math.round((e.start * SR) / S) + 64;
       const s1 = Math.round(((e.start + e.length) * SR) / S) - 64;
-      const period = eventSoundPeriod(project.assets[(e.source as { assetId: string }).assetId], e);
+      const period = eventSoundLoop(project.assets[(e.source as { assetId: string }).assetId], e)?.period ?? 0;
       const at = (k: number) => { let s = sourceTime(e, (k * S) / SR); if (period) s = ((s % period) + period) % period; return s / S; };
       for (const [ch, got] of [[0, L], [1, R]] as const) {
         const r = compare(got, ch, s0, s1, (k) => (e.subclip && (at(k) < 0 || at(k) >= PERIOD / S) ? 0 : chirp(ch, at(k))));

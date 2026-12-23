@@ -161,10 +161,10 @@ const withFx = (params: Params, kind = KIND): Project => {
 };
 
 test('Format 15: the new kind is saved in it and refused in older files', () => {
-  assert.equal(FORMAT_VERSION, 15);
+  assert.ok(FORMAT_VERSION >= 15);
   assert.equal(EFFECT_SINCE[KIND], 15);
   const doc = JSON.parse(serializeProject(withFx({ hueCenter: 120, chrominance: [241, 0.3] }), 'test'));
-  assert.equal(doc.version, 15);
+  assert.equal(doc.version, FORMAT_VERSION);
   const back = parseProjectFile(JSON.stringify(doc)).project.tracks[0].events[0] as VideoEvent;
   assert.deepEqual([back.effects[0].kind, (back.effects[0].params as Params).hueCenter, (back.effects[0].params as Params).chrominance], [KIND, 120, [241, 0.3]]);
   doc.version = 14;

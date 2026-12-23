@@ -4,9 +4,9 @@
  */
 
 import wasmUrl from './stretch/stretch.wasm?url';
-import { SegmentShifter, createStretchModule, type StretchModule } from './stretch.ts';
+import { SegmentShifter, createStretchModule, type StretchModule, type Voice } from './stretch.ts';
 
-interface Job { id: number; rate: number; cents: number; input: Float32Array[] }
+interface Job { id: number; rate: number; cents: number | Voice; input: Float32Array[] }
 
 let mod: Promise<StretchModule> | null = null;
 const queue: Job[] = [];
@@ -36,7 +36,7 @@ async function run(): Promise<void> {
         const sh = new SegmentShifter(await mod, job.input, job.rate, job.cents);
         while (!sh.finished) {
           await yieldTask();
-          if (canceled.delete(job.id)) break;
+          if (canceled.delete(job.id)) { sh.close(); break; }
           const offset = sh.delivered;
           const data = sh.step();
           scope.postMessage({ id: job.id, offset, data }, data.map((c) => c.buffer));

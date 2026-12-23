@@ -28,9 +28,10 @@
  *
  * 0.2.8 adds: places in the media pictures start from that lie a fraction of a microsecond before
  * the frame they stand for (from the project itself), and events that play a subclip (from the file).
+ * 0.3.4 adds the subclips themselves, with the range each event is held to.
  */
 
-import { VEGAS_AAC_LEAD, isRetimed, sourceBase, sourceTime, withClock, type Asset, type Marker, type Take, type AudioEvent, type Id, type NativeRecord, type Project, type TimelineEvent, type Track, type VideoEvent } from '../model.ts';
+import { VEGAS_AAC_LEAD, isRetimed, newId, sourceBase, sourceRange, sourceTime, withClock, type Asset, type Subclip, type Marker, type Take, type AudioEvent, type Id, type NativeRecord, type Project, type TimelineEvent, type Track, type VideoEvent } from '../model.ts';
 import { currentKind, isRetired } from '../effects.ts';
 import { REVISED_AUDIO, isRevisedAudio, type AudioEffect } from '../audioEffects.ts';
 import type { Channels, Params, ParamValue } from '../params.ts';
@@ -44,7 +45,7 @@ import { TRANSITION_INFO } from '../transitions.ts';
 const TRANSITION_NAMES: Record<string, string> = Object.fromEntries(Object.entries(TRANSITION_INFO).map(([k, v]) => [k, v.name]));
 
 export type RevisionPart = 'effects' | 'levels' | 'framing' | 'edges' | 'places' | 'sound' | 'subclips' | 'timing' | 'velocity' | 'resample' | 'curves'
-  | 'placement' | 'pancrop' | 'trackfx' | 'transitions' | 'regions' | 'takes' | 'generators';
+  | 'placement' | 'pancrop' | 'trackfx' | 'audiotrackfx' | 'transitions' | 'regions' | 'takes' | 'generators';
 export const REVISION_PARTS: readonly { id: RevisionPart; label: string; help: string; file?: boolean }[] = [
   { id: 'effects', label: 'Corrected effects', help: 'TV Simulator, Newsprint, Film Effects, Pitch Shift and the other effects whose processing was corrected, with the settings the native project gives them' },
   { id: 'levels', label: 'Video levels', help: 'Effects work on video whose black is 16 and white 235, as in VEGAS\'s legacy 8-bit projects; pictures without effects look the same. A setting in Project Properties', file: true },
@@ -53,13 +54,14 @@ export const REVISION_PARTS: readonly { id: RevisionPart; label: string; help: s
   { id: 'edges', label: 'Pictures a few microseconds off their frame', help: 'Events placed one after another add up the rounding of their lengths; VEGAS shows them on the frame they stand for, earlier versions one frame later' },
   { id: 'places', label: 'Places in the media a fraction of a microsecond off their frame', help: 'Where a picture starts reading its media, stored a little before a frame after splits and slips: VEGAS reads the frame from that boundary on, earlier versions the frame before it (seen with media of the project\'s own frame rate, such as a render of the project put back in)' },
   { id: 'sound', label: 'Loops and the start of AAC sound', help: 'Looping media repeats by its picture\'s length (its sound by whole samples, as VEGAS repeats it), and AAC sound starts as far into its file as VEGAS starts it' },
-  { id: 'subclips', label: 'Subclips past the end of shorter media', help: 'Events that play a subclip do not repeat looping media: past the end of a shorter replacement they show and play nothing, as in VEGAS, where earlier versions went round the file again', file: true },
+  { id: 'subclips', label: 'Subclips', help: 'The project\'s subclips in Project Media, and events that play one held to its range, as long as it was in VEGAS: they never run on into the rest of the file, and repeat the subclip where VEGAS repeated it. Past the end of a shorter replacement they show and play nothing', file: true },
   { id: 'timing', label: 'Source positions of events with a playback rate', help: 'The place in the media where VEGAS starts them', file: true },
   { id: 'velocity', label: 'Velocity envelopes', help: 'Events whose speed follows an envelope', file: true },
   { id: 'resample', label: 'Smart resample', help: 'Frames mixed as VEGAS mixes them, with each event\'s own switch; events that did not come from the file stay as they are', file: true },
   { id: 'curves', label: 'Color Curves', help: 'Steep handles, which earlier versions shortened; with the .veg file also their keyframes, which they could not read' },
   { id: 'pancrop', label: 'Pan/Crop centers, smoothness and fill', help: 'Rotation centers, smooth paths and Stretch to fill frame off, which earlier versions read as the box\'s middle, straight lines and on', file: true },
   { id: 'trackfx', label: 'Track FX after the Composite point', help: 'Effects on the picture a track and everything below it make, which earlier versions did not read', file: true },
+  { id: 'audiotrackfx', label: 'Audio Track FX of older VEGAS projects', help: 'The Noise Gate, EQ, Compressor and other effects on audio tracks of VEGAS 5 projects, which earlier versions did not find. Effects added since stay, after them', file: true },
   { id: 'transitions', label: 'Transitions', help: 'The transitions SandBox now draws, with their settings and progress envelopes, where earlier versions played a dissolve', file: true },
   { id: 'regions', label: 'Regions', help: 'Lengths of regions, which earlier versions made markers at their start', file: true },
   { id: 'takes', label: 'Alternative takes', help: 'The takes an event can switch to, which earlier versions only kept', file: true },
@@ -290,10 +292,21 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     }
     // 0.2.8: events that play a subclip, from the file (the project does not say which they are), where
     // the event still plays what it was imported with (no take was switched).
-    if (q?.subclip && !out.subclip && on('subclips') && out.source.kind === 'media' && q.source.kind === 'media' && !!out.reverse === !!q.reverse && !out.takes?.length
+    if (q?.subclip && on('subclips') && out.source.kind === 'media' && q.source.kind === 'media' && !!out.reverse === !!q.reverse
       && p.assets[out.source.assetId]?.origin !== undefined && p.assets[out.source.assetId]?.origin === opts.original?.assets[q.source.assetId]?.origin) {
-      did('subclips', 'Events');
-      out = { ...out, subclip: true };
+      const was = out;
+      if (!out.subclip && !out.takes?.length) out = { ...out, subclip: true };
+      // 0.3.4: its range, where the event still reads inside it; one that was since extended into the rest of the file stays as it was made.
+      if (q.clip && out.subclip) {
+        const [lo, hi] = sourceRange(out);
+        const over = Math.max(q.clip.start - lo, hi - q.clip.start - q.clip.length) > frame * (out.rate ?? 1);
+        if (!out.clip) {
+          const id = clipIds().get(q.clip.id);
+          if (over && !q.loop) left('subclips');
+          else if (id) out = { ...out, clip: { ...q.clip, id }, ...(over && out.loop === undefined ? { loop: true } : {}) };
+        } else if (over && q.loop && out.loop === undefined) out = { ...out, loop: true };
+      }
+      if (out !== was) did('subclips', 'Events');
     }
     if (out.type === 'video' && on('framing')) {
       const pc = out.panCrop;
@@ -355,6 +368,25 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     return id;
   };
   const kept = (x: unknown): string => JSON.stringify(x ?? null);
+
+  /**
+   * The file's subclips as this project has them, by the file's id (0.3.4). A project from before 0.3.4
+   * has none and gets them all; one that has some keeps its own list, so that none removed comes back.
+   */
+  let clips: { ids: Map<Id, Id>; list: Subclip[] } | null = null;
+  function clipIds(): Map<Id, Id> {
+    if (clips) return clips.ids;
+    const [ids, list] = [new Map<Id, Id>(), [] as Subclip[]];
+    const has = p.subclips?.length || p.tracks.some((t) => t.events.some((e) => e.clip));
+    for (const s of opts.original?.subclips ?? []) {
+      const own = p.subclips?.find((x) => x.native?.path === s.native?.path);
+      if (own) { ids.set(s.id, own.id); continue; }
+      const assetId = has ? null : assetFor(s.assetId);
+      if (assetId) { ids.set(s.id, s.id); list.push({ ...s, assetId }); }
+    }
+    clips = { ids, list };
+    return ids;
+  }
 
   /** The 0.2.7 parts read from the file, each only where the event still has what an earlier import made. */
   function reviseFromFile(e: TimelineEvent, q: TimelineEvent): TimelineEvent {
@@ -440,6 +472,36 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
     });
   }
 
+  // Audio Track FX an earlier version did not see in the file at all (0.3.4): it kept no record of them, so a track with
+  // any audio record is not one of these, and what the person removed or changed there is never put back.
+  if (on('audiotrackfx') && opts.original) {
+    const owner = new Map<string, Track>();
+    for (const t of opts.original.tracks) for (const e of t.events) if (e.native?.id && natives.get(e.native.id)) owner.set(e.native.id, t);
+    tracks = mapList(tracks, (t) => {
+      if (t.type !== 'audio' || t.native?.records?.some((r) => r.kind === 'audio-fx')) return t;
+      const found = new Set(t.events.flatMap((e) => (e.native?.id && owner.has(e.native.id) ? [owner.get(e.native.id)!] : [])));
+      const [q] = [...found];
+      if (found.size !== 1 || q.type !== 'audio') return t;
+      const theirs = q.native?.records?.filter((r) => r.kind === 'audio-fx') ?? [];
+      if (!theirs.length) return t;
+      const own = t.audioEffects ?? [];
+      const taken = new Set<Id>();
+      // An effect the person already rebuilt by hand, with the file's own settings, is that effect.
+      const records = theirs.map((r): NativeRecord => {
+        const fx = q.audioEffects?.find((f) => f.id === r.mapped);
+        const twin = fx && own.find((f) => !taken.has(f.id) && f.kind === fx.kind && f.bypass === fx.bypass && alike(f, fx));
+        if (twin) { taken.add(twin.id); return { ...r, mapped: twin.id, recovered: true }; }
+        return fx ? { ...r, recovered: true } : { ...r };
+      });
+      // New ids: two tracks can be copies of the one the file has.
+      const ids = new Map<Id, Id>();
+      const added = (q.audioEffects ?? []).filter((f) => records.some((r) => r.mapped === f.id)).map((f) => { const id = newId(); ids.set(f.id, id); return { ...f, id }; });
+      for (const r of records) if (r.mapped && ids.has(r.mapped)) r.mapped = ids.get(r.mapped)!;
+      did('audiotrackfx', t.name || 'Tracks', added.length || theirs.length);
+      return { ...t, ...(added.length || own.length ? { audioEffects: [...added, ...own] } : {}), native: { ...t.native, records: [...(t.native?.records ?? []), ...records] } };
+    });
+  }
+
   // Regions: a marker at a region's start, with its name and no length, gets the region's length.
   if (on('regions') && opts.original?.markers?.some((m) => m.length)) {
     const regions = opts.original.markers.filter((m) => m.length);
@@ -491,6 +553,11 @@ export function reviseNative(p: Project, opts: RevisionOptions): RevisionResult 
       if (next !== a) { assets[id] = next; did('sound', a.name); }
     }
     if (Object.keys(assets).length) project = { ...project, assets: { ...project.assets, ...assets } };
+  }
+  if (on('subclips') && opts.original?.subclips?.length) {
+    clipIds();
+    const list = clips!.list;
+    if (list.length) { did('subclips', 'Project Media', list.length); project = { ...project, subclips: list }; }
   }
   if (tracks !== p.tracks) project = { ...project, tracks };
   if (takeAssets.size) project = { ...project, assets: { ...project.assets, ...Object.fromEntries(takeAssets) } };

@@ -42,7 +42,7 @@ def server(root):
             return os.path.join(root, p.lstrip('/'))
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return f'http://127.0.0.1:{srv.server_address[1]}/'
+    return f'http://127.0.0.1:{srv.server_address[1]}/' + ('editor/' if os.path.exists(os.path.join(root, 'editor', 'index.html')) else '')  # (the editor's own page since 0.3.0)
 
 NEW_URL = server(harness.DIST)
 
@@ -92,7 +92,7 @@ BUILD = """async ([ids, tps]) => { const a = window.sandbox.app; const [clip, to
   a.insertGenerator('checkerboard', { cell: [64, 48], rotation: 15 }, 0.5 * tps, 'mid');
   a.insertAsset(still, 2.5 * tps, 'mid');
   a.setCompositeMode('top', 'overlay'); a.setCompositeMode('mid', 'screen'); a.makeChild('mid'); a.setCompositeMode('top', 'add', true);
-  a.edit('fx', (p) => ({ ...p, outputEffects: [{ id: 'o1', kind: 'vignette', bypass: false, params: {} }],
+  a.edit('fx', (p) => ({ ...p, outputEffects: [{ ...window.sandbox.effects.createEffect('vignette'), id: 'o1' }],
     tracks: p.tracks.map((t) => t.id === 'mid' ? { ...t, videoEffects: [{ id: 'v1', kind: 'hsl', bypass: false, params: { hue: 0.2, saturation: 1.3, lightness: 1 } }] }
       : t.type === 'audio' ? { ...t, audioEffects: [{ id: 'g1', kind: 'gain', bypass: false, params: { gain: -4 } }, { id: 'p1', kind: 'pan', bypass: false, params: { pan: -0.4, mode: 'constant-power' } }] } : t) }));
   // Audio fades with curves, and a crossfade with a transition on the clip track.

@@ -670,11 +670,9 @@ const limiter: Run = (c) => {
       power = p + (power - p) * rms + DUST - DUST;
       const now = peak * (1 - mix) + Math.sqrt(power) * Math.SQRT2 * mix;
       const target = least.next(i, now > ceiling ? ceiling / now : 1);
-      if (target < gain) { gain = target; working++; } else {
-        const busy = Math.min(1, working / sr) * adaptive;
-        gain = target + (gain - target) * follow(release * (1 + 3 * busy), sr);
-        working = Math.max(0, working - 4);
-      }
+      if (target < gain) gain = target; else gain = target + (gain - target) * follow(release * (1 + 3 * adaptive * (working / sr)), sr);
+      // How long it has been at work, a second at most: what Adaptive release goes by. Forgotten four times as fast.
+      working = gain < 0.9 ? Math.min(sr, working + 1) : Math.max(0, working - 4);
       for (let ch = 0; ch < 2; ch++) {
         const b = ch ? r : l;
         lines[ch][at] = b[i];
@@ -1124,7 +1122,7 @@ export function history026(kind: AudioKind026, q: Params): number {
     case 'express-audio-restoration': return 3;
     case 'studio-gate': return 0.2 + settleTau(Math.max(n(q.attack), n(q.release)) * 2);
     case 'deesser': return 0.5;
-    case 'studio-limiter': return 0.3 + settleTau(n(q.release) * (1 + 3 * unit(q.adaptive)));
+    case 'studio-limiter': return 0.3 + settleTau(n(q.release) * (1 + 3 * unit(q.adaptive))) + (unit(q.adaptive) > 0 ? 1 : 0);
     case 'tremolo-pan': return 0.05;
     case 'tube-stage': return 0.5;
     case 'vocal-strip': return 0.3 + settleTau(80 * (1 + n(q.adaptive) / 2));
@@ -1160,7 +1158,7 @@ export const NEUTRAL_026: Partial<Record<AudioKind026, { ids: string[]; at: (q: 
   'flange-wah-wah': { ids: ['dry', 'wet'], at: (q) => q.dry === 0 && n(q.wet) <= -80 },
   'paragraphic-eq': { ids: ['dry', 'wet', ...[1, 2, 3, 4].map((b) => `b${b}gain`), 'lowOn', 'lowGain', 'highOn', 'highGain'], at: (q) => n(q.dry) <= -25 && q.wet === 0 && [1, 2, 3, 4].every((b) => q[`b${b}gain`] === 0) && (q.lowOn !== true || q.lowGain === 0) && (q.highOn !== true || q.highGain === 0) },
   'multi-band-dynamics': { ids: ['output', ...[1, 2, 3, 4].flatMap((b) => ['bypass', 'solo', 'ratio', 'gain'].map((id) => `b${b}${id}`))], at: (q) => q.output === 0 && [1, 2, 3, 4].every((b) => q[`b${b}bypass`] === true || (q[`b${b}solo`] !== true && q[`b${b}ratio`] === 1 && q[`b${b}gain`] === 0)) },
-  'graphic-eq': { ids: ['output'], at: (q) => q.output === 0 && (q.curve as number[]).every((v, i) => i % 2 === 0 || v === 0) },
+  'graphic-eq': { ids: ['output', 'curve'], at: (q) => q.output === 0 && (q.curve as number[]).every((v, i) => i % 2 === 0 || v === 0) },
   'express-graphic-eq': { ids: ['output', ...EXPRESS_BANDS.map((_, i) => `b${i + 1}`)], at: (q) => q.output === 0 && EXPRESS_BANDS.every((_, i) => q[`b${i + 1}`] === 0) },
   'express-eq': { ids: ['bass', 'mid', 'treble', 'mix'], at: (q) => q.mix === 0 || (q.bass === 0 && q.mid === 0 && q.treble === 0) },
   'express-dynamics': { ids: ['ratio'], at: (q) => q.ratio === 1 },

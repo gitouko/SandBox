@@ -6,14 +6,13 @@
  */
 
 import { canEncodeAudio, canEncodeVideo } from 'mediabunny';
+import { hasWebGl2 } from './render/programs.ts';
 
 export interface Requirement { id: string; label: string; ok: boolean }
 
-/** The capabilities without which the editor cannot open. */
+/** What the editor needs. Without WebGL 2 it opens since 0.3.4 (no pictures, no video renders; projects can be opened, edited and saved). */
 export function required(): Requirement[] {
-  const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
-  let gl = false;
-  try { gl = !!canvas?.getContext('webgl2'); } catch { gl = false; }
+  const gl = typeof document !== 'undefined' && hasWebGl2();
   return [
     { id: 'secure', label: 'a secure origin (https:// or localhost)', ok: typeof window !== 'undefined' && window.isSecureContext },
     { id: 'webcodecs', label: 'WebCodecs (video and audio decoding)', ok: typeof VideoDecoder !== 'undefined' && typeof AudioDecoder !== 'undefined' },
@@ -24,7 +23,7 @@ export function required(): Requirement[] {
   ];
 }
 
-export const missingRequired = (r: Requirement[] = required()): Requirement[] => r.filter((x) => !x.ok && x.id !== 'indexeddb');
+export const missingRequired = (r: Requirement[] = required()): Requirement[] => r.filter((x) => !x.ok && x.id !== 'indexeddb' && x.id !== 'webgl2');
 
 export type Support = 'yes' | 'no' | 'unknown';
 export interface Probe { group: 'Decode' | 'Encode' | 'Files' | 'Other'; label: string; support: Support; note?: string }

@@ -18,6 +18,7 @@ import type { CompositeMode } from './compositing.ts';
 import type { TrackCompositor } from './compositors.ts';
 import type { AudioEffect, PanMode } from './audioEffects.ts';
 import type { TrackEnvelope } from './envelopes.ts';
+import type { StretchSettings } from './stretch.ts';
 import { velocityTravel, velocityTurns, type VelocityPoint } from './velocity.ts';
 
 export type { Interp, Span } from './anim.ts';
@@ -78,8 +79,10 @@ export interface ProjectSettings {
  * frames, both mixed. 'smart' (0.2.6): the same mix whenever the source's frames, at the speed the
  * event plays them, do not come as often as the project's — VEGAS's Smart resample, whose weights
  * were measured on the owner's render (a 23.976 fps clip in a 29.97 fps render).
+ * 'force' (0.3.4): mixed wherever the time falls between two of the source's frames, also where
+ * their rates agree but their frames do not come at the same moments.
  */
-export type ResampleMode = 'disable' | 'frame-blend' | 'smart';
+export type ResampleMode = 'disable' | 'frame-blend' | 'smart' | 'force';
 export type RenderQuality = 'good' | 'best';
 
 /** How the ruler and typed times show positions (see `timing.ts`). */
@@ -423,6 +426,23 @@ interface EventBase {
    * looping media repeats for every other event. Forward subclips are read the same way (inferred).
    */
   subclip?: true;
+  /**
+   * The reusable subclip of Project Media this event was made from (0.3.4, `Project.subclips`), and
+   * the part of the file that was then. The event reads the file itself, from its own place in it:
+   * the range is what Loop repeats and what the event is named after, never a second offset.
+   * Changing or removing the subclip leaves its events as they are.
+   */
+  clip?: ClipRef;
+  /**
+   * Loop (0.3.4). True: what the event plays repeats, the subclip's range where it has one, else
+   * the whole file. False: it does not, whatever its media entry says. Absent: as the media entry says
+   * (`Asset.loop`; never for a subclip), which is how every event was before.
+   */
+  loop?: boolean;
+  /** Mute (0.3.4): the event shows and plays nothing. Its settings, and the fades of its neighbours, stay as they are. */
+  mute?: true;
+  /** Lock (0.3.4): no edit changes the event until it is unlocked (`core/locks.ts`). */
+  locked?: true;
   /** What an imported native project held for this event that SandBox keeps but does not interpret. */
   native?: NativeEventInfo;
 }
@@ -488,7 +508,39 @@ export const MAX_OFX_NUMBERS = 512;
 export const MAX_OFX_KEYS = 4096;
 
 /** An alternative take of an event (0.2.7). */
-export interface Take { assetId: Id; start: Ticks; name?: string; /** The take plays a VEGAS subclip (`EventBase.subclip`). */ subclip?: true }
+export interface Take {
+  assetId: Id;
+  start: Ticks;
+  name?: string;
+  /** The take plays a VEGAS subclip (`EventBase.subclip`). */
+  subclip?: true;
+  /** The take's own subclip (0.3.4, `EventBase.clip`). */
+  clip?: ClipRef;
+  /** The take is played backward, or forward, whichever the event does with the others (0.3.4). Absent: as the event is played. */
+  reverse?: boolean;
+}
+
+/** Which subclip an event plays and its range in the file at the time (0.3.4). */
+export interface ClipRef { id: Id; start: Ticks; length: Ticks }
+
+/**
+ * A reusable part of a media entry (0.3.4): a name for a range of a file, never a copy of it. An
+ * event made from it reads the entry `assetId`; a reversed one starts at the range's end and reads
+ * backward. Subclips of subclips are flattened to the file when they are made.
+ */
+export interface Subclip {
+  id: Id;
+  name: string;
+  assetId: Id;
+  start: Ticks;
+  length: Ticks;
+  reverse?: true;
+  /** Only the picture, or only the sound. Absent: every stream the entry has. */
+  stream?: 'video' | 'audio';
+  /** Where it came from in an imported project: its media path as the file writes it. */
+  native?: { path: string };
+}
+export const MAX_SUBCLIPS = 20_000;
 export const MAX_TAKES = 64;
 
 export interface NativeEventInfo {
@@ -502,6 +554,16 @@ export interface NativeEventInfo {
   /** Takes other than the one SandBox plays, and which one was active. */
   takes?: { path: string; offset: Ticks; name?: string }[];
   activeTake?: number;
+  /**
+   * The native event's own words that SandBox does not read all of (0.3.4), as numbers: its flags
+   * where they are not what nearly every event has, and an audio event's stretch: the number of the
+   * method (what number means which of VEGAS's methods has not been established), its flags, the
+   * word read as Lock to stretch, and the bytes after the pitch in hex. `picture`: a video event's
+   * flags and undersample rate where they are not the usual ones.
+   */
+  flags?: number;
+  sound?: { method: number; flags: number; lock?: number; rest?: string };
+  picture?: { flags: number; undersample?: number };
   /** Preserved, not rendered: effects, audio plug-ins, an unsupported generator (the event then shows nothing). */
   records?: NativeRecord[];
   /** Short codes of native properties SandBox could not represent (see the import report). */
@@ -560,6 +622,13 @@ export interface VideoEvent extends EventBase {
   velocity?: VelocityPoint[];
   /** How this event's source frames are resampled (0.2.6); absent: as the project's setting says. */
   resample?: ResampleMode;
+  /**
+   * Undersample rate (0.3.4), above 0 and below 1: only that share of the source's frames is shown,
+   * each held until the next, counted from the start of the file. Length and speed do not change.
+   */
+  undersample?: number;
+  /** Reduce interlace flicker (0.3.4): each line of the source mixed with its neighbours (1 2 1), so that no detail is a single line high. */
+  reduceInterlace?: true;
 }
 
 export interface AudioEvent extends EventBase {
@@ -567,6 +636,10 @@ export interface AudioEvent extends EventBase {
   source: { kind: 'media'; assetId: Id };
   /** Linear event gain. */
   gain: number;
+  /** Normalize (0.3.4): the gain measured to bring the event's part of its source to `NORMALIZE_PEAK`, on top of `gain`. Absent: off. */
+  normalize?: number;
+  /** Invert phase (0.3.4): both channels' polarity reversed as the source is read, before Audio Event FX. */
+  invertPhase?: true;
   /**
    * Fade-in from the event's start and fade-out to its end, with their curves
    * (see `timeline.ts`, `audioFadeGain`). An edge with a crossfade uses the
@@ -576,7 +649,7 @@ export interface AudioEvent extends EventBase {
   fadeOut?: Ticks;
   fadeInCurve?: FadeCurve;
   fadeOutCurve?: FadeCurve;
-  /** Duration-preserving transposition in cents (100 per semitone), an integer in ±2400. */
+  /** Duration-preserving transposition in cents (100 per semitone), an integer in ±3600 (±2400 before 0.3.4). */
   pitch: number;
   /**
    * At a playback rate other than 1, whether the sound keeps its pitch (absent: true, as every
@@ -584,6 +657,8 @@ export interface AudioEvent extends EventBase {
    * "Lock to stretch"); `pitch` still transposes on top.
    */
   preservePitch?: boolean;
+  /** The method and settings its retiming and pitch are processed with (0.3.4; `stretch.ts`). Absent: Smooth, as before. */
+  stretch?: StretchSettings;
   /** Event › Channels (absent: Both). */
   channels?: AudioChannels;
   /**
@@ -607,6 +682,13 @@ export const AUDIO_CHANNELS: { value: AudioChannels | 'both'; label: string }[] 
 
 /** Audio fade shapes: the keyframe curves without Hold, rising from 0 to 1 (a fade-out runs them backward). */
 export type FadeCurve = 'linear' | 'fast' | 'slow' | 'smooth' | 'sharp';
+
+/** Where Normalize brings the loudest sample: −0.1 dB. */
+export const NORMALIZE_PEAK = 10 ** (-0.1 / 20);
+/** The most Normalize amplifies (+60 dB). */
+export const MAX_NORMALIZE = 1000;
+/** An audio event's level: its gain and what Normalize adds; nothing while it is muted. */
+export const eventLevel = (e: AudioEvent): number => (e.mute ? 0 : e.gain * (e.normalize ?? 1));
 
 export type TimelineEvent = VideoEvent | AudioEvent;
 export type TrackType = 'video' | 'audio';
@@ -691,6 +773,8 @@ export interface Project {
   outputEffects?: Effect[];
   /** Timeline markers, sorted by time (equal times keep their order). */
   markers?: Marker[];
+  /** Reusable parts of media entries (0.3.4), in the order they were made. */
+  subclips?: Subclip[];
   /** Organizational track groups (0.2.2), referenced by `Track.groupId`. */
   trackGroups?: TrackGroup[];
   /** Provenance of a project imported from a native project file, and what it kept that SandBox does not interpret. */
@@ -942,12 +1026,17 @@ export function minEventLength(project: Project): Ticks {
   return longestFrame(project.settings.rate);
 }
 
-/** Longest the event may extend from its offset; Infinity for stills, generated media and looping media. (Retimed events are limited through `sourceRange` by the editing code.) */
-export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
-  if (e.source.kind !== 'media') return Infinity;
-  const asset = project.assets[e.source.assetId];
-  if (!asset || asset.kind === 'image' || asset.loop) return Infinity;
-  return asset.duration;
+/**
+ * The part of its media an event may be extended over, in source time: a subclip's own range, whatever
+ * lies round it in the file and however long that is now (0.3.4), else the whole file. Endless for
+ * stills, generated media, and what repeats.
+ */
+export function sourceBounds(project: Project, e: TimelineEvent): [Ticks, Ticks] {
+  const asset = e.source.kind === 'media' ? project.assets[e.source.assetId] : undefined;
+  if (!asset || asset.kind === 'image' || eventLoop(asset, e)) return [-Infinity, Infinity];
+  const own = clipEnds(e);
+  if (own) return own;
+  return asset.loop && e.loop !== false ? [-Infinity, Infinity] : [0, asset.duration];
 }
 
 /**
@@ -956,15 +1045,20 @@ export function sourceLimit(project: Project, e: TimelineEvent): Ticks {
  * longer than its picture repeats both by the picture's length); the whole file's length for
  * sound alone, and in projects from before 0.2.6, which did not record the picture's.
  */
-export function loopPeriod(asset: Asset | undefined): Ticks {
-  if (!asset?.loop) return 0;
+export const loopPeriod = (asset: Asset | undefined): Ticks => (asset?.loop ? repeatOf(asset) : 0);
+
+/** How long one repeat of a file is, whether it loops or not. */
+function repeatOf(asset: Asset): Ticks {
+  if (asset.kind === 'image') return 0;
   return asset.video?.duration && asset.kind === 'video' ? asset.video.duration : Math.max(0, asset.duration);
 }
 
 /** How long one repeat of looping media's sound is (0: it does not loop). */
-export function soundPeriod(asset: Asset | undefined): Ticks {
-  const period = loopPeriod(asset);
-  const audio = asset?.audio;
+export const soundPeriod = (asset: Asset | undefined): Ticks => (asset?.loop ? soundRepeatOf(asset) : 0);
+
+function soundRepeatOf(asset: Asset): Ticks {
+  const period = repeatOf(asset);
+  const audio = asset.audio;
   return period && audio?.wholeLoop ? Math.max(1, Math.round((period * audio.sampleRate) / TICKS_PER_SECOND)) * (TICKS_PER_SECOND / audio.sampleRate) : period;
 }
 
@@ -976,20 +1070,72 @@ export function mediaTime(asset: Asset | undefined, s: Ticks): Ticks {
   return r < 0 ? r + period : r;
 }
 
-/** How long one repeat of the media is for event `e`: none for a subclip (0.2.8, `EventBase.subclip`). */
-export const eventLoopPeriod = (asset: Asset | undefined, e: TimelineEvent): Ticks => (e.subclip ? 0 : loopPeriod(asset));
+/** What a looping event repeats: `period` ticks of its source from `from` on. */
+export interface Loop { from: Ticks; period: Ticks }
 
-/** How long one repeat of the media's sound is for event `e`: none for a subclip. */
-export const eventSoundPeriod = (asset: Asset | undefined, e: TimelineEvent): Ticks => (e.subclip ? 0 : soundPeriod(asset));
+/**
+ * What event `e` repeats of its media's picture, or null: with its own Loop switch on its subclip's
+ * range or the whole file; without one the file where its entry loops, except for a subclip
+ * (0.2.8, `EventBase.subclip`).
+ */
+export const eventLoop = (asset: Asset | undefined, e: TimelineEvent): Loop | null => loopOf(asset, e, repeatOf);
+/** The same for its sound, whose repeats may be of whole samples (`AudioInfo.wholeLoop`). */
+export const eventSoundLoop = (asset: Asset | undefined, e: TimelineEvent): Loop | null => loopOf(asset, e, soundRepeatOf);
+
+function loopOf(asset: Asset | undefined, e: TimelineEvent, whole: (a: Asset) => Ticks): Loop | null {
+  if (!asset || e.loop === false || asset.kind === 'image') return null;
+  if (e.loop && e.clip) return { from: e.clip.start, period: e.clip.length };
+  if (!e.loop && (e.subclip || !asset.loop)) return null;
+  const period = whole(asset);
+  return period > 0 ? { from: 0, period } : null;
+}
+
+/**
+ * The range of its file an event that plays a subclip is held to (0.3.4), or null: for other events,
+ * and with Loop on, which repeats the range instead. A subclip is media of its own length, as in
+ * VEGAS: past its end a picture holds its last frame and there is no sound, never the rest of the file.
+ */
+export const clipEnds = (e: TimelineEvent): [Ticks, Ticks] | null => (e.clip && !e.loop ? [e.clip.start, e.clip.start + e.clip.length] : null);
+
+/** The part of the timeline where an event's sound is inside its subclip (`clipEnds`); endless without one. A place is inside up to a microsecond early, so the sample at the very end is not. */
+export function clipHeard(e: AudioEvent): [Ticks, Ticks] {
+  const own = clipEnds(e);
+  if (!own) return [-Infinity, Infinity];
+  const speed = (e.rate ?? 1) * (e.reverse ? -1 : 1);
+  const at = own.map((s) => e.start + (s - REVERSE_FRAME_BIAS / 2 - sourceBase(e)) / speed);
+  return [Math.min(at[0], at[1]), Math.max(at[0], at[1])];
+}
+
+/** Source time `s` brought into the loop. */
+export function wrapped(loop: Loop | null, s: Ticks): Ticks {
+  if (!loop) return s;
+  const r = (s - loop.from) % loop.period;
+  return loop.from + (r < 0 ? r + loop.period : r);
+}
 
 /**
  * Where event `e` reads its media's picture at source time `s` (`mediaTime`), or null where it shows
- * nothing: a subclip reads its file as it is, so before it or past its picture's end there is none.
+ * nothing: a subclip reads its file as it is, so where the file is shorter than the subclip there is none.
  */
 export function eventPictureTime(asset: Asset | undefined, e: TimelineEvent, s: Ticks): Ticks | null {
-  if (!e.subclip) return mediaTime(asset, s);
+  const loop = eventLoop(asset, e);
+  // Outside its subclip an event holds the frame nearest to it.
+  const own = loop ? null : clipEnds(e);
+  if (own) s = Math.max(own[0], Math.min(own[1] - REVERSE_FRAME_BIAS, s));
+  if (loop || !e.subclip) return heldFrame(asset, e, wrapped(loop, s));
   const end = asset?.video?.duration ?? asset?.duration ?? 0;
-  return s >= 0 && (end <= 0 || s < end) ? s : null;
+  return s >= 0 && (end <= 0 || s < end) ? heldFrame(asset, e, s) : null;
+}
+
+/** The time of the source frame an undersampled event holds at source time `s` (0.3.4, `VideoEvent.undersample`). */
+function heldFrame(asset: Asset | undefined, e: TimelineEvent, s: Ticks): Ticks {
+  const u = e.type === 'video' ? e.undersample : undefined;
+  const fps = asset?.video?.fps ?? 0;
+  if (!u || u >= 1 || !(fps > 0) || s < 0) return s;
+  // Every 1/u-th frame counted from the file's start; the reading tolerates the rounding of one tick.
+  const frame = Math.floor((s * fps) / TICKS_PER_SECOND + 1e-4);
+  const held = Math.ceil(Math.floor(frame * u + 1e-9) / u - 1e-9);
+  return held >= frame ? s : Math.round((held * TICKS_PER_SECOND) / fps) + 2 * REVERSE_FRAME_BIAS;
 }
 
 /**

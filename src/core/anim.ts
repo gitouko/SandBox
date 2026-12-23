@@ -47,6 +47,13 @@ export interface KeyBase {
    * (`mixCurves`); absent: across and up and down on their own.
    */
   handles?: 'share';
+  /**
+   * What a list of numbers is that is no Bézier curve (0.3.4), for keys whose lists differ in length:
+   * the points of a polyline ('line'; 'octaves': straight by the logarithm of x) are each given the
+   * other's points on their lines first; 'held': points that stand for something of their own (a
+   * gradient's colors, a mesh) hold until the next key. Set from the parameter's definition.
+   */
+  list?: 'line' | 'octaves' | 'held';
 }
 
 /**
@@ -131,8 +138,24 @@ export function evaluate<K extends KeyBase, V>(keys: readonly K[], t: Ticks, val
   const b = keys[i + 1];
   const p = progress(a, (t - a.time) / (b.time - a.time));
   const [x, y] = [value(a), value(b)];
+  if (a.list && Array.isArray(x) && Array.isArray(y) && x.length !== y.length) return (a.list === 'held' ? x : mixLines(x as number[], y as number[], p, a.list === 'octaves')) as V;
   if (a.handles === 'share' && p > 0 && Array.isArray(x) && Array.isArray(y) && isCurve(x as number[]) && isCurve(y as number[])) return mixCurves(x as number[], y as number[], p) as V;
   return mix(x, y, p);
+}
+
+/** Two polylines (x, y pairs, x ascending) with different points, `p` of the way from the first to the second: both read at every x that either has. */
+export function mixLines(a: readonly number[], b: readonly number[], p: number, log = false): number[] {
+  if (p <= 0) return a as number[];
+  if (p >= 1) return b as number[];
+  const place = (x: number) => (log ? Math.log(Math.max(1e-9, x)) : x);
+  const at = (v: readonly number[], x: number): number => {
+    const n = v.length / 2;
+    if (x <= v[0]) return v[1];
+    for (let i = 1; i < n; i++) if (x <= v[2 * i]) { const [x0, x1] = [place(v[2 * i - 2]), place(v[2 * i])]; return x1 > x0 ? v[2 * i - 1] + ((v[2 * i + 1] - v[2 * i - 1]) * (place(x) - x0)) / (x1 - x0) : v[2 * i + 1]; }
+    return v[2 * n - 1];
+  };
+  const xs = [...new Set([...a.filter((_, i) => i % 2 === 0), ...b.filter((_, i) => i % 2 === 0)])].sort((x, y) => x - y);
+  return xs.flatMap((x) => { const [u, v] = [at(a, x), at(b, x)]; return [x, u + (v - u) * p]; });
 }
 
 const sameSpan = (s: Span | undefined): Span => s ?? [0, 1];

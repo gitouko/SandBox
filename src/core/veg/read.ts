@@ -49,6 +49,9 @@ const G = {
   videoTrackList: '69D46C28-7F0B-11D2-8717-00C04F8EDB8A',
   videoTrack: '69D46C29-7F0B-11D2-8717-00C04F8EDB8A',
   audioTrackFx: 'F79298F4-5695-4B17-9DDB-19A0912D39F3',
+  // The same chain as VEGAS 5 writes it: a list with one item per plug-in.
+  audioTrackFxItems: '69D46C24-7F0B-11D2-8717-00C04F8EDB8A',
+  audioTrackFxItem: '69D46C25-7F0B-11D2-8717-00C04F8EDB8A',
   audioEventFx: 'B66A95CE-5946-48AB-A4F4-F88C95ACDC1D',
   trackMotion: 'D24DF987-1842-4A39-B079-9E4379485A38',
   parentMotion: 'B12F5229-C44C-413E-84BD-A6EFF5746218',
@@ -353,6 +356,56 @@ function audioChain(b: Block): VegAudioFx[] | null {
   return out;
 }
 
+/**
+ * One plug-in of the older Audio Track FX list (0.3.4; VEGAS 5, format 0x50000): `0x00` 8, `0x04`
+ * the bytes from 0x0C on, `0x0C` the bytes from 0x14 on, `0x14` the plug-in's class, `0x24` its
+ * name's length in code units and the name with its terminator, the settings' size twice, the
+ * settings (as in the later chain: a format GUID first). Both sizes agree in all 13 items of the
+ * project this was read from, and place the end of the settings exactly.
+ *
+ * The chunk of an item can end up to a few bytes before that: VEGAS wrote 32 bytes of ExpressFX
+ * Delay settings into a chunk with room for 30 (chunks are multiples of 8, and its size was not
+ * rounded up). What is there is kept as it is, with the count of what is missing; nothing is read
+ * from the next chunk and nothing is made up. Throws where the item does not fit its own sizes.
+ */
+function audioItem(b: Block, at: number): VegAudioFx {
+  const bad = (why: string): never => { throw new VegRangeError(why); };
+  if (b.u32(0) !== 8) bad(`An audio plug-in item of an unknown layout (0x${b.u32(0).toString(16)}).`);
+  const stated = b.u32(0x04) + 0x0c;
+  if (b.u32(0x0c) + 0x14 !== stated) bad('The two sizes of an audio plug-in item disagree.');
+  const plugin = b.guid(0x14);
+  const units = b.u32(0x24);
+  if (units > 512) bad('The name of an audio plug-in item is too long.');
+  const sizes = 0x28 + units * 2 + 2;
+  if (b.u16(sizes - 2) !== 0) bad('The name of an audio plug-in item has no end.');
+  const size = b.u32(sizes);
+  if (b.u32(sizes + 4) !== size) bad('The two sizes of an audio plug-in\'s settings disagree.');
+  const from = sizes + 8;
+  if (from + size !== stated) bad('An audio plug-in\'s settings do not fill their item.');
+  const missing = Math.max(0, stated - b.length);
+  // Rounding a chunk down to a multiple of 8 loses at most 7 bytes; more is damage.
+  if (missing > 7) bad(`An audio plug-in item states ${missing} bytes more than the file holds.`);
+  return { plugin, name: b.utf16(0x28, units * 2), bypass: false, settings: b.bytes(from, size - missing), item: { at, words: [b.u32(0x08), b.u32(0x10)], missing } };
+}
+
+/** The older Audio Track FX list in chain order; an item that does not read keeps its place, its bytes and the reason. */
+function audioItems(r: Reader, list: VegChunk | undefined, where: string): VegAudioFx[] {
+  const out: VegAudioFx[] = [];
+  const items = kids(list, G.audioTrackFxItem);
+  if (items.length > MAX.chain) r.issues.push({ where, message: `Only the first ${MAX.chain} of ${items.length} audio plug-ins were read.` });
+  for (const c of items.slice(0, MAX.chain)) {
+    const b = r.block(c);
+    try {
+      out.push(audioItem(b, c.at));
+    } catch (e) {
+      if (!(e instanceof VegRangeError)) throw e;
+      r.issues.push({ where: `${where}, plug-in ${out.length + 1}`, message: e.message });
+      out.push({ plugin: b.has(0x14, 16) ? b.guid(0x14) : '00000000-0000-0000-0000-000000000000', name: '', bypass: false, settings: b.bytes(0, b.length), item: { at: c.at, words: [0, 0], missing: 0 }, unread: e.message });
+    }
+  }
+  return out;
+}
+
 function envelopeOf(b: Block): VegEnvelope {
   const cb = b.u32(0);
   const n = b.u32(0x18);
@@ -571,6 +624,9 @@ function eventOf(r: Reader, list: VegChunk, where: string): VegEvent | null {
         const pitchAt = size >= 0x1c ? 0x14 : 0x10;
         const pitch = a.f64(pitchAt);
         e.audio = { channels: a.u32(0x04), flags: a.u32(0x08), method: a.u32(0x0c), pitch: Number.isFinite(pitch) ? pitch : 0, structSize: size, lockToStretch: size >= 0x1c ? a.u32(0x10) : undefined };
+        // What follows the pitch (12 bytes in Pro 11 and later), kept as it is: perhaps the stretch attribute and the formants.
+        const rest = a.has(pitchAt + 8, 1) ? a.bytes(pitchAt + 8, Math.min(size, a.length) - pitchAt - 8) : new Uint8Array(0);
+        if (rest.length) e.audio.rest = [...rest].map((x) => x.toString(16).padStart(2, '0')).join('');
       });
     }
     const vl = listOf(list, G.videoEventList);
@@ -629,6 +685,11 @@ function trackOf(r: Reader, list: VegChunk, index: number): VegTrack | null {
       if (chain) t.audioFx = chain;
       else t.audioFxUnread = true;
     }
+    // No file seen holds both forms. Should one, the later form is the track's chain (what a newer VEGAS reads) and the
+    // older is only noted; an empty or unreadable later form does not hide the older.
+    const older = audioItems(r, listOf(list, G.audioTrackFxItems), `${where} audio FX`);
+    if (older.length && t.audioFx.length) t.audioFxOlder = older;
+    else if (older.length) t.audioFx = older;
     const at = kid(listOf(list, G.audioTrackList), G.audioTrack);
     if (at) r.guard(`${where} audio settings`, undefined, () => {
       const a = r.block(at);

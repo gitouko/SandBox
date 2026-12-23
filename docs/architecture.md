@@ -461,3 +461,66 @@ before, and the Render window says so with the expected size.
 for verified commits of `main`. `functions/_middleware.js` runs only for `/editor` and `/api/status`:
 maintenance mode (HTTP 503 with `Retry-After`, read from a KV key so it changes without a deployment)
 and the page headers, which Cloudflare's `_headers` file does not apply to Function responses.
+
+## 0.3.4
+
+**Programs are built when they are first drawn** (`render/programs.ts`). Until 0.3.3 seventeen programs
+were linked before the editor opened, the largest with the code of dozens of effects; one refusal by the
+driver threw, and the editor did not start (issues #4 and #5, Android). Now the large ones are split so
+that a program holds what one drawing needs, a refusal is kept with its stage, the driver's log and the
+size of the source, and the compositor leaves out what it cannot draw (`strict`: a render stops instead).
+`Compositor.problems()` feeds the preview's message and Report a Bug. The program that was refused on
+the reporters' phones is not known: their logs were empty.
+
+**Playing on a phone** (`src/device.ts`, `media/frames.ts`, `audio/output.ts`, `engine/player.ts`). A
+project of many short cuts (issue #7: `scan.veg`) opened a decoder per event and kept them; iOS allows
+few, and takes memory back by closing the page. Decode lanes of events that have passed are closed, the
+number kept follows the device, and frames wait in a queue bounded by bytes. The AudioContext is made
+and resumed inside the tap and marked as media playback, and one that another app interrupted is
+replaced. This is checked in Chrome and in WebKit on a computer; a phone still has to confirm it.
+
+**Event switches** (`core/switches.ts`, `core/locks.ts`). A switch is an optional field of the event.
+What is heard and seen asks `eventLevel` and `eventLoop`; frames asks `heldFrame` (Undersample). Locks
+compare the project before and after an edit (`lockedChanges`) at the one place every edit passes, so a
+command that forgets them cannot get round them; a gesture on a locked event is refused as it begins.
+Normalize keeps the measured gain as a number with the event (`audio/normalize.ts`), beside its own gain.
+Heal joins two pieces only where the right one goes on exactly where the left one stops and all else is
+equal; `healProblem` names what is not.
+
+**Subclips** (`core/subclips.ts`) are entries `{id, name, assetId, start, length, reverse?}`. An event
+made from one holds a copy (`clip: {id, start, length}`), which is all that is played; the id is only
+where it came from. That is why editing or removing a subclip leaves the timeline alone, and why a
+project whose subclip is gone still opens and sounds the same. The copy is also the event's limit: `clipEnds`
+holds the picture (`eventPictureTime`), the sound (`clipHeard` and the interpolator's own bounds in the mixer,
+`Run.own` in the pitch runs), waveforms, Normalize and the edges (`sourceBounds`, `contentRoom`) to the range,
+unless Loop is on, which repeats the range (`eventLoop`). Only the file's part is read, never what lies round it.
+
+**Stretching** (`core/stretch.ts`, `audio/pitch.ts`, `audio/stretch.ts`). A method picks the block length
+of Signalsmith Stretch (150, 300 or 60 ms), the pieces of a simple overlap-add stretcher (19 lengths,
+after the names VEGAS gives its Classic modes, not its code), or none. Absent means Smooth, whose output
+is what it was bit for bit. Formants use the library's own formant functions; the WebAssembly was rebuilt
+with one more export from the same vendored source, and rebuilding the old one gives the old bytes. The
+run and chunk caches are keyed by `stretchKey`.
+
+**Keyframes everywhere** (`core/params.ts`, `core/anim.ts`, `audio/moving.ts`). Values without a middle
+hold (`holds`). Polylines (`mixLines`) with different points meet each other's on their lines, so a graph
+morphs instead of jumping. Audio effects whose settings change what they keep (a filter's type, a delay's
+mode) run each setting as a branch over its own span with a 10 ms fade (`BRANCHES`, on a grid of 4,096
+samples). Effects that move sound in time (Pitch Shift, Vibrato, Gapper/Snipper, the stretches) read a
+tape whose place is the speed added up since the unit's start: a glide bends, nothing jumps, and any
+block partition gives the same samples. Tempo-synced settings are turned into keys of the plain ones
+before processing (`syncedKeys`). The two oracles (`tests/browser/animation.ts`,
+`tests/v034animation.test.ts`) compare a keyframed setting with the still effect on both sides of its
+key, for every setting there is; they found three settings that had never done anything.
+
+**Themes** (`ui/color.ts`, `ui/theme.ts`). `surfacesFrom(background)` works out some seventy colors from
+one: the text takes the side with more contrast, raised surfaces step the way that keeps it, and every
+word gets 4.5:1 and every edge needed to use something 3:1 on whatever it is drawn on. Checked on 4,104
+backgrounds in `tests/v034theme.test.ts` and on the words actually shown in `check_v034.py` C. The dark
+theme is not derived but the table it always was. Round pictures the surface is a neutral gray. Events,
+tracks and waveforms keep their colors, which are the project's. `public/startup.js` paints the page in
+the chosen colors before the program loads (a small copy in localStorage, colors only).
+
+**Fingers** (`ui/fingers.ts`). `enableFingers` sits in front of a canvas's own pointer handlers: one
+finger is held back until it moves or lifts and is then passed on as synthetic pointer events with its
+own id; a second finger undoes what was begun and zooms. So the editors' gesture code is the mouse's.

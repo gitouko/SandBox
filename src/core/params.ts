@@ -11,8 +11,8 @@
  * not used; turning its animation off stores the value at the cursor.
  *
  * Values: numbers and vectors (number arrays) interpolate; booleans and
- * choices are discrete and change exactly at the next key; text and fonts are
- * never animated. Angles and hue interpolate numerically, so the typed path
+ * choices are discrete and change exactly at the next key, and so (since 0.3.4)
+ * do text, tables and gradient pictures and the numbers of `NumberDef.steps`. Angles and hue interpolate numerically, so the typed path
  * is the path taken (350° to 10° turns back through 180°).
  */
 
@@ -34,8 +34,11 @@ interface Base {
   label: string;
   /** Hover help. */
   help?: string;
-  /** Never animated (0.2.1): e.g. settings that change an effect's timing. */
-  fixed?: boolean;
+  /**
+   * Why it cannot have keyframes (0.3.4: a reason, and only for what keyframes would change nothing
+   * of; until then settings that change an effect's timing or structure had none).
+   */
+  fixed?: string;
   /** A heading the effect's window puts it under (0.2.6). */
   group?: string;
   /** The label beside its control where its heading says the rest (0.3.3: VEGAS's "Low" under "Limit luminance"); `label` everywhere else. */
@@ -56,7 +59,9 @@ export interface NumberDef extends Base {
   /** The slider's ends where they are narrower than the range (0.3.3: VEGAS's display range); the typed field takes the whole range. */
   slider?: [number, number];
   /** Every digit shown, as VEGAS's fields show them ("1.000"), where others leave off the trailing zeros (0.3.3). */
-  fixed?: boolean;
+  digitsKept?: boolean;
+  /** A count of parts that are there or not (0.3.4): it holds from key to key and never stands between two. */
+  steps?: boolean;
 }
 
 export interface VectorDef extends Base {
@@ -77,7 +82,7 @@ export interface TextDef extends Base { type: 'text'; maxLength: number; multili
  * `stride` numbers per point, sorted by x — x and y (stride 2: straight
  * lines between points), plus the in and out Bézier handles as offsets
  * (stride 6: x, y, in-dx, in-dy, out-dx, out-dy). Video effects' curves have
- * keyframes since 0.2.6 (`mixCurves`); an audio effect's are marked `fixed`.
+ * keyframes since 0.2.6 (`mixCurves`), an audio effect's since 0.3.4 (`mixLines`).
  */
 export interface CurveDef extends Base {
   type: 'curve';
@@ -95,11 +100,11 @@ export interface CurveDef extends Base {
   pinned?: boolean;
 }
 
-/** A color look-up table kept in the project (0.2.6, `lut.ts`): the empty text for none. Never animated. */
+/** A color look-up table kept in the project (0.2.6, `lut.ts`): the empty text for none. */
 export interface LutDef extends Base { type: 'lut' }
-/** A gray picture that says when each place of a Gradient Wipe changes (0.2.7): `name|base64` of 128 × 128 bytes, or the empty text for none. Never animated. */
+/** A gray picture that says when each place of a Gradient Wipe changes (0.2.7): `name|base64` of 128 × 128 bytes, or the empty text for none. */
 export interface GradientDef extends Base { type: 'gradient' }
-/** Colors along a gradient (0.2.7): five numbers a point, its place (0 to 1) and its color, in order. Never animated. */
+/** Colors along a gradient (0.2.7): five numbers a point, its place (0 to 1) and its color, in order. */
 export interface StopsDef extends Base { type: 'stops' }
 /** Mesh Warp's points (0.2.6): each one's place, x and y, row by row from the top left, as fractions of the frame. */
 export interface MeshDef extends Base { type: 'mesh' }
@@ -112,8 +117,24 @@ export const MAX_PATH_POINTS = 64;
 
 export type ParamDef = NumberDef | VectorDef | ColorDef | BoolDef | ChoiceDef | TextDef | CurveDef | LutDef | GradientDef | StopsDef | MeshDef | PathDef;
 
-/** Whether a parameter can have keyframes. Text and tables never; everything else can unless it is marked fixed. */
-export const animatable = (d: ParamDef): boolean => d.type !== 'text' && d.type !== 'lut' && d.type !== 'gradient' && d.type !== 'stops' && !d.fixed;
+/** Whether a parameter can have keyframes: everything can (0.3.4) unless its definition says why not. */
+export const animatable = (d: ParamDef): boolean => !d.fixed;
+
+/** Whether its value holds from key to key: there is nothing between two of them. */
+export const holds = (d: ParamDef): boolean => d.type === 'bool' || d.type === 'choice' || d.type === 'text' || d.type === 'lut' || d.type === 'gradient' || (d.type === 'number' && !!d.steps);
+
+/** What the keys of a parameter are marked with (`KeyBase.list`). */
+const listOf = (d: ParamDef): ParamKey['list'] => (d.type === 'curve' && d.stride === 2 ? (d.log ? 'octaves' : 'line') : d.type === 'stops' || d.type === 'mesh' ? 'held' : undefined);
+
+/** Keys in the form the parameter's definition gives them: values in range, whole numbers of parts held, lists marked. */
+export function sanitizeKeys(d: ParamDef, keys: readonly ParamKey[], fallback: ParamValue): ParamKey[] {
+  const list = listOf(d);
+  return keys.map((k) => {
+    const { list: _l, ...rest } = k;
+    const value = sanitizeValue(d, k.value, structuredClone(fallback));
+    return { ...rest, ...(d.type === 'number' && d.steps ? { interp: 'hold' as const, value: Math.round(value as number) } : { value }), ...(list ? { list } : {}) };
+  });
+}
 
 /**
  * How far a handle may reach up or down, in heights of the curve's graph (1 before 0.2.6, which
@@ -258,10 +279,11 @@ export function writeParamsAt<P extends Params>(params: P, anim: Channels | unde
 }
 
 /** Starts animating parameter `id` with one key at `t` holding its current value. */
-export function animateParam(params: Params, anim: Channels | undefined, id: string, t: Ticks): Channels {
+export function animateParam(params: Params, anim: Channels | undefined, id: string, t: Ticks, d?: ParamDef): Channels {
   if (anim?.[id]?.length) return anim;
   const value = structuredClone(paramsAt(params, anim, t)[id]);
-  return { ...anim, [id]: [{ time: t, interp: 'linear', value, ...(Array.isArray(value) && isCurve(value) ? { handles: 'share' as const } : {}) }] };
+  const list = d && listOf(d);
+  return { ...anim, [id]: [{ time: t, interp: d && holds(d) ? 'hold' : 'linear', value, ...(list ? { list } : Array.isArray(value) && isCurve(value) ? { handles: 'share' as const } : {}) }] };
 }
 
 /** Stops animating parameter `id`, keeping its value at `t` as the static value. */

@@ -58,7 +58,8 @@ test('Every 0.2.6 audio effect: an identity, a place in the catalogue, presets i
     presets += c.presets.length - 1;
     const base = addTrack(createProject(), 'audio').project;
     const eventOnly = EVENT_ONLY_AUDIO_FX.includes(kind);
-    assert.equal(eventOnly, STRETCHES_026.includes(kind));
+    // Pitch Shift runs on tracks since 0.3.4 (format 16); Time Stretch would move everything after it.
+    assert.equal(eventOnly, STRETCHES_026.includes(kind) && kind !== 'pitch-shift-2');
     const p = { ...base, tracks: base.tracks.map((t) => (t.type === 'audio' ? { ...t, audioEffects: [fx(kind)] } : t)) };
     const text = serializeProject(p, 'test');
     if (eventOnly) { assert.throws(() => parseProjectFile(text), /kind/, `${kind} cannot run on a track`); continue; }

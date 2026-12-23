@@ -221,13 +221,12 @@ def part_f(p, base):
     page.close()
 
     page = ctx.new_page()
-    # The capability check gets its WebGL 2 context; the compositor's request then fails.
-    page.add_init_script("""(() => { const gc = HTMLCanvasElement.prototype.getContext; let n = 0;
-      HTMLCanvasElement.prototype.getContext = function (t, ...a) { if (t === 'webgl2' && ++n > 1) throw new Error('test: the GPU went away'); return gc.call(this, t, ...a); }; })()""")
+    # Something the workspace is built from throws (since 0.3.4 missing graphics no longer do: check_v034.py S).
+    page.add_init_script("window.ResizeObserver = function () { throw new Error('test: no ResizeObserver'); };")
     open_editor(page, f'{base}/editor/')
     text = page.evaluate("() => document.querySelector('#startup')?.textContent ?? ''")
     diag = page.evaluate("() => document.querySelector('#startup textarea')?.value ?? ''")
-    check('F a start that throws while building the workspace: stage and problem shown, no half-built workspace', 'building the workspace' in text and 'GPU went away' in diag and page.locator('.workspace').count() == 0, text[:200])
+    check('F a start that throws while building the workspace: stage and problem shown, no half-built workspace', 'building the workspace' in text and 'no ResizeObserver' in diag and page.locator('.workspace').count() == 0, text[:200])
     stored = page.evaluate("""() => new Promise((res) => { const r = indexedDB.open('sandbox'); r.onsuccess = () => { const q = r.result.transaction('prefs').objectStore('prefs').get('prefs'); q.onsuccess = () => res(q.result?.prefs?.snapping ?? q.result?.snapping ?? 'missing'); q.onerror = () => res('error'); }; r.onerror = () => res('error'); })""")
     check('F ... and stored settings are untouched by the failed start', stored is False, str(stored))
     page.close()

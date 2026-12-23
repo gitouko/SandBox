@@ -206,6 +206,8 @@ export class MediaLibrary {
   private sources = new Map<string, Entry>();
   private bound = new Map<Id, string>();
   private generations = 0;
+  /** Changes whenever some entry may read something else than before (0.3.4): a cheap test for what was looked up earlier. */
+  epoch = 0;
   /** Called when media attaches or detaches and when a thumbnail or waveform becomes ready. */
   onChange: ((id: Id) => void) | null = null;
 
@@ -262,10 +264,10 @@ export class MediaLibrary {
     if (open) {
       if (open.media !== media) closeMedia(media);
     } else {
-      this.sources.set(key, { media, generation: ++this.generations, thumb: null, thumbReady: null, peaks: null, peaksReady: null });
+      this.epoch++; this.sources.set(key, { media, generation: ++this.generations, thumb: null, thumbReady: null, peaks: null, peaksReady: null });
     }
     const was = this.bound.get(id);
-    this.bound.set(id, key);
+    this.epoch++; this.bound.set(id, key);
     if (was && was !== key && !this.boundTo(was).length && !was.startsWith('f:')) this.drop(was);
     this.onChange?.(id);
   }
@@ -288,7 +290,7 @@ export class MediaLibrary {
       if (key && this.sources.has(key)) {
         if (was !== key) { this.bound.set(a.id, key); changed = true; }
       } else if (was && was.startsWith('f:')) {
-        this.bound.delete(a.id);
+        this.epoch++; this.bound.delete(a.id);
         changed = true;
       }
     }
@@ -299,7 +301,7 @@ export class MediaLibrary {
   release(id: Id): void {
     const key = this.bound.get(id);
     if (!key) return;
-    this.bound.delete(id);
+    this.epoch++; this.bound.delete(id);
     if (!this.boundTo(key).length) this.drop(key);
     this.onChange?.(id);
   }
@@ -307,7 +309,7 @@ export class MediaLibrary {
   private drop(key: string): boolean {
     const e = this.sources.get(key);
     if (!e) return false;
-    this.sources.delete(key);
+    this.epoch++; this.sources.delete(key);
     closeMedia(e.media);
     e.thumbReady?.close();
     e.thumbReady = null;
@@ -318,7 +320,7 @@ export class MediaLibrary {
   clear(): void {
     for (const key of [...this.sources.keys()]) this.drop(key);
     const ids = [...this.bound.keys()];
-    this.bound.clear();
+    this.epoch++; this.bound.clear();
     for (const id of ids) this.onChange?.(id);
   }
 

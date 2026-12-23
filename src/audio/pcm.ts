@@ -32,7 +32,7 @@ export class PcmCache {
   private chunks = new Map<string, Chunk>();
   private loading = new Map<string, Promise<void>>();
   private sinks = new Map<Id, { generation: number; sink: AudioSampleSink }>();
-  private resident = 0;
+  private held = 0;
   private readonly library: MediaLibrary;
 
   constructor(library: MediaLibrary) {
@@ -105,40 +105,66 @@ export class PcmCache {
     }
     if (this.library.generation(assetId) !== generation) return;
     this.chunks.set(this.key(assetId, index, generation), { l, r, lastUsed: performance.now() });
-    this.resident += len;
+    this.held += len;
+    this.changes++;
     this.evict();
   }
 
   private evict(): void {
-    if (this.resident <= BUDGET_SAMPLES) return;
+    if (this.held <= BUDGET_SAMPLES) return;
     const sorted = [...this.chunks.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
     const now = performance.now();
     for (const [key, c] of sorted) {
-      if (this.resident <= BUDGET_SAMPLES || now - c.lastUsed < IN_USE_MS) break;
+      if (this.held <= BUDGET_SAMPLES || now - c.lastUsed < IN_USE_MS) break;
       this.chunks.delete(key);
-      this.resident -= c.l.length;
+      this.changes++;
+      this.held -= c.l.length;
     }
   }
 
-  /** Stereo sample at native frame i, or null when its chunk is not resident. */
+  /** Whether every chunk of native frames [i0, i1) is resident (0.3.4). */
+  resident(asset: Id, i0: number, i1: number): boolean {
+    const rate = this.rateOf(asset);
+    if (!rate) return true;
+    const len = this.chunkLength(rate);
+    for (let c = Math.max(0, Math.floor(i0 / len)); c * len < i1; c++) if (!this.chunks.has(this.key(asset, c))) return false;
+    return true;
+  }
+
+  /** The last answer of `chunkAt`: a mix asks for the same chunk sample after sample. */
+  private last: { id: Id; rate: number; index: number; epoch: number; chunks: number; found: { chunk: Chunk; base: number } | null; asked: number } | null = null;
+  /** Changes whenever a chunk arrives or goes. */
+  private changes = 0;
+
+  /** The chunk that holds native frame i, or null when it is not resident. */
   chunkAt(assetId: Id, i: number, rate: number): { chunk: Chunk; base: number } | null {
     const len = this.chunkLength(rate);
     const index = Math.floor(i / len);
+    const last = this.last;
+    if (last && last.index === index && last.id === assetId && last.rate === rate && last.chunks === this.changes && last.epoch === this.library.epoch) {
+      // The clock is read now and then only: a chunk in use is far from being the oldest.
+      if (!(++last.asked & 8191) && last.found) last.found.chunk.lastUsed = performance.now();
+      return last.found;
+    }
     const c = this.chunks.get(this.key(assetId, index));
-    if (!c) return null;
-    c.lastUsed = performance.now();
-    return { chunk: c, base: index * len };
+    if (c) c.lastUsed = performance.now();
+    const found = c ? { chunk: c, base: index * len } : null;
+    this.last = { id: assetId, rate, index, epoch: this.library.epoch, chunks: this.changes, found, asked: 0 };
+    return found;
   }
 
   clear(): void {
     this.chunks.clear();
+    this.changes++;
+    this.last = null;
     this.sinks.clear();
-    this.resident = 0;
+    this.held = 0;
   }
 
   forget(asset: Id): void {
     const assetId = this.library.resource(asset);
-    for (const [key, c] of this.chunks) if (key.startsWith(`${assetId}@`)) { this.chunks.delete(key); this.resident -= c.l.length; }
+    for (const [key, c] of this.chunks) if (key.startsWith(`${assetId}@`)) { this.chunks.delete(key); this.held -= c.l.length; }
+    this.changes++;
     this.sinks.delete(assetId);
   }
 }

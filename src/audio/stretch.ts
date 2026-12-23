@@ -25,6 +25,7 @@ interface Exports {
   ss_output_latency(s: number): number;
   ss_reset(s: number): void;
   ss_set_transpose(s: number, factor: number, tonality: number): void;
+  ss_set_formant(s: number, factor: number, keep: number): void;
   ss_process(s: number, inputSamples: number, outputSamples: number): void;
 }
 
@@ -43,10 +44,6 @@ export async function createStretchModule(bytes: BufferSource): Promise<StretchM
   return { exports, instances: new Map() };
 }
 
-/** Pitch range: two octaves either way, in integer cents. */
-export const MIN_PITCH_CENTS = -2400;
-export const MAX_PITCH_CENTS = 2400;
-
 export const transposeRatio = (cents: number): number => 2 ** (cents / 1200);
 
 /**
@@ -63,8 +60,24 @@ const HOP_DIVISOR = 8;
 /** Tonality limit used by Signalsmith's web release: above 8 kHz partials keep more of the timbre. */
 const TONALITY_HZ = 8000;
 
-function processor(mod: StretchModule, channels: number, sampleRate: number): number {
-  const block = Math.round(BLOCK_SECONDS * sampleRate);
+/**
+ * What a segment is processed with: the transposition and, where not the usual, the analysis block
+ * in seconds and the formants (0.3.4): moved by `formant`, from where they are in the input when
+ * `keep`, else from where the transposition puts them.
+ */
+export interface Voice {
+  cents: number;
+  block?: number;
+  formant?: number;
+  keep?: boolean;
+  /** A transposition that changes (0.3.4): its cents at every `GLIDE_STEP`-th sample of the segment, instead of `cents`. */
+  glide?: Float32Array;
+}
+export const GLIDE_STEP = 512;
+const voiceOf = (v: number | Voice): Voice => (typeof v === 'number' ? { cents: v } : v);
+
+function processor(mod: StretchModule, channels: number, sampleRate: number, seconds = BLOCK_SECONDS): number {
+  const block = Math.round(seconds * sampleRate);
   const key = `${channels}:${block}`;
   let s = mod.instances.get(key);
   if (s === undefined) {
@@ -97,12 +110,26 @@ export class SegmentShifter {
   private readonly inPtr: number;
   private readonly mod: StretchModule;
   private readonly input: Float32Array[];
+  private readonly glide: Float32Array | null;
+  private readonly tonality: number;
+  /** A processor of its own, to be let go of at the end. */
+  private own = false;
 
-  constructor(mod: StretchModule, input: Float32Array[], sampleRate: number, cents: number) {
+  constructor(mod: StretchModule, input: Float32Array[], sampleRate: number, voice: number | Voice) {
+    const { cents, block = BLOCK_SECONDS, formant = 1, keep = false, glide } = voiceOf(voice);
+    this.glide = glide ?? null;
+    this.tonality = TONALITY_HZ / sampleRate;
     this.mod = mod;
     this.input = input;
     const ex = mod.exports;
-    this.s = processor(mod, input.length, sampleRate);
+    if (formant !== 1 || keep) {
+      // Resetting a processor does not clear its running guess of the voice's pitch: a segment with
+      // formants starts with a new one, so that it sounds the same whatever was processed before it.
+      const samples = Math.round(block * sampleRate);
+      this.s = ex.ss_create(input.length, samples, Math.round(samples / HOP_DIVISOR));
+      this.own = true;
+      ex.ss_set_formant(this.s, formant, keep ? 1 : 0);
+    } else this.s = processor(mod, input.length, sampleRate, block);
     ex.ss_reset(this.s);
     ex.ss_set_transpose(this.s, transposeRatio(cents), TONALITY_HZ / sampleRate);
     this.keepFrom = ex.ss_input_latency(this.s) + ex.ss_output_latency(this.s);
@@ -119,12 +146,21 @@ export class SegmentShifter {
     return this.delivered >= this.length;
   }
 
+  /** Lets go of a processor made for this segment; the others are kept for the next. */
+  close(): void {
+    if (!this.own) return;
+    this.own = false;
+    this.mod.exports.ss_destroy(this.s);
+  }
+
   /** Runs the processor over the next piece and returns the output samples it completed (possibly none). */
   step(): Float32Array[] {
     const ex = this.mod.exports;
     const n = this.length;
     const channels = this.input.length;
-    const count = Math.min(PIECE, this.keepFrom + n - this.done);
+    const count = Math.min(this.glide ? GLIDE_STEP : PIECE, this.keepFrom + n - this.done);
+    // What comes out of this step belongs to the input `keepFrom` samples back.
+    if (this.glide) { const g = this.glide; const x = Math.max(0, (this.done + count / 2 - this.keepFrom) / GLIDE_STEP); const k = Math.min(g.length - 1, Math.floor(x)); ex.ss_set_transpose(this.s, transposeRatio(g[k] + (g[Math.min(g.length - 1, k + 1)] - g[k]) * (x - k)), this.tonality); }
     let heap = new Float32Array(ex.memory.buffer);
     for (let c = 0; c < channels; c++) {
       const src = this.input[c];
@@ -144,6 +180,7 @@ export class SegmentShifter {
     for (let c = 0; c < channels; c++) out.push(heap.slice(outBase + c * this.cap + first, outBase + c * this.cap + first + take));
     this.done += count;
     this.delivered += take;
+    if (this.finished) this.close();
     return out;
   }
 }
@@ -153,11 +190,12 @@ export class SegmentShifter {
  * the same number of samples per channel, aligned with the input. Zero cents
  * returns copies.
  */
-export function shiftSegment(mod: StretchModule, input: Float32Array[], sampleRate: number, cents: number): Float32Array[] {
+export function shiftSegment(mod: StretchModule, input: Float32Array[], sampleRate: number, voice: number | Voice): Float32Array[] {
   const n = input[0]?.length ?? 0;
-  if (cents === 0 || n === 0) return input.map((c) => c.slice());
+  const v = voiceOf(voice);
+  if (n === 0 || (v.cents === 0 && !v.keep && (v.formant ?? 1) === 1)) return input.map((c) => c.slice());
   const out = input.map(() => new Float32Array(n));
-  const sh = new SegmentShifter(mod, input, sampleRate, cents);
+  const sh = new SegmentShifter(mod, input, sampleRate, v);
   while (!sh.finished) {
     const at = sh.delivered;
     sh.step().forEach((part, c) => out[c].set(part, at));

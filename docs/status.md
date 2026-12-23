@@ -1,7 +1,93 @@
 # Status and continuation
 
-Updated: 2026-12-19, at the end of the 0.3.3 session (emergency patch: touch multiselection of timeline
-events). The 0.3.2 status, the 0.3.0 status and earlier ones follow below it, unchanged.
+Updated: 2026-12-23, at the end of the 0.3.4 session (editing expansion, audio compatibility, themes, stability). The
+0.3.3 status and earlier ones follow below it, unchanged.
+
+## Where things stand (0.3.4)
+
+- **Version:** 0.3.4. **A local candidate on branch `0.3.4`: not accepted by the owner, not pushed, not
+  published.** Production stays as it is until the owner approves the exact commit through Release Control.
+- **Base:** `22e9de4` (0.3.3). Project format 16. No dependency added, none changed.
+- **Not confirmed on the devices they were reported from:** the Android start (issues #4, #5) and playback on
+  an iPhone 16e (issue #7). The faults were rebuilt here and are gone here; only a phone can say more.
+
+## What 0.3.4 changes
+
+- **Android start:** programs built when needed and split; refusals named, survived and reported (`render/programs.ts`).
+- **Playback on phones:** passed decoders closed, bounded frame queues, sound started inside the tap (`device.ts`).
+- **Locate** takes a different file after saying what is different (issue #6; `ui/dialogs.ts` `replaceWith`).
+- **VEGAS 5 Audio Track FX** read, and offered to earlier imports by Re-evaluate (`veg/read.ts`, `veg/revise.ts`).
+- **Subclips** in Project Media, from events, files and `.veg` files (`core/subclips.ts`). An event made from one
+  is held to its range: found by the owner in the first candidate, where imported subclips could be dragged on into
+  the rest of their file. Re-evaluate gives earlier imports their subclips and ranges.
+- **Pitch Shift on audio tracks** (`audio/tape.ts`); **five stretch methods**, formants, ±3 octaves (`core/stretch.ts`).
+- **Event switches and commands:** Mute, Lock, Loop, Invert Phase, Normalize, Reduce Interlace Flicker, Undersample,
+  Force resample; Heal Split, Close Gaps, Paste Event Attributes, streams and sync (`core/switches.ts`, `core/locks.ts`).
+- **Keyframes for every setting** of every Video FX, Audio FX, generator and compositor but the eight that change
+  nothing (each says why). Three settings that had never worked do now: Color Grading's HSL curves, Chorus's tempo
+  switch, Studio Limiter's Adaptive release. Older projects are read with them at rest.
+- **Themes:** Dark (unchanged, the default), Light, any background color, the device's own.
+- **Fingers in the detailed editors:** pinch and pan, picking several keyframes and mask points, buttons for what
+  Shift, Ctrl and Alt do, snapping turned round while dragging, longer steps, signs, a preview over the whole page.
+
+## Verified here (0.3.4)
+
+Linux VM, two cores, software graphics, Node 22.24.0, Chrome for Testing 159; WebKit and Firefox as Playwright builds
+them. No phone, tablet or graphics card.
+
+- **`npm test`:** 637 tests, 636 pass, 0 fail, 1 skipped (it needs projects 0.2.5 saved, which are not here).
+- **`check_v034.py` 117/117** (13 of them on subclips from a `.veg`). `check_animation.py` 730/730. Audio settings: 483/483 keyframes heard.
+- **Earlier checks, all pass:** v012 68, v013 46, v014 65 and B again 56, v015 B 11, v020 72, v021 49, v022 88, v023 44,
+  v025 71, v026 53, v027 58, v028 105, v030 94, v031 63, v032 249 (Chrome, WebKit, Firefox), v033 149, format1 14,
+  integrity 19, lifecycle 16, export 12, pancrop 47, owner_project 15, effects, features, timeline, rotation,
+  sync_scale, monkey (three seeds).
+- **One failure, as in 0.3.3:** v024 H, "playback presents pictures": 78 of 79. This machine draws fewer than the
+  four pictures asked for in 2.5 s; none failed to draw.
+- **0.3.3 against 0.3.4:** 912 paused frames of the owner's old projects at full size identical, their rendered
+  sound identical (`check_legacy.py` with 0.3.3's build); 683 effect pictures identical; three VEGAS projects mixed
+  to identical samples; audio effects identical but for Studio Limiter with Adaptive on, on purpose.
+- **0.1.2 against 0.3.4:** 608 frames and the sound identical. With the media replaced the framing differs, by the
+  rule of 0.2.7 (a picture shown whole shows the new one whole).
+- **After the subclip correction** (second candidate): `npm test`, v034, v012, v020, v021, v022, v027, v028, v030,
+  timeline, export and monkey run again, all pass; three VEGAS projects still mix to 0.3.3's samples. The others
+  above were run on the first candidate.
+- **WebKit on Linux can freeze as sound starts.** The page's own stack ends in GStreamer; it happens on a bare page
+  and with 0.3.3 too. Apple's devices have no GStreamer. `check_v034.py` P starts it again and says so.
+
+## Asked for and not done (0.3.4)
+
+Each needs a decision or something that is not here; none is hidden in the interface as if it worked.
+
+| Item | Why | What it would take |
+|---|---|---|
+| Nested timelines | A timeline as media of another: decoding, sound, caches, missing media and exports all assume one timeline | Owner's specification; a version of its own |
+| Motion tracking, stereoscopic pairing | New engines, not properties | Owner's decision |
+| Persistent sync links between events | Synchronize fixes a pair once; a link that is watched needs rules for every edit | Owner's rules |
+| Choosing among several audio streams of a file | The library keeps one stream per file | Work in `media/library.ts` and the format |
+| Media overrides (pixel aspect, field order, alpha, source timecode) | No interlaced or non-square processing exists to act on them | Owner's decision |
+| Normalize for projects already imported | Re-evaluate offers the VEGAS 5 effects and subclips, not this | A correction in `veg/revise.ts` |
+| Event Mute, Lock and Loop from a `.veg` | Which flag bits they are is not known | One project per switch, saved by VEGAS |
+| What a native stretch method number means | No file or table connects them | Projects with each method, with a render |
+| Phone layout | Deferred by the owner | A version of its own |
+
+## For the owner: what is needed to conclude 0.3.4
+
+1. An Android phone that failed before, and the iPhone 16e or another iPhone (checklists in the handoff).
+2. The M1 iPad: the detailed editors with fingers, a theme, a render.
+3. Listening: stretch methods on real material, Pitch Shift on a track, an animated one.
+4. The help chapters' new text (drafted for the owner to edit), then Release Control verify, preview, go-live.
+
+## Decisions taken without the owner's guidance (reversible)
+
+1. A muted event is drawn darker with slanted lines; a locked one gets a padlock.
+2. Light's background is `#dcdfe4`; the logo stands on its dark ground there, since it must not be redrawn.
+3. The surface round a picture is gray in every theme.
+4. Buttons for held keys show with touch-sized controls, and on any device once a finger was used.
+5. Custom starts from the dark theme's own background, so choosing it changes nothing by itself.
+6. Old projects keep the three settings that did nothing at rest; HSL curves drawn in one are not kept.
+7. Pitch is limited to three octaves each way (accuracy falls off beyond, measured).
+8. Past the end of its subclip, with Loop off, an event holds the subclip's last frame and is silent, as VEGAS does.
+9. An imported event up to one frame longer than its subclip only holds the last frame; longer, it gets Loop.
 
 ## Where things stand (0.3.3)
 

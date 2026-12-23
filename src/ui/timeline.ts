@@ -8,7 +8,7 @@ import { onAppearance, theme, touchDensity } from './theme.ts';
 import { longPressedAt } from './touch.ts';
 import { formatPitch, type App } from '../app.ts';
 import type { AudioEvent, Id, Marker, Project, TimelineEvent, Track, TrackType, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, animTime, entryName, eventEnd, findEvent, eventLoopPeriod, markerEnd, minEventLength, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
+import { AUDIO_CHANNELS, animTime, entryName, eventEnd, findEvent, eventLoop, markerEnd, minEventLength, projectEnd, sourceBase, sourceRange } from '../core/model.ts';
 import { waveRange } from '../media/peaks.ts';
 import { isNeutralMotion } from '../core/motion.ts';
 import { rippleMove, rippleTrim } from '../core/ripple.ts';
@@ -16,11 +16,14 @@ import { addTake, cycleTakes, deleteTake, renameTake, switchTake, withVelocity }
 import { insertKey } from '../core/anim.ts';
 import { velocityAt, type VelocityPoint } from '../core/velocity.ts';
 import { promptName, velocityPointDialog } from './trackUi.ts';
-import { PAN_CROP, contentRoom, setPreservePitch, setRate, setReverse, stretchEvents, updateEvent, expandGroups, insertText, moveEvents, moveTrack, setAudioFade, setEventLevels, setTrackGroup, updateTrackEnvelope, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
+import { PAN_CROP, contentRoom, setPreservePitch, setStretch, setRate, setReverse, stretchEvents, updateEvent, expandGroups, insertText, moveEvents, moveTrack, setAudioFade, setEventLevels, setTrackGroup, updateTrackEnvelope, setCrossfade, setFade, setTrack, setTransition, trimEvents, updateMarkers } from '../core/edit.ts';
 import { chainOf, crossfadePartner, explicitFades, fadeShape, fadeSpecs } from '../core/timeline.ts';
 import { formatRuler, gridLines, gridOf, measureTicks, beatTicks, nearestGrid, rulerOf, spacingTicks } from '../core/timing.ts';
 import { isEffectKind } from '../core/effects.ts';
-import { isAudioEffectKind } from '../core/audioEffects.ts';
+import { STRETCH_METHODS, methodOf } from '../core/stretch.ts';
+import { editItems, pasteAttributesItem, selectItems, streamItems, subclipItems, switchItems } from './eventMenus.ts';
+import { subclipById } from '../core/subclips.ts';
+import { TRACK_AUDIO_FX, isAudioEffectKind } from '../core/audioEffects.ts';
 import { GENERATOR_INFO, isGeneratorKind } from '../core/generators.ts';
 import { componentById, PITCH_SHIFT_ID } from '../core/components.ts';
 import { eventFades, eventsInRange, videoFades } from '../core/timeline.ts';
@@ -52,6 +55,8 @@ const SNAP_PX = 8;
 /** Audio fade handles: the top corners of an audio event. */
 const FADE_GRIP = 8;
 export const ASSET_MIME = 'application/x-sandbox-asset';
+/** What dragged data of a subclip starts with, before its id (0.3.4). */
+export const SUBCLIP_DATA = 'subclip:';
 /** A component from the organizer: JSON `{ id, preset }` (a bare effect kind is accepted too). */
 export const FX_MIME = 'application/x-sandbox-fx';
 /** Extra drag data types naming the component type, so drag-over can tell targets apart. */
@@ -100,14 +105,15 @@ function allEventsIn(p: Project, ids: readonly Id[]): TimelineEvent[] {
 }
 
 const C = {
-  bg: '#191b1e',
-  laneA: '#1c1f22',
-  laneB: '#1a1c1f',
-  line: '#383d44',
-  ruler: '#24272b',
-  text: '#e5e7ea',
-  dim: '#9aa1ab',
-  /** The accent as lines and marks on the dark rows (Settings › Appearance). */
+  // The rows, rulers and marks between events follow the theme (Settings › Appearance).
+  get bg() { return theme.s.bg; },
+  get laneA() { return theme.s.laneA; },
+  get laneB() { return theme.s.laneB; },
+  get line() { return theme.s.line; },
+  get ruler() { return theme.s.panel; },
+  get text() { return theme.s.text; },
+  get dim() { return theme.s.dim; },
+  /** The accent as lines and marks on the rows. */
   get accent() { return theme.ink; },
   /** The accent as a fill (the selected event's label bar, active event buttons). */
   get fill() { return theme.fill; },
@@ -119,18 +125,21 @@ const C = {
   audioHead: '#3e7668',
   wave: '#9fd6c4',
   missing: '#7a3434',
-  marker: '#e8a63e',
+  get marker() { return theme.s.marker; },
   velocity: '#d9d36a',
-  region: '#62a874',
+  get region() { return theme.s.region; },
+  /** Light text and marks on events, whose colors are the project's and the same in every theme; the dark they are mixed toward. */
+  onEvent: '#e5e7ea',
+  under: '#191b1e',
 };
 
 /** The colors an event is drawn with: its body, label bar, label text and waveform. */
 interface EventPalette { body: string; head: string; text: string; wave: string }
 
 const DEFAULT_PALETTES: Record<'video' | 'text' | 'audio', EventPalette> = {
-  video: { body: C.video, head: C.videoHead, text: C.text, wave: C.wave },
-  text: { body: C.text_, head: C.textHead, text: C.text, wave: C.wave },
-  audio: { body: C.audio, head: C.audioHead, text: C.text, wave: C.wave },
+  video: { body: C.video, head: C.videoHead, text: C.onEvent, wave: C.wave },
+  text: { body: C.text_, head: C.textHead, text: C.onEvent, wave: C.wave },
+  audio: { body: C.audio, head: C.audioHead, text: C.onEvent, wave: C.wave },
 };
 const trackPalettes = new Map<string, EventPalette>();
 
@@ -146,8 +155,8 @@ const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a
 
 /**
  * The palette of an event on a track with a display color (presentation only):
- * the whole body and label bar take the track's color, darkened toward the
- * lane so thumbnails, waveforms and lines stay readable; the label text is
+ * the whole body and label bar take the track's color, darkened (alike in
+ * every theme) so thumbnails, waveforms and lines stay readable; the label text is
  * light or dark, whichever contrasts more with the bar.
  */
 function eventPalette(track: Track, kind: 'video' | 'text' | 'audio'): EventPalette {
@@ -156,17 +165,17 @@ function eventPalette(track: Track, kind: 'video' | 'text' | 'audio'): EventPale
   let p = trackPalettes.get(key);
   if (!p) {
     const c = rgbOf(track.color);
-    const bg = rgbOf(C.bg);
+    const bg = rgbOf(C.under);
     // Generated media keeps a slightly lighter body than media of the same track, as without a color.
     const head = mixRgb(c, bg, kind === 'text' ? 0.12 : 0.22);
     const body = mixRgb(c, bg, kind === 'text' ? 0.42 : 0.5);
-    const light = rgbOf(C.text);
+    const light = rgbOf(C.onEvent);
     const dark = rgbOf('#10141a');
     const lh = luminance(head);
     p = {
       body: hexOf(body),
       head: hexOf(head),
-      text: contrast(lh, luminance(light)) >= contrast(lh, luminance(dark)) ? C.text : '#10141a',
+      text: contrast(lh, luminance(light)) >= contrast(lh, luminance(dark)) ? C.onEvent : '#10141a',
       wave: hexOf(mixRgb(c, light, 0.55)),
     };
     trackPalettes.set(key, p);
@@ -247,6 +256,32 @@ export class TimelineView {
   private snapHit: SnapHit | null = null;
   /** Shift held during a drag: snapping is temporarily inverted (VEGAS). */
   private shiftHeld = false;
+  /** While a finger drags on the timeline: a button for another finger, which turns snapping round as Shift does. */
+  private chipHeld = false;
+  private lastMove: PointerEvent | null = null;
+  private snapChip: HTMLButtonElement | null = null;
+
+  private showSnapChip(on: boolean): void {
+    if (!on) { this.chipHeld = false; this.lastMove = null; if (this.snapChip) this.snapChip.hidden = true; return; }
+    if (!this.snapChip) {
+      const b = h('button', { type: 'button', class: 'snap-chip' });
+      const turn = (held: boolean) => (e: Event) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.chipHeld = held;
+        b.classList.toggle('on', held);
+        if (this.drag && this.lastMove) this.pointerMove(this.lastMove);
+      };
+      b.addEventListener('pointerdown', turn(true));
+      for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(type, turn(false));
+      this.canvas.parentElement!.append(b);
+      this.snapChip = b;
+    }
+    const snaps = this.app.prefs.snapping;
+    this.snapChip.textContent = snaps ? 'Hold: no snapping' : 'Hold: snap';
+    this.snapChip.hidden = false;
+  }
+
   /** Vertical zoom of the track rows (1 = normal heights). */
   private vScale = 1;
   private dropHint: { trackIndex: number; t: Ticks } | null = null;
@@ -918,6 +953,7 @@ export class TimelineView {
   }
 
   private touchUp(e: PointerEvent): boolean {
+    if (this.snapChip && !this.snapChip.hidden) this.showSnapChip(false);
     if (e.pointerType !== 'touch' || !this.touches.has(e.pointerId)) return false;
     this.touches.delete(e.pointerId);
     const g = this.touchGesture;
@@ -1096,7 +1132,9 @@ export class TimelineView {
       this.canvas.title = marker ? `${this.markerLabel(marker)}${marker.name ? `: ${marker.name}` : ''} at ${formatRuler(marker.time, this.app.project.settings)}${marker.length ? ` to ${formatRuler(markerEnd(marker), this.app.project.settings)} (drag it or an end, double-click to select its time, right-click for more)` : ' (drag to move, double-click to rename, right-click for more)'}` : fade ? `Fade ${fade.edge}: drag to change` : '';
       return;
     }
-    this.shiftHeld = e.shiftKey;
+    this.shiftHeld = e.shiftKey || this.chipHeld;
+    this.lastMove = e;
+    if (e.pointerType === 'touch' && !['scrub', 'level', 'band'].includes(d.kind)) this.showSnapChip(true);
     if (d.kind === 'velocity') {
       if (!d.started) {
         if (Math.abs(x - d.x0) < 3 && Math.abs(y - d.y0) < 3) return;
@@ -1528,6 +1566,8 @@ export class TimelineView {
     const envs = (r.track.envelopes ?? []).filter((e) => !e.hidden);
     if (!envs.length || r.h < 24) return;
     const g = this.g;
+    // Their colors are light: on light rows the line, its points and its name get dark edges.
+    const edge = theme.s.scheme === 'light' ? 'rgba(16,20,26,0.7)' : null;
     for (const e of envs) {
       g.strokeStyle = ENVELOPE_COLORS[e.kind];
       g.fillStyle = ENVELOPE_COLORS[e.kind];
@@ -1542,16 +1582,21 @@ export class TimelineView {
         else g.lineTo(x, yy);
         prevY = yy;
       }
+      if (edge) { g.strokeStyle = edge; g.lineWidth = 3.5; g.stroke(); g.strokeStyle = ENVELOPE_COLORS[e.kind]; g.lineWidth = 1.5; }
       g.stroke();
       g.lineWidth = 1;
       for (const p of e.points) {
         const px = this.x(p.time);
         if (px < -ENV_POINT || px > w + ENV_POINT) continue;
         const py = this.envY(e.kind, p.value, r);
+        if (edge) { g.fillStyle = edge; g.fillRect(Math.round(px - ENV_POINT) - 1, Math.round(py - ENV_POINT) - 1, ENV_POINT * 2 + 2, ENV_POINT * 2 + 2); g.fillStyle = ENVELOPE_COLORS[e.kind]; }
         g.fillRect(Math.round(px - ENV_POINT), Math.round(py - ENV_POINT), ENV_POINT * 2, ENV_POINT * 2);
       }
       g.font = '10px system-ui, sans-serif';
-      g.fillText(ENVELOPE_INFO[e.kind].label + (e.kind === 'pan' ? ' (R top)' : ''), 4, this.envY(e.kind, envelopeAt(e, this.t(4)), r) - 4);
+      const name = ENVELOPE_INFO[e.kind].label + (e.kind === 'pan' ? ' (R top)' : '');
+      const base = this.envY(e.kind, envelopeAt(e, this.t(4)), r) - 4;
+      if (edge) { g.fillStyle = edge; g.fillRect(2, base - 9, g.measureText(name).width + 4, 12); g.fillStyle = ENVELOPE_COLORS[e.kind]; }
+      g.fillText(name, 4, base);
     }
   }
 
@@ -1619,8 +1664,9 @@ export class TimelineView {
     if (!r) return null;
     const x0 = this.x(r[0]);
     const x1 = this.x(r[1]);
-    if (Math.abs(x - x0) <= 5) return 'start';
-    if (Math.abs(x - x1) <= 5) return 'end';
+    const far = this.coarse ? Math.max(5, Math.min(16, (x1 - x0) / 3)) : 5;
+    if (Math.abs(x - x0) <= far && Math.abs(x - x0) <= Math.abs(x - x1)) return 'start';
+    if (Math.abs(x - x1) <= far) return 'end';
     if (y < SEL_BAR && x > x0 && x < x1) return 'move';
     return null;
   }
@@ -1645,7 +1691,7 @@ export class TimelineView {
       this.drag = null;
       return;
     }
-    if (y >= SEL_BAR && Math.abs(x - this.x(app.time)) <= 6) {
+    if (y >= SEL_BAR && Math.abs(x - this.x(app.time)) <= (this.coarse ? 14 : 6)) {
       if (app.player.active) app.player.pause();
       this.drag = { kind: 'scrub' };
       app.seek(app.place(Math.max(0, this.t(x))));
@@ -1657,8 +1703,12 @@ export class TimelineView {
   private rulerMenu(e: MouseEvent): void {
     const app = this.app;
     const r = app.timeSelection;
+    // A finger that opened this by staying still does not also place the cursor when it is lifted.
+    if (this.drag?.kind === 'range' && !this.drag.started) this.drag = null;
+    const here = this.snap(Math.max(0, this.t(this.local(e as PointerEvent)[0])), new Set());
     showMenu(e.clientX, e.clientY, [
       { label: 'Time Selection…', run: () => this.onTimeSelection?.() },
+      { label: r ? 'Extend Time Selection to Here' : 'Select from the Cursor to Here', title: 'As Shift+click on the ruler', run: () => { const c = app.player.position; app.setTimeSelection(r ? [Math.min(r[0], here), Math.max(r[1], here)] : [Math.min(c, here), Math.max(c, here)]); } },
       { label: 'Select Whole Project', run: () => app.setTimeSelection([0, projectEnd(app.project)]), disabled: projectEnd(app.project) <= 0 },
       { label: 'Clear Time Selection', run: () => app.setTimeSelection(null), disabled: !r },
       null,
@@ -1685,6 +1735,8 @@ export class TimelineView {
   }
   /** Opens a track's Track FX. */
   onTrackFx: ((trackId: Id) => void) | null = null;
+  /** Shows a media entry or subclip in Project Media (0.3.4). */
+  onShowMedia: ((id: Id) => void) | null = null;
   /** Opens a track's custom compositor (0.2.4). */
   onCompositor: ((trackId: Id) => void) | null = null;
   onTrackMotion: ((trackId: Id, parent: boolean) => void) | null = null;
@@ -1840,7 +1892,10 @@ export class TimelineView {
       const playbackItems: (MenuItem | null)[] = [
         { label: 'Reverse', checked: reversed, run: () => app.edit(reversed ? 'Play forward' : 'Reverse', (p) => setReverse(p, sel.map((x) => x.id), !reversed)) },
         { label: 'Normal Speed', disabled: !rated, run: () => app.edit('Normal speed', (p) => setRate(p, sel.map((x) => x.id), 1)) },
-        ...(selAudio.length ? [{ label: 'Preserve Pitch', checked: selAudio.every((x) => x.preservePitch !== false), run: () => { const on = !selAudio.every((x) => x.preservePitch !== false); app.edit(on ? 'Preserve pitch' : 'Pitch follows rate', (p) => setPreservePitch(p, selAudio.map((x) => x.id), on)); } }] : []),
+        ...(selAudio.length ? [{ label: 'Preserve Pitch', checked: selAudio.every((x) => x.preservePitch !== false), run: () => { const on = !selAudio.every((x) => x.preservePitch !== false); app.edit(on ? 'Preserve pitch' : 'Pitch follows rate', (p) => setPreservePitch(p, selAudio.map((x) => x.id), on)); } }, {
+          label: 'Stretch Method', title: 'How a rate or pitch of the event\'s own is processed (its settings are in Properties)', run: () => {},
+          items: STRETCH_METHODS.map((m) => ({ label: m.label, title: m.help, checked: selAudio.every((x) => methodOf(x) === m.value), run: () => void app.edit(`Stretch method: ${m.label}`, (p) => setStretch(p, selAudio.map((x) => x.id), { method: m.value })) })),
+        }] : []),
         null,
       ];
       showMenu(e.clientX, e.clientY, [
@@ -1850,17 +1905,24 @@ export class TimelineView {
         ...(video && hit.event.source.kind === 'media' ? [{ label: 'Media FX…', title: 'Effects on this media entry wherever it is used (before Event FX and Pan/Crop)', run: () => { const src = hit.event.source; if (src.kind === 'media') this.onMediaFx?.(src.assetId); } }] : []),
         { label: 'Properties…', key: 'Alt+Enter', run: () => this.onProperties?.() },
         null,
+        { label: 'Switches', title: 'Mute, Lock, Loop and more, for the selected events', run: () => {}, items: switchItems(app) },
+        null,
         { label: 'Split at Cursor', key: 'S', run: () => app.split() },
+        { label: 'Trim and Join', run: () => {}, items: editItems(app) },
         { label: 'Copy', key: 'Ctrl+C', run: () => app.copy() },
         { label: 'Cut', key: 'Ctrl+X', run: () => app.cut() },
+        pasteAttributesItem(app),
         { label: 'Duplicate', key: 'Ctrl+D', run: () => app.duplicate() },
         { label: 'Delete', key: 'Del', run: () => app.deleteSelection() },
         null,
         { label: 'Group', key: 'G', run: () => app.group(), disabled: app.selection.size < 2 },
         { label: 'Ungroup', key: 'U', run: () => app.ungroup(), disabled: !app.selectedEvents().some((ev) => ev.groupId) },
+        ...streamItems(app, ev),
+        { label: 'Select', run: () => {}, items: selectItems(app) },
         null,
         ...(fadeItems.length ? [...fadeItems, ...velocityItems, null] : []),
         ...takeItems,
+        ...subclipItems(app, ev, (id) => this.onShowMedia?.(id)),
         ...playbackItems,
         ...channelItems,
       ].filter((x, i, a) => x !== null || (i > 0 && a[i - 1] !== null && i < a.length - 1)));
@@ -1934,7 +1996,8 @@ export class TimelineView {
         e.dataTransfer!.dropEffect = row?.track.type === 'video' || !row ? 'copy' : 'none';
         this.dropHint = { trackIndex: row?.index ?? -1, t: this.snap(Math.max(0, this.t(x)), new Set()) };
       } else {
-        e.dataTransfer!.dropEffect = hit && (hit.event.type === 'audio') === audio ? 'copy' : 'none';
+        // Beside an audio track's events: its Track FX (0.3.4).
+        e.dataTransfer!.dropEffect = (hit ? (hit.event.type === 'audio') === audio : audio && row?.track.type === 'audio') ? 'copy' : 'none';
         this.dropHint = null;
       }
     } else {
@@ -1960,6 +2023,13 @@ export class TimelineView {
     const row = this.rowAt(y);
     let ids: Id[] = [];
     const assetId = dt.getData(ASSET_MIME);
+    if (assetId.startsWith(SUBCLIP_DATA)) {
+      const target = row?.track;
+      const tracks = this.app.project.tracks;
+      this.app.insertSubclip(assetId.slice(SUBCLIP_DATA.length), at, target?.type === 'video' ? target.id : null, target?.type === 'audio' ? target.id : target ? tracks.slice(tracks.indexOf(target)).find((tr) => tr.type === 'audio')?.id : null);
+      this.draw();
+      return;
+    }
     if (assetId) ids = [assetId];
     else if (dt.files.length) {
       const items = [...dt.items].filter((i) => i.kind === 'file');
@@ -2005,7 +2075,10 @@ export class TimelineView {
     } else if (comp.type === 'audio-fx' && id === PITCH_SHIFT_ID) {
       if (hit?.event.type === 'audio') app.applyPitch(Number(pr.params.cents), hit.event.id);
     } else if (comp.type === 'audio-fx' && isAudioEffectKind(id)) {
-      if (hit?.event.type !== 'audio') { app.notify('Drop audio effects onto audio events.', 'warn'); return; }
+      // On an audio track beside its events: its Track FX (0.3.4).
+      const lane = this.rowAt(y)?.track;
+      if (!hit && lane?.type === 'audio' && TRACK_AUDIO_FX.includes(id)) { if (app.addTrackAudioEffect(id, lane.id, structuredClone(pr.params))) this.onTrackFx?.(lane.id); return; }
+      if (hit?.event.type !== 'audio') { app.notify('Drop audio effects onto audio events, or onto an empty part of an audio track for its Track FX.', 'warn'); return; }
       const added = app.addAudioEffect(id, hit.event.id, structuredClone(pr.params));
       if (added) this.onAudioFx?.(added.eventId);
     } else if (comp.type === 'transition' && isTransitionKind(id)) {
@@ -2379,7 +2452,7 @@ export class TimelineView {
       const sx0 = Math.max(-1, this.x(sel[0]));
       const sx1 = Math.min(w + 1, this.x(sel[1]));
       if (sx1 > sx0) {
-        g.fillStyle = this.app.loopPlayback ? theme.tint(0.13) : 'rgba(229,231,234,0.07)';
+        g.fillStyle = this.app.loopPlayback ? theme.tint(0.13) : theme.veil(0.07);
         g.fillRect(sx0, RULER, sx1 - sx0, hgt - RULER);
       }
     }
@@ -2388,7 +2461,7 @@ export class TimelineView {
     if (sel) {
       const sx0 = this.x(sel[0]);
       const sx1 = this.x(sel[1]);
-      g.fillStyle = this.app.loopPlayback ? C.accent : '#8a929c';
+      g.fillStyle = this.app.loopPlayback ? C.accent : theme.s.mid;
       g.fillRect(Math.max(0, sx0), RULER_TOP, Math.max(1, Math.min(w, sx1) - Math.max(0, sx0)), SEL_BAR - RULER_TOP - 2);
       g.fillStyle = C.text;
       for (const sx of [sx0, sx1]) if (sx >= -1 && sx <= w + 1) g.fillRect(Math.round(sx), RULER_TOP, 1, hgt - RULER_TOP);
@@ -2488,7 +2561,7 @@ export class TimelineView {
     const measure = measureTicks(r);
     for (const t of lines) {
       const downbeat = musical && Math.abs(t / measure - Math.round(t / measure)) < 1e-6;
-      g.fillStyle = downbeat ? 'rgba(229,231,234,0.16)' : 'rgba(229,231,234,0.07)';
+      g.fillStyle = theme.veil(downbeat ? 0.16 : 0.07);
       g.fillRect(Math.round(this.x(t)), RULER, 1, hgt - RULER);
     }
   }
@@ -2496,7 +2569,7 @@ export class TimelineView {
   /** Marker tags in the marker bar (numbered in time order, with their names) and their guides across the tracks. */
   private drawMarkers(w: number, hgt: number): void {
     const g = this.g;
-    g.fillStyle = '#1f2226';
+    g.fillStyle = theme.s.markerBar;
     g.fillRect(0, 0, w, MARKER_BAR);
     g.fillStyle = C.line;
     g.fillRect(0, MARKER_BAR - 1, w, 1);
@@ -2510,8 +2583,10 @@ export class TimelineView {
       const a = Math.round(this.x(m.time));
       const b = Math.max(a + 2, Math.round(this.x(markerEnd(m))));
       if (b < 0 || a > w) continue;
-      g.fillStyle = 'rgba(98,168,116,0.32)';
+      g.globalAlpha = 0.32;
+      g.fillStyle = C.region;
       g.fillRect(a, 2, b - a, MARKER_BAR - 5);
+      g.globalAlpha = 1;
       g.fillStyle = C.region;
       g.fillRect(a, 1, 2, MARKER_BAR - 2);
       g.fillRect(b - 2, 1, 2, MARKER_BAR - 2);
@@ -2525,7 +2600,7 @@ export class TimelineView {
         g.rect(a + 3, 0, b - a - 6, MARKER_BAR);
         g.clip();
         g.font = '10px system-ui, sans-serif';
-        g.fillStyle = '#dcefe1';
+        g.fillStyle = theme.s.regionText;
         g.fillText(`${region}${m.name ? ` ${m.name}` : ''}`, Math.max(a, 0) + 5, MARKER_BAR - 5);
         g.restore();
       }
@@ -2549,7 +2624,8 @@ export class TimelineView {
       shown.push({ m: list[i], i: number, x });
     }
     g.save();
-    g.strokeStyle = 'rgba(232,166,62,0.35)';
+    g.strokeStyle = C.marker;
+    g.globalAlpha = theme.s.scheme === 'light' ? 0.6 : 0.35;
     g.lineWidth = 1;
     g.setLineDash([2, 3]);
     g.beginPath();
@@ -2563,7 +2639,7 @@ export class TimelineView {
       g.fillStyle = C.marker;
       g.fillRect(x, 1, tw, MARKER_BAR - 3);
       if (tw >= 12) {
-        g.fillStyle = '#1a1406';
+        g.fillStyle = theme.s.scheme === 'light' ? '#ffffff' : '#1a1406';
         g.fillText(`${i + 1}${m.name ? ` ${m.name}` : ''}`, x + 3, MARKER_BAR - 5, tw - 5);
       }
       g.fillStyle = C.marker;
@@ -2675,6 +2751,9 @@ export class TimelineView {
     if (e.type === 'audio') this.drawWave(e, x0, top + head, hh - head, left, right, pal.wave);
     const asset = e.source.kind === 'media' ? p.assets[e.source.assetId] : null;
     let label = generated ? (generated.generator === 'text' ? `T  ${String(generated.params.text).split('\n')[0]}` : GENERATOR_INFO[generated.generator].name) : asset?.name ?? '';
+    // An event made from a subclip has its name (0.3.4).
+    const made = subclipById(p, e.clip?.id);
+    if (made) label = made.name;
     if (missing) label = `Missing: ${label}`;
     if (e.type === 'video' && e.effects.some((fx) => !fx.bypass)) label = `fx  ${label}`;
     if (e.type === 'audio' && e.effects?.some((fx) => !fx.bypass)) label = `fx  ${label}`;
@@ -2682,7 +2761,12 @@ export class TimelineView {
     if (e.type === 'audio' && e.pitch) label = `♪ ${formatPitch(e.pitch)}  ${label}`;
     if ((e.rate ?? 1) !== 1) label = `×${(e.rate ?? 1).toFixed(3).replace(/\.?0+$/, '')}${e.type === 'audio' && e.preservePitch === false ? ' (tape)' : ''}  ${label}`;
     if (e.reverse) label = `◂ reversed  ${label}`;
-    if (asset?.loop) label = `${label}  (looping)`;
+    if (e.type === 'audio' && e.invertPhase) label = `ø  ${label}`;
+    if (e.type === 'audio' && e.normalize !== undefined) label = `N  ${label}`;
+    if (e.type === 'video' && e.undersample) label = `under ×${e.undersample}  ${label}`;
+    if (e.mute) label = `Muted  ${label}`;
+    if (e.locked) label = `Locked  ${label}`;
+    if (eventLoop(asset ?? undefined, e)) label = `${label}  (looping)`;
     g.fillStyle = selected ? theme.label : pal.text;
     g.font = '11px system-ui, sans-serif';
     const buttons = this.eventButtons(e, top, viewW);
@@ -2691,14 +2775,14 @@ export class TimelineView {
       const on = b.which === 'fx' ? (e.type === 'video' ? e.effects.some((fx) => !fx.bypass) : !!e.effects?.some((fx) => !fx.bypass)) : e.type === 'video' && e.panCrop.keys.length > 1;
       g.fillStyle = on ? C.fill : 'rgba(16,20,26,0.55)';
       g.fillRect(b.x, b.y, b.w, b.h);
-      g.fillStyle = on ? theme.label : C.text;
+      g.fillStyle = on ? theme.label : C.onEvent;
       g.font = 'bold 9px system-ui, sans-serif';
       g.fillText(b.which === 'fx' ? 'fx' : 'PC', b.x + (b.which === 'fx' ? 4 : 2.5), b.y + 10);
     }
     g.font = '11px system-ui, sans-serif';
     // Pan/Crop keyframes, placed at their animation time within the event.
     if (e.type === 'video' && e.panCrop.keys.length > 1) {
-      g.fillStyle = selected ? C.text : C.accent;
+      g.fillStyle = selected ? C.onEvent : theme.inkOnDark;
       for (const k of e.panCrop.keys) {
         const kt = e.start + (k.time - e.offset);
         if (kt < e.start || kt > eventEnd(e)) continue;
@@ -2713,15 +2797,16 @@ export class TimelineView {
     }
     // Loop boundaries of looping media: where the source wraps to the file's start.
     // Placed through the source clock, so retimed and reversed events mark where they really wrap.
-    const period = eventLoopPeriod(asset ?? undefined, e);
-    if (period > 0) {
+    const loop = eventLoop(asset ?? undefined, e);
+    if (loop) {
+      const { from, period } = loop;
       g.fillStyle = 'rgba(229,231,234,0.55)';
       const [lo, hi] = sourceRange(e);
       const base = sourceBase(e);
       const speed = (e.rate ?? 1) * (e.reverse ? -1 : 1);
-      const first = Math.floor(lo / period) + 1;
-      for (let k = first, n = 0; k * period < hi && n < 4096; k++, n++) {
-        const lx = this.x(e.start + (k * period - base) / speed);
+      const first = Math.floor((lo - from) / period) + 1;
+      for (let k = first, n = 0; from + k * period < hi && n < 4096; k++, n++) {
+        const lx = this.x(e.start + (from + k * period - base) / speed);
         if (lx < left - 1 || lx > right + 1) continue;
         for (let yy = top + head; yy < top + hh; yy += 4) g.fillRect(Math.round(lx), yy, 1, 2);
       }
@@ -2745,7 +2830,7 @@ export class TimelineView {
       const w = Math.min(xb - xa - 4, g.measureText(text).width + 8);
       g.fillStyle = 'rgba(16,20,26,0.75)';
       g.fillRect(xa + 2, top + head + 2, w, 13);
-      g.fillStyle = C.text;
+      g.fillStyle = C.onEvent;
       g.fillText(text, xa + 6, top + head + 12, w - 8);
     };
     if (f.fadeIn > 0 && e.start < s0 + f.fadeIn) {
@@ -2810,6 +2895,27 @@ export class TimelineView {
           g.fillText(txt, tx, Math.min(top + hh - 3, lv.y + 11));
         }
       }
+    }
+    if (e.mute) {
+      // Muted (0.3.4): darkened and crossed by slanting lines, so that it does not depend on color.
+      g.fillStyle = 'rgba(16,18,21,0.6)';
+      g.fillRect(left, top + head, right - left, hh - head);
+      g.strokeStyle = 'rgba(229,231,234,0.22)';
+      g.lineWidth = 1;
+      g.beginPath();
+      for (let sx = Math.floor((left - hh - x0) / 10) * 10 + x0; sx < right; sx += 10) { g.moveTo(sx, top + hh); g.lineTo(sx + hh, top); }
+      g.stroke();
+    }
+    if (e.locked && x1 - x0 > 14) {
+      // Locked: a padlock in the corner the label does not reach.
+      const [kx, ky] = [Math.min(right, x1) - 12, top + hh - 12];
+      g.fillStyle = 'rgba(16,20,26,0.75)';
+      g.fillRect(kx - 2, ky - 2, 12, 12);
+      g.strokeStyle = C.onEvent;
+      g.lineWidth = 1.5;
+      g.strokeRect(kx + 2, ky, 4, 4);
+      g.fillStyle = C.onEvent;
+      g.fillRect(kx, ky + 3, 8, 5);
     }
     g.restore();
     if (this.proposedIds?.has(e.id)) {

@@ -38,7 +38,7 @@ def server(root):
             return os.path.join(root, p.lstrip('/'))
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return f'http://127.0.0.1:{srv.server_address[1]}/'
+    return f'http://127.0.0.1:{srv.server_address[1]}/' + ('editor/' if os.path.exists(os.path.join(root, 'editor', 'index.html')) else '')  # (the editor's own page since 0.3.0)
 
 URLS = {'0.1.2': server(OLD), '0.1.3': server(NEW)}
 

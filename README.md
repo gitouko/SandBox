@@ -2,18 +2,18 @@
 
 SandBox is a free, open-source video editor that runs in your browser, made for YouTube Poops, YTPMVs, logo edits and pretty much any other kind of creative editing. If you know VEGAS Pro, a lot of it will feel familiar on purpose (tracks and events, Pan/Crop, FX chains, compositing, keyframes), and it can open your old `.veg` projects too. There is nothing to install and no account, and your media is **never uploaded**: SandBox reads your files where they are and renders on your own computer.
 
-**Status: public alpha, 0.3.3.** It works well on real projects, but it is still changing, so save your projects to files and keep your original media. The hosted editor is at **https://sandbox-editor.pages.dev/**, and you can also run it yourself (below).
+**Status: public alpha, 0.3.4.** It works well on real projects, but it is still changing, so save your projects to files and keep your original media. The hosted editor is at **https://sandbox-editor.pages.dev/**, and you can also run it yourself (below).
 
 Join Our Official Discord Server for more info: https://discord.gg/SsmKWc9YEn
 
 ## What it can do
 
-- **Edit on a multitrack timeline:** events, takes, groups, fades and crossfades, snapping, markers, regions, Auto Ripple, Paste Repeat, and undo for every change.
+- **Edit on a multitrack timeline:** events, takes, subclips, groups, event switches (mute, lock, loop, normalize…), fades and crossfades, snapping, markers, regions, Auto Ripple, Paste Repeat, and undo for every change.
 - **Open VEGAS Pro projects** (`.veg`) as SandBox projects. The `.veg` is only read, never changed, and a compatibility report tells you what came across and what did not.
-- **Effects everywhere:** 74 Video FX, 49 Audio FX, 25 transitions, 8 media generators and 3 custom compositors, with keyframes and presets; Pan/Crop with masks, Track Motion, 15 compositing modes and parent tracks.
-- **Real audio work:** pitch, playback rate and reverse, event, track and master effects, envelopes and a master bus with meters.
+- **Effects everywhere:** 74 Video FX, 49 Audio FX, 25 transitions, 8 media generators and 3 custom compositors, with presets and keyframes for every setting; Pan/Crop with masks, Track Motion, 15 compositing modes and parent tracks.
+- **Real audio work:** pitch, five ways to stretch a sound, playback rate and reverse, event, track and master effects, envelopes and a master bus with meters.
 - **Render** to MP4 (H.264 with AAC sound, or Opus where the browser has no AAC encoder), WAV (16, 24 or 32-bit float) and FLAC, at your own sizes and rates.
-- **Make it yours:** any accent color, touch-sized controls, window layouts, saved render setups and presets, and a backup file to take your settings to another browser.
+- **Make it yours:** a dark or light theme or any background and accent color you like, touch-sized controls, window layouts, saved render setups and presets, and a backup file to take your settings to another browser.
 
 ## Browsers and devices
 
@@ -22,11 +22,12 @@ SandBox measures what your browser can actually do instead of guessing from its 
 | Browser | Status |
 |---|---|
 | Chrome and Edge on Windows | **Recommended.** The main platform: editing, VEGAS imports and renders. |
-| Safari on an M1 iPad | **Highly recommended** for what was tested there: a VEGAS project opened, its media replaced, edited and rendered (iPadOS 27.2.1). Its Selection Tool (0.3.3) selects several events without a keyboard. Other iPads are not tested yet. |
+| Safari on an M1 iPad | **Highly recommended** for what was tested there: a VEGAS project opened, its media replaced, edited and rendered (iPadOS 27.2.1). Its Selection Tool (0.3.3) selects several events without a keyboard, and the detailed editors work with fingers (0.3.4). Other iPads are not tested yet. |
 | Safari on iPhone | **Not recommended for now:** it opens, but the controls are cramped on a phone (tested on an iPhone 16 Pro). A phone layout is planned. |
 | Firefox on a computer | Sliders fixed in 0.3.2; otherwise not tested on real hardware yet. Renders are downloaded, MP4 sound is Opus, and HEVC video does not decode. |
 | Chrome on Linux | Checked by the automated browser tests; MP4 sound is Opus there. |
-| macOS browsers, Opera, Chrome on Android | **Not tested yet.** |
+| Chrome on Android | Did not start on some phones until 0.3.3; 0.3.4 starts without what a phone's graphics driver refuses. Not confirmed on those phones yet. |
+| macOS browsers, Opera | **Not tested yet.** |
 | Firefox on Android | Not tested; when last checked it lacked the video decoding the editor needs. The homepage and Help work. |
 
 The full picture, including touch gestures and known limits on phones and tablets, is in [Devices and browsers](help/devices.md).

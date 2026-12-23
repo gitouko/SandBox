@@ -740,7 +740,7 @@ vec3 sum;
 float total;
 void take(vec4 v, float w) { w *= tone(u_p[0], clamp(max(v.r, max(v.g, v.b)), 0.0, 1.0)); sum += v.rgb * w; total += w; }`),
   grade: COLOR(`
-  int on = int(u_p[34]);
+  int on = int(u_p[33]);
   if ((on & 1) != 0) { vec3 h = hsl(c); h.x -= look1(512, 0, h.x) - 0.5; c = clamp(fromHsl(h), 0.0, 1.0); }
   for (int i = 1; i < 6; i++) {
     if ((on & (1 << i)) == 0) continue;

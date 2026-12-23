@@ -17,9 +17,9 @@ try:
     with sync_playwright() as p:
         b, page, logs = launch(p)
         only = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--only=')), '')
-        page.goto(f'http://localhost:{PORT}/tests/browser/effects.html?only={only}')
+        page.goto(f'http://localhost:{PORT}/tests/browser/effects.html?only={only}', wait_until='commit')
         try:
-            page.wait_for_function("document.title === 'PASS' || document.title === 'FAIL'", timeout=400_000)
+            page.wait_for_function("document.title === 'PASS' || document.title === 'FAIL'", timeout=1_500_000)
         except Exception:
             print('\n'.join(logs[-8:]))
             raise

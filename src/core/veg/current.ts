@@ -100,7 +100,7 @@ export interface CurrentReport {
 
 /** Findings the current report computes from the project itself (not carried from the original record). */
 const RECOMPUTED = new Set([
-  'fx-mapped', 'fx-inferred', 'fx-unsupported', 'track-fx-unsupported', 'track-audio-fx', 'track-audio-fx-mapped', 'track-audio-fx-neutral', 'track-audio-fx-default',
+  'fx-mapped', 'fx-inferred', 'fx-unsupported', 'track-fx-unsupported', 'track-audio-fx', 'track-audio-fx-mapped', 'track-audio-fx-neutral', 'track-audio-fx-default', 'track-audio-fx-pitched',
   'track-audio-fx-pitch', 'audio-event-fx', 'audio-event-fx-mapped', 'transition', 'pan-mask', 'pan-mask-off', 'composite-custom', 'track-flags', 'takes', 'gen-unsupported',
   'output-fx', 'output-fx-mapped', 'fx-legacy-read', 'gen-solid', 'media-unused', 'master-bus', 'region', 'track-fx-mapped', 'track-envelope', 'event-envelope', 'composite-custom-mapped', 'composite-custom-known', 'gen-test-pattern', 'legacy-particles',
 ]);

@@ -3,7 +3,8 @@
  * still works when that module, or anything it imports, cannot be loaded or throws while starting:
  * it says what happened, offers Retry and the public Help, and shows a short diagnostic the person
  * can read before copying it. The editor tells it how far it got (stage) and when it is up (ready);
- * from then on it does nothing. It never touches projects, autosaves, media or settings.
+ * from then on it does nothing. It never touches projects, autosaves, media
+ * or settings (it reads the colors to start with, nothing else).
  */
 (function () {
   'use strict';
@@ -14,6 +15,19 @@
   var done = false;
   var shown = '';
   var notes = [];
+
+  // The colors of the theme chosen in Settings (0.3.4), so that a light interface does not start with a dark page.
+  // Only colors, each checked; without them, or where storage is blocked, the page starts dark.
+  try {
+    var look = JSON.parse(localStorage.getItem('sandbox-look') || 'null');
+    var root = document.documentElement;
+    if (look && typeof look === 'object') {
+      ['bg', 'panel', 'button', 'line', 'edge', 'text', 'accent'].forEach(function (k) {
+        if (/^#[0-9a-f]{6}$/.test(look[k])) root.style.setProperty('--look-' + k, look[k]);
+      });
+      if (look.scheme === 'light') root.style.colorScheme = 'light';
+    }
+  } catch (e) { /* starts dark */ }
 
   // Paths on the person's computer can appear in a development server's messages: never show them.
   function clean(text) {
@@ -35,7 +49,12 @@
       'Needs: secure ' + (window.isSecureContext ? 'yes' : 'NO') +
         ', modules ' + has(function () { return 'noModule' in HTMLScriptElement.prototype; }) +
         ', webcodecs ' + has(function () { return typeof VideoDecoder !== 'undefined' && typeof AudioDecoder !== 'undefined'; }) +
-        ', webgl2 ' + has(function () { return document.createElement('canvas').getContext('webgl2'); }) +
+        ', webgl2 ' + has(function () {
+          var gl = document.createElement('canvas').getContext('webgl2');
+          var lose = gl && gl.getExtension('WEBGL_lose_context');
+          if (lose) lose.loseContext();
+          return gl;
+        }) +
         ', audioworklet ' + has(function () { return typeof AudioWorkletNode !== 'undefined'; }) +
         ', offscreencanvas ' + has(function () { return typeof OffscreenCanvas !== 'undefined'; }) +
         ', indexeddb ' + has(function () { return typeof indexedDB !== 'undefined'; }),

@@ -46,9 +46,28 @@ Events can be **grouped** (select them and press **G**; **U** ungroups). A video
 
 **Cut**, **Copy** and **Paste** (Ctrl+X, Ctrl+C, Ctrl+V) paste at the cursor on the active track; **Duplicate** (Ctrl+D) copies the selection right after itself; **Paste Repeat…** (Ctrl+B) pastes the clipboard as many times as you say, either end to end or evenly spaced at an interval you choose, which is a huge time saver for YTPMV-style repetition. **Delete** removes the selection.
 
+**Heal Split** (in the menu of selected events) joins the pieces of a cut back into one event, as long as they still fit together: same media, continuing where the other stops, with the same settings. If something was changed in between, it says what, and does nothing. **Close Gaps** moves the selected events together so nothing is left between them, **Select Events to End of Track** picks everything from an event on, and **Select All After Cursor** does that for the whole project.
+
+## Event switches
+
+**Switches** in an event's menu (and in Event Properties) turn things on and off for that one event:
+
+| Switch | What it does |
+|---|---|
+| Mute | The event is not seen or heard, but keeps its place. It is drawn darker with slanted lines. |
+| Lock | The event cannot be moved, trimmed, deleted or changed until you unlock it. A small padlock shows it. |
+| Loop | The event repeats its media when it is longer than the file. |
+| Invert Phase | Flips the polarity of an audio event. |
+| Normalize | Raises (or lowers) an audio event so its loudest moment is just under full scale. The gain is on top of that, so you can still make it quieter. |
+| Reduce Interlace Flicker | Softens a video event a little from line to line, for old interlaced footage and very thin lines that shimmer. |
+
+Video events also have a **Resample mode** (follow the project, off, Smart, Frame blend or Force) and an **Undersample rate** in Event Properties, which shows only a share of the frames for that choppy look, without changing the speed: at 0.5 every second frame is shown, twice as long.
+
+**Paste Event Attributes…** puts effects, Pan/Crop, fades, switches and other settings of a copied event on the selected ones, and you tick which ones you want. If a video event lost its sound, or the other way round, **Add Its Sound** (or **Add Its Picture**) brings the other half back in the right place, and **Synchronize** fixes a pair that slipped apart, either by moving the event or by moving what plays inside it.
+
 ## Snapping and quantizing
 
-Snapping pulls edges and the cursor onto useful places so your cuts line up. **F8** turns snapping on and off; the **Options** menu chooses what it snaps to: the grid (Ctrl+F8), markers and region edges (Shift+F8), and events on every track (Ctrl+Shift+F8) rather than only the event's own track. Holding **Shift** while dragging inverts snapping for that one drag. **Quantize to Frames** (Alt+F8) makes moves, trims and splits land on frame boundaries, which keeps video edits clean; **Free Audio-Only Edits** lets edits that touch only audio land on exact samples even then, which matters for tight YTPMV timing.
+Snapping pulls edges and the cursor onto useful places so your cuts line up. **F8** turns snapping on and off; the **Options** menu chooses what it snaps to: the grid (Ctrl+F8), markers and region edges (Shift+F8), and events on every track (Ctrl+Shift+F8) rather than only the event's own track. Holding **Shift** while dragging inverts snapping for that one drag. When you drag with a finger, a button appears above the tracks that does the same for as long as you hold it with another finger. **Quantize to Frames** (Alt+F8) makes moves, trims and splits land on frame boundaries, which keeps video edits clean; **Free Audio-Only Edits** lets edits that touch only audio land on exact samples even then, which matters for tight YTPMV timing.
 
 The grid spacing and the ruler format (time, frames, seconds, measures and beats, and more) are in **Options › Grid** and **Options › Ruler**, or **Grid Spacing and Ruler…**. They are project settings, saved with the project. With a tempo set in Project Properties, the grid can follow beats, which makes cutting to music much easier.
 
@@ -60,7 +79,7 @@ Each event also has a **level line** near its top: drag it down to lower a video
 
 ## Speed, reverse and velocity
 
-Right-click a selection for **Reverse** and **Normal Speed**; Event Properties sets an exact playback rate. To stretch an event to a length by dragging, hold **Ctrl** while dragging its edge, or turn on the **Time Stretch/Compress** tool in the bottom toolbar so edges always stretch. Audio keeps its pitch while stretched if **Preserve Pitch** is on for it. Reversing twice, or going back to normal speed, brings the event back exactly as it was, because the place in the media at the event's start never moves.
+Right-click a selection for **Reverse** and **Normal Speed**; Event Properties sets an exact playback rate. To stretch an event to a length by dragging, hold **Ctrl** while dragging its edge, or turn on the **Time Stretch/Compress** tool in the bottom toolbar so edges always stretch. Audio keeps its pitch while stretched if **Preserve Pitch** is on for it, and you can choose *how* it is stretched (see [Audio](audio.md#stretching-and-pitching-a-sound)). Reversing twice, or going back to normal speed, brings the event back exactly as it was, because the place in the media at the event's start never moves.
 
 Video events can also have a **velocity envelope** (from the event's menu), a line on the event that changes how fast its media runs over time, from backward through frozen to triple speed. Right-click its points for exact values and curves; **View › Event Velocity Envelopes** shows or hides the lines.
 
@@ -70,7 +89,7 @@ An event can hold several **takes**: alternative media for the same spot, handy 
 
 ## Markers, regions and the time selection
 
-Press **M** to drop a marker at the cursor (it works during playback too, great for tapping along to a beat), and **Ctrl+Left/Right** jumps between markers. Dragging in the ruler makes a **time selection**; drag its edges to resize it, Shift+click extends it, and double-clicking the bar above the ruler selects the whole project. **R** turns the time selection (or the selected events' span) into a **region**: a named, saved stretch of time. Right-click a region for Select, Loop, **Render Region…**, Rename and Delete. **Q** loops playback of the time selection. The time selection itself is not an edit, so it never adds undo steps.
+Press **M** to drop a marker at the cursor (it works during playback too, great for tapping along to a beat), and **Ctrl+Left/Right** jumps between markers. Dragging in the ruler makes a **time selection**; drag its edges to resize it, Shift+click extends it (or hold a finger on the ruler and choose **Extend Time Selection to Here**), and double-clicking the bar above the ruler selects the whole project. **R** turns the time selection (or the selected events' span) into a **region**: a named, saved stretch of time. Right-click a region for Select, Loop, **Render Region…**, Rename and Delete. **Q** loops playback of the time selection. The time selection itself is not an edit, so it never adds undo steps.
 
 ## Auto Ripple
 

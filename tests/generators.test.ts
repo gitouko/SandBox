@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { generatePixel, generatorDefaults, gradientT, sanitizeGeneratorParams } from '../src/core/generators.ts';
 import { duplicateEvents, insertGenerator, splitEvents, updateEvent } from '../src/core/edit.ts';
 import type { GeneratedSource, Project, VideoEvent } from '../src/core/model.ts';
-import { sourceLimit } from '../src/core/model.ts';
+import { sourceBounds } from '../src/core/model.ts';
 import { paramsAt, animateParam, writeParamsAt } from '../src/core/params.ts';
 import { S, sampleProject } from './helpers.ts';
 
@@ -54,7 +54,7 @@ test('generated events: any length, independent duplicates, animation survives s
   let { project, id } = insertGenerator(sampleProject(), 'shapes', 0);
   const e = () => project.tracks[0].events.find((x) => x.id === id) as VideoEvent;
   assert.equal(e().length, 5 * S);
-  assert.equal(sourceLimit(project, e()), Infinity);
+  assert.equal(sourceBounds(project, e())[1], Infinity);
   project = updateEvent<VideoEvent>(project, id, (ev) => {
     const src = ev.source as GeneratedSource;
     const anim = animateParam(src.params, src.anim, 'center', 0);

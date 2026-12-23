@@ -55,11 +55,28 @@ A few situations get extra care:
 
 Because projects point to files, moving or renaming a clip disconnects it. When a project opens with media that is not connected, a notice says how many files are missing and offers **Reconnect** and **Locate…**. In Chrome and Edge on a computer, SandBox remembers the files you picked, so after a reload **Reconnect** usually brings everything back with one click (the browser may ask you to confirm access). In other browsers files cannot be remembered between visits, so you point to them again each time you open the project.
 
+Pointing an entry at a **different video** than the one the project was made with is fine too, whether you do it with **Locate File…** or from the missing media list. SandBox compares the file with what the project remembers, and if it is not the same one it does not refuse and does not swap it silently: a window called **This Is a Different File** shows both, says what is different (length, picture size, sound) and lets you choose **Use This File Instead** or go back and leave everything as it is. If the new file is shorter than what the events need, looping is offered, as with Replace Media. Everything that read the old file is changed together, and Undo puts it back.
+
 **File › Locate Missing Media…** lists every missing file with how many events use it. Locate each one, or use **Search a Folder…** (where the browser supports it) to point SandBox at a folder and let it find every missing file inside by name. While media is missing the preview leaves it out, and a render refuses to start until it is found, so you never get a file with holes in it by accident.
 
-## Looping and subclips
+## Looping
 
-**Loop Media** repeats the file when an event runs past its end, which is great for backgrounds, beat loops and stretched moments. Events keep their own places in the source; the media is simply read "wrapped round" inside the file, and keyframed animation keeps running instead of restarting at each repeat. Subclips from imported VEGAS projects are the exception: an event that reads a subclip shows black and plays silence past the end of a shorter file, exactly as VEGAS does, instead of looping round.
+**Loop Media** repeats the file when an event runs past its end, which is great for backgrounds, beat loops and stretched moments. Events keep their own places in the source; the media is simply read "wrapped round" inside the file, and keyframed animation keeps running instead of restarting at each repeat. The switch on the media is for every event that uses it; one event can also loop or not by itself, with **Switches › Loop** in its menu.
+
+Subclips are the exception: the switch on the media does nothing for them. An event made from a subclip only ever plays the subclip (see below), and where the file is shorter than that it shows black and plays silence, exactly as VEGAS does.
+
+## Subclips
+
+A **subclip** is a named piece of a file that you can use again and again: one word out of an interview, one kick out of a drum loop. It shows in Project Media under its file, and it does not make a new file, it only remembers where the piece starts and ends.
+
+- **Make one** from an event with **Subclip and Media › Create Subclip…** in its menu (it takes the part of the file the event shows), or from a file in Project Media with **New Subclip…**. The window has the picture, a slider to look through the file, **Set Start** and **Set End**, exact times, a name, and **Reversed** if it should play backward.
+- **Use it** like any media: drag it onto the timeline, or choose **Add at Cursor** from its menu.
+- **Change it** with **Name and Range…**. Events you already made from it keep what they show; the new range is for the ones you add afterwards.
+- **Remove it** with **Remove Subclip**. Events made from it stay, they just are not tied to a subclip anymore.
+
+A subclip is as long as it is: you can drag the edges of its event in and back out again, but not past the start or the end of the subclip into the rest of the file. If you want it longer, turn on **Switches › Loop** for the event and it repeats the subclip.
+
+Subclips in a VEGAS project come across with their names and the length they had there, used or not, reversed ones too. An event that VEGAS was repeating a subclip in (because it was longer than the subclip) gets Loop turned on, so it keeps repeating. If you imported a project before SandBox knew all this, **Re-evaluate Native Compatibility** adds it from the original `.veg`.
 
 ## Images
 

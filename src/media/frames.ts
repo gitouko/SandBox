@@ -27,6 +27,8 @@ import type { MediaLibrary } from './library.ts';
 /** Forward distance (seconds) a lane decodes through instead of seeking. */
 const MAX_FORWARD_DECODE = 2;
 const EPS = 1e-7;
+/** How far back an earlier event's lane may stand to be taken over: decoding this much is less than a new start. */
+const ADOPT_SECONDS = 0.5;
 
 const covers = (s: VideoSample, t: number) => s.timestamp <= t + EPS && t < s.timestamp + Math.max(s.duration, EPS) - EPS;
 
@@ -100,7 +102,7 @@ export class FrameProvider {
   async sequential(key: string, asset: Id, t: number): Promise<VideoSample | null> {
     // Decoders and frames belong to the physical source, shared by the entries that read it.
     const assetId = this.library.resource(asset);
-    let lane = this.lanes.get(key);
+    let lane = this.lanes.get(key) ?? this.adopt(key, assetId, t);
     if (lane?.busy) await lane.busy.catch(() => {});
     lane = this.lanes.get(key);
     // A lane serves forward requests from where it started, up to a short distance past its
@@ -179,6 +181,47 @@ export class FrameProvider {
     if (l.busy) void l.busy.finally(close);
     else close();
   }
+
+  /** When the picture being drawn was begun: lanes last used before it belong to earlier ones. */
+  private drawing = 0;
+
+  /** Playback is about to draw a picture from the lanes (0.3.4). */
+  beginDraw(): void { this.drawing = performance.now(); }
+
+  /**
+   * The picture is drawn: the lanes it did not use are closed. Until 0.3.4 playback kept one for every
+   * event it had passed (a decoder and up to two frames each) until it was stopped: ten seconds of
+   * a quickly cut project held sixty decoders, more than a phone gives a page before closing it.
+   */
+  endDraw(): void {
+    for (const [key, l] of this.lanes) if (l.lastUsed < this.drawing) this.closeLane(key);
+  }
+
+  /**
+   * A new event that goes on where an earlier one stopped reading the same file (a clip cut in pieces)
+   * takes its lane over instead of starting another decoder at the keyframe before. Only a lane no
+   * event of the last drawn picture needed since is taken, and only where it gives what a new one would:
+   * its frame is at or before `t`, a short way back.
+   */
+  private adopt(key: string, assetId: Id, t: number): Lane | undefined {
+    if (!this.drawing) return undefined;
+    const generation = this.library.generation(assetId);
+    let best: [string, Lane] | null = null;
+    for (const [k, l] of this.lanes) {
+      if (l.assetId !== assetId || l.generation !== generation || l.busy || !l.current || l.lastUsed >= this.drawing || this.awaited.has(k)) continue;
+      const back = t - l.current.timestamp;
+      if (back < -EPS || back >= ADOPT_SECONDS || t + EPS < l.from || (best && l.current.timestamp <= best[1].current!.timestamp)) continue;
+      best = [k, l];
+    }
+    if (!best) return undefined;
+    this.lanes.delete(best[0]);
+    this.lanes.set(key, best[1]);
+    return best[1];
+  }
+
+  /** Lanes of the picture being drawn: not to be given away before their own events have asked. */
+  private awaited: ReadonlySet<string> = new Set();
+  expect(keys: ReadonlySet<string>): void { this.awaited = keys; }
 
   /** Closes lanes not used in the last `idleMs`, or all with 0. */
   releaseLanes(idleMs = 0, keep?: ReadonlySet<string>): void {

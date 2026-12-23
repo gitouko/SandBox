@@ -1,6 +1,6 @@
 /** Context and drop-down menus with keyboard navigation and one level of submenus. */
 
-import { h } from './dom.ts';
+import { h, setFieldMenu } from './dom.ts';
 
 export interface MenuItem {
   label: string;
@@ -34,6 +34,8 @@ export function closeMenu(): void {
 }
 
 interface Level { el: HTMLElement; buttons: HTMLButtonElement[]; parent: HTMLButtonElement | null }
+
+setFieldMenu((x, y, items) => showMenu(x, y, items));
 
 export function showMenu(x: number, y: number, items: (MenuItem | null)[], owner?: HTMLElement, opts: MenuOptions = {}): void {
   closeMenu();

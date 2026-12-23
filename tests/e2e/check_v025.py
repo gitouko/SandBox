@@ -606,7 +606,7 @@ def part_g(page):
     page.wait_for_timeout(300)
     win = page.locator('.floating-window:not([hidden])').last
     win.locator('label', has_text='Sync delay time to the tempo').locator('input').click()
-    win.locator('select[aria-label="Delay time note"]').select_option(label='1/8')
+    win.locator('select[aria-label="Delay time note"]:not(.key-row *)').select_option(label='1/8')
     page.wait_for_timeout(150)
     hint = win.locator('.tempo-hint').inner_text()
 

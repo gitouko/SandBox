@@ -203,7 +203,8 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
     const resample = e.resample ?? p.settings.resample;
     const envelope = velocityOf(e);
     const shown = fps * (e.rate ?? 1) * (envelope ? Math.abs(velocityAt(envelope, local)) : 1);
-    const blendFrames = resample === 'smart' ? Math.abs(shown - shownFps) > 1e-3 : resample === 'frame-blend' && fps < shownFps - 1e-3;
+    // A held frame (Undersample rate) is shown as it is; Force mixes wherever the time lies between two frames.
+    const blendFrames = e.undersample ? false : resample === 'force' ? true : resample === 'smart' ? Math.abs(shown - shownFps) > 1e-3 : resample === 'frame-blend' && fps < shownFps - 1e-3;
     if (until === null) await flickerFramesOf(layer, input);
     if (until === null && blendFrames && fps > 0 && seconds > s.timestamp + EPS) {
       let next: VideoSample | null = null;
@@ -235,9 +236,10 @@ export async function buildFrame(p: Project, t: Ticks, library: MediaLibrary, fr
   const flickerFramesOf = async (layer: VideoLayer, input: LayerInput): Promise<void> => {
     const e = layer.event as VideoEvent;
     for (const [i, fx] of e.effects.entries()) {
-      if (fx.kind !== 'flicker-control' || fx.bypass || (fx.params as Params).mode !== 'reduction') continue;
+      if (fx.kind !== 'flicker-control' || fx.bypass) continue;
       const shown = [...input.pre, ...input.effects].find((x) => x.id === fx.id);
-      if (!shown) continue;
+      // Its Mode may be keyframed: as it is at this time.
+      if (!shown || (shown.params as Params).mode !== 'reduction') continue;
       const q = shown.params as Params;
       const want = flickerFrames(Number(q.window), Number(q.sensitivity));
       const layers: LayerInput[] = [];

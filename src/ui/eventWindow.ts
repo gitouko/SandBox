@@ -41,7 +41,7 @@ import { showMenu } from './menu.ts';
 import { PanCropEditor } from './panCropEditor.ts';
 import { paramRows, type ParamAccess } from './params.ts';
 import { TEXT_MORE } from '../core/generators027.ts';
-import type { Params } from '../core/params.ts';
+import { paramsAt, writeParamsAt, type Params } from '../core/params.ts';
 
 /** 'gen' (the generator), Pan/Crop, or an effect id. */
 type Tab = 'gen' | typeof PAN_CROP | string;
@@ -61,6 +61,8 @@ export class EventWindow {
   private structure = '';
   /** Event content the text panel shows. */
   private content = '';
+  /** The time the text panel shows (its values can have keyframes). */
+  private panelAt = -1;
   private editor: Editor | null = null;
   private keys: KeyframeView;
   private textPanelEl: HTMLElement | null = null;
@@ -196,11 +198,16 @@ export class EventWindow {
     this.textMore ??= new GeneratorEditor(this.app, this.keys, e.id, (l, f, fin) => this.edit(l, f, fin), () => this.cancelEdit(), TEXT_MORE.map((d) => d.id));
     this.textMore.update();
     // The text panel is small: rebuilt when its values change, unless an edit or typing is in progress.
-    const content = JSON.stringify([e.source, e.opacity]);
+    const at = this.keys.at(e);
+    const moves = e.source.kind === 'generated' && !!e.source.anim;
+    const content = JSON.stringify([e.source, e.opacity, e.source.kind === 'generated' && moves ? paramsAt(e.source.params, e.source.anim, at) : 0]);
     const active = document.activeElement as HTMLElement | null;
     const typing = !!active && this.body.contains(active) && (active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || (active instanceof HTMLInputElement && active.type !== 'range' && active.type !== 'checkbox'));
-    if (content === this.content || !idle || typing) return;
+    // At another time the fields show that time's values, whichever has the keyboard: typing goes on there.
+    const elsewhere = moves && at !== this.panelAt && !this.app.player.playing;
+    if (content === this.content || !idle || (typing && !elsewhere)) return;
     this.content = content;
+    this.panelAt = at;
     this.textPanelEl = this.textPanel(e);
     this.body.replaceChildren(this.textPanelEl, this.textMore.el);
   }
@@ -534,8 +541,15 @@ export class EventWindow {
   // Generated text
 
   private textPanel(e: VideoEvent): HTMLElement {
-    const s = (e.source as GeneratedSource).params as unknown as TextStyle;
-    const patch = (ev: VideoEvent, p: Partial<TextStyle>): VideoEvent => (ev.source.kind === 'generated' ? { ...ev, source: { ...ev.source, params: { ...ev.source.params, ...(p as Params) } } } : ev);
+    const source = e.source as GeneratedSource;
+    // Its text, font, size and the rest can have keyframes since 0.3.4: what is shown and changed is the cursor's.
+    const s = paramsAt(source.params, source.anim, this.keys.at(e)) as unknown as TextStyle;
+    const patch = (ev: VideoEvent, p: Partial<TextStyle>): VideoEvent => {
+      if (ev.source.kind !== 'generated') return ev;
+      const { anim: _a, ...rest } = ev.source;
+      const r = writeParamsAt(ev.source.params, ev.source.anim, this.keys.at(ev), p as Params);
+      return { ...ev, source: { ...rest, params: r.params, ...(r.anim ? { anim: r.anim } : {}) } };
+    };
     const set = (label: string, p: Partial<TextStyle>) => this.commit(label, (ev) => patch(ev, p));
     const text = h('textarea', { class: 'text-input', rows: '3', spellcheck: 'false', 'aria-label': 'Text' });
     text.value = s.text;

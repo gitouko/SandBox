@@ -2,8 +2,11 @@
 
 import { APP_VERSION, type App } from '../app.ts';
 import type { AudioChannels, Asset, AudioEvent, Id, ProjectSettings, TimelineEvent, VideoEvent } from '../core/model.ts';
-import { AUDIO_CHANNELS, MAX_LEAD, MAX_RATE, MIN_RATE, VEGAS_AAC_LEAD, entryName, loopPeriod, projectEnd, sourceDelta, sourceLimit, sourceRange } from '../core/model.ts';
-import { MAX_PASTED_EVENTS, clipSpan, expandGroups, moveEvents, pasteRepeat, setAudioFade, setPitch, setPreservePitch, setRate, setReverse, slipEvents, stretchEvents, trimEvents, updateEvent } from '../core/edit.ts';
+import { AUDIO_CHANNELS, MAX_LEAD, MAX_RATE, MIN_RATE, VEGAS_AAC_LEAD, entryName, eventLoop, loopPeriod, projectEnd, clipEnds, sourceBounds, sourceDelta, sourceRange } from '../core/model.ts';
+import { MAX_PASTED_EVENTS, clipSpan, expandGroups, moveEvents, pasteRepeat, setAudioFade, setPitch, setPreservePitch, setStretch, setRate, setReverse, slipEvents, stretchEvents, trimEvents, updateEvent, MAX_PITCH, MIN_PITCH } from '../core/edit.ts';
+import { setSwitch } from '../core/switches.ts';
+import { DEFAULT_PIECES, MAX_FORMANT_SHIFT, STRETCH_METHODS, hasFormants, methodOf, type StretchMethod } from '../core/stretch.ts';
+import { STRETCH_MODES_026 } from '../core/audioFx026Info.ts';
 import { GRID_UNITS, RULER_FORMATS, dropFramesPerMinute, unitTicks, wholeCount } from '../core/timing.ts';
 import type { FadeCurve, GridUnit, Project, RulerFormat, RulerSettings } from '../core/model.ts';
 import { DEFAULT_GRID, DEFAULT_RULER } from '../core/model.ts';
@@ -12,7 +15,7 @@ import { previewToggle } from './toolWindow.ts';
 import { cutEffects, missingPlugins } from '../core/missingPlugins.ts';
 import { PROJECT_RATES, TICKS_PER_SECOND, durationFrames, durationTicks, formatTimecode, framesToTicks, longestFrame, parseRate, parseTimecode, rateLabel, rateProblem, reduceRate, ticksToFrames, type Rate, type Ticks } from '../core/time.ts';
 import { renderRange } from '../engine/export.ts';
-import { probeFile, ImportError } from '../media/library.ts';
+import { physicalKey, probeFile, ImportError } from '../media/library.ts';
 import { RenderError } from '../engine/frame.ts';
 import { BUILT_IN_OUTPUTS, MAX_OUTPUT_SETUPS, OUTPUT_BITRATE, OUTPUT_SIZE, outputBox, type OutputPicture, type OutputSetup } from '../core/output.ts';
 import { AUDIO_ONLY, WAV_DEPTHS, cleanTempExports, estimateBytes, exportProblems, hasAudibleAudio, isWavBits, pickExportFile, planExport, runExport, tempExportFile, type Container, type ExportDestination, type ExportPlan, type TempExport, type WavBits } from '../engine/export.ts';
@@ -350,9 +353,17 @@ export function relinkDialog(app: App, only?: Asset | readonly Asset[]): void {
   const d = modal('Locate Missing Media', h('p', {}, 'SandBox references your media files where they are; it never copies or uploads them. Point it to each file again, or to a folder that contains them.'),
     native ? h('p', { class: 'hint' }, 'Media of an imported VEGAS project: choose the original file, or any file to use in its place. Each file is located once for all the events that use it, which keep their timing, offsets, rates, Pan/Crop and effects. Replace Media (Project Media) swaps it again later.') : '',
     list);
+  let first = true;
   const render = () => {
     const missing = chosen ? chosen.map((a) => app.project.assets[a.id]).filter((a): a is Asset => !!a && !app.library.has(a.id)) : app.missingAssets();
-    if (!missing.length) { d.close(); app.notify('All media is connected.'); return; }
+    if (!missing.length) {
+      d.close();
+      if (first && chosen?.length) {
+        const id = app.notify(`${entryName(chosen[0])} is connected already. Replace Media puts another file in its place.`, 'info', [{ label: 'Replace Media…', run: () => { app.dismiss(id); void replaceMediaDialog(app, [...chosen]); } }]);
+      } else app.notify('All media is connected.');
+      return;
+    }
+    first = false;
     const uses = (id: string) => app.project.tracks.reduce((n, t) => n + t.events.filter((e) => e.source.kind === 'media' && e.source.assetId === id).length, 0);
     list.replaceChildren(...missing.map((a) => h('div', { class: 'relink-item' },
       icon(a.kind === 'audio' ? 'wave' : 'film', 18),
@@ -370,7 +381,15 @@ export function relinkDialog(app: App, only?: Asset | readonly Asset[]): void {
     } else {
       file = await new Promise<File | null>((res) => { const i = h('input', { type: 'file' }); i.addEventListener('change', () => res(i.files?.[0] ?? null)); i.click(); });
     }
-    if (file) { await app.relink(a, file, handle); render(); }
+    if (!file) return;
+    const session = app.session;
+    await app.relink(a, file, handle, false, (why, probed) => {
+      // Every entry still missing that read the same file is meant: one clip cut up is one file to find.
+      const key = physicalKey(a);
+      const same = key ? app.missingAssets().filter((x) => physicalKey(x) === key) : [a];
+      replaceWith(app, same.length ? same : [a], probed, handle, session, { why, then: render });
+    });
+    render();
   };
   const folder = async () => {
     const picker = (window as unknown as { showDirectoryPicker?: (o?: object) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
@@ -475,7 +494,7 @@ export function settingsDialog(app: App, tab: 'video' | 'audio' | 'ruler' = 'vid
   });
   const quality = h('select', { 'aria-label': 'Full-resolution rendering quality' }, h('option', { value: 'good' }, 'Good (bilinear)'), h('option', { value: 'best' }, 'Best (filtered when scaling down)'));
   quality.addEventListener('change', () => change({ quality: quality.value === 'good' ? undefined : 'best' }));
-  const resample = h('select', { 'aria-label': 'Resample mode' }, h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'), h('option', { value: 'smart' }, 'Smart resample'));
+  const resample = h('select', { 'aria-label': 'Resample mode' }, h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'), h('option', { value: 'smart' }, 'Smart resample'), h('option', { value: 'force' }, 'Force resample'));
   resample.addEventListener('change', () => change({ resample: resample.value === 'disable' ? undefined : resample.value as 'frame-blend' | 'smart' }));
   const levels = h('select', { 'aria-label': 'Video levels' }, h('option', { value: 'full' }, 'Full range (0 to 255)'), h('option', { value: 'studio' }, 'Video levels (16 to 235), as VEGAS\'s legacy 8-bit projects'));
   levels.addEventListener('change', () => change({ videoLevels: levels.value === 'studio' ? 'studio' : undefined }));
@@ -642,7 +661,7 @@ export function eventPropertiesDialog(app: App): void {
   const focusId: Id = (app.focusEvent()?.event ?? first).id;
   const owner = {};
   /** Pending changes per field, applied in this order to the committed project. */
-  const ORDER = ['position', 'length', 'offset', 'rate', 'reverse', 'preservePitch', 'resample', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'channels'] as const;
+  const ORDER = ['position', 'length', 'offset', 'rate', 'reverse', 'preservePitch', 'stretchLength', 'method', 'pieces', 'keepFormants', 'formantShift', 'resample', 'undersample', 'mute', 'locked', 'loop', 'keepAspect', 'reduceInterlace', 'invertPhase', 'opacity', 'gain', 'pitch', 'fadeIn', 'fadeOut', 'fadeInCurve', 'fadeOutCurve', 'channels'] as const;
   type Field = (typeof ORDER)[number];
   const pending = new Map<Field, (p: Project) => Project>();
   const rate = () => app.project.settings.rate;
@@ -701,6 +720,19 @@ export function eventPropertiesDialog(app: App): void {
   });
   const reverse = checkControl('Reverse', false, (v) => set('reverse', (p) => setReverse(p, pick(p).map((e) => e.id), v)), 'Plays the same part of the source backward (keyframes keep running forward)');
   const preserve = checkControl('Preserve pitch', true, (v) => set('preservePitch', (p) => setPreservePitch(p, audioIds(p), v)), 'At a rate other than 1, keep the sound\'s pitch (on) or let it follow the speed like a tape (off). The Pitch above is applied on top either way');
+  // A new length for the same part of the source (0.3.4): the rate follows from it.
+  const stretchLength = numberControl('Stretched length', 0, { ...timeOpts((t) => {
+    set('stretchLength', (p) => { const e = focusIn(p); return e ? stretchEvents(p, [e.id], 'end', t - e.length) : p; });
+  }, 'Makes the event this long while it plays the same part of its source: the playback rate follows. Its group changes with it', startOf), min: 1 });
+  // How the sound is stretched and transposed (0.3.4).
+  const change = (field: Field, by: Parameters<typeof setStretch>[2]) => set(field, (p) => setStretch(p, audioIds(p), by));
+  const method = h('select', { 'aria-label': 'Stretch method', title: 'How the event\'s own rate and pitch are processed' }, ...STRETCH_METHODS.map((m) => h('option', { value: m.value, title: m.help }, m.label)));
+  method.addEventListener('change', () => change('method', { method: method.value as StretchMethod }));
+  const pieces = h('select', { 'aria-label': 'Stretch attribute', title: 'How long the pieces are that the sound is put together from' }, ...STRETCH_MODES_026.map(([v, label, ms]) => h('option', { value: v }, `${label} · ${ms} ms`)));
+  pieces.addEventListener('change', () => change('pieces', { mode: pieces.value }));
+  const keepFormants = checkControl('Preserve formants', false, (v) => change('keepFormants', { keepFormants: v || undefined }), 'A voice keeps its character while its pitch moves (its resonances stay where they are)');
+  const formantShift = numberControl('Formant shift', 0, { step: 1, min: -MAX_FORMANT_SHIFT / 100, max: MAX_FORMANT_SHIFT / 100, digits: 2, unit: 'st', title: 'Moves the voice\'s resonances without its pitch: down for a deeper voice, up for a smaller one', onInput: (v, final) => { if (final) change('formantShift', { formantShift: Math.round(v * 100) || undefined }); } });
+  const methodNote = h('p', { class: 'hint' });
   const resetRate = h('button', { type: 'button', title: 'Normal speed, forward (the event keeps reading from where it starts)', onclick: () => { playRate.set(1); reverse.set(false); set('rate', (p) => rateOf(p, 1)); set('reverse', (p) => setReverse(p, pick(p).map((e) => e.id), false)); } }, 'Normal speed');
   const rateNote = h('p', { class: 'hint' });
   const each = <T extends TimelineEvent>(type: T['type'], fn: (e: T) => T) => (p: Project) => pick(p).filter((e) => e.type === type).reduce((acc, e) => updateEvent<T>(acc, e.id, fn), p);
@@ -708,7 +740,7 @@ export function eventPropertiesDialog(app: App): void {
   const opacity = numberControl('Opacity', 100, { step: 1, min: 0, max: 100, digits: 1, unit: '%', onInput: (v, final) => { if (final) set('opacity', each<VideoEvent>('video', (e) => ({ ...e, opacity: v / 100 }))); } });
   const gain = dbField('Gain', 1, 16, (v, final) => { if (final) set('gain', each<AudioEvent>('audio', (e) => ({ ...e, gain: v }))); }, undefined, 'Event gain');
   const pitch = numberControl('Pitch', 0, {
-    step: 1, min: -24, max: 24, digits: 2, unit: 'st',
+    step: 1, min: MIN_PITCH / 100, max: MAX_PITCH / 100, digits: 2, unit: 'st',
     title: 'Transposition in semitones, two decimals (cents); the duration does not change. While Live Preview is on, playback lets you hear it before applying',
     onInput: (st, final) => { if (final) set('pitch', (p) => setPitch(p, audioIds(p), Math.round(st * 100))); },
   });
@@ -733,28 +765,65 @@ export function eventPropertiesDialog(app: App): void {
   const timingNote = h('p', { class: 'hint' });
   const status = h('p', { class: 'hint' });
   const live = previewToggle(app);
-  const resample = h('select', { 'aria-label': 'Resample mode', title: 'How the source\'s frames are fitted to the project\'s: Project follows Project Properties; Disable shows each source frame until the next; Frame blend and Smart mix the two neighbouring frames (Smart whenever their rates differ)' },
-    h('option', { value: 'project' }, 'Project'), h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'), h('option', { value: 'smart' }, 'Smart resample'));
+  const resample = h('select', { 'aria-label': 'Resample mode', title: 'How the source\'s frames are fitted to the project\'s: Project follows Project Properties; Disable shows each source frame until the next; Frame blend and Smart mix the two neighbouring frames (Smart whenever their rates differ, Force also where the rates agree but the moments do not)' },
+    h('option', { value: 'project' }, 'Project'), h('option', { value: 'disable' }, 'Disable resample'), h('option', { value: 'frame-blend' }, 'Frame blend'), h('option', { value: 'smart' }, 'Smart resample'), h('option', { value: 'force' }, 'Force resample'));
   resample.addEventListener('change', () => set('resample', each<VideoEvent>('video', (e) => {
     const { resample: _old, ...rest } = e;
     return resample.value === 'project' ? rest as VideoEvent : { ...rest, resample: resample.value as NonNullable<VideoEvent['resample']> };
   })));
+  const undersample = numberControl('Undersample rate', 1, { step: 0.05, min: 0.01, max: 1, digits: 3, unit: '×', title: 'The share of the source\'s frames that is shown, each held until the next: 0.5 shows every second one. Length and speed stay', onInput: (v, final) => { if (final) set('undersample', (p) => setSwitch(p, pick(p).map((e) => e.id), 'undersample', v)); } });
+  const conform = h('button', { type: 'button', title: 'Plays each source frame for one frame of the project: a clip with more frames a second runs in slow motion, without skipping any', onclick: () => {
+    const fps = app.project.settings.rate.num / app.project.settings.rate.den;
+    set('rate', (p) => pick(p).reduce((q, e) => { const a = e.type === 'video' && e.source.kind === 'media' ? p.assets[e.source.assetId] : null; return a?.video?.fps && a.kind === 'video' ? setRate(q, [e.id], Math.min(MAX_RATE, Math.max(MIN_RATE, fps / a.video.fps))) : q; }, p));
+  } }, 'Conform to project frame rate');
+  const frameNote = h('p', { class: 'hint' });
   const videoRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Video'), opacity.el,
-    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Resample'), resample));
+    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Resample'), resample), undersample.el, h('div', { class: 'button-row' }, conform), frameNote);
+  // Switches (0.3.4): the same ones as in the event's menu, pending like everything here.
+  const switchRow = (key: 'mute' | 'locked' | 'loop' | 'invertPhase' | 'reduceInterlace' | 'keepAspect', label: string, title: string, on: (e: TimelineEvent) => boolean, type: TimelineEvent['type'] | null) => {
+    const box = checkControl(label, false, (v) => set(key, (p) => setSwitch(p, pick(p).map((e) => e.id), key, v)), title);
+    const input = box.el.querySelector('input');
+    return { el: box.el, refresh: (sel: TimelineEvent[]) => {
+      const mine = sel.filter((e) => (!type || e.type === type) && (key === 'mute' || key === 'locked' || key === 'invertPhase' || key === 'keepAspect' || (e.source.kind === 'media' && app.project.assets[e.source.assetId]?.kind !== 'image')));
+      box.el.hidden = !mine.length;
+      const n = mine.filter(on).length;
+      box.set(n > 0 && n === mine.length);
+      if (input) input.indeterminate = n > 0 && n < mine.length;
+    } };
+  };
+  const switches = [
+    switchRow('mute', 'Mute', 'Shows and plays nothing, in renders too', (e) => !!e.mute, null),
+    switchRow('locked', 'Lock', 'No edit changes the event until it is unlocked', (e) => !!e.locked, null),
+    switchRow('loop', 'Loop', 'Repeats what the event plays: its subclip\'s part of the file, or the whole file', (e) => e.source.kind === 'media' && !!eventLoop(app.viewProject.assets[e.source.assetId], e), null),
+    switchRow('keepAspect', 'Maintain aspect ratio', 'The picture is fitted into the frame; off, it is stretched to it', (e) => (e as VideoEvent).panCrop.keepAspect, 'video'),
+    switchRow('reduceInterlace', 'Reduce interlace flicker', 'Mixes each line of the source with the lines beside it', (e) => !!(e as VideoEvent).reduceInterlace, 'video'),
+    switchRow('invertPhase', 'Invert phase', 'Turns the sound\'s polarity over, both channels, before the event\'s effects', (e) => !!(e as AudioEvent).invertPhase, 'audio'),
+  ];
+  const normalize = checkControl('Normalize', false, (v) => { if (pending.size) app.applyProposal(owner); pending.clear(); void app.normalize(v, audioIds(app.project)); }, 'Brings the loudest moment of what the event plays to −0.1 dB, on top of its own gain. Measured and applied at once, as a step of its own');
+  const recalc = h('button', { type: 'button', title: 'Measures again what the events play now', onclick: () => void app.normalize(true, audioIds(app.project)) }, 'Recalculate');
+  const normalizeRow = h('div', { class: 'button-row' }, normalize.el, recalc);
+  const switchRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Switches'), h('div', { class: 'switch-list' }, ...switches.map((x) => x.el), normalizeRow));
+  const general = h('dl', { class: 'prop-facts' });
   const audioRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Audio'), gain.el,
     h('div', { class: 'button-row' }, pitch.el, pitchCents, h('button', { type: 'button', onclick: () => { pitch.set(0); set('pitch', (p) => setPitch(p, audioIds(p), 0)); } }, 'Reset')),
     h('div', { class: 'button-row' }, fadeIn.el, fadeInCurve),
     h('div', { class: 'button-row' }, fadeOut.el, fadeOutCurve),
     h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Channels'), channels));
+  const piecesRow = h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Attribute'), pieces);
+  const stretchRows = h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Time stretch and pitch'),
+    h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'Method'), method), piecesRow, keepFormants.el, formantShift.el, methodNote);
   const d = modal('Event Properties',
     info,
     h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Timing'), position.el, length.el, offset.el, timingNote),
     h('div', { class: 'prop-section' }, h('div', { class: 'section-label' }, 'Playback'),
       h('div', { class: 'button-row' }, playRate.el, resetRate),
       h('label', { class: 'field' }, h('span', { class: 'field-label' }, 'A rate change'), keepSource),
-      reverse.el, preserve.el, rateNote),
+      stretchLength.el, reverse.el, preserve.el, rateNote),
     videoRows,
     audioRows,
+    stretchRows,
+    switchRows,
+    h('details', { class: 'prop-section' }, h('summary', {}, 'About this event'), general),
     live.el,
     status,
   );
@@ -772,13 +841,14 @@ export function eventPropertiesDialog(app: App): void {
     const group = expandGroups(app.viewProject, [e.id]);
     // Timing edits are relative moves of one event and its group; with more selected they would be ambiguous.
     const single = sel.every((x) => group.has(x.id));
-    for (const c of [position, length, offset]) c.setDisabled(!single);
+    for (const c of [position, length, offset, stretchLength]) c.setDisabled(!single || (c === stretchLength && e.source.kind !== 'media'));
+    stretchLength.set(durationFrames(e.start, e.length, rate()));
     position.set(ticksToFrames(e.start, rate()));
     length.set(durationFrames(e.start, e.length, rate()));
     offset.set(ticksToFrames(e.offset, rate()));
-    const limit = sourceLimit(app.viewProject, e);
+    const limit = sourceBounds(app.viewProject, e)[1];
     timingNote.textContent = single
-      ? `${group.size > 1 ? `Linked: ${group.size} events change together. ` : ''}${Number.isFinite(limit) ? `Source length ${formatTimecode(limit, rate())}.` : e.source.kind === 'media' && app.project.assets[e.source.assetId]?.loop ? (e.subclip ? 'The source loops, but not for this subclip: past the end of its file it shows and plays nothing, as in VEGAS.' : 'The source loops, so the event may run past its end.') : ''}`
+      ? `${group.size > 1 ? `Linked: ${group.size} events change together. ` : ''}${clipEnds(e) ? `Its subclip is ${formatTimecode(e.clip!.length, rate())} long.` : e.clip && e.loop ? `It repeats its subclip, which is ${formatTimecode(e.clip.length, rate())} long.` : Number.isFinite(limit) ? `Source length ${formatTimecode(limit, rate())}.` : e.source.kind === 'media' && app.project.assets[e.source.assetId]?.loop ? (e.subclip ? 'The source loops, but not for this subclip: past the end of its file it shows and plays nothing, as in VEGAS.' : 'The source loops, so the event may run past its end.') : ''}`
       : 'Timing applies to one event (and its group) at a time; select a single event to edit it.';
     const videos = sel.filter((x): x is VideoEvent => x.type === 'video');
     const audios = sel.filter((x): x is AudioEvent => x.type === 'audio');
@@ -786,14 +856,30 @@ export function eventPropertiesDialog(app: App): void {
     reverse.set(sel.every((x) => !!x.reverse));
     preserve.set(audios.every((x) => x.preservePitch !== false));
     preserve.el.hidden = !audios.length;
-    const reach = sel.filter((x) => Number.isFinite(sourceLimit(app.viewProject, x)) && sourceRange(x)[1] > sourceLimit(app.viewProject, x) + TICKS_PER_SECOND / 1000);
+    const reach = sel.filter((x) => { const [a, b] = sourceBounds(app.viewProject, x); const [lo, hi] = sourceRange(x); return Number.isFinite(b) && (hi > b + TICKS_PER_SECOND / 1000 || (!!x.clip && lo < a - TICKS_PER_SECOND / 1000)); });
+    const from = sourceRange(e);
     rateNote.textContent = [
+      single && e.source.kind === 'media' ? `Original length: ${formatSeconds((from[1] - from[0]) / TICKS_PER_SECOND)} of the source.` : '',
       sel.some((x) => x.reverse) && !sel.every((x) => x.reverse) ? 'Some of the selected events play backward.' : '',
-      reach.length ? `${reach.length === 1 ? 'An event reads' : `${reach.length} events read`} past the end of its media: a picture holds its last frame there, sound is silent.` : '',
+      reach.length ? `${reach.length === 1 ? 'An event reads' : `${reach.length} events read`} past the end of ${reach.some((x) => x.clip) ? 'its media or subclip' : 'its media'}: a picture holds its last frame there, sound is silent.` : '',
     ].filter(Boolean).join(' ');
     videoRows.hidden = !videos.length;
     const modes = new Set(videos.map((x) => x.resample ?? 'project'));
     if (document.activeElement !== resample) resample.value = modes.size === 1 ? [...modes][0] : '';
+    const clips = videos.filter((x) => x.source.kind === 'media' && app.project.assets[x.source.assetId]?.kind === 'video');
+    undersample.el.hidden = conform.hidden = !clips.length;
+    same(clips.map((x) => x.undersample ?? 1), undersample, (v) => v);
+    const fpsOf = [...new Set(clips.map((x) => app.project.assets[(x.source as { assetId: Id }).assetId]?.video?.fps ?? 0).filter(Boolean))];
+    const own = app.project.settings.rate.num / app.project.settings.rate.den;
+    frameNote.textContent = fpsOf.length === 1 ? `Source ${fpsOf[0].toFixed(3).replace(/\.?0+$/, '')} fps, project ${own.toFixed(3).replace(/\.?0+$/, '')} fps.` : '';
+    conform.disabled = !fpsOf.length || fpsOf.every((f) => Math.abs(f - own) < 1e-3);
+    for (const x of switches) x.refresh(sel);
+    normalizeRow.hidden = !audios.length;
+    const norm = audios.filter((x) => x.normalize !== undefined);
+    normalize.set(norm.length > 0 && norm.length === audios.length);
+    recalc.hidden = !norm.length;
+    recalc.textContent = norm.length === 1 ? `Recalculate (${(20 * Math.log10(norm[0].normalize!)).toFixed(1)} dB)` : 'Recalculate';
+    general.replaceChildren(...eventFacts(app, e).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
     audioRows.hidden = !audios.length;
     same(videos.map((x) => x.opacity), opacity, (v) => v * 100);
     same(audios.map((x) => x.gain), gain, (v) => v);
@@ -803,6 +889,24 @@ export function eventPropertiesDialog(app: App): void {
     const curves = (k: 'fadeInCurve' | 'fadeOutCurve') => [...new Set(audios.map((x) => x[k] ?? 'linear'))];
     fadeInCurve.value = curves('fadeInCurve').length === 1 ? curves('fadeInCurve')[0] : '';
     fadeOutCurve.value = curves('fadeOutCurve').length === 1 ? curves('fadeOutCurve')[0] : '';
+    stretchRows.hidden = !audios.length;
+    if (audios.length) {
+      const one = <T extends string>(values: T[]): string => (new Set(values).size === 1 ? values[0] : '');
+      const m = one(audios.map(methodOf)) as StretchMethod | '';
+      if (document.activeElement !== method) method.value = m;
+      piecesRow.hidden = m !== 'pieces';
+      if (document.activeElement !== pieces) pieces.value = one(audios.map((x) => x.stretch?.mode ?? DEFAULT_PIECES));
+      const formants = m !== '' && hasFormants(m);
+      keepFormants.el.hidden = formantShift.el.hidden = !formants;
+      keepFormants.set(audios.every((x) => !!x.stretch?.keepFormants));
+      same(audios.map((x) => x.stretch?.formantShift ?? 0), formantShift, (v) => v / 100);
+      pitch.setDisabled(m === 'none');
+      const native = [...new Set(audios.map((x) => x.native?.sound?.method).filter((x) => x !== undefined))];
+      methodNote.textContent = [
+        m ? STRETCH_METHODS.find((x) => x.value === m)!.help + '.' : 'The selected events have different methods.',
+        native.length ? `Imported method: number ${native.join(', ')} of the VEGAS project (which of VEGAS's methods that is has not been established). Processing: SandBox ${m ? STRETCH_METHODS.find((x) => x.value === m)!.label.replace(/ \(.*/, '') : 'as chosen'}, not VEGAS's own.` : '',
+      ].filter(Boolean).join(' ');
+    }
     const routes = [...new Set(audios.map((x) => x.channels ?? 'both'))];
     channels.value = routes.length === 1 ? routes[0] : '';
     const pitches = [...new Set(audios.map((x) => x.pitch))];
@@ -820,6 +924,33 @@ export function eventPropertiesDialog(app: App): void {
   d.onClose = () => { off(); app.withdraw(owner); };
   d.footer.append(button('Cancel', cancel), applyBtn, button('OK', () => { app.applyProposal(owner); d.close(); }, 'primary'));
   refresh();
+}
+
+/** What there is to know about one event: its media, stream, subclip, take, places and what a VEGAS project kept with it. */
+function eventFacts(app: App, e: TimelineEvent): [string, string][] {
+  const p = app.viewProject;
+  const rate = p.settings.rate;
+  const at = (t: Ticks) => `${formatTimecode(t, rate)} (${formatSeconds(t / TICKS_PER_SECOND)})`;
+  const out: [string, string][] = [['Starts', at(e.start)], ['Ends', at(e.start + e.length)], ['Length', formatSeconds(e.length / TICKS_PER_SECOND)]];
+  if (e.source.kind === 'media') {
+    const a = p.assets[e.source.assetId];
+    if (a) {
+      const [lo, hi] = sourceRange(e);
+      out.push(['Media', entryName(a)]);
+      if (entryName(a) !== a.name) out.push(['File', a.name]);
+      out.push(['Stream', e.type === 'video' && a.video ? `picture, ${a.video.width}×${a.video.height}${a.video.fps ? `, ${a.video.fps.toFixed(3).replace(/\.?0+$/, '')} fps` : ''}${a.video.codec ? `, ${a.video.codec}` : ''}` : a.audio ? `sound, ${a.audio.sampleRate / 1000} kHz, ${a.audio.channels === 1 ? 'mono' : `${a.audio.channels} channels`}${a.audio.codec ? `, ${a.audio.codec}` : ''}` : 'none']);
+      if (a.kind !== 'image') out.push(['Plays', `${formatSeconds(lo / TICKS_PER_SECOND)} to ${formatSeconds(hi / TICKS_PER_SECOND)} of the file${e.reverse ? ', backward' : ''}`]);
+    }
+    if (e.clip) out.push(['Subclip', `${p.subclips?.find((s) => s.id === e.clip!.id)?.name ?? 'no longer in Project Media'}, ${formatSeconds(e.clip.start / TICKS_PER_SECOND)} to ${formatSeconds((e.clip.start + e.clip.length) / TICKS_PER_SECOND)}`]);
+    if (e.takes?.length) out.push(['Takes', `${e.takes.length + 1}`]);
+  } else out.push(['Media', 'generated']);
+  const n = e.native;
+  if (n?.id) {
+    out.push(['VEGAS event', `${n.id}${n.name ? `, "${n.name}"` : ''}`]);
+    const words = [n.flags !== undefined ? `flags 0x${n.flags.toString(16)}` : '', n.picture ? `picture flags 0x${n.picture.flags.toString(16)}` : '', n.sound ? `stretch method ${n.sound.method}, flags ${n.sound.flags}${n.sound.lock !== undefined ? `, lock word ${n.sound.lock}` : ''}` : ''].filter(Boolean).join('; ');
+    if (words) out.push(['As VEGAS wrote it', words]);
+  }
+  return out;
 }
 
 /**
@@ -852,6 +983,16 @@ export async function replaceMediaDialog(app: App, chosen: Asset | Asset[]): Pro
     app.notify(e instanceof ImportError ? e.message : `${file.name}: ${(e as Error).message}`, 'error');
     return;
   }
+  replaceWith(app, entries, probed, handle, session);
+}
+
+/**
+ * The second half of Replace Media: what putting `probed` in the entries' place means, and doing it.
+ * `located` (0.3.4) says that the file was chosen to locate them and why it is not theirs: using it
+ * anyway is then the person's own choice, made here, never a silent one.
+ */
+function replaceWith(app: App, entries: Asset[], probed: Awaited<ReturnType<typeof probeFile>>, handle: FileSystemFileHandle | null, session: number, located?: { why: string; then: () => void }): void {
+  const asset = entries[0];
   const discardProbe = () => { probed.media.input?.dispose(); probed.media.image?.close(); };
   if (session !== app.session || entries.some((a) => !app.project.assets[a.id])) { discardProbe(); return; }
   const plans = entries.map((a) => app.planReplacement(a.id, probed.asset));
@@ -869,10 +1010,11 @@ export async function replaceMediaDialog(app: App, chosen: Asset | Asset[]): Pro
     a.audio ? `audio ${(a.audio.sampleRate / 1000).toFixed(1)} kHz` : a === found && probed.undecodable?.audio ? 'sound this browser cannot decode' : 'no sound',
     a.kind === 'image' ? '' : formatSeconds(a.duration / TICKS_PER_SECOND),
   ].filter(Boolean).join(' · ');
-  const loopBox = checkControl(`Loop ${found.name}`, false, () => update(), 'Repeat the file: events keep their source times, the media is read at those times wrapped into the file. Animation keeps running; it does not restart at each repeat.');
-  const replaceBtn = button('Replace', () => go(), 'primary');
+  const loopBox = checkControl(`Loop ${found.name}`, !!located, () => update(), 'Repeat the file: events keep their source times, the media is read at those times wrapped into the file. Animation keeps running; it does not restart at each repeat.');
+  const replaceBtn = button(located ? 'Use This File Instead' : 'Replace', () => go(), 'primary');
   const notes = h('div', { class: 'replace-notes' }, ...plan.notes.map((n: string) => h('p', { class: 'note' }, n)));
-  const d = modal('Replace Media',
+  const d = modal(located ? 'This Is a Different File' : 'Replace Media',
+    located ? h('p', {}, h('strong', {}, found.name), ` is not the file this project was made with: ${located.why}. Go back and choose the original to have the project as it was made, or use this one in its place. Undo takes it back.`) : '',
     h('div', { class: 'export-info' },
       entries.length === 1
         ? h('div', {}, h('strong', {}, entryName(asset)), asset.name !== entryName(asset) ? ` (reads ${asset.name})` : '', ` — ${describe(asset)}`)
@@ -884,7 +1026,7 @@ export async function replaceMediaDialog(app: App, chosen: Asset | Asset[]): Pro
     notes,
     ...(plan.tooShort ? [h('p', { class: 'note' }, plan.tooShort), loopBox.el] : []),
   );
-  d.onClose = () => { if (!done) discardProbe(); };
+  d.onClose = () => { if (!done) discardProbe(); located?.then(); };
   let done = false;
   const update = () => {
     const loopChecked = (loopBox.el.querySelector('input') as HTMLInputElement).checked;
@@ -896,7 +1038,7 @@ export async function replaceMediaDialog(app: App, chosen: Asset | Asset[]): Pro
     done = app.replaceMedia(entries.map((a) => a.id), probed, handle, loop);
     d.close();
   };
-  d.footer.append(button('Cancel', () => d.close()), replaceBtn);
+  d.footer.append(button(located ? 'Back' : 'Cancel', () => d.close()), replaceBtn);
   update();
 }
 

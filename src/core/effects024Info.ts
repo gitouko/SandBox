@@ -35,8 +35,8 @@ const PCT = (id: string, label: string, help?: string, max = 1): ParamDef => N(i
 const CENTER = (id = 'center', label = 'Center', help = 'As fractions of the picture, from the top left'): ParamDef =>
   ({ id, label, type: 'vector', components: [{ label: 'X', min: -1, max: 2, step: 0.001, digits: 3 }, { label: 'Y', min: -1, max: 2, step: 0.001, digits: 3 }], help });
 const COLOR = (id: string, label: string, help?: string): ParamDef => ({ id, label, type: 'color', ...(help ? { help } : {}) });
-const CHOICE = (id: string, label: string, options: [string, string][], help?: string, fixed = false): ParamDef =>
-  ({ id, label, type: 'choice', options: options.map(([value, l]) => ({ value, label: l })), ...(help ? { help } : {}), ...(fixed ? { fixed: true } : {}) });
+const CHOICE = (id: string, label: string, options: [string, string][], help?: string): ParamDef =>
+  ({ id, label, type: 'choice', options: options.map(([value, l]) => ({ value, label: l })), ...(help ? { help } : {}) });
 const BOOL = (id: string, label: string, help?: string): ParamDef => ({ id, label, type: 'bool', ...(help ? { help } : {}) });
 const SCALING = [N('width', 'Horizontal size', 0, 1, 3, 'The area\'s width as a fraction of the picture\'s'), N('height', 'Vertical size', 0, 1, 3, 'The area\'s height (not used when Proportional)'), BOOL('proportional', 'Proportional', 'The height follows the width')];
 

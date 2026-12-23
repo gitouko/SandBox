@@ -100,6 +100,27 @@ Named OFX keyframes are kept in the native record since 0.2.1 (`ofxKeys`: animat
 
 A header (kind, version, plug-in class and name, two numbers, a WAVEFORMATEX with its extra bytes, a number), the plug-in count and a number, then per plug-in: class GUID, bypass word, name, the class again, the settings size (twice) and the settings. Names of class GUIDs (Track Compressor/EQ/Noise Gate, Sony effects) are from research.
 
+**VEGAS 5's Audio Track FX (0.3.4; verified on one project of format `0x50000`, 13 items on three tracks).** Not one chain record but a list `69D46C24-7F0B-11D2-8717-00C04F8EDB8A` inside the audio track's list, with one chunk `69D46C25-7F0B-11D2-8717-00C04F8EDB8A` per plug-in, in chain order. Every version before 0.3.4 read such a track as having no effects and said nothing. Offsets from the start of an item's data (after its 24-byte chunk header):
+
+| Offset | Type | Meaning | Evidence |
+|---|---|---|---|
+| `0x00` | u32 | 8 | in all 13 |
+| `0x04` | u32 | bytes from `0x0C` to the end of the settings | fits exactly in all 13 |
+| `0x08` | u32 | unknown, 0 | kept with the record when not 0 |
+| `0x0C` | u32 | bytes from `0x14` to the end of the settings | fits exactly in all 13 |
+| `0x10` | u32 | unknown, 0 | kept when not 0; **not** read as bypass: no bypassed effect has been seen in this form |
+| `0x14` | GUID | the plug-in's class | the same classes as in later chains |
+| `0x24` | u32 | the name's length in UTF-16 units, without its end | |
+| `0x28` | UTF-16 | the name, then one zero unit | |
+| next | u32 ×2 | the settings' size, twice | equal in all 13 |
+| next | bytes | the settings, a format GUID first, as in the later chain | sizes 36 (Noise Gate), 148 (EQ), 60 (Compressor), 576 (Distortion), 32 (ExpressFX Delay) |
+
+- **A chunk that ends early.** The ExpressFX Delay's sizes give 122 bytes; its chunk holds 120, a multiple of 8, where 128 would have been needed (the other four sizes come out as multiples of 8 by themselves). The last 2 bytes are not in the file. Its three known words are; the fourth word, whose meaning is not known, is half there. The reader takes what is there, counts what is missing (at most 7 bytes; more is damage), reads nothing from the next chunk and fills nothing in.
+- An item that does not fit its own sizes keeps its place in the chain as a record of layout `item-unread` with its whole data, is reported, and does not stop the others.
+- **Both forms in one track** have not been seen (VEGAS 8 already writes only the later one). Should it happen, the later chain is used when it holds anything, and the older list is reported.
+- The settings are read by the layouts below. They give plausible values (track 7: Compressor 50:1 at 0 dB; track 9: 25 dB in and out; Distortion −60 dB dry, +24 dB wet through a curve that jumps from −84 dB to 0); **no VEGAS 5 render has been compared**, and VEGAS 4, 6 and 7 files have not been seen at all.
+- Projects 0.3.3 or earlier imported kept no trace of these effects: Re-evaluate Native Compatibility adds them from the original `.veg`, before effects added since, to tracks that hold no native audio record.
+
 Since 0.2.1 three DirectX plug-ins are carried (Audio Event FX in chain order; on tracks Distortion and ExpressFX Distortion only). Their settings records are a 16-byte format GUID then little-endian 32-bit words; the word layouts are **from BananaV's tables** (revision `b90f413`, format facts only, no code copied), confirmed against the corpus where values are known:
 
 - ExpressFX Distortion (`00000002-0F56-11D2-9887-00A0C969725B`): words 0–3 = distortion, slew, hard clipping, mix (thousandths). The corpus's `0, 1000, 1, 1000` is the "Mangle" preset.
@@ -109,7 +130,7 @@ Since 0.2.1 three DirectX plug-ins are carried (Audio Event FX in chain order; o
 Since 0.2.2 VEGAS's three default track plug-ins are carried as Audio Track FX (layouts **from BananaV's tables**, confirmed on the corpus; after the 16-byte format GUID, little-endian):
 
 - Track Noise Gate (`869419DD-501F-11D3-8CDC-00C04F6B8E4C`): words 0 attack (ms), 1 release (ms), 2 threshold (tenths of dB), 3 bypass; VEGAS 8's shorter record ends after word 2 with the −1 end word, so its bypass is not read from there.
-- Track Compressor (`23C9F225-40EC-11D2-9D36-00C04F8EDC1E`): f32 0 input, 1 output, 2 threshold (dB), 3 ratio, 4 attack, 5 release (ms); words 6 auto gain, 7 smooth knee.
+- Track Compressor (`23C9F225-40EC-11D2-9D36-00C04F8EDC1E`): f32 0 input, 1 output (dB; 25 in both is in use, and since 0.3.4 not cut to 20), 2 threshold (dB), 3 ratio, 4 attack, 5 release (ms); words 6 auto gain, 7 smooth knee.
 - Track EQ (`8CB69A0A-10E8-11D2-9B89-00104B8D13C2`): words 0–3 the four bands' gains (tenths of dB), 4–7 bandwidths (tenths of an octave), 8–11 frequencies (Hz), 12–15 modes + 1 (low shelf, band, high shelf), 16–19 rolloffs + 1 (6, 12, 18, 24 dB/oct), 20–23 band switches, 25 bypass, 26–31 channels (newer releases). In VEGAS 8 (scan.veg) the record is shorter: the rolloff words are read as in later releases (**inferred**, reported).
 
 Every corpus instance is at VEGAS's neutral defaults except scan.veg's Track EQs (band 1: a −15 dB low shelf at 80 Hz, 6 dB/oct). Neutral instances are carried and skipped while neutral (no processing cost). Other plug-ins stay preserved (not processed) and are reported.
@@ -143,6 +164,19 @@ The track's motion lists (`TRACK_MOTION` and the parent motion list) hold a 36-b
 The video track settings item holds the compositing mode at `0x64` and the level at `0x68`. Mode `0xFFFFFFFF` (−1; four tracks of THE EPICNESS OF FLIPPY) carries a 16-byte class GUID right after the level, at `0x6C`, where other modes hold zeros: `{C8C5F00A-EA00-429D-8611-9B07E90692D1}` on all four. This is read as VEGAS's Custom compositing mode with a compositor plug-in. The plug-in's identity is unknown (no OFX id; no settings chunk was found in the track) and no compositor plug-in is implemented: SandBox uses Source Alpha, keeps the class as a native record and reports it.
 
 **0.2.2 research outcome:** the four track blocks are `0xB4` bytes each: mode −1, level 1.0, the class at `0x6C`, nothing else non-zero; no other chunk of the file names the class or holds compositor parameters. BananaV `b90f413` reads compositing modes 1, 2, 3 and 12 and treats every other number, −1 included, as Source Alpha; its compositor implementations (Displacement Map, Height Map, Bump Map) carry OFX-style identities, not this class. A web search for the GUID found nothing. The compositor stays unidentified: preserved and disclosed, never guessed.
+
+## Research notes (0.3.4)
+
+VEGAS 5's Audio Track FX list is under "Audio plug-in chains" above. The rest is a census of event records in the projects at hand (VEGAS 5: 1,796 events; the four older corpus projects; none of it compared with VEGAS's interface, since no project that changes one switch at a time exists here).
+
+- **Event header flags (`0x04`).** `0x30010100` on nearly every event of every version; `0x200` on normalized audio events (with the gain in the `0x48` record); `0x10` on one event of each project. No meaning is claimed for the other bits: a value other than the usual one is kept with the event (`native.flags`) and shown in Event Properties under what the file said. Mute, Lock, Loop and Invert phase are therefore **not** read from a `.veg` yet; which bits they are needs a project per switch.
+- **Audio method (`0x0C`).** 0 and 2 in VEGAS 5; 2 and 3 in VEGAS 8 (both with pitched events); 2 in Pro 11 and 12, with 1 in the word read as lock-to-stretch and 8 in the flags. MAGIX's scripting documentation names the methods (Classic, Acid Style, Elastique, None) without numbers. So the number is kept and shown as a number ("Imported method: number 2"), and which method it is stays unknown. What follows the pitch in the 0x28 layout (12 bytes; the word at record offset `0x24` often 1) is kept as hexadecimal text: perhaps the stretch attribute and the formant shift.
+- **Video flags (`0x04` of the video record).** `0x201` usual; `0x100` unknown; bits read are `0xE81` (Maintain aspect ratio, the resample modes). Undersample is an f64 at `0x78`: which source frames VEGAS shows at a given rate is **inferred** (each kept frame held until the next).
+- **How long a subclip is.** The second field is its length: VEGAS's scripting interface makes a subclip of a start, a length and a direction, and a take's time before and after its place (`0x10`, `0x18`), at the event's rate, add up to exactly that length for the one in the corpus (65.334 + 49.416 = 114.75 s). That one starts at 0, where a length and an end are the same number, so the import checks every other subclip against its takes and takes the field for an end only where all of them say so. An event longer than its subclip repeats it in VEGAS while the event's Loop switch is on, which it is by itself; the switch is not read (above), so such an event is imported with Loop on and reported (**inferred**).
+- **Subclips.** Every subclip entry with a range becomes one in Project Media, played or not, in the file's order, named by the first take that plays it (the entry has no name of its own here). One reversed subclip occurs (THE EPICNESS OF FLIPPY). Entries whose range could not be read are reported.
+- **Takes** of one event may be a subclip and the whole file, forward and reversed: each take says which.
+
+Native files that would settle these: one project per switch from one VEGAS; stretch attributes one at a time with a render; projects from VEGAS 4, 6 and 7; an audio track with a bypassed effect in VEGAS 5.
 
 ## Research notes (0.2.8)
 

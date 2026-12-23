@@ -76,6 +76,7 @@ const PATHS: Record<string, string> = {
   frames: 'M2.5 3.5h11v9h-11zM5.5 3.5v9M8 3.5v9M10.5 3.5v9',
   metronome: 'M6 2.5h4l2.5 11h-9zM8 11l3.5-7M4.5 9.5h7',
   marker: 'M4 2.5h8v6l-4 3-4-3zM8 11.5v3',
+  subclip: 'M1.5 4.5h13v7h-13zM5 2.5v11M11 2.5v11M7 8h2',
   camera: 'M2 5h3l1-1.5h4L11 5h3v8H2zM8 7a2.5 2.5 0 100 5 2.5 2.5 0 000-5z',
   // 0.3.3: the Secondary's eyedroppers; the complement's has VEGAS's minus.
   eyedropper: 'M2.5 13.5l.7-2.6L9 5.1l1.9 1.9-5.8 5.8zM8.4 4.5l1.3-1.3a1.3 1.3 0 011.8 0l1.3 1.3a1.3 1.3 0 010 1.8l-1.3 1.3zM7.8 3.9l4.3 4.3',
@@ -153,6 +154,8 @@ export interface NumberOptions {
   /** A scrub ended with Esc or a canceled pointer: undo what it did. Without it the start value is restored through `onInput`. */
   onCancel?: () => void;
   title?: string;
+  /** The value "Reset" in the field's menu puts back. */
+  reset?: number;
   /** A shorter visible label where the full one (kept for assistive technology) would crowd a row. */
   short?: string;
 }
@@ -183,6 +186,10 @@ export function fieldChars(show: (v: number) => string, min: number | undefined,
   return Math.min(16, widest + 1);
 }
 
+/** The menu module gives its own (it is built from this one). */
+let fieldMenu: ((x: number, y: number, items: { label: string; run: () => void }[]) => void) | null = null;
+export const setFieldMenu = (fn: NonNullable<typeof fieldMenu>): void => { fieldMenu = fn; };
+
 /**
  * Numeric field: typing commits on Enter or blur (Esc restores the value),
  * arrow keys step from the exact current value (Shift ×10), and dragging the
@@ -196,7 +203,8 @@ export function numberControl(label: string, value: number, opts: NumberOptions)
   let current = value;
   let mixed = false;
   let scrubbing = false;
-  const input = h('input', { type: 'text', inputmode: 'decimal', value: show(value), 'aria-label': label, spellcheck: 'false', title: opts.title });
+  // A phone's number pad has no minus (nor a timecode's colon): fields that take one get the whole keyboard.
+  const input = h('input', { type: 'text', inputmode: opts.parse || (opts.min ?? -1) < 0 ? 'text' : 'decimal', value: show(value), 'aria-label': label, spellcheck: 'false', title: opts.title });
   input.style.minWidth = `calc(${fieldChars(show, opts.min, opts.max, value, opts.format ? 0 : digits)}ch + 14px)`;
   const clamp = (v: number) => {
     const r = Math.min(opts.max ?? Infinity, Math.max(opts.min ?? -Infinity, v));
@@ -271,6 +279,20 @@ export function numberControl(label: string, value: number, opts: NumberOptions)
     lab.addEventListener('pointercancel', cancel);
     lab.addEventListener('lostpointercapture', up);
     window.addEventListener('keydown', key, true);
+  });
+  // Right-click or a long press on the name: what Shift, a double-click and a minus do.
+  lab.addEventListener('contextmenu', (e) => {
+    if (input.disabled) return;
+    e.preventDefault();
+    const put = (v: number) => { const c = clamp(v); if (!Number.isFinite(c)) return; mixed = false; input.placeholder = ''; current = c; input.value = show(c); opts.onInput(c, true); };
+    fieldMenu?.(e.clientX, e.clientY, [
+      ...(opts.reset !== undefined ? [{ label: `Reset to ${show(opts.reset)}`, run: () => put(opts.reset!) }] : []),
+      ...((opts.min ?? -1) < 0 && !opts.parse ? [{ label: 'Change Sign', run: () => put(current ? -current : 0) }] : []),
+      { label: 'Ten Steps Up', run: () => put(current + opts.step * 10) },
+      { label: 'One Step Up', run: () => put(current + opts.step) },
+      { label: 'One Step Down', run: () => put(current - opts.step) },
+      { label: 'Ten Steps Down', run: () => put(current - opts.step * 10) },
+    ]);
   });
   return {
     el: h('label', { class: 'field' }, lab, input, opts.unit ? h('span', { class: 'unit' }, opts.unit) : null),

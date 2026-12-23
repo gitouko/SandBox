@@ -356,7 +356,7 @@ def part_d(page):
         if seen == 0 and kind not in QUIET:
             wrong.append((kind, 'no change'))
         # Every number of the window takes a typed value and gives it back; the picture still draws.
-        typed = win.evaluate("""(w) => { const out = []; for (const x of w.querySelectorAll('.effect-panel .number-control input[type=text], .effect-panel input[inputmode=decimal]')) out.push(x.getAttribute('aria-label')); return out; }""")
+        typed = win.evaluate("""(w) => { const out = []; for (const x of w.querySelectorAll('.effect-panel .number-control input[type=text], .effect-panel input[inputmode]')) out.push(x.getAttribute('aria-label')); return out; }""")
         field = next((x for x in typed if x and 'Keyframe' not in x), None)
         if field:
             before = page.evaluate(FX_OF, ev)[0]['params']
@@ -482,7 +482,7 @@ def part_e(page):
                 errors.append((kind, 'empty graph', lit))
         win.evaluate("(w) => w.querySelectorAll('details').forEach((d) => { d.open = true; })")
         page.wait_for_timeout(30)
-        f = win.locator('.effect-panel input[inputmode=decimal]:enabled')
+        f = win.locator('.effect-panel input[inputmode]:enabled')
         before = page.evaluate(FX_OF, ev)[0]['params']
         done = kind == 'dither' and f.count() == 0  # (all choices)
         for i in range(min(6, f.count())):
@@ -522,7 +522,7 @@ def part_e(page):
     page.locator('.floating-window:not([hidden])').last.locator('button[title^="Add"]').first.click()
     menu = page.evaluate("() => [...document.querySelectorAll('.menu .menu-item')].map((x) => x.textContent)")
     page.keyboard.press('Escape')
-    check('E a track offers the new effects, without those that change time', all(any(n in m for m in menu) for n in ('Graphic EQ', 'Studio Reverb', 'DeEsser')) and not any('Time Stretch' in m or 'Pitch Shift' in m for m in menu), str(len(menu)))
+    check('E a track offers the new effects, without those that change time (Pitch Shift works on tracks since 0.3.4)', all(any(n in m for m in menu) for n in ('Graphic EQ', 'Studio Reverb', 'DeEsser')) and not any('Time Stretch' in m for m in menu), str(len(menu)))
     page.evaluate(CLOSE)
     # The 0.2.5 Pitch Shift keeps sounding as it did and is updated on request.
     page.evaluate("(id) => { const s = window.sandbox; s.app.edit('Old', (p) => ({ ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((e) => (e.id === id ? { ...e, effects: [s.audio.createAudioEffect('pitch-shift-fx', { semitones: -5, preserve: true })] } : e)) })) })); s.workspace.chainWindow.open({ kind: 'event', eventId: id }); }", ev)

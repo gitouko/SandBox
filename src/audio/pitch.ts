@@ -35,13 +35,16 @@
  */
 
 import type { AudioEvent, Id, Project, Track } from '../core/model.ts';
-import { eventEnd, eventSoundPeriod, isRetimed, sourceBase } from '../core/model.ts';
+import { REVERSE_FRAME_BIAS, clipEnds, eventEnd, eventSoundLoop, isRetimed, sourceBase, sourceRange, wrapped, type Loop } from '../core/model.ts';
 import { audioParts } from '../core/timeline.ts';
 import { TICKS_PER_SECOND, type Ticks } from '../core/time.ts';
 import type { MediaLibrary } from '../media/library.ts';
 import { sourceSampleAt } from './mixer.ts';
 import type { PcmCache } from './pcm.ts';
-import { SegmentShifter, type StretchModule } from './stretch.ts';
+import { SegmentShifter, type StretchModule, type Voice } from './stretch.ts';
+import { DEFAULT_PIECES, STRETCH_BLOCK, hasFormants, methodOf, stretchKey } from '../core/stretch.ts';
+import { stretchWindow } from '../core/audioFx026Info.ts';
+import { runStretch, stretchBy, stretchReach } from '../core/audioFx026.ts';
 
 /**
  * A run: the media `assetId` over logical times [`s0`, `s1`), transposed by
@@ -60,17 +63,48 @@ export interface RunSpec {
   speed?: number;
   dir?: 1 | -1;
   base?: number;
+  /** A stretch method other than Smooth, or formants of its own (0.3.4), and its text for keys. */
+  voice?: RunVoice;
+  how?: string;
 }
 
+/** What a run is processed with besides its transposition (`core/stretch.ts`): the processor's block and formants, or pieces of this many ms. */
+export interface RunVoice extends Omit<Voice, 'cents'> { pieces?: number }
+
 /** Whether the event's rate changes its speed but not its pitch (the rate's transposition is compensated). */
-const keepsPitch = (e: AudioEvent): boolean => (e.rate ?? 1) !== 1 && e.preservePitch !== false;
+const keepsPitch = (e: AudioEvent): boolean => (e.rate ?? 1) !== 1 && e.preservePitch !== false && methodOf(e) !== 'none';
 
 /**
  * Whether an audio event is read through a processed run: pitched, or played at a rate other
  * than 1 with its pitch preserved. A rated event whose pitch follows the rate (Preserve Pitch
  * off) and has no pitch of its own is read straight from its source, like a tape.
  */
-export const needsRun = (e: AudioEvent): boolean => !!e.pitch || keepsPitch(e);
+export const needsRun = (e: AudioEvent): boolean => methodOf(e) !== 'none' && (!!e.pitch || keepsPitch(e) || !!formantsOf(e));
+
+/**
+ * The formants a run gives its sound, or null where they are left as they come out: `keep` counts
+ * from where they are in the file, so for an event played at a rate from before that moved them.
+ */
+function formantsOf(e: AudioEvent): { formant: number; keep: boolean } | null {
+  const s = e.stretch;
+  if (!s || !hasFormants(methodOf(e)) || (!s.keepFormants && !s.formantShift)) return null;
+  const by = 2 ** ((s.formantShift ?? 0) / 1200);
+  if (!s.keepFormants) return { formant: by, keep: false };
+  const rate = e.rate ?? 1;
+  // Played at its own pitch, its formants are at their own place already.
+  if (!s.formantShift && !e.pitch && (rate === 1 || keepsPitch(e))) return null;
+  return { formant: by / rate, keep: true };
+}
+
+/** What of an event's stretch settings its run is processed with; undefined for Smooth, as before 0.3.4. */
+export function runVoice(e: AudioEvent): RunVoice | undefined {
+  const m = methodOf(e);
+  if (m === 'none') return undefined;
+  if (m === 'pieces') return { pieces: stretchWindow(e.stretch?.mode ?? DEFAULT_PIECES) };
+  const f = formantsOf(e);
+  if (m === 'smooth' && !f) return undefined;
+  return { ...(m === 'smooth' ? {} : { block: STRETCH_BLOCK[m] }), ...f };
+}
 
 /**
  * The transposition of a run's input, in cents: the event's pitch, less the rate's own
@@ -90,7 +124,7 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
   for (const e of track.events) {
     if (e.type !== 'audio' || !needsRun(e)) continue;
     if (isRetimed(e)) { retimed.push(e); continue; }
-    const key = `${e.source.assetId}|${e.pitch}|${e.start - sourceBase(e)}`;
+    const key = `${e.source.assetId}|${e.pitch}|${stretchKey(e)}|${e.start - sourceBase(e)}`;
     groups.set(key, [...(groups.get(key) ?? []), e]);
   }
   // Retimed events join a run when they read the same source line: same rate, direction and
@@ -99,7 +133,7 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
     const speed = e.rate ?? 1;
     const dir = e.reverse ? -1 : 1;
     const base = sourceBase(e) - dir * speed * e.start;
-    const key = `${e.source.assetId}|r${runCents(e)}|${speed}|${dir}`;
+    const key = `${e.source.assetId}|r${runCents(e)}|${stretchKey(e)}|${speed}|${dir}`;
     const near = [...groups.entries()].find(([k, list]) => k.startsWith(`${key}|`) && Math.abs(Number(k.slice(key.length + 1)) - base) <= 2 && list.length);
     const k = near ? near[0] : `${key}|${base}`;
     groups.set(k, [...(groups.get(k) ?? []), e]);
@@ -121,6 +155,8 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
         const delta = first.start - sourceBase(first);
         spec = { assetId: first.source.assetId, s0: first.start - delta, s1: end - delta, cents: first.pitch };
       }
+      const voice = runVoice(first);
+      if (voice) spec = { ...spec, voice, how: stretchKey(first) };
       for (const m of members) out!.set(m.id, spec);
       members = [];
     };
@@ -136,7 +172,7 @@ export function pitchRuns(track: Track): Map<Id, RunSpec> {
 }
 
 /** Processes one run's input; `onPiece` receives consecutive output pieces. Rejects with an AbortError when aborted. */
-export type PitchBackend = ((input: Float32Array[], sampleRate: number, cents: number, onPiece: (offset: number, data: Float32Array[]) => void, signal: AbortSignal) => Promise<void>) & { dispose?: () => void };
+export type PitchBackend = ((input: Float32Array[], sampleRate: number, cents: number | Voice, onPiece: (offset: number, data: Float32Array[]) => void, signal: AbortSignal) => Promise<void>) & { dispose?: () => void };
 
 /** Bounded processing: chunk length, pre-roll, lookahead and join crossfade, in seconds of source. */
 export const CHUNK_SECONDS = 8;
@@ -157,8 +193,11 @@ export interface Run {
   speed: number;
   dir: 1 | -1;
   base: number;
-  /** Loop length in ticks for looping media, else 0. */
-  loop: Ticks;
+  voice?: RunVoice;
+  /** What repeats, for a looping event. */
+  loop: Loop | null;
+  /** The subclip an event is held to where it goes on past it, in source time (0.3.4). */
+  own: readonly [Ticks, Ticks] | null;
   /** Samples of the file before its sound starts (`AudioInfo.lead`). */
   lead: number;
   l: Float32Array;
@@ -196,6 +235,9 @@ export function chunkInput(run: Pick<Run, 'n' | 'chunk' | 'pre' | 'ahead'>, c: n
   return [Math.max(0, c * run.chunk - run.pre), Math.min(run.n, (c + 1) * run.chunk + run.ahead)];
 }
 
+/** Whether source time `m` is outside a subclip's range; the sample at its very end is. */
+const outside = (own: readonly [Ticks, Ticks], m: Ticks): boolean => m < own[0] - REVERSE_FRAME_BIAS / 2 || m >= own[1] - REVERSE_FRAME_BIAS / 2;
+
 /** Whether run sample `i` is processed (indices outside the run are silence, always ready). */
 export function runReady(run: Run, i: number): boolean {
   if (i < 0 || i >= run.n) return true;
@@ -223,6 +265,9 @@ const BUDGET_SAMPLES = 48000 * 120;
 const IN_USE_MS = 2000;
 const STALE_MS = 1500;
 
+/** Whether nothing more will come to a run: every chunk is processed, or it failed (0.3.4). */
+export const runDone = (run: Pick<Run, 'complete' | 'error'>): boolean => run.error !== null || run.complete.every((c) => c === 1);
+
 export class PitchCache {
   private runs = new Map<string, Run>();
   private queue: Run[] = [];
@@ -246,7 +291,7 @@ export class PitchCache {
   }
 
   /** The run an event reads, if the event is pitched and its media is attached. */
-  private spec(p: Project, track: Track, e: AudioEvent): Pick<Run, 'key' | 'assetId' | 'generation' | 'rate' | 'i0' | 'n' | 'cents' | 'loop' | 'lead' | 'speed' | 'dir' | 'base'> | null {
+  private spec(p: Project, track: Track, e: AudioEvent): Pick<Run, 'key' | 'assetId' | 'generation' | 'rate' | 'i0' | 'n' | 'cents' | 'loop' | 'own' | 'lead' | 'speed' | 'dir' | 'base' | 'voice'> | null {
     const spec = pitchRuns(track).get(e.id);
     const rate = this.pcm.rateOf(e.source.assetId);
     if (!spec || !rate) return null;
@@ -254,14 +299,18 @@ export class PitchCache {
     const nt = TICKS_PER_SECOND / rate;
     const i0 = Math.ceil(spec.s0 / nt);
     const n = Math.max(0, Math.ceil(spec.s1 / nt) - i0);
-    const loop = eventSoundPeriod(asset, e);
+    const loop = eventSoundLoop(asset, e);
+    // An event that goes on past its subclip (0.3.4) hears nothing of the file round it, nor does what processes it.
+    const ends = clipEnds(e);
+    const [lo, hi] = sourceRange(e);
+    const own = ends && (lo < ends[0] - nt || hi > ends[1] + nt) ? ends : null;
     const lead = asset?.audio?.lead ?? 0;
     const generation = this.library.generation(spec.assetId);
     const speed = spec.speed ?? 1;
     const dir = spec.dir ?? 1;
     const base = spec.base ?? 0;
     const retimed = spec.speed !== undefined;
-    return { key: `${spec.assetId}@${generation}|${rate}|${i0}|${n}|${spec.cents}|${loop}${lead ? `|+${lead}` : ''}${retimed ? `|x${speed}|${dir}|${base}` : ''}`, assetId: spec.assetId, generation, rate, i0, n, cents: spec.cents, loop, lead, speed, dir, base };
+    return { key: `${spec.assetId}@${generation}|${rate}|${i0}|${n}|${spec.cents}|${loop ? `${loop.period}${loop.from ? `+${loop.from}` : ''}` : 0}${lead ? `|+${lead}` : ''}${retimed ? `|x${speed}|${dir}|${base}` : ''}${spec.how ? `|${spec.how}` : ''}${own ? `|${own.join('-')}` : ''}`, assetId: spec.assetId, generation, rate, i0, n, cents: spec.cents, loop, own, lead, speed, dir, base, ...(spec.voice ? { voice: spec.voice } : {}) };
   }
 
   /** The processed run for a pitched event, or null when not requested yet. */
@@ -354,9 +403,11 @@ export class PitchCache {
     try {
       for (let c = this.nextChunk(run); c >= 0; c = this.nextChunk(run)) {
         const [a, b] = chunkInput(run, c);
-        const input = await this.gather(run, a, b);
+        const pieces = run.voice?.pieces;
+        const input = pieces ? await this.pieces(run, a, b, pieces) : await this.gather(run, a, b);
         if (this.runs.get(run.key) !== run || this.library.generation(run.assetId) !== run.generation) throw new DOMException('Media changed', 'AbortError');
-        await this.backend()(input, run.rate, run.cents, (offset, data) => this.deliver(run, c, a, offset, data), run.abort.signal);
+        if (pieces) this.deliver(run, c, a, 0, input);
+        else await this.backend()(input, run.rate, run.voice ? { cents: run.cents, ...run.voice } : run.cents, (offset, data) => this.deliver(run, c, a, offset, data), run.abort.signal);
         run.complete[c] = 1;
         this.join(run, c);
         this.join(run, c + 1);
@@ -435,16 +486,13 @@ export class PitchCache {
       // interpolator (its cutoff lowered when reading faster than the file's own rate).
       const m0 = run.base + run.dir * run.speed * (run.i0 + a) * nt;
       const m1 = run.base + run.dir * run.speed * (run.i0 + b) * nt;
-      const lo = Math.floor(Math.min(m0, m1) / nt) - 64;
-      const hi = Math.ceil(Math.max(m0, m1) / nt) + 64;
-      if (run.loop) await this.pcm.load(run.assetId, 0, Math.ceil(run.loop / nt) + run.lead + 64);
-      else await this.pcm.load(run.assetId, Math.max(0, lo + run.lead), Math.max(0, hi + run.lead));
+      await this.loadLine(run, m0, m1);
       const at: [number, number] = [0, 0];
       const cut = run.speed > 1 ? 0.5 / run.speed : 0.5;
       for (let k = 0; k < n; k++) {
         let m = run.base + run.dir * run.speed * (run.i0 + a + k) * nt;
-        if (run.loop) m = ((m % run.loop) + run.loop) % run.loop;
-        if (m < 0) { l[k] = 0; r[k] = 0; continue; }
+        m = wrapped(run.loop, m);
+        if (m < 0 || (run.own && outside(run.own, m))) { l[k] = 0; r[k] = 0; continue; }
         if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt + run.lead, at, cut)) throw new Error('audio could not be decoded');
         l[k] = at[0];
         r[k] = at[1];
@@ -464,18 +512,63 @@ export class PitchCache {
         r.set(c.chunk.r.subarray(from, from + count), k);
         k += count;
       }
+      if (run.own) for (let k = 0; k < n; k++) if (outside(run.own, (run.i0 + a + k) * nt)) { l[k] = 0; r[k] = 0; }
       return [l, r];
     }
-    await this.pcm.load(run.assetId, 0, Math.ceil(run.loop / nt) + run.lead + 64);
+    await this.loadLoop(run, run.loop);
     const at: [number, number] = [0, 0];
     for (let k = 0; k < n; k++) {
       // Logical sample times are whole ticks, so wrapping them is exact; the media position may fall between samples.
-      const m = (((run.i0 + a + k) * nt) % run.loop + run.loop) % run.loop;
+      const m = wrapped(run.loop, (run.i0 + a + k) * nt);
       if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt + run.lead, at)) throw new Error('audio could not be decoded');
       l[k] = at[0];
       r[k] = at[1];
     }
     return [l, r];
+  }
+
+  private loadLoop(run: Run, loop: Loop): Promise<unknown> {
+    const nt = TICKS_PER_SECOND / run.rate;
+    return this.pcm.load(run.assetId, Math.max(0, Math.floor(loop.from / nt) + run.lead - 64), Math.ceil((loop.from + loop.period) / nt) + run.lead + 64);
+  }
+
+  /** Decodes what a line from source time `m0` to `m1` reads of the run's file. */
+  private async loadLine(run: Run, m0: number, m1: number): Promise<void> {
+    const nt = TICKS_PER_SECOND / run.rate;
+    const lo = Math.floor(Math.min(m0, m1) / nt) - 64;
+    const hi = Math.ceil(Math.max(m0, m1) / nt) + 64;
+    if (run.loop) await this.loadLoop(run, run.loop);
+    else await this.pcm.load(run.assetId, Math.max(0, lo + run.lead), Math.max(0, hi + run.lead));
+  }
+
+  /**
+   * Output [a, b) of a run stretched in pieces (0.3.4; `runStretch`): the pieces are cut from the
+   * file's own sound read at the speed that gives the pitch heard, each where the event is in it at
+   * that moment. Nothing outside the run's own part of the file is in them.
+   */
+  private async pieces(run: Run, a: number, b: number, windowMs: number): Promise<Float32Array[]> {
+    const nt = TICKS_PER_SECOND / run.rate;
+    const st = stretchBy(2 ** (run.cents / 1200), windowMs, run.rate);
+    const [lo, hi] = stretchReach(st, a, b);
+    const from = Math.max(0, lo);
+    const n = Math.max(0, Math.min(hi, Math.ceil(run.n / st.factor)) - from);
+    const speed = run.speed * st.factor;
+    const m0 = run.base + run.dir * run.speed * run.i0 * nt;
+    const line = (j: number) => m0 + run.dir * speed * (from + j) * nt;
+    await this.loadLine(run, line(0), line(n));
+    const l = new Float32Array(n);
+    const r = new Float32Array(n);
+    const at: [number, number] = [0, 0];
+    const cut = speed > 1 ? 0.5 / speed : 0.5;
+    for (let j = 0; j < n; j++) {
+      let m = line(j);
+      m = wrapped(run.loop, m);
+      if (m < 0 || (run.own && outside(run.own, m))) continue;
+      if (!sourceSampleAt(this.pcm, run.assetId, run.rate, m / nt + run.lead, at, cut)) throw new Error('audio could not be decoded');
+      l[j] = at[0];
+      r[j] = at[1];
+    }
+    return runStretch(st, l, r, from, a, b);
   }
 
   private drop(run: Run): void {

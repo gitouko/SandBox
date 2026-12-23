@@ -135,10 +135,10 @@ test('pitch changes each audio event from its own value, clamped on its own, and
   const [a, b, c] = audio;
   project = setPitch(project, [a], -500);
   project = setPitch(project, [b], 400);
-  project = setPitch(project, [c], 2000);
+  project = setPitch(project, [c], 3000);
   const up = adjustPitch(project, [...ids, ...more.ids, ...third.ids], 1200);
   const pitch = (p: Project, x: string) => (p.tracks.flatMap((t) => t.events).find((e) => e.id === x) as AudioEvent).pitch;
-  assert.deepEqual([pitch(up, a), pitch(up, b), pitch(up, c)], [700, 1600, 2400]);
+  assert.deepEqual([pitch(up, a), pitch(up, b), pitch(up, c)], [700, 1600, 3600]);
   assert.deepEqual(up.tracks.filter((t) => t.type === 'video'), project.tracks.filter((t) => t.type === 'video'));
   assert.equal(adjustPitch(up, [c], 100), up, 'already at the limit: no change, no undo step');
   assert.equal(pitch(adjustPitch(up, [a], 1), a), 701);

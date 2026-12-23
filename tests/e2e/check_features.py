@@ -98,7 +98,7 @@ with sync_playwright() as p:
     page.keyboard.press('t'); page.wait_for_timeout(200)
     ta = win.locator('textarea'); ta.fill('YTP TIME\nsecond line'); ta.blur(); page.wait_for_timeout(200)
     R['text'] = page.evaluate("window.sandbox.app.focusEvent().event.source.params.text")
-    size = win.locator('label.field', has_text='Size').locator('input'); size.fill('140'); size.press('Enter')
+    size = win.locator('label.field', has_text='Size').locator('input[aria-label="Size"], input[type=text]').first; size.fill('140'); size.press('Enter')
     win.get_by_role('button', name='Close').click()
     render_at(page, int(1.5*S)); page.screenshot(path='shot_text.png')
 

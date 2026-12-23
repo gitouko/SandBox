@@ -32,6 +32,9 @@ import { isKind026 } from '../core/effects026Info.ts';
 import { meshTriangles, plan026, type Pass026 } from '../core/effects026.ts';
 import { MESH_FRAGMENT, MESH_VERTEX, shader026 } from './shaders026.ts';
 import { rasterizeTimecode } from './text.ts';
+import { drawnName } from './names.ts';
+import { limitedMemory } from '../device.ts';
+import { ProgramError, Programs, describeGl, failureText, type Program, type ProgramFailure, type Shader } from './programs.ts';
 import { compositorNumbers, heightTaps, type CompositorKind } from '../core/compositors.ts';
 import type { Params } from '../core/params.ts';
 import { maskCoverage, maskSignature, type MaskState } from '../core/mask.ts';
@@ -129,12 +132,33 @@ export interface RenderOptions {
    * from the left, shows the picture without the Video Output FX.
    */
   split?: number;
+  /** Everything or nothing (renders and snapshots, 0.3.4): what cannot be drawn is an error instead of being left out. */
+  strict?: boolean;
 }
 
-interface Program {
-  prog: WebGLProgram;
-  u: Record<string, WebGLUniformLocation | null>;
-}
+/** The programs drawn with, by name; those with a `kind` are built once per value of it. The 0.2.6 effects' are one shader each. */
+const SHADERS = {
+  place: { fs: PLACE, uniforms: ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix', 'u_studio', 'u_windowed', 'u_box', 'u_boxo'] },
+  copy: { fs: COPY, uniforms: ['u_tex', 'u_alpha'] },
+  present: { fs: PRESENT, uniforms: ['u_tex', 'u_size', 'u_keepAlpha'] },
+  levelsOut: { fs: LEVELS_OUT, uniforms: ['u_tex'] },
+  composite: { fs: COMPOSITE, kind: 'u_mode', uniforms: ['u_under', 'u_top', 'u_level'] },
+  generate: { fs: GENERATE, kind: 'u_kind', uniforms: ['u_frame', 'u_scale', 'u_c1', 'u_c2', 'u_a', 'u_b', 'u_c', 'u_d', 'u_stops'] },
+  transition: { fs: TRANSITION, kind: 'u_kind', uniforms: ['u_a', 'u_b', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_p', 'u_frame', 'u_scale', 'u_q0', 'u_q1'] },
+  transition027: { fs: TRANSITION_027, kind: 'u_run', uniforms: ['u_a', 'u_b', 'u_table', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_n', 'u_frame', 'u_scale', 'u_p'] },
+  blur: { fs: BLUR, uniforms: ['u_tex', 'u_size', 'u_dir', 'u_sigma', 'u_edge', 'u_orig', 'u_pick', 'u_usePick'] },
+  wide: { fs: WIDE, kind: 'u_kind', uniforms: ['u_tex', 'u_orig', 'u_f', 'u_m', 'u_big', 'u_edge', 'u_pick', 'u_usePick'] },
+  halo: { fs: HALO, uniforms: ['u_tex', 'u_color', 'u_amount'] },
+  mask: { fs: MASK, uniforms: ['u_tex', 'u_plain', 'u_mask', 'u_scale', 'u_m', 'u_mo', 'u_src', 'u_fx'] },
+  effect: { fs: EFFECT, kind: 'u_kind', uniforms: ['u_tex', 'u_scale', 'u_frame', 'u_a', 'u_b', 'u_color'] },
+  sampleEffect: { fs: SAMPLE_EFFECT, kind: 'u_kind', uniforms: ['u_tex', 'u_lut', 'u_scale', 'u_frame', 'u_a', 'u_b', 'u_c', 'u_d', 'u_k'] },
+  fx24: { fs: FX24, kind: 'u_kind', uniforms: ['u_tex', 'u_aux', 'u_scale', 'u_frame', 'u_time', 'u_p', 'u_c', 'u_el'] },
+  fx25: { fs: FX25, kind: 'u_kind', uniforms: ['u_tex', 'u_aux', 'u_scale', 'u_frame', 'u_time', 'u_p', 'u_c'] },
+  custom: { fs: CUSTOM_COMPOSITE, kind: 'u_kind', uniforms: ['u_below', 'u_src', 'u_map', 'u_heights', 'u_scale', 'u_frame', 'u_rs', 'u_level', 'u_a', 'u_b', 'u_c', 'u_d', 'u_packed'] },
+  heights: { fs: HEIGHTS, kind: 'u_kind', uniforms: ['u_tex', 'u_b', 'u_dir', 'u_n', 'u_step', 'u_sigma', 'u_packed'] },
+} satisfies Record<string, Omit<Shader, 'vs'>>;
+const SAMPLE_KIND: Record<string, number> = { mirror: 0, spherize: 1, convolution: 2, 'bump-map': 3, 'color-curves': 4, deform: 5 };
+const EFFECT_KIND: Record<string, number> = { hsl: 0, invert: 1, vignette: 2 };
 
 interface Target {
   tex: WebGLTexture;
@@ -164,7 +188,8 @@ interface CachedTexture {
  * memory across resolutions).
  */
 export const MAX_CACHED_TEXTURES = 64;
-export const MAX_CACHED_BYTES = 384 * 1024 * 1024;
+/** (A phone or tablet keeps less: every passed event's picture is in here until it is pushed out.) */
+export const MAX_CACHED_BYTES = (limitedMemory ? 96 : 384) * 1024 * 1024;
 /** Source-sized processing targets kept for effects before Pan/Crop (by size). */
 const MAX_SOURCE_TARGETS = 2;
 /** Sizes of spare targets kept (the sources' and the wide blurs' small ones). */
@@ -239,27 +264,23 @@ function shifted(pl: Placement, x: number, y: number): Placement {
   return { ...pl, m: at(pl.m), clip: move(pl.clip), ...(pl.rect ? { rect: { from: pl.rect.from, to: move(pl.rect.to) } } : {}), ...(pl.box ? { box: at(pl.box) } : {}) };
 }
 
+/** A strict render met something this device's graphics driver has no program for. */
+export class MissingProgram extends Error {
+  /** An effect's kind, or `transition:`, `mode:`, `compositor:` or `generator:` and a name. */
+  readonly what: string;
+  readonly failure: ProgramFailure;
+  constructor(what: string, failure: ProgramFailure) {
+    super(`This device's graphics driver has no working program for ${drawnName(what)}, so the picture would be wrong without it. ${failureText(failure)}`);
+    this.name = 'MissingProgram';
+    this.what = what;
+    this.failure = failure;
+  }
+}
+
 export class Compositor {
   readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   private gl: WebGL2RenderingContext;
-  private place!: Program;
-  private effect!: Program;
-  private sampleEffect!: Program;
-  private copy!: Program;
-  private present!: Program;
-  private levelsOut!: Program;
-
-  private generator!: Program;
-  private transition!: Program;
-  private compositeProg!: Program;
-  private blurProg!: Program;
-  private haloProg!: Program;
-  private maskProg!: Program;
-  private fx24!: Program;
-  private fx25!: Program;
-  private customProg!: Program;
-  private heightsProg!: Program;
-  private wideProg!: Program;
+  private readonly programs: Programs;
   /** Height Map's two height planes at the render size (RGBA32F with float targets, else packed RGBA8). */
   private heightTargets: { size: string; t: [Target, Target] } | null = null;
   /** Free frame-sized targets; acquired for groups, mode composites and effect chains, returned after the frame. */
@@ -280,28 +301,57 @@ export class Compositor {
   onPresent: (() => void) | null = null;
   onLost: (() => void) | null = null;
   onRestored: (() => void) | null = null;
+  /** Why no picture can be drawn here at all (0.3.4), or null. */
+  failure: ProgramFailure | null = null;
+  onFailed: (() => void) | null = null;
+  /** A part of the picture (an effect's kind, `transition:push`…) this device's driver has no program for: told once each. */
+  onMissing: ((what: string, failure: ProgramFailure) => void) | null = null;
+  private readonly told = new Set<string>();
+  private strict = false;
 
+  /**
+   * Never throws for what this device's graphics cannot do: without a context, or without the few
+   * programs every picture needs, it draws nothing and says so in `failure`, so that the editor
+   * around it still opens, saves and imports.
+   */
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas) {
     this.canvas = canvas;
-    const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: true }) as WebGL2RenderingContext | null;
-    if (!gl) throw new Error('WebGL 2 is not available in this browser.');
-    this.gl = gl;
+    let gl: WebGL2RenderingContext | null = null;
+    let why = '';
+    try {
+      gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: true }) as WebGL2RenderingContext | null;
+    } catch (e) { why = (e as Error).message; }
+    this.gl = gl as WebGL2RenderingContext;
+    this.programs = new Programs(this.gl);
+    if (!gl) {
+      this.lost = true;
+      this.failure = { program: 'context', stage: 'context', log: why, glError: 0, attempts: 1, size: [0, 0] };
+      return;
+    }
     canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
       this.lost = true;
       this.onLost?.();
     });
     canvas.addEventListener('webglcontextrestored', () => {
+      // Everything on the GPU went with the context: nothing kept may point there any more.
+      this.programs.forget();
       this.textures.clear();
+      this.tables.clear();
       this.sourceTargets.clear();
       this.targets = [];
       this.pool = [];
       this.inUse.clear();
       this.sized.clear();
       this.borrowed.clear();
+      this.areaResult = null;
       this.targetSize = [0, 0];
       this.lutTex = null;
       this.lutFor = null;
+      this.cardsTex = null;
+      this.letters = null;
+      this.failure = null;
+      this.told.clear();
       this.init();
       this.lost = false;
       this.onRestored?.();
@@ -312,44 +362,48 @@ export class Compositor {
   private init(): void {
     const gl = this.gl;
     this.floatTargets = !!gl.getExtension('EXT_color_buffer_float');
-    this.place = this.program(PLACE, ['u_tex', 'u_scale', 'u_m', 'u_mo', 'u_clip', 'u_limits', 'u_src', 'u_orient', 'u_srcPerPx', 'u_alpha', 'u_tex2', 'u_mix', 'u_studio', 'u_windowed', 'u_box', 'u_boxo']);
-    this.effect = this.program(EFFECT, ['u_tex', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_color']);
-    this.sampleEffect = this.program(SAMPLE_EFFECT, ['u_tex', 'u_lut', 'u_scale', 'u_frame', 'u_kind', 'u_a', 'u_b', 'u_c', 'u_d', 'u_k']);
-    this.copy = this.program(COPY, ['u_tex', 'u_alpha']);
-    this.present = this.program(PRESENT, ['u_tex', 'u_size', 'u_keepAlpha']);
-    this.levelsOut = this.program(LEVELS_OUT, ['u_tex']);
-    this.compositeProg = this.program(COMPOSITE, ['u_under', 'u_top', 'u_level', 'u_mode']);
-    this.generator = this.program(GENERATE, ['u_kind', 'u_frame', 'u_scale', 'u_c1', 'u_c2', 'u_a', 'u_b', 'u_c', 'u_d', 'u_stops']);
-    this.transition = this.program(TRANSITION, ['u_a', 'u_b', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_kind', 'u_p', 'u_frame', 'u_scale', 'u_q0', 'u_q1']);
-    this.blurProg = this.program(BLUR, ['u_tex', 'u_size', 'u_dir', 'u_sigma', 'u_edge', 'u_orig', 'u_pick', 'u_usePick']);
-    this.haloProg = this.program(HALO, ['u_tex', 'u_color', 'u_amount']);
-    this.maskProg = this.program(MASK, ['u_tex', 'u_plain', 'u_mask', 'u_scale', 'u_m', 'u_mo', 'u_src', 'u_fx']);
-    this.fx24 = this.program(FX24, ['u_tex', 'u_aux', 'u_scale', 'u_frame', 'u_kind', 'u_time', 'u_p', 'u_c', 'u_el']);
-    this.fx25 = this.program(FX25, ['u_tex', 'u_aux', 'u_scale', 'u_frame', 'u_kind', 'u_time', 'u_p', 'u_c']);
-    this.customProg = this.program(CUSTOM_COMPOSITE, ['u_below', 'u_src', 'u_map', 'u_heights', 'u_scale', 'u_frame', 'u_rs', 'u_kind', 'u_level', 'u_a', 'u_b', 'u_c', 'u_d', 'u_packed']);
-    this.wideProg = this.program(WIDE, ['u_tex', 'u_orig', 'u_kind', 'u_f', 'u_m', 'u_big', 'u_edge', 'u_pick', 'u_usePick']);
-    this.heightsProg = this.program(HEIGHTS, ['u_tex', 'u_kind', 'u_b', 'u_dir', 'u_n', 'u_step', 'u_sigma', 'u_packed']);
     this.heightTargets = null;
     this.vao = gl.createVertexArray()!;
   }
 
-  private program(fs: string, uniforms: string[], vs = VERTEX): Program {
+  /** Gives what failed another chance (the person's Try again, or a retried render). */
+  retry(): void {
+    this.programs.retry();
+    this.told.clear();
+    if (this.gl) this.failure = null;
+  }
+
+  /** The graphics part of a bug report: limits, what was built and what was not. */
+  describe(): string[] {
+    const failed = [...this.programs.failures.values()];
+    if (this.failure && !failed.some((f) => f.program === this.failure!.program)) failed.unshift(this.failure);
+    return [...(this.gl ? describeGl(this.gl) : ['GPU: no WebGL 2 context']), `Shader programs: ${this.programs.count} built, ${failed.length} failed`, ...failed.map((f) => `Shader ${failureText(f)}`)];
+  }
+
+  /**
+   * Draws `what`; where the driver has no program for it, `without` instead, and that is told once.
+   * A strict render stops with its name: a finished file never lacks something without a word.
+   */
+  private attempt<T>(what: string, draw: () => T, without: () => T): T {
     const gl = this.gl;
-    const compile = (type: number, src: string) => {
-      const s = gl.createShader(type)!;
-      gl.shaderSource(s, src);
-      gl.compileShader(s);
-      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(`Shader compile failed: ${gl.getShaderInfoLog(s)}`);
-      return s;
-    };
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
-    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(`Shader link failed: ${gl.getProgramInfoLog(prog)}`);
-    const u: Program['u'] = {};
-    for (const name of uniforms) u[name] = gl.getUniformLocation(prog, name);
-    return { prog, u };
+    const vp = gl.getParameter(gl.VIEWPORT) as Int32Array | null;
+    try {
+      return draw();
+    } catch (e) {
+      if (!(e instanceof ProgramError)) throw e;
+      if (this.strict) throw new MissingProgram(what, e.failure);
+      if (vp) gl.viewport(vp[0], vp[1], vp[2], vp[3]);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.disable(gl.BLEND);
+      const out = without();
+      if (!this.told.has(what)) { this.told.add(what); this.onMissing?.(what, e.failure); }
+      return out;
+    }
+  }
+
+  /** A program of this table, built when first used (`Programs`). */
+  private use(name: keyof typeof SHADERS, kind?: number): Program {
+    return this.programs.use(name, { ...SHADERS[name], vs: VERTEX }, kind);
   }
 
   get usesFloatTargets(): boolean {
@@ -525,6 +579,14 @@ export class Compositor {
    * placement samples it in frame units).
    */
   private generate(layer: LayerInput, cached: CachedTexture | undefined, frame: [number, number], scale: number): WebGLTexture {
+    return this.attempt('generator', () => this.generateNow(layer, cached, frame, scale), () => {
+      const t = this.textures.get(layer.key)!;
+      this.clear({ tex: t.tex, fb: t.fb! }, 0);
+      return t.tex;
+    });
+  }
+
+  private generateNow(layer: LayerInput, cached: CachedTexture | undefined, frame: [number, number], scale: number): WebGLTexture {
     const gl = this.gl;
     const w = Math.max(1, Math.round(frame[0] * scale));
     const h = Math.max(1, Math.round(frame[1] * scale));
@@ -540,12 +602,11 @@ export class Compositor {
       this.evictTextures();
     }
     const g = layer.generate!;
-    const p = this.generator;
+    const p = this.use('generate', g.kind);
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb!);
     gl.viewport(0, 0, w, h);
     gl.disable(gl.BLEND);
     gl.useProgram(p.prog);
-    gl.uniform1i(p.u.u_kind, g.kind);
     gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
     gl.uniform2f(p.u.u_scale, w / frame[0], h / frame[1]);
     gl.uniform4fv(p.u.u_c1, g.c1);
@@ -602,7 +663,9 @@ export class Compositor {
    * it to the canvas (resized to the render size).
    */
   render(tracks: TrackInput[], frame: [number, number], scale: number, opts: RenderOptions = {}): void {
-    if (this.lost) return;
+    this.strict = !!opts.strict;
+    if (this.failure && this.strict) throw new MissingProgram('any picture', this.failure);
+    if (this.lost || this.failure) return;
     const gl = this.gl;
     this.frameCounter++;
     this.mipmaps = opts.quality === 'best';
@@ -642,15 +705,23 @@ export class Compositor {
         const spread = this.acquire();
         gl.viewport(0, 0, w, h);
         gl.bindFramebuffer(gl.FRAMEBUFFER, spread.fb);
-        gl.useProgram(this.levelsOut.prog);
+        const p = this.use('levelsOut');
+        gl.useProgram(p.prog);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, out.tex);
-        gl.uniform1i(this.levelsOut.u.u_tex, 0);
+        gl.uniform1i(p.u.u_tex, 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         out = spread;
       }
       if (opts.capture) this.captured = this.readTarget(out, w, h);
       this.presentTarget(out, w, h, !!opts.transparent);
+    } catch (e) {
+      // One of the few programs every picture goes through.
+      if (!(e instanceof ProgramError)) throw e;
+      this.failure = e.failure;
+      if (this.strict) throw new MissingProgram('any picture', e.failure);
+      this.onFailed?.();
+      return;
     } finally {
       this.releaseAll();
       gl.disable(gl.BLEND);
@@ -758,14 +829,14 @@ export class Compositor {
     this.clear(out, 0);
     const mask = this.acquire();
     const tmp = this.acquire();
-    for (const look of halos) {
+    for (const look of halos) this.attempt('halo', () => {
       // The halo is the source picture moved by the box and then by the halo's own map.
       moveInto(mask, src, compose(haloMatrix(mo.box, look, frame), box));
       const sigma = haloBlur(look, frame[0]) * scale;
       this.blur2(tmp, mask, sigma, sigma, false);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      const p = this.haloProg;
+      const p = this.use('halo');
       gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
       gl.useProgram(p.prog);
       gl.activeTexture(gl.TEXTURE0);
@@ -776,7 +847,7 @@ export class Compositor {
       gl.uniform1f(p.u.u_amount, haloGain(look));
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.disable(gl.BLEND);
-    }
+    }, () => {});
     this.releaseTarget(tmp);
     this.releaseTarget(mask);
     if (apart && halos.every((x) => x.law === 'edge')) {
@@ -801,7 +872,7 @@ export class Compositor {
    */
   private drawBlur(dest: Target, src: Target, dir: [number, number], sigma: number, clampEdges: boolean, pick?: { orig: Target; mask: [number, number, number, number] }): void {
     const gl = this.gl;
-    const p = this.blurProg;
+    const p = this.use('blur');
     const vp = gl.getParameter(gl.VIEWPORT) as Int32Array;
     gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
@@ -867,7 +938,7 @@ export class Compositor {
   /** One pass of `WIDE`: shrink (0) or enlarge (1), at the current viewport. */
   private drawWide(dest: Target, src: Target, kind: 0 | 1, f: [number, number], m: [number, number], big: [number, number], clampEdges: boolean, pick?: { orig: Target; mask: [number, number, number, number] }): void {
     const gl = this.gl;
-    const p = this.wideProg;
+    const p = this.use('wide', kind);
     gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
@@ -877,7 +948,6 @@ export class Compositor {
     gl.bindTexture(gl.TEXTURE_2D, src.tex);
     gl.uniform1i(p.u.u_tex, 0);
     gl.uniform1i(p.u.u_orig, 1);
-    gl.uniform1i(p.u.u_kind, kind);
     gl.uniform2i(p.u.u_f, f[0], f[1]);
     gl.uniform2i(p.u.u_m, m[0], m[1]);
     gl.uniform2i(p.u.u_big, big[0], big[1]);
@@ -982,12 +1052,12 @@ export class Compositor {
         const entrance = steps.find((st) => !st.exit);
         const exit = steps.find((st) => st.exit);
         if (entrance && exit) {
-          this.drawTransition(dst, trackT, src, 1, alpha, false, entrance, frame, scale);
-          this.drawTransition(trackT2, dst, trackT, 1, 1, false, exit, frame, scale);
+          this.drawStep(dst, trackT, src, 1, alpha, false, entrance, frame, scale);
+          this.drawStep(trackT2, dst, trackT, 1, 1, false, exit, frame, scale);
         } else if (entrance) {
-          this.drawTransition(trackT2, trackT, src, 1, alpha, false, entrance, frame, scale);
+          this.drawStep(trackT2, trackT, src, 1, alpha, false, entrance, frame, scale);
         } else if (exit) {
-          this.drawTransition(trackT2, src, trackT, alpha, 1, true, exit, frame, scale);
+          this.drawStep(trackT2, src, trackT, alpha, 1, true, exit, frame, scale);
         }
         if (entrance || exit) [trackT, trackT2] = [trackT2, trackT];
         continue;
@@ -1067,9 +1137,14 @@ export class Compositor {
       gl.disable(gl.BLEND);
       return under;
     }
+    return this.attempt(`mode:${mode}`, () => this.compositeBy(under, top, mode, level), () => this.composite(under, top, 'source-alpha', level));
+  }
+
+  private compositeBy(under: Target, top: Target, mode: CompositeMode, level: number): Target {
+    const gl = this.gl;
     const out = this.acquire();
     gl.disable(gl.BLEND);
-    const p = this.compositeProg;
+    const p = this.use('composite', COMPOSITE_INDEX[mode]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
     gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE0);
@@ -1079,7 +1154,6 @@ export class Compositor {
     gl.uniform1i(p.u.u_under, 0);
     gl.uniform1i(p.u.u_top, 1);
     gl.uniform1f(p.u.u_level, level);
-    gl.uniform1i(p.u.u_mode, COMPOSITE_INDEX[mode]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.activeTexture(gl.TEXTURE0);
     this.releaseTarget(under);
@@ -1091,6 +1165,10 @@ export class Compositor {
    * target, mixed back to `under` by the Level. `under` is released when it came from the pool.
    */
   private customComposite(under: Target, pic: Target, c: { kind: CompositorKind; params: Params }, level: number, frame: [number, number], scale: number): Target {
+    return this.attempt(`compositor:${c.kind}`, () => this.customCompositeBy(under, pic, c, level, frame, scale), () => under);
+  }
+
+  private customCompositeBy(under: Target, pic: Target, c: { kind: CompositorKind; params: Params }, level: number, frame: [number, number], scale: number): Target {
     const gl = this.gl;
     const n = compositorNumbers(c.kind, c.params, frame);
     const source = n.flip ? pic : under;
@@ -1099,7 +1177,7 @@ export class Compositor {
     const out = this.acquire();
     gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
     gl.disable(gl.BLEND);
-    const p = this.customProg;
+    const p = this.use('custom', n.kind);
     gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb);
     gl.useProgram(p.prog);
     const bind = (unit: number, t: Target, name: string) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t.tex); gl.uniform1i(p.u[name], unit); };
@@ -1110,7 +1188,6 @@ export class Compositor {
     gl.uniform1f(p.u.u_scale, scale);
     gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
     gl.uniform2i(p.u.u_rs, this.targetSize[0], this.targetSize[1]);
-    gl.uniform1i(p.u.u_kind, n.kind);
     gl.uniform1f(p.u.u_level, level);
     gl.uniform1i(p.u.u_packed, this.floatTargets ? 0 : 1);
     if (n.kind === 2) {
@@ -1158,22 +1235,21 @@ export class Compositor {
       this.heightTargets = { size: key, t: [this.heightTarget(w, h, packed), this.heightTarget(w, h, packed)] };
     }
     const [a, c] = this.heightTargets.t;
-    const p = this.heightsProg;
     gl.viewport(0, 0, w, h);
     gl.disable(gl.BLEND);
-    gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE0);
-    gl.uniform1i(p.u.u_tex, 0);
-    gl.uniform1i(p.u.u_packed, packed ? 1 : 0);
-    gl.uniform4f(p.u.u_b, b[0], b[1], b[2], 0);
     const { n, step } = heightTaps(sigma);
-    gl.uniform1i(p.u.u_n, n);
-    gl.uniform1i(p.u.u_step, step);
-    gl.uniform1f(p.u.u_sigma, sigma);
     const pass = (dest: Target, src: WebGLTexture, kind: number, dir: [number, number]) => {
+      const p = this.use('heights', kind);
       gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
+      gl.useProgram(p.prog);
       gl.bindTexture(gl.TEXTURE_2D, src);
-      gl.uniform1i(p.u.u_kind, kind);
+      gl.uniform1i(p.u.u_tex, 0);
+      gl.uniform1i(p.u.u_packed, packed ? 1 : 0);
+      gl.uniform4f(p.u.u_b, b[0], b[1], b[2], 0);
+      gl.uniform1i(p.u.u_n, n);
+      gl.uniform1i(p.u.u_step, step);
+      gl.uniform1f(p.u.u_sigma, sigma);
       gl.uniform2i(p.u.u_dir, dir[0], dir[1]);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
@@ -1211,12 +1287,13 @@ export class Compositor {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
-    gl.useProgram(this.present.prog);
+    const p = this.use('present');
+    gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, t.tex);
-    gl.uniform1i(this.present.u.u_tex, 0);
-    gl.uniform2f(this.present.u.u_size, w, h);
-    gl.uniform1i(this.present.u.u_keepAlpha, keepAlpha ? 1 : 0);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform2f(p.u.u_size, w, h);
+    gl.uniform1i(p.u.u_keepAlpha, keepAlpha ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
@@ -1277,7 +1354,7 @@ export class Compositor {
     const gl = this.gl;
     const { clip, limits, scale: s, box } = layer.placement;
     const m = layer.vegas ? endsMapping(layer.placement) : layer.placement.m;
-    const p = this.place;
+    const p = this.use('place');
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE0);
@@ -1361,13 +1438,17 @@ export class Compositor {
 
   /** The masked picture into `dest`: `src` cut by the mask, or `plain` with `src` mixed in where the mask is (Apply to FX). */
   private drawMask(dest: Target, src: Target, plain: Target | null, layer: LayerInput, mask: NonNullable<LayerInput['mask']>, scale: number): void {
+    this.attempt('mask', () => this.drawMaskNow(dest, src, plain, layer, mask, scale), () => { this.gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]); this.drawCopyOpaque(dest, src); });
+  }
+
+  private drawMaskNow(dest: Target, src: Target, plain: Target | null, layer: LayerInput, mask: NonNullable<LayerInput['mask']>, scale: number): void {
     const gl = this.gl;
     const tex = this.maskTexture(layer, mask, scale);
     const span = this.textures.get(mask.key)!.size!;
     gl.viewport(0, 0, this.targetSize[0], this.targetSize[1]);
     gl.disable(gl.BLEND);
     const { m } = layer.placement;
-    const p = this.maskProg;
+    const p = this.use('mask');
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE0);
@@ -1415,7 +1496,7 @@ export class Compositor {
   /** The 0.2.1 effects (see SAMPLE_EFFECT). */
   private drawSampleEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
     const gl = this.gl;
-    const p = this.sampleEffect;
+    const p = this.use('sampleEffect', SAMPLE_KIND[fx.kind]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE1);
@@ -1430,34 +1511,27 @@ export class Compositor {
     if (fx.kind === 'mirror') {
       const [nx, ny] = mirrorNormal(fx.params.angle);
       const b = fx.params.background;
-      gl.uniform1i(p.u.u_kind, 0);
       gl.uniform4f(p.u.u_a, fx.params.center[0] * w, fx.params.center[1] * h, nx, ny);
       gl.uniform4f(p.u.u_b, b[0], b[1], b[2], b[3]);
     } else if (fx.kind === 'spherize') {
       const [rx, ry] = spherizeRadii(w, h, fx.params);
-      gl.uniform1i(p.u.u_kind, 1);
       gl.uniform4f(p.u.u_a, fx.params.center[0] * w, fx.params.center[1] * h, rx, ry);
       gl.uniform4f(p.u.u_b, fx.params.amount, 0, 0, 0);
     } else if (fx.kind === 'convolution') {
       const k = convolutionWeights(fx.params);
-      gl.uniform1i(p.u.u_kind, 2);
       gl.uniform4f(p.u.u_a, k.offset, 0, 0, 0);
       gl.uniform1fv(p.u.u_k, k.w);
     } else if (fx.kind === 'bump-map') {
       const v = fx.params;
-      gl.uniform1i(p.u.u_kind, 3);
       gl.uniform4f(p.u.u_a, v.source[0], v.source[1], v.source[2], v.light === 'directional' ? 0 : v.light === 'spotlight' ? 1 : 2);
       gl.uniform4f(p.u.u_b, v.destination[0], v.destination[1], v.focus, v.shininess);
       gl.uniform4f(p.u.u_c, v.intensity, v.ambience, v.height, ({ red: 0, green: 1, blue: 2, alpha: 3 } as Record<string, number>)[v.channel] ?? 1);
       gl.uniform4f(p.u.u_d, v.whiteIsHigh ? 1 : 0, 0, 0, 0);
     } else if (fx.kind === 'deform') {
       const v = fx.params;
-      gl.uniform1i(p.u.u_kind, 5);
       gl.uniform4f(p.u.u_b, v.background[0], v.background[1], v.background[2], v.background[3]);
       gl.uniform4f(p.u.u_c, v.curveLeft, v.curveRight, v.curveTop, v.curveBottom);
       gl.uniform1fv(p.u.u_k, [v.amount, v.centerImage ? 1 : 0, v.squeezeLeft, v.squeezeRight, v.squeezeTop, v.squeezeBottom, v.shearHorizontal, v.shearVertical, 0]);
-    } else {
-      gl.uniform1i(p.u.u_kind, 4);
     }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.activeTexture(gl.TEXTURE1);
@@ -1468,7 +1542,7 @@ export class Compositor {
   /** One FX24 pass (0.2.4's effects): `kind` overrides the effect's own pass number; `aux` is a second picture. */
   private drawFx24Pass(dest: Target, src: Target, u: ReturnType<typeof pack>, kind: number, frame: [number, number], scale: number, aux: Target | null = null): void {
     const gl = this.gl;
-    const p = this.fx24;
+    const p = this.use('fx24', kind);
     gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
@@ -1480,7 +1554,6 @@ export class Compositor {
     gl.uniform1i(p.u.u_aux, 1);
     gl.uniform1f(p.u.u_scale, scale);
     gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
-    gl.uniform1i(p.u.u_kind, kind);
     gl.uniform1f(p.u.u_time, u.time);
     gl.uniform1fv(p.u.u_p, u.p);
     gl.uniform4fv(p.u.u_c, u.c);
@@ -1517,7 +1590,7 @@ export class Compositor {
   /** One FX25 pass (0.2.5's effects); `aux` is a second picture. */
   private drawFx25Pass(dest: Target, src: Target, u: Packed025, kind: number, frame: [number, number], scale: number, aux: Target | null = null): void {
     const gl = this.gl;
-    const p = this.fx25;
+    const p = this.use('fx25', kind);
     gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
@@ -1529,7 +1602,6 @@ export class Compositor {
     gl.uniform1i(p.u.u_aux, 1);
     gl.uniform1f(p.u.u_scale, scale);
     gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
-    gl.uniform1i(p.u.u_kind, kind);
     gl.uniform1f(p.u.u_time, u.time);
     gl.uniform1fv(p.u.u_p, u.p);
     gl.uniform4fv(p.u.u_c, u.c);
@@ -1618,19 +1690,12 @@ export class Compositor {
 
   /** The layer whose effects are being drawn: Flicker Control finds its neighbouring frames there. */
   private layerNow: LayerInput | null = null;
-  /** 0.2.6's programs, compiled when first used. */
-  private fx26 = new Map<string, Program>();
   /** Tables on the GPU by the array they came from, the latest last. */
   private tables = new Map<Float32Array, WebGLTexture>();
   private letters: WebGLTexture | null = null;
 
   private program26(run: string): Program {
-    let p = this.fx26.get(run);
-    if (!p) {
-      p = this.program(run === 'mesh' ? MESH_FRAGMENT : shader026(run), ['u_in0', 'u_in1', 'u_in2', 'u_in3', 'u_in4', 'u_in5', 'u_in6', 'u_in7', 'u_in8', 'u_table', 'u_scale', 'u_frame', 'u_p'], run === 'mesh' ? MESH_VERTEX : VERTEX);
-      this.fx26.set(run, p);
-    }
-    return p;
+    return this.programs.use(`fx26 ${run}`, { fs: run === 'mesh' ? MESH_FRAGMENT : shader026(run), vs: run === 'mesh' ? MESH_VERTEX : VERTEX, uniforms: ['u_in0', 'u_in1', 'u_in2', 'u_in3', 'u_in4', 'u_in5', 'u_in6', 'u_in7', 'u_in8', 'u_table', 'u_scale', 'u_frame', 'u_p'] });
   }
 
   /** A table of four-number rows as a texture 1024 wide. The sixteen latest stay. */
@@ -1775,14 +1840,19 @@ export class Compositor {
     return out;
   }
 
+  /** One effect, or its picture unchanged where this device's driver has no program for it. */
   private drawEffect(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
+    this.attempt(fx.kind, () => this.drawEffectNow(dest, src, fx, frame, scale), () => this.drawCopyOpaque(dest, src));
+  }
+
+  private drawEffectNow(dest: Target, src: Target, fx: Effect, frame: [number, number], scale: number): void {
     if (isKind024(fx.kind)) { this.drawFx24(dest, src, fx, frame, scale); return; }
     if (isKind025(fx.kind)) { this.drawFx25(dest, src, fx, frame, scale); return; }
     if (isKind026(fx.kind)) { this.drawFx26(dest, src, fx, frame, scale); return; }
     if (fx.kind === 'gaussian-blur' || fx.kind === 'linear-blur') { this.drawBlurEffect(dest, src, fx, frame, scale); return; }
     if (fx.kind !== 'hsl' && fx.kind !== 'invert' && fx.kind !== 'vignette') { this.drawSampleEffect(dest, src, fx, frame, scale); return; }
     const gl = this.gl;
-    const p = this.effect;
+    const p = this.use('effect', EFFECT_KIND[fx.kind]);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE0);
@@ -1791,14 +1861,11 @@ export class Compositor {
     gl.uniform1f(p.u.u_scale, scale);
     gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
     if (fx.kind === 'hsl') {
-      gl.uniform1i(p.u.u_kind, 0);
       gl.uniform4f(p.u.u_a, fx.params.hue, fx.params.saturation, fx.params.lightness, 0);
     } else if (fx.kind === 'invert') {
-      gl.uniform1i(p.u.u_kind, 1);
       gl.uniform4f(p.u.u_a, fx.params.amount, 0, 0, 0);
     } else {
       const v = fx.params;
-      gl.uniform1i(p.u.u_kind, 2);
       gl.uniform4f(p.u.u_a, v.outer, v.inner, v.aspect, v.feather);
       gl.uniform4f(p.u.u_b, v.center[0], v.center[1], (v.rotation * Math.PI) / 180, v.invert ? 1 : 0);
       gl.uniform4f(p.u.u_color, v.color[0], v.color[1], v.color[2], v.color[3]);
@@ -1806,12 +1873,24 @@ export class Compositor {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
+  /** One transition step, or a plain dissolve where this device's driver has no program for it. */
+  private drawStep(dest: Target, a: Target, b: Target, aAlpha: number, bAlpha: number, aOver: boolean, step: TransitionStep, frame: [number, number], scale: number): void {
+    this.attempt(`transition:${step.spec.kind}`, () => this.drawTransition(dest, a, b, aAlpha, bAlpha, aOver, step, frame, scale), () => {
+      const gl = this.gl;
+      this.clear(dest, 0);
+      gl.enable(gl.BLEND);
+      if (aOver) { gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); this.drawCopy(dest, b, bAlpha); this.drawCopy(dest, a, aAlpha * (1 - step.p)); }
+      else { gl.blendFunc(gl.ONE, gl.ONE); this.drawCopy(dest, a, aAlpha * (1 - step.p)); this.drawCopy(dest, b, bAlpha * step.p); }
+      gl.disable(gl.BLEND);
+    });
+  }
+
   /** dest = transition(A, B): A = a (or a over b with `aOver`), B = b, each scaled by its alpha. */
   private drawTransition(dest: Target, a: Target, b: Target, aAlpha: number, bAlpha: number, aOver: boolean, step: TransitionStep, frame: [number, number], scale: number): void {
     if (isKind027(step.spec.kind)) { this.drawTransition027(dest, a, b, aAlpha, bAlpha, aOver, step, frame, scale); return; }
     const gl = this.gl;
-    const p = this.transition;
     const u = transitionUniforms(step.spec, frame[0], frame[1]);
+    const p = this.use('transition', u.kind);
     gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.useProgram(p.prog);
@@ -1824,7 +1903,6 @@ export class Compositor {
     gl.uniform1f(p.u.u_aAlpha, aAlpha);
     gl.uniform1f(p.u.u_bAlpha, bAlpha);
     gl.uniform1i(p.u.u_aOver, aOver ? 1 : 0);
-    gl.uniform1i(p.u.u_kind, u.kind);
     gl.uniform1f(p.u.u_p, step.p);
     gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
     gl.uniform1f(p.u.u_scale, scale);
@@ -1834,14 +1912,12 @@ export class Compositor {
     gl.activeTexture(gl.TEXTURE0);
   }
 
-  private transition027: Program | null = null;
-
   /** One of 0.2.7's transitions (`transitions027.ts`); the picture going in or out alone at its ends, as the others. */
   private drawTransition027(dest: Target, a: Target, b: Target, aAlpha: number, bAlpha: number, aOver: boolean, step: TransitionStep, frame: [number, number], scale: number): void {
     const gl = this.gl;
     if (step.p <= 0 || step.p >= 1) {
       const plain: TransitionStep = { ...step, spec: createTransition('linear-wipe') };
-      this.drawTransition(dest, a, b, aAlpha, bAlpha, aOver, plain, frame, scale);
+      this.drawStep(dest, a, b, aAlpha, bAlpha, aOver, plain, frame, scale);
       return;
     }
     const plan = plan027(step.spec.kind as Kind027, step.spec.params, step.p, frame[0], frame[1]);
@@ -1863,7 +1939,7 @@ export class Compositor {
     }
     if (ax > 0 || ay > 0) { const t = this.borrow(); this.blur2(t, from, ax * scale, ay * scale, true); borrowed.push(t); from = t; }
     if (bx > 0 || by > 0) { const t = this.borrow(); this.blur2(t, to, bx * scale, by * scale, true); borrowed.push(t); to = t; }
-    const p = (this.transition027 ??= this.program(TRANSITION_027, ['u_a', 'u_b', 'u_table', 'u_aAlpha', 'u_bAlpha', 'u_aOver', 'u_run', 'u_n', 'u_frame', 'u_scale', 'u_p']));
+    const p = this.use('transition027', plan.run);
     // Cards change every frame: their texture is this transition's own, not one of the kept tables.
     const table = plan.table ? (plan.run === RUN.cards ? this.cardTexture(plan.table) : this.tableTexture(plan.table)) : null;
     gl.disable(gl.BLEND);
@@ -1876,7 +1952,6 @@ export class Compositor {
     gl.uniform1f(p.u.u_aAlpha, aAlpha);
     gl.uniform1f(p.u.u_bAlpha, bAlpha);
     gl.uniform1i(p.u.u_aOver, aOver ? 1 : 0);
-    gl.uniform1i(p.u.u_run, plan.run);
     gl.uniform1i(p.u.u_n, plan.n);
     gl.uniform2f(p.u.u_frame, frame[0], frame[1]);
     gl.uniform1f(p.u.u_scale, scale);
@@ -1910,11 +1985,12 @@ export class Compositor {
   private drawCopy(dest: Target, src: Target, alpha: number): void {
     const gl = this.gl;
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
-    gl.useProgram(this.copy.prog);
+    const p = this.use('copy');
+    gl.useProgram(p.prog);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, src.tex);
-    gl.uniform1i(this.copy.u.u_tex, 0);
-    gl.uniform1f(this.copy.u.u_alpha, alpha);
+    gl.uniform1i(p.u.u_tex, 0);
+    gl.uniform1f(p.u.u_alpha, alpha);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 

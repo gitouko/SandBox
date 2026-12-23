@@ -109,7 +109,7 @@ export const INFO_025: Record<Kind025, Info024> = {
     params: [
       N('xCrop', 'X crop', 0, 1, 4, 'How much of the width stays (1: all of it)'),
       N('yCrop', 'Y crop', 0, 1, 4, 'How much of the height stays (1: all of it)'),
-      CHOICE('anchor', 'Anchor point', CROP_ANCHORS.map(([v, l]) => [v, l]), 'The edge, corner or middle of the window that stays where it is when X crop or Y crop changes'),
+      { ...CHOICE('anchor', 'Anchor point', CROP_ANCHORS.map(([v, l]) => [v, l]), 'The edge, corner or middle of the window that stays where it is when X crop or Y crop changes'), fixed: 'It only says how Location follows a crop you change; the picture has nothing of it, and Location has the keyframes' },
       POINT('location', 'Location', `The window's middle, ${FROM_TOP_LEFT}`),
       N('angle', 'Angle', -3600, 3600, 2, 'Turns the window clockwise round its middle', DEG),
       N('opacity', 'Opacity', 0, 1, 3, 'How much of the picture inside the window shows'),
@@ -301,6 +301,18 @@ export function pipQuad(q: Params, w: number, h: number): [number, number][] {
     const y = v * h * sy + shear * x;
     return [lx + (x * cs - y * sn) / w, ly + (x * sn + y * cs) / h];
   });
+}
+
+/**
+ * The settings that get keyframes with `id` (0.3.4): those `linkedParams` changes with it. Without
+ * keys of their own they would change over the whole event for a change meant for one moment.
+ */
+export function companions(kind: string, id: string): readonly string[] {
+  if (kind === 'crop' && (id === 'xCrop' || id === 'yCrop')) return ['location'];
+  if (kind === 'white-balance' && id === 'neutral') return ['temperature', 'tint', 'amount'];
+  if (kind === 'white-balance' && (id === 'temperature' || id === 'tint')) return ['neutral', 'amount'];
+  if (kind === 'mesh-warp' && (id === 'gridX' || id === 'gridY')) return ['gridX', 'gridY', 'mesh'].filter((x) => x !== id);
+  return [];
 }
 
 /**

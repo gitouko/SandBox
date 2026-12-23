@@ -11,7 +11,7 @@
  * checkerboard is averaged over a 2×2 grid inside each pixel.
  */
 
-import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeParams, sanitizeValue } from './params.ts';
+import { type Channels, type ParamDef, type Params, animatable, paramsAt, sanitizeKeys, sanitizeParams } from './params.ts';
 import type { Ticks } from './time.ts';
 import { CREDIT_INFO, NOISE_INFO, TEXT_MORE, TEXT_MORE_DEFAULTS, noisePixel, stopColor } from './generators027.ts';
 
@@ -41,11 +41,11 @@ export const GENERATOR_INFO: Record<GeneratorKind, GeneratorInfo> = {
     params: [
       { id: 'text', label: 'Text', type: 'text', maxLength: 10_000, multiline: true },
       { id: 'font', label: 'Font', type: 'text', maxLength: 200 },
-      { id: 'size', label: 'Size', type: 'number', fixed: true, min: 1, max: 2000, step: 1, digits: 0, unit: 'px' },
+      { id: 'size', label: 'Size', type: 'number', min: 1, max: 2000, step: 1, digits: 0, unit: 'px' },
       { id: 'color', label: 'Color', type: 'text', maxLength: 7 },
-      { id: 'bold', label: 'Bold', type: 'bool', fixed: true },
-      { id: 'italic', label: 'Italic', type: 'bool', fixed: true },
-      { id: 'align', label: 'Align', type: 'choice', fixed: true, options: [{ value: 'left', label: 'Left' }, { value: 'center', label: 'Center' }, { value: 'right', label: 'Right' }] },
+      { id: 'bold', label: 'Bold', type: 'bool' },
+      { id: 'italic', label: 'Italic', type: 'bool' },
+      { id: 'align', label: 'Align', type: 'choice', options: [{ value: 'left', label: 'Left' }, { value: 'center', label: 'Center' }, { value: 'right', label: 'Right' }] },
       ...TEXT_MORE,
     ],
     defaults: { text: 'Sample Text', font: 'sans-serif', size: 96, color: '#ffffff', bold: true, italic: false, align: 'center', ...TEXT_MORE_DEFAULTS },
@@ -216,7 +216,7 @@ export function sanitizeGeneratorChannels(kind: GeneratorKind, anim: Channels): 
   for (const d of info.params) {
     const keys = anim[d.id];
     if (!keys?.length || !animatable(d)) continue;
-    out[d.id] = keys.map((k) => ({ ...k, value: sanitizeValue(d, k.value, structuredClone(info.defaults[d.id])) }));
+    out[d.id] = sanitizeKeys(d, keys, info.defaults[d.id]);
   }
   return Object.keys(out).length ? out : undefined;
 }

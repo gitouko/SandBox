@@ -31,6 +31,7 @@ import { brandUrl } from './ui/brand.ts';
 import { watchForUpdates } from './update.ts';
 import { build } from 'virtual:sandbox-help';
 import { enableLongPress } from './ui/touch.ts';
+import { trackFingers } from './ui/fingers.ts';
 import { cleanTempExports } from './engine/export.ts';
 
 interface Startup { prefs: StoredPrefs; trackDefaults: unknown; newProjectSettings: unknown; layout: { side?: number; upper?: number } | null; recent: unknown }
@@ -65,13 +66,14 @@ async function boot(): Promise<void> {
   guard?.stage('reading its settings');
   const start = await readStorage();
   guard?.stage('checking this browser');
-  applyAppearance(start.prefs.prefs.accent, start.prefs.prefs.density);
+  applyAppearance(start.prefs.prefs);
   const missing = missingRequired(required());
   if (missing.length) { guard?.ready(); unsupported(missing.map((m) => m.label)); return; }
   guard?.stage('building the workspace');
   void loadUserPresets();
   holdTabLock();
   enableLongPress();
+  trackFingers();
   // Temporary renders left by tabs that closed before their download finished.
   void cleanTempExports();
   const canvas = h('canvas', { 'aria-hidden': 'true' });

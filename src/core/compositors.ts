@@ -36,7 +36,7 @@
  */
 
 import { EFFECT_INFO, EXTRA_EFFECT_INFO, bumpLight, type BumpMapParams, type Picture, type RGBA } from './effects.ts';
-import { animatable, paramsAt, sanitizeParams, sanitizeValue, type Channels, type ParamDef, type Params } from './params.ts';
+import { animatable, paramsAt, sanitizeKeys, sanitizeParams, type Channels, type ParamDef, type Params } from './params.ts';
 import type { Ticks } from './time.ts';
 
 export const COMPOSITOR_KINDS = ['displacement-map', 'height-map', 'bump-map'] as const;
@@ -126,7 +126,7 @@ export function sanitizeCompositorChannels(kind: CompositorKind, anim: Channels)
   for (const d of info.params) {
     const keys = anim[d.id];
     if (!keys?.length || !animatable(d)) continue;
-    out[d.id] = keys.map((k) => ({ ...k, value: sanitizeValue(d, k.value, structuredClone(info.defaults[d.id])) }));
+    out[d.id] = sanitizeKeys(d, keys, info.defaults[d.id]);
   }
   return Object.keys(out).length ? out : undefined;
 }

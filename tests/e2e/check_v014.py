@@ -45,7 +45,7 @@ def server(root):
             return os.path.join(root, p.lstrip('/'))
     srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return f'http://127.0.0.1:{srv.server_address[1]}/'
+    return f'http://127.0.0.1:{srv.server_address[1]}/' + ('editor/' if os.path.exists(os.path.join(root, 'editor', 'index.html')) else '')  # (the editor's own page since 0.3.0)
 
 NEW_URL = server(harness.DIST)
 # The build under test (this checkout).
@@ -608,7 +608,7 @@ with sync_playwright() as p:
     op.fill('10'); op.press('Enter')
     page.evaluate('() => window.sandbox.app.autosave()')
     auto = page.evaluate("""() => new Promise((res, rej) => { const r = indexedDB.open('sandbox'); r.onerror = () => rej(r.error);
-      r.onsuccess = () => { const q = r.result.transaction('autosave').objectStore('autosave').get('current'); q.onsuccess = () => res(JSON.parse(q.result.json).project); q.onerror = () => rej(q.error); }; })""")
+      r.onsuccess = () => { const q = r.result.transaction('autosave').objectStore('autosave').getAll(); q.onsuccess = () => res(JSON.parse(q.result.sort((a, b) => b.savedAt - a.savedAt)[0].json).project); q.onerror = () => rej(q.error); }; })""")
     pending = app(f"app.viewProject.tracks.flatMap(t => t.events).find(e => e.id === '{gid}').opacity")
     page.locator('.dialog button', has_text='Cancel').click()
     check('B19. autosave writes the committed project, not a pending change', abs(pending - 0.1) < 1e-6 and next(e for t in auto['tracks'] for e in t['events'] if e['id'] == gid)['opacity'] == 1, f'pending {pending}')

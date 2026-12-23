@@ -7,6 +7,8 @@ import { LUT_PREFIX, LutError, MAX_CUBE_BYTES, lutOf, lutValue, parseCube } from
 import { meshAtRest } from '../core/effects026Info.ts';
 import { MAX_PATH_POINTS, type ParamDef, type ParamValue, type Params } from '../core/params.ts';
 import { h, numberControl, type NumberControl } from './dom.ts';
+import { Held, enableFingers, nearest, reach } from './fingers.ts';
+import { redrawWith, theme } from './theme.ts';
 import type { ParamControl } from './params.ts';
 
 type Set = (v: ParamValue, final: boolean) => void;
@@ -56,7 +58,7 @@ function board(label: string, title: string, span: [number, number, number, numb
     const r = canvas.getBoundingClientRect();
     return [x0 + ((ev.clientX - r.left) / r.width) * (x1 - x0), y0 + ((ev.clientY - r.top) / r.height) * (y1 - y0)];
   };
-  const near = (p: [number, number], x: number, y: number) => Math.hypot(sx(p[0]) - sx(x), sy(p[1]) - sy(y)) <= 7;
+  const near = (p: [number, number], x: number, y: number) => Math.hypot(sx(p[0]) - sx(x), sy(p[1]) - sy(y)) <= reach(7);
   return { canvas, g: canvas.getContext('2d')!, sx, sy, at, near };
 }
 
@@ -90,10 +92,10 @@ export function meshControl(d: ParamDef, set: Set, cancel: () => void, params: (
     const [nx, ny] = size();
     const { g, sx, sy } = b;
     g.clearRect(0, 0, CW, CH);
-    g.strokeStyle = '#555';
+    g.strokeStyle = theme.s.grid;
     g.strokeRect(sx(0), sy(0), sx(1) - sx(0), sy(1) - sy(0));
     if (mesh.length !== 2 * (nx + 1) * (ny + 1)) return;
-    const line = getComputedStyle(b.canvas).getPropertyValue('--accent').trim() || '#e0a030';
+    const line = theme.stage;
     g.strokeStyle = line;
     g.beginPath();
     for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) {
@@ -103,12 +105,14 @@ export function meshControl(d: ParamDef, set: Set, cancel: () => void, params: (
     }
     g.stroke();
     const dot = nx * ny > 150 ? 2 : 3;
-    for (let k = 0; k < mesh.length / 2; k++) { g.fillStyle = k === sel ? '#fff' : line; const s = k === sel ? dot + 1 : dot; g.fillRect(sx(mesh[2 * k]) - s, sy(mesh[2 * k + 1]) - s, 2 * s, 2 * s); }
+    for (let k = 0; k < mesh.length / 2; k++) { g.fillStyle = k === sel ? theme.s.gridOn : line; const s = k === sel ? dot + 1 : dot; g.fillRect(sx(mesh[2 * k]) - s, sy(mesh[2 * k + 1]) - s, 2 * s, 2 * s); }
     which.textContent = `Point ${(sel % (nx + 1)) + 1}, ${Math.floor(sel / (nx + 1)) + 1} of ${nx + 1} × ${ny + 1}`;
     fx.set(mesh[2 * sel] ?? 0);
     fy.set(mesh[2 * sel + 1] ?? 0);
   };
-  const hit = (p: [number, number]) => { for (let k = 0; k < mesh.length / 2; k++) if (b.near(p, mesh[2 * k], mesh[2 * k + 1])) return k; return -1; };
+  redrawWith(b.canvas, draw);
+  enableFingers(b.canvas, { zoom: () => {}, pan: () => {}, cancel: () => { if (drag) { mesh = drag.from; drag = null; cancel(); draw(); } } });
+  const hit = (p: [number, number]) => { const k = nearest(mesh.map((_, i) => i).filter((i) => i % 2 === 0), (i) => [b.sx(mesh[i]), b.sy(mesh[i + 1])], [b.sx(p[0]), b.sy(p[1])], reach(7)); return k === null ? -1 : k / 2; };
   b.canvas.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
     const p = b.at(ev);
@@ -157,9 +161,9 @@ export function pathControl(d: ParamDef, set: Set, cancel: () => void): ParamCon
   const draw = () => {
     const { g, sx, sy } = b;
     g.clearRect(0, 0, CW, CH);
-    g.strokeStyle = '#555';
+    g.strokeStyle = theme.s.grid;
     g.strokeRect(sx(-0.5), sy(-0.5), sx(0.5) - sx(-0.5), sy(0.5) - sy(-0.5));
-    const line = getComputedStyle(b.canvas).getPropertyValue('--accent').trim() || '#e0a030';
+    const line = theme.stage;
     const n = count();
     note.textContent = n < 2 ? 'Click to put the first points' : `${n} points`;
     if (!n) return;
@@ -170,11 +174,12 @@ export function pathControl(d: ParamDef, set: Set, cancel: () => void): ParamCon
     for (let k = 0; k < n; k++) { const [a, c] = [p(k), p(k + 1)]; g.bezierCurveTo(sx(a[0] + a[4]), sy(a[1] + a[5]), sx(c[0] + c[2]), sy(c[1] + c[3]), sx(c[0]), sy(c[1])); }
     g.stroke();
     const s = p(sel);
-    g.strokeStyle = '#bbb';
+    g.strokeStyle = theme.s.gridInk;
     for (const i of [2, 4]) { g.beginPath(); g.moveTo(sx(s[0]), sy(s[1])); g.lineTo(sx(s[0] + s[i]), sy(s[1] + s[i + 1])); g.stroke(); g.strokeRect(sx(s[0] + s[i]) - 3, sy(s[1] + s[i + 1]) - 3, 6, 6); }
-    for (let k = 0; k < n; k++) { g.fillStyle = k === sel ? '#fff' : line; g.fillRect(sx(v[6 * k]) - 3, sy(v[6 * k + 1]) - 3, 6, 6); }
+    for (let k = 0; k < n; k++) { g.fillStyle = k === sel ? theme.s.gridOn : line; g.fillRect(sx(v[6 * k]) - 3, sy(v[6 * k + 1]) - 3, 6, 6); }
     fields.forEach((f, i) => f.set(s[i]));
   };
+  redrawWith(b.canvas, draw);
   /** Where a new point goes in the order: after the point whose segment to the next passes nearest. */
   const between = (x: number, y: number): number => {
     let best = count();
@@ -188,6 +193,8 @@ export function pathControl(d: ParamDef, set: Set, cancel: () => void): ParamCon
     }
     return best;
   };
+  const held = new Held('Curve handles', [{ id: 'split', label: 'Split', title: 'a handle turns alone, not with the one across' }]);
+  enableFingers(b.canvas, { zoom: () => {}, pan: () => {}, cancel: () => { if (drag) { drag = null; cancel(); } } });
   const remove = () => { if (!count()) return; const n = v.slice(); n.splice(6 * sel, 6); sel = Math.max(0, sel - 1); set(n, true); };
   b.canvas.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
@@ -196,8 +203,7 @@ export function pathControl(d: ParamDef, set: Set, cancel: () => void): ParamCon
     if (count() && (s[4] || s[5]) && b.near(p, s[0] + s[4], s[1] + s[5])) drag = { what: 2, moved: false };
     else if (count() && (s[2] || s[3]) && b.near(p, s[0] + s[2], s[1] + s[3])) drag = { what: 1, moved: false };
     else {
-      let k = 0;
-      while (k < count() && !b.near(p, v[6 * k], v[6 * k + 1])) k++;
+      const k = nearest(Array.from({ length: count() }, (_, i) => i), (i) => [b.sx(v[6 * i]), b.sy(v[6 * i + 1])], [b.sx(p[0]), b.sy(p[1])], reach(7)) ?? count();
       if (k < count()) { sel = k; drag = { what: 0, moved: false }; } else if (count() < MAX_PATH_POINTS) {
         sel = count() < 3 ? count() : between(...p);
         const n = v.slice();
@@ -220,7 +226,7 @@ export function pathControl(d: ParamDef, set: Set, cancel: () => void): ParamCon
       n[o + i] = round(p[0] - n[o]);
       n[o + i + 1] = round(p[1] - n[o + 1]);
       // The other handle stays opposite; Alt turns this one alone.
-      if (!ev.altKey) { n[o + j] = -n[o + i]; n[o + j + 1] = -n[o + i + 1]; }
+      if (!held.has('split', ev, 'alt')) { n[o + j] = -n[o + i]; n[o + j + 1] = -n[o + i + 1]; }
     }
     v = n;
     drag.moved = true;
@@ -235,7 +241,7 @@ export function pathControl(d: ParamDef, set: Set, cancel: () => void): ParamCon
     if (ev.key === 'Delete' || ev.key === 'Backspace') { ev.preventDefault(); remove(); } else if (ev.key === 'Escape' && drag) { drag = null; cancel(); } else if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && count()) { ev.preventDefault(); sel = (sel + (ev.key === 'ArrowLeft' ? count() - 1 : 1)) % count(); draw(); }
   });
   const el = h('div', { class: 'curve-editor' }, h('div', { class: 'field-label' }, d.label), b.canvas,
-    h('div', { class: 'curve-tools' }, note, h('button', { type: 'button', title: 'Remove the selected point (Delete)', onclick: remove }, 'Remove point'), h('button', { type: 'button', title: 'A corner: no handles', onclick: () => { if (!count()) return; const n = v.slice(); n.fill(0, 6 * sel + 2, 6 * sel + 6); set(n, true); } }, 'Corner'), h('button', { type: 'button', title: 'Take the curve away', onclick: () => { sel = 0; set([], true); } }, 'Clear')),
+    h('div', { class: 'curve-tools' }, note, h('button', { type: 'button', title: 'Remove the selected point (Delete)', onclick: remove }, 'Remove point'), h('button', { type: 'button', title: 'A corner: no handles', onclick: () => { if (!count()) return; const n = v.slice(); n.fill(0, 6 * sel + 2, 6 * sel + 6); set(n, true); } }, 'Corner'), h('button', { type: 'button', title: 'Take the curve away', onclick: () => { sel = 0; set([], true); } }, 'Clear'), held.el),
     h('div', { class: 'param-row vector' }, ...fields.map((f) => f.el)));
   return { el, update: (x) => { if (drag) return; v = x as number[]; sel = Math.min(sel, Math.max(0, count() - 1)); draw(); }, get busy() { return drag !== null; } };
 }

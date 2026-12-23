@@ -11,7 +11,8 @@ import type { Asset, AudioEvent, FadeCurve, GeneratedSource, Id, Marker, MasterB
 import { withMaster } from './master.ts';
 import { isIdentityBox, type TrackMotion } from './motion.ts';
 import { MAX_VELOCITY_POINTS, VELOCITY_RANGE, type VelocityPoint } from './velocity.ts';
-import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceLimit, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE, MAX_LEAD, VEGAS_AAC_LEAD } from './model.ts';
+import { cleanStretch, type StretchSettings } from './stretch.ts';
+import { advanceContent, createTrack, eventEnd, isRetimed, minEventLength, newId, sortEvents, sourceBase, sourceDelta, sourceBounds, sourceRange, sourceSize, withClock, MAX_RATE, MIN_RATE, MAX_LEAD, VEGAS_AAC_LEAD } from './model.ts';
 import { addKey, defaultPanCrop, showsWhole } from './pancrop.ts';
 import { addMaskKey } from './mask.ts';
 import { createEffect, keyEffectAt, type Effect, type EffectKind, type EffectParams } from './effects.ts';
@@ -290,8 +291,8 @@ export function addAsset(p: Project, asset: Asset): Project {
 
 /** Removes an asset that no event uses; returns the project unchanged otherwise. */
 export function removeAsset(p: Project, id: Id): Project {
-  // An entry a take reads is in use too (0.2.7).
-  if (!p.assets[id] || p.tracks.some((t) => t.events.some((e) => (e.source.kind === 'media' && e.source.assetId === id) || e.takes?.some((k) => k.assetId === id)))) return p;
+  // An entry a take reads is in use too (0.2.7), and one a subclip is part of (0.3.4).
+  if (!p.assets[id] || p.tracks.some((t) => t.events.some((e) => (e.source.kind === 'media' && e.source.assetId === id) || e.takes?.some((k) => k.assetId === id))) || p.subclips?.some((s) => s.assetId === id)) return p;
   const { [id]: _removed, ...assets } = p.assets;
   return { ...p, assets };
 }
@@ -319,24 +320,27 @@ export function newVideoEvent(p: Project, source: VideoEvent['source'], start: T
 
 /**
  * Places an asset at `at`. Media with picture and sound creates a linked
- * video and audio event pair.
+ * video and audio event pair. `part` (0.3.4): only this length of it, only one of its streams, and
+ * what else its events are given (`subclips.ts`).
  */
-export function insertMedia(p: Project, assetId: Id, at: Ticks, videoTrack?: Id | null, audioTrack?: Id | null): { project: Project; ids: Id[] } {
+export function insertMedia(p: Project, assetId: Id, at: Ticks, videoTrack?: Id | null, audioTrack?: Id | null, part?: { length: Ticks; stream?: 'video' | 'audio'; of: <E extends TimelineEvent>(e: E) => E }): { project: Project; ids: Id[] } {
   const asset = p.assets[assetId];
   if (!asset) throw new Error(`Unknown asset ${assetId}`);
-  const length = Math.max(minEventLength(p), asset.kind === 'image' ? DEFAULT_STILL_LENGTH : asset.duration);
-  const groupId = asset.video && asset.audio ? newId() : null;
+  const length = part?.length ?? Math.max(minEventLength(p), asset.kind === 'image' ? DEFAULT_STILL_LENGTH : asset.duration);
+  const of = part?.of ?? ((e) => e);
+  const [picture, sound] = [!!asset.video && (part?.stream !== 'audio' || !asset.audio), !!asset.audio && (part?.stream !== 'video' || !asset.video)];
+  const groupId = picture && sound ? newId() : null;
   const ids: Id[] = [];
   let project = p;
-  if (asset.video) {
+  if (picture) {
     const r = trackOfType(project, 'video', videoTrack);
-    const e = { ...newVideoEvent(r.project, { kind: 'media', assetId }, at, length), groupId };
+    const e = of({ ...newVideoEvent(r.project, { kind: 'media', assetId }, at, length), groupId });
     project = insertInto(r.project, r.trackId, [e]);
     ids.push(e.id);
   }
-  if (asset.audio) {
+  if (sound) {
     const r = trackOfType(project, 'audio', audioTrack);
-    const e: AudioEvent = { id: newId(), type: 'audio', start: at, length, offset: 0, groupId, source: { kind: 'media', assetId }, gain: 1, pitch: 0 };
+    const e = of<AudioEvent>({ id: newId(), type: 'audio', start: at, length, offset: 0, groupId, source: { kind: 'media', assetId }, gain: 1, pitch: 0 });
     project = insertInto(r.project, r.trackId, [e]);
     ids.push(e.id);
   }
@@ -423,14 +427,18 @@ export function setTrackMotion(p: Project, id: Id, parent: boolean, m: TrackMoti
  * where its media does not limit it (stills, generated and looping media).
  */
 export function contentRoom(p: Project, e: TimelineEvent): [number, number] {
-  const limit = sourceLimit(p, e);
+  const [first, limit] = sourceBounds(p, e);
   if (!Number.isFinite(limit)) return [Infinity, Infinity];
-  if (!isRetimed(e)) return [sourceBase(e), limit - sourceBase(e) - e.length];
+  if (!isRetimed(e)) {
+    const room: [number, number] = [sourceBase(e) - first, limit - sourceBase(e) - e.length];
+    // An event over a whole subclip ends on a frame, which can be up to a frame after the subclip does: it stays so.
+    return e.clip ? [room[0] < 0 && room[0] > -minEventLength(p) ? 0 : room[0], room[1] < 0 && room[1] > -minEventLength(p) ? 0 : room[1]] : room;
+  }
   const rate = e.rate ?? 1;
   const [lo, hi] = sourceRange(e);
   // Forward: the start reads the low end; reversed: the high end.
-  const before = e.reverse ? limit - hi : lo;
-  const after = e.reverse ? lo : limit - hi;
+  const before = e.reverse ? limit - hi : lo - first;
+  const after = e.reverse ? lo - first : limit - hi;
   return [Math.max(0, Math.floor(before / rate)), Math.max(0, Math.floor(after / rate))];
 }
 
@@ -480,7 +488,7 @@ export function slipEvents(p: Project, ids: Iterable<Id>, delta: Ticks): { proje
   for (const e of events) {
     const [left, right] = contentRoom(p, e);
     // A plain event never reads before its source's start, even from looping media (0.1.x behavior).
-    lo = Math.max(lo, isRetimed(e) ? -left : -sourceBase(e));
+    lo = Math.max(lo, isRetimed(e) ? -left : Math.max(-left, -sourceBase(e)));
     hi = Math.min(hi, right);
   }
   if (lo > hi) return { project: p, applied: 0 };
@@ -542,6 +550,17 @@ export function setPreservePitch(p: Project, ids: Iterable<Id>, preserve: boolea
     if (e.type !== 'audio' || (e.preservePitch ?? true) === preserve) return e;
     const { preservePitch: _old, ...rest } = e;
     return preserve ? rest as AudioEvent : { ...rest, preservePitch: false };
+  });
+}
+
+/** Sets the stretch method and its settings on audio events (0.3.4); `change` is laid over each event's own. */
+export function setStretch(p: Project, ids: Iterable<Id>, change: Partial<StretchSettings>): Project {
+  return mapEvents(p, new Set(ids), (e) => {
+    if (e.type !== 'audio') return e;
+    const next = cleanStretch({ ...e.stretch, ...change });
+    if (JSON.stringify(next) === JSON.stringify(e.stretch)) return e;
+    const { stretch: _old, ...rest } = e;
+    return next ? { ...rest, stretch: next } : rest as AudioEvent;
   });
 }
 
@@ -1190,14 +1209,15 @@ export function transitionSelection(p: Project, ids: Iterable<Id>, spec: Transit
 
 // Pitch
 
-export const MIN_PITCH = -2400;
-export const MAX_PITCH = 2400;
+/** Three octaves either way (0.3.4; two before): as far as the processor stays within 10 cents from 55 Hz up. */
+export const MIN_PITCH = -3600;
+export const MAX_PITCH = 3600;
 
 const clampPitch = (c: number) => Math.min(MAX_PITCH, Math.max(MIN_PITCH, Math.round(c)));
 
 /**
  * Transposes the audio events in `ids` by `cents`, each from its own current
- * pitch and clamped on its own to ±2400. Video events (linked or not) are
+ * pitch and clamped on its own to ±3600. Video events (linked or not) are
  * untouched.
  */
 export function adjustPitch(p: Project, ids: Iterable<Id>, cents: number): Project {
@@ -1253,7 +1273,7 @@ export function replacementPlan(p: Project, id: Id, found: Asset): ReplacementPl
   let tooShort: string | null = null;
   if (found.kind !== 'image' && using.length) {
     // A subclip's events never loop (0.2.8): past the file's end they show nothing, as in VEGAS.
-    const needs = Math.max(0, ...using.filter((e) => !e.subclip).map((e) => sourceRange(e)[1]));
+    const needs = Math.max(0, ...using.filter((e) => !e.subclip && e.loop === undefined).map((e) => sourceRange(e)[1]));
     // Container durations may differ from the stream ends by parser rounding; allow a millisecond.
     if (needs > found.duration + TICKS_PER_SECOND / 1000) {
       tooShort = `The events read the source up to ${seconds(needs)}, but ${found.name} is ${seconds(found.duration)} long. It can replace this media only by looping: each repeat lasts as long as its ${found.kind === 'video' ? 'picture' : 'sound'}${found.video?.duration && Math.abs(found.video.duration - found.duration) > TICKS_PER_SECOND / 1000 ? ` (${seconds(found.video.duration)})` : ''}.`;
@@ -1365,7 +1385,7 @@ export function setAssetLoop(p: Project, id: Id, loop: boolean): Project | null 
   const a = p.assets[id];
   if (!a || a.kind === 'image' || !!a.loop === loop) return p;
   if (!loop) {
-    const needs = Math.max(0, ...p.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === id).map((e) => sourceRange(e)[1]));
+    const needs = Math.max(0, ...p.tracks.flatMap((t) => t.events).filter((e) => e.source.kind === 'media' && e.source.assetId === id && e.loop === undefined && !e.clip).map((e) => sourceRange(e)[1]));
     if (needs > a.duration + TICKS_PER_SECOND / 1000) return null;
   }
   const next: Asset = { ...a };
@@ -1554,13 +1574,17 @@ export function setAssetEffects(p: Project, assetId: Id, effects: Effect[]): Pro
 // Takes (0.2.7)
 
 /** The take an event plays, as a take. */
-const ownTake = (e: TimelineEvent, name?: string): Take | null => (e.source.kind === 'media' ? { assetId: e.source.assetId, start: sourceBase(e), ...(name ? { name } : {}), ...(e.subclip ? { subclip: true as const } : {}) } : null);
+const ownTake = (e: TimelineEvent, name?: string, other?: Take): Take | null => (e.source.kind === 'media' ? {
+  assetId: e.source.assetId, start: sourceBase(e), ...(name ? { name } : {}), ...(e.subclip ? { subclip: true as const } : {}), ...(e.clip ? { clip: e.clip } : {}),
+  // Beside a take that says which way it is played, this one does too, so that it comes back as it was.
+  ...(other?.reverse !== undefined ? { reverse: !!e.reverse } : {}),
+} : null);
 
 /** An event playing take `t` instead: its media, its source position and whether that is a subclip change; its keys, effects and timing do not. */
 function playing<E extends TimelineEvent>(e: E, t: Take): E {
   if (e.source.kind !== 'media') return e;
-  const { subclip: _s, ...rest } = e;
-  return { ...rest, source: { ...e.source, assetId: t.assetId }, sourceStart: t.start, ...(t.subclip ? { subclip: true } : {}) } as E;
+  const { subclip: _s, clip: _c, reverse: way, ...rest } = e;
+  return { ...rest, source: { ...e.source, assetId: t.assetId }, sourceStart: t.start, ...(t.subclip ? { subclip: true } : {}), ...(t.clip ? { clip: t.clip } : {}), ...(t.reverse ?? way ? { reverse: true } : {}) } as E;
 }
 
 /** Adds media as a take of each event (where its type fits), read from `start` (the event's own place when absent); `activate` plays it. */
@@ -1584,7 +1608,7 @@ export function switchTake(p: Project, id: Id, index: number): Project {
   return updateEvent(p, id, (e) => {
     const list = e.takes ?? [];
     const t = list[index];
-    const mine = ownTake(e);
+    const mine = ownTake(e, undefined, t);
     if (!t || !mine) return e;
     return { ...playing(e, t), takes: list.map((x, i) => (i === index ? mine : x)) };
   });
@@ -1599,11 +1623,11 @@ export function cycleTakes(p: Project, ids: readonly Id[], dir: 1 | -1): Project
     // The alternatives in order, the playing one before the first: next is the first, previous the last.
     if (dir > 0) {
       const t = e.takes![0];
-      const mine = ownTake(e);
+      const mine = ownTake(e, undefined, t);
       return mine ? updateEvent(q, id, (x) => ({ ...playing(x, t), takes: [...x.takes!.slice(1), mine] })) : q;
     }
     const t = e.takes![n - 1];
-    const mine = ownTake(e);
+    const mine = ownTake(e, undefined, t);
     return mine ? updateEvent(q, id, (x) => ({ ...playing(x, t), takes: [mine, ...x.takes!.slice(0, n - 1)] })) : q;
   }, p);
 }

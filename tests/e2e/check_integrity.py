@@ -15,7 +15,8 @@ def check(name, ok, detail=''):
 
 FETCH = "async (n) => new File([await (await fetch('/test-media/' + n)).blob()], n, { lastModified: 1700000000000 })"
 DIRTY = "() => ({ dirty: window.sandbox.app.dirty, title: document.title })"
-AUTOSAVE = """() => new Promise((res) => { const r = indexedDB.open('sandbox'); r.onsuccess = () => { const q = r.result.transaction('autosave').objectStore('autosave').get('current'); q.onsuccess = () => res(q.result ? { savedAt: q.result.savedAt, unsaved: q.result.unsaved, tracks: JSON.parse(q.result.json).project.tracks.length, width: JSON.parse(q.result.json).project.settings.width } : null); }; })"""
+# The newest autosave there is (each tab writes a record of its own since 0.3.1).
+AUTOSAVE = """() => new Promise((res) => { const r = indexedDB.open('sandbox'); r.onsuccess = () => { const all = r.result.transaction('autosave').objectStore('autosave').getAll(); all.onsuccess = () => { const q = { result: all.result.sort((a, b) => b.savedAt - a.savedAt)[0] }; res(q.result ? { savedAt: q.result.savedAt, unsaved: q.result.unsaved, tracks: JSON.parse(q.result.json).project.tracks.length, width: JSON.parse(q.result.json).project.settings.width } : null); }; }; })"""
 # A save target whose write and close take time, recording what reaches the "disk".
 SLOW_PICKER = """() => {
   window.__disk = null;

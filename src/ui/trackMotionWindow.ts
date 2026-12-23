@@ -15,6 +15,7 @@
  */
 
 import { theme } from './theme.ts';
+import { DARK_SURFACES } from './color.ts';
 import type { App } from '../app.ts';
 import type { Id, Project, Track } from '../core/model.ts';
 import { INTERPS, INTERP_LABELS, clampKeyShift, keyBefore, removeKeys, setInterp, shiftKeys, type Interp, type KeyBase } from '../core/anim.ts';
@@ -28,6 +29,7 @@ import {
 import { TICKS_PER_SECOND, formatTimecode, longestFrame, parseTimecode, snapToFrame, type Ticks } from '../core/time.ts';
 import { store } from '../persist/store.ts';
 import { checkControl, h, iconButton, numberControl, type NumberControl } from './dom.ts';
+import { Held, enableFingers, handleSize, nearest, reach } from './fingers.ts';
 import { showMenu } from './menu.ts';
 import { toolWindow, type ToolWindow } from './toolWindow.ts';
 import { presetBar } from './presetBar.ts';
@@ -56,7 +58,8 @@ type Gesture =
   | { kind: 'rotate'; id: number; a0: number; turned: number; last: number; base: Project; m0: TrackMotion; at: Ticks; orientation: boolean }
   | { kind: 'pivot'; id: number; base: Project; m0: TrackMotion; at: Ticks }
   | { kind: 'pan'; id: number; p0: Pt; c0: Pt }
-  | { kind: 'keys'; id: number; x0: number; base: Project; m0: TrackMotion; times: Set<Ticks>; lane: Lane };
+  | { kind: 'keys'; id: number; x0: number; base: Project; m0: TrackMotion; times: Set<Ticks>; lane: Lane; unpick?: Ticks }
+  | { kind: 'band'; id: number; x0: number; before: Set<Ticks>; lane: Lane };
 
 const rad = (d: number) => (d * Math.PI) / 180;
 const deg = (r: number) => (r * 180) / Math.PI;
@@ -80,6 +83,11 @@ export class TrackMotionWindow {
   private lg: CanvasRenderingContext2D;
   private cam = { zoom: 0, cx: 0, cy: 0 };
   private view = { t0: 0, span: 0 };
+  /** For fingers: what Shift and Alt do in the workspace, and Ctrl and a dragged box in the lanes. */
+  private readonly held = new Held('Track Motion movement', [
+    { id: 'straight', label: 'Straight', title: 'moves go straight across or down, and turns in steps of 15°' },
+    { id: 'orient', label: 'Orient', title: 'the circle turns the box itself (Orientation) instead of the picture around its center (Rotation)' }]);
+  private readonly laneHeld = new Held('Keyframe selection', [{ id: 'select', label: 'Select', title: 'taps add keyframes to the selection or take them out, and a drag selects all it covers' }]);
   private gesture: Gesture | null = null;
   /** What a gesture shows while Live Preview is off (the project changes when it ends). */
   private pending: Project | null = null;
@@ -226,6 +234,7 @@ export class TrackMotionWindow {
       toolBtn('lockX', '↮', 'Prevent movement (X)'), toolBtn('lockY', '↕̸', 'Prevent movement (Y)'),
       h('span', { class: 'sep' }),
       toolBtn('lockAspect', '⊡', 'Lock aspect ratio'), toolBtn('fromCenter', '⊙', 'Scale about center'), toolBtn('noScaleX', 'W̸', 'Prevent scaling (X)'), toolBtn('noScaleY', 'H̸', 'Prevent scaling (Y)'),
+      this.held.el,
       h('span', { class: 'spacer' }),
       iconButton('fit', 'Fit the frame in view', () => { this.cam.zoom = 0; this.requestDraw(); }),
     );
@@ -251,7 +260,7 @@ export class TrackMotionWindow {
       h('button', { type: 'button', class: 'mini', title: 'Delete the selected keyframes (Delete)', onclick: () => this.deleteKeys() }, '−◆'),
       h('button', { type: 'button', class: 'mini', title: 'Zoom the lanes in', onclick: () => this.zoomLanes(0.5) }, '+'),
       h('button', { type: 'button', class: 'mini', title: 'Zoom the lanes out', onclick: () => this.zoomLanes(2) }, '−'),
-      h('span', { class: 'spacer' }), this.status, this.timeField);
+      this.laneHeld.el, h('span', { class: 'spacer' }), this.status, this.timeField);
     const lanesBox = h('div', { class: 'motion-lanes-box' },
       h('div', { class: 'motion-lane-labels' }, h('div', { class: 'motion-ruler-pad' }), laneLabel('position', 'Position'), laneLabel('shadow', this.laneChecks.shadow.el), laneLabel('glow', this.laneChecks.glow.el)),
       this.lanes);
@@ -489,17 +498,17 @@ export class TrackMotionWindow {
     if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) { c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); }
     const g = this.g;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = '#1e2124';
+    g.fillStyle = theme.s === DARK_SURFACES ? theme.s.input : theme.s.stage;
     g.fillRect(0, 0, r.width, r.height);
     if (!this.track()) return;
     const [W, H] = this.frame();
     const z = this.zoom();
     this.fields.Zoom.set((z / this.scaleFor()) * 100);
     const [fx0, fy0] = this.toView(0, 0);
-    g.fillStyle = '#2c3035';
+    g.fillStyle = theme.s.stageFrame;
     g.fillRect(fx0, fy0, W * z, H * z);
     if (tools.snap) {
-      g.fillStyle = 'rgba(229,231,234,0.25)';
+      g.fillStyle = theme.stageVeil(0.25);
       const step = Math.max(2, tools.grid);
       const [a0, b0] = this.toFrame({ clientX: r.left, clientY: r.top });
       const [a1, b1] = this.toFrame({ clientX: r.right, clientY: r.bottom });
@@ -509,7 +518,7 @@ export class TrackMotionWindow {
         }
       }
     }
-    g.strokeStyle = '#9aa1ab';
+    g.strokeStyle = theme.stageVeil(0.62);
     g.lineWidth = 1;
     g.strokeRect(fx0 + 0.5, fy0 + 0.5, W * z, H * z);
     const m = this.motion();
@@ -529,31 +538,32 @@ export class TrackMotionWindow {
     const b = boxAt(m, at);
     const bm = boxMatrix(b, fr);
     // The other shapes faintly: halos on a box lane, the box on a halo lane.
-    if (this.lane !== 'position') poly(bm, [], 'rgba(229,231,234,0.35)');
+    if (this.lane !== 'position') poly(bm, [], theme.stageVeil(0.35));
     for (const lane of ['shadow', 'glow'] as const) {
       const hl = m[lane];
       if (!hl?.on || lane === this.lane) continue;
-      poly(compose(haloMatrix(b, haloAt(hl, at), fr), bm), [3, 3], 'rgba(229,231,234,0.3)');
+      poly(compose(haloMatrix(b, haloAt(hl, at), fr), bm), [3, 3], theme.stageVeil(0.3));
     }
     const s = this.shape(m, at);
-    const pts = poly(s.m, this.lane === 'position' ? [] : [5, 3], theme.ink);
+    const pts = poly(s.m, this.lane === 'position' ? [] : [5, 3], theme.stage);
     // Orientation mark: the picture's top edge is drawn thicker.
     g.lineWidth = 3;
-    g.strokeStyle = theme.ink;
+    g.strokeStyle = theme.stage;
     g.beginPath();
     g.moveTo(...pts[0]);
     g.lineTo(...pts[1]);
     g.stroke();
     g.lineWidth = 1;
-    g.fillStyle = '#e5e7ea';
+    g.fillStyle = theme.s.stageInk;
     for (const hd of HANDLES) {
       const [x, y] = this.toView(...apply(s.m, (W * (hd[0] + 1)) / 2, (H * (hd[1] + 1)) / 2));
-      g.fillRect(x - 3.5, y - 3.5, 7, 7);
+      const big = handleSize(3.5);
+      g.fillRect(x - big, y - big, big * 2, big * 2);
     }
     // Rotation circle around the rotation center, with its axes turned by the box's angle.
     const [px, py] = this.toView(...s.pivot);
     const radius = this.ringRadius(s);
-    g.strokeStyle = tools.rotate ? '#e5e7ea' : 'rgba(229,231,234,0.35)';
+    g.strokeStyle = tools.rotate ? theme.s.stageInk : theme.stageVeil(0.35);
     g.beginPath();
     g.arc(px, py, radius, 0, Math.PI * 2);
     g.stroke();
@@ -584,10 +594,19 @@ export class TrackMotionWindow {
     const [W, H] = this.frame();
     const v = this.toView(...q);
     const near = (p: Pt, d = HIT_PX) => Math.hypot(p[0] - v[0], p[1] - v[1]) <= d;
+    const far = reach(HIT_PX);
     const piv = this.toView(...s.pivot);
     if (this.lane === 'position' && near(piv, 6)) return 'pivot';
     for (const hd of HANDLES) if (near(this.toView(...apply(s.m, (W * (hd[0] + 1)) / 2, (H * (hd[1] + 1)) / 2)))) return hd;
-    if (Math.abs(Math.hypot(piv[0] - v[0], piv[1] - v[1]) - this.ringRadius(s)) <= HIT_PX) return 'rotate';
+    if (far > HIT_PX) {
+      // A finger reaches further, but leaves a small box a middle to move it by.
+      const corners = HANDLES.map((hd) => ({ hd, at: this.toView(...apply(s.m, (W * (hd[0] + 1)) / 2, (H * (hd[1] + 1)) / 2)) }));
+      const small = Math.min(Math.hypot(s.m[0], s.m[2]) * W, Math.hypot(s.m[1], s.m[3]) * H) * this.zoom();
+      const best = nearest(corners, (x) => x.at, v, Math.max(HIT_PX, Math.min(far, small / 3)));
+      if (best) return best.hd;
+      if (this.lane === 'position' && near(piv, Math.min(far, this.ringRadius(s) / 2))) return 'pivot';
+    }
+    if (Math.abs(Math.hypot(piv[0] - v[0], piv[1] - v[1]) - this.ringRadius(s)) <= Math.min(far, Math.max(HIT_PX, this.ringRadius(s) / 3))) return 'rotate';
     // Inside the shape: its picture coordinates are inside the frame.
     const inv = (() => { const a = s.m; const det = a[0] * a[3] - a[1] * a[2]; if (!det) return null; return [a[3] / det, -a[1] / det, -a[2] / det, a[0] / det]; })();
     if (inv) {
@@ -611,6 +630,20 @@ export class TrackMotionWindow {
       this.cam.cy += before[1] - after[1];
       this.requestDraw();
     }, { passive: false });
+    enableFingers(c, {
+      zoom: (k, at) => {
+        const r = c.getBoundingClientRect();
+        const p = { clientX: r.left + at[0], clientY: r.top + at[1] };
+        const before = this.toFrame(p);
+        this.cam.zoom = Math.min(64, Math.max(0.005, this.zoom() * k));
+        const after = this.toFrame(p);
+        this.cam.cx += before[0] - after[0];
+        this.cam.cy += before[1] - after[1];
+        this.requestDraw();
+      },
+      pan: (dx, dy) => { const z = this.zoom(); this.cam.zoom = z; this.cam.cx -= dx / z; this.cam.cy -= dy / z; this.requestDraw(); },
+      cancel: () => { if (this.gesture) this.cancelGesture(); },
+    });
     c.addEventListener('pointermove', (e) => {
       if (this.gesture) { this.gestureMove(e); return; }
       const hit = this.hit(this.toFrame(e));
@@ -632,7 +665,7 @@ export class TrackMotionWindow {
         if (!tools.rotate) return;
         const s = this.shape(m0, at);
         const a0 = deg(Math.atan2(-(q[1] - s.pivot[1]), q[0] - s.pivot[0]));
-        this.gesture = { kind: 'rotate', id: e.pointerId, a0, last: a0, turned: 0, base, m0, at, orientation: e.altKey };
+        this.gesture = { kind: 'rotate', id: e.pointerId, a0, last: a0, turned: 0, base, m0, at, orientation: this.held.has('orient', e, 'alt') };
       } else if (hit === 'pivot') {
         this.gesture = { kind: 'pivot', id: e.pointerId, base, m0, at };
       } else if (Array.isArray(hit)) {
@@ -676,14 +709,14 @@ export class TrackMotionWindow {
       this.requestDraw();
       return;
     }
-    if (gs.kind === 'keys') return;
+    if (gs.kind === 'keys' || gs.kind === 'band') return;
     const q = this.toFrame(e);
     const next = this.gestureResult(gs, q, e);
     this.show(this.apply(gs.base, next));
   }
 
   /** The motion a workspace gesture makes, from where it began. */
-  private gestureResult(gs: Exclude<Gesture, { kind: 'pan' | 'keys' }>, q: Pt, e: PointerEvent): TrackMotion {
+  private gestureResult(gs: Exclude<Gesture, { kind: 'pan' | 'keys' | 'band' }>, q: Pt, e: PointerEvent): TrackMotion {
     const [W, H] = this.frame();
     const m0 = gs.m0;
     const at = gs.at;
@@ -697,7 +730,7 @@ export class TrackMotionWindow {
     if (gs.kind === 'move') {
       let dx = q[0] - gs.p0[0];
       let dy = gs.p0[1] - q[1];
-      if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+      if (this.held.has('straight', e, 'shift')) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
       if (tools.objectSpace) {
         const a = rad(s0.angle);
         let lx = dx * Math.cos(a) + dy * Math.sin(a);
@@ -725,7 +758,7 @@ export class TrackMotionWindow {
       gs.turned += d;
       gs.last = a;
       let turned = gs.turned;
-      if (e.shiftKey) turned = Math.round(turned / 15) * 15;
+      if (this.held.has('straight', e, 'shift')) turned = Math.round(turned / 15) * 15;
       if (lane !== 'position') return writeLook({ ...l0, rotation: l0.rotation + turned });
       return writeBox(gs.orientation ? { ...b0, orientation: b0.orientation + turned } : { ...b0, rotation: b0.rotation + turned });
     }
@@ -789,7 +822,7 @@ export class TrackMotionWindow {
   private endGesture(): void {
     const gs = this.gesture;
     this.gesture = null;
-    if (!gs || gs.kind === 'pan') return;
+    if (!gs || gs.kind === 'pan' || gs.kind === 'band') return;
     if (this.pending) { this.app.update(this.pending); this.pending = null; }
     this.app.end(this.gestureLabel(gs));
   }
@@ -798,7 +831,8 @@ export class TrackMotionWindow {
     const gs = this.gesture;
     this.gesture = null;
     this.pending = null;
-    if (gs && gs.kind !== 'pan') this.app.cancel();
+    if (gs?.kind === 'band') this.selected = gs.before;
+    else if (gs && gs.kind !== 'pan') this.app.cancel();
     this.update();
   }
 
@@ -813,9 +847,9 @@ export class TrackMotionWindow {
     return this.view;
   }
 
-  private zoomLanes(k: number): void {
+  private zoomLanes(k: number, about?: Ticks): void {
     const v = this.laneRange();
-    const center = Math.min(Math.max(this.app.time, v.t0), v.t0 + v.span);
+    const center = Math.min(Math.max(about ?? this.app.time, v.t0), v.t0 + v.span);
     const span = Math.max(longestFrame(this.app.project.settings.rate) * 8, Math.min(24 * 3600 * TICKS_PER_SECOND, v.span * k));
     this.view = { span, t0: Math.max(0, center - (center - v.t0) * (span / v.span)) };
     this.requestDraw();
@@ -838,14 +872,14 @@ export class TrackMotionWindow {
     if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) { c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr); }
     const g = this.lg;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = '#1e2124';
+    g.fillStyle = theme.s.input;
     g.fillRect(0, 0, r.width, r.height);
-    g.fillStyle = '#24272b';
+    g.fillStyle = theme.s.panel;
     g.fillRect(0, 0, r.width, RULER_H);
     const rate = this.app.project.settings.rate;
     const v = this.laneRange();
     const step = [0.1, 0.5, 1, 2, 5, 10, 30, 60, 300, 600, 1800].find((s) => (s * TICKS_PER_SECOND / v.span) * r.width >= 70) ?? 3600;
-    g.fillStyle = '#9aa1ab';
+    g.fillStyle = theme.s.dim;
     g.font = '10px ui-monospace, Consolas, monospace';
     for (let t = Math.ceil(v.t0 / (step * TICKS_PER_SECOND)) * step * TICKS_PER_SECOND; t < v.t0 + v.span; t += step * TICKS_PER_SECOND) {
       const x = this.laneX(t);
@@ -856,7 +890,7 @@ export class TrackMotionWindow {
     const lanes: Lane[] = ['position', 'shadow', 'glow'];
     lanes.forEach((lane, i) => {
       const y = RULER_H + i * LANE_H;
-      g.fillStyle = lane === this.lane ? '#2c3035' : '#1e2124';
+      g.fillStyle = lane === this.lane ? theme.s.panel2 : theme.s.input;
       g.fillRect(0, y, r.width, LANE_H - 1);
       const on = lane === 'position' || !!m[lane]?.on;
       const keys = lane === 'position' ? m.keys : m[lane]?.keys ?? [];
@@ -864,20 +898,26 @@ export class TrackMotionWindow {
         const x = this.laneX(k.time);
         if (x < -6 || x > r.width + 6) continue;
         const sel = lane === this.lane && this.selected.has(k.time);
-        g.fillStyle = sel ? '#ffe28c' : on ? theme.ink : '#5a606a';
+        g.fillStyle = sel ? theme.s.pick : on ? theme.ink : theme.s.mark;
         g.beginPath();
         g.moveTo(x, y + 4); g.lineTo(x + 5, y + LANE_H / 2); g.lineTo(x, y + LANE_H - 5); g.lineTo(x - 5, y + LANE_H / 2);
         g.closePath();
         g.fill();
       }
     });
+    if (this.gesture?.kind === 'band') { const [a, b] = [this.laneX(Math.min(...this.selected, Infinity)), this.laneX(Math.max(...this.selected, -Infinity))]; if (Number.isFinite(a) && Number.isFinite(b)) { g.fillStyle = theme.tint(0.18); g.fillRect(a - 6, RULER_H + lanes.indexOf(this.gesture.lane) * LANE_H, b - a + 12, LANE_H - 1); } }
     const cx = this.laneX(this.app.time);
-    g.fillStyle = '#e5e7ea';
+    g.fillStyle = theme.s.text;
     g.fillRect(Math.round(cx), 0, 1, r.height);
   }
 
   private attachLanes(): void {
     const c = this.lanes;
+    enableFingers(c, {
+      zoom: (k, [x]) => this.zoomLanes(1 / k, this.laneT(x)),
+      pan: (dx) => { const v = this.laneRange(); this.view = { ...v, t0: Math.max(0, v.t0 - (dx / Math.max(1, c.getBoundingClientRect().width)) * v.span) }; this.requestDraw(); },
+      cancel: () => { if (this.gesture) this.cancelGesture(); },
+    });
     const laneAt = (y: number): Lane | null => {
       const i = Math.floor((y - RULER_H) / LANE_H);
       return y < RULER_H ? null : (['position', 'shadow', 'glow'] as const)[i] ?? null;
@@ -885,7 +925,7 @@ export class TrackMotionWindow {
     const keyAt = (lane: Lane, x: number): Ticks | null => {
       const keys = this.laneKeys(this.motion(), lane);
       let best: Ticks | null = null;
-      let bd = 7;
+      let bd = reach(7);
       for (const k of keys) { const d = Math.abs(this.laneX(k.time) - x); if (d <= bd) { bd = d; best = k.time; } }
       return best;
     };
@@ -906,11 +946,16 @@ export class TrackMotionWindow {
       const rate = this.app.project.settings.rate;
       const t = lane ? keyAt(lane, x) : null;
       if (lane && t !== null) {
-        if (!e.ctrlKey && !this.selected.has(t)) this.selected.clear();
+        const more = this.laneHeld.has('select', e, 'ctrl');
+        // With the Select button a tap also takes one out (when it was not dragged).
+        const unpick = this.laneHeld.has('select') && this.selected.has(t) ? t : undefined;
+        if (!more && !this.selected.has(t)) this.selected.clear();
         this.selected.add(t);
         this.app.seek(t);
-        this.gesture = { kind: 'keys', id: e.pointerId, x0: x, base: this.app.project, m0: this.motion(this.app.project), times: new Set(this.selected), lane };
+        this.gesture = { kind: 'keys', id: e.pointerId, x0: x, base: this.app.project, m0: this.motion(this.app.project), times: new Set(this.selected), lane, ...(unpick !== undefined ? { unpick } : {}) };
         this.app.begin();
+      } else if (this.laneHeld.has('select') && lane) {
+        this.gesture = { kind: 'band', id: e.pointerId, x0: x, before: new Set(this.selected), lane };
       } else {
         this.selected.clear();
         this.app.seek(snapToFrame(this.laneT(x), rate));
@@ -923,6 +968,12 @@ export class TrackMotionWindow {
       const r = c.getBoundingClientRect();
       const x = e.clientX - r.left;
       if (!gs) { if (e.buttons === 1) this.app.seek(snapToFrame(this.laneT(x), this.app.project.settings.rate)); return; }
+      if (gs.kind === 'band' && gs.id === e.pointerId) {
+        const [lo, hi] = [Math.min(gs.x0, x), Math.max(gs.x0, x)];
+        this.selected = new Set([...gs.before, ...this.laneKeys(this.motion(), gs.lane).map((k) => k.time).filter((t) => this.laneX(t) >= lo && this.laneX(t) <= hi)]);
+        this.requestDraw();
+        return;
+      }
       if (gs.kind !== 'keys' || gs.id !== e.pointerId) return;
       const rate = this.app.project.settings.rate;
       const keys = this.laneKeys(gs.m0, gs.lane);
@@ -934,7 +985,10 @@ export class TrackMotionWindow {
       this.show(this.apply(gs.base, this.withLaneKeys(gs.m0, moved, gs.lane)));
     });
     const end = (e: PointerEvent, keep: boolean) => {
-      if (this.gesture?.kind !== 'keys' || this.gesture.id !== e.pointerId) return;
+      const gs = this.gesture;
+      if ((gs?.kind !== 'keys' && gs?.kind !== 'band') || gs.id !== e.pointerId) return;
+      if (gs.kind === 'band') { if (!keep) this.selected = gs.before; this.gesture = null; this.requestDraw(); return; }
+      if (keep && gs.unpick !== undefined && [...gs.times].every((t) => this.selected.has(t))) this.selected.delete(gs.unpick);
       if (keep) this.endGesture(); else this.cancelGesture();
     };
     c.addEventListener('pointerup', (e) => end(e, true));

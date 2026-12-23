@@ -37,6 +37,7 @@ export interface SettingsHost {
 }
 
 const SWATCHES = ['#769ddc', '#4fb0a5', '#8bc06a', '#e0b84c', '#e3874f', '#d96c7c', '#b48ade', '#9aa1ab'];
+const BACKGROUNDS = ['#191b1e', '#000000', '#1b2433', '#1f2b25', '#2b2024', '#5b6068', '#c9ccd1', '#f0ece2', '#ffffff'];
 const PROFILES_KEY = 'settingsProfiles';
 
 let profiles: SettingsProfile[] = [];
@@ -61,9 +62,11 @@ export function openSettings(app: App, host: SettingsHost, start: SettingsGroup 
   const section = (g: SettingsGroup, title: string, ...content: (Node | string)[]) => add(g, { el: h('div', { class: 'setting-section' }, h('h3', {}, title), ...content), text: `${title} ${content.map((c) => (typeof c === 'string' ? c : c.textContent)).join(' ')}` });
 
   for (const g of SETTINGS_GROUPS) rowsByGroup.set(g.id, []);
-  // Appearance first: the accent has its own control.
-  add('appearance', accentRow(app));
-  for (const [key, meta] of Object.entries(PREF_META) as [keyof Prefs, PrefMeta][]) if (key !== 'accent') add(meta.group, prefRow(app, key, meta));
+  // Appearance first: the theme, then the two colors, which have their own controls.
+  add('appearance', prefRow(app, 'theme', PREF_META.theme!));
+  add('appearance', colorRow(app, 'background', BACKGROUNDS));
+  add('appearance', colorRow(app, 'accent', SWATCHES, [accentSample()]));
+  for (const [key, meta] of Object.entries(PREF_META) as [keyof Prefs, PrefMeta][]) if (key !== 'accent' && key !== 'theme' && key !== 'background') add(meta.group, prefRow(app, key, meta));
 
   section('general', 'Welcome', h('div', { class: 'button-row' }, h('button', { type: 'button', onclick: () => { d.close(); host.welcome(); } }, 'Open the Welcome window')));
   section('editing', 'This project', h('p', { class: 'hint' }, 'Grid spacing, the ruler, frame rate, size, resampling and the missing plug-ins policy belong to the open project: they are saved with it and undone with it.'),
@@ -162,13 +165,18 @@ function prefRow(app: App, key: keyof Prefs, meta: PrefMeta): Row {
   return { el: h('div', { class: 'setting-row' }, h('span', {}, meta.label), desc), text };
 }
 
-/** The accent: any RGB color, by picker, HEX or RGB text, or a suggested swatch; validated, kept, and reset. */
-function accentRow(app: App): Row {
-  const meta = PREF_META.accent!;
-  const picker = h('input', { type: 'color', 'aria-label': 'Accent color picker', value: app.prefs.accent });
-  const text = h('input', { type: 'text', class: 'accent-text', 'aria-label': 'Accent color as HEX or RGB', spellcheck: 'false', maxlength: '24', value: app.prefs.accent, title: '#rrggbb, #rgb, or red, green, blue (0–255)' });
+/** A color of the interface: any RGB color, by picker, HEX or RGB text, or a suggested swatch; validated, kept, and reset. It shows at once. */
+function colorRow(app: App, key: 'accent' | 'background', swatches: readonly string[], more: (Node | string)[] = []): Row {
+  const meta = PREF_META[key]!;
+  const what = key === 'accent' ? 'Accent' : 'Background';
+  // The color there was when this window opened, to go back to after trying others.
+  const [first, firstTheme] = [app.prefs[key], app.prefs.theme];
+  const picker = h('input', { type: 'color', 'aria-label': `${what} color picker`, value: app.prefs[key] });
+  const text = h('input', { type: 'text', class: 'accent-text', 'aria-label': `${what} color as HEX or RGB`, spellcheck: 'false', maxlength: '24', value: app.prefs[key], title: '#rrggbb, #rgb, or red, green, blue (0–255)' });
   const note = h('span', { class: 'hint', 'aria-live': 'polite' });
-  const set = (hex: string) => { if (hex !== app.prefs.accent) app.setPref('accent', hex); };
+  const set = (hex: string) => {
+    if (key === 'accent') { if (hex !== app.prefs.accent) app.setPref('accent', hex); } else if (hex !== app.prefs.background || app.prefs.theme !== 'custom') app.setPrefs({ background: hex, theme: 'custom' });
+  };
   picker.addEventListener('input', () => set(picker.value));
   const typed = () => {
     const hex = normalizeHex(text.value);
@@ -177,29 +185,33 @@ function accentRow(app: App): Row {
     if (hex) set(hex);
   };
   text.addEventListener('change', typed);
-  text.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') typed(); if (e.key === 'Escape') { text.value = app.prefs.accent; note.textContent = ''; } });
-  const swatches = h('div', { class: 'swatches', role: 'group', 'aria-label': 'Suggested accents' }, ...SWATCHES.map((c) => h('button', { type: 'button', class: 'swatch', style: `background:${c}`, title: c, 'aria-label': `Accent ${c}`, onclick: () => set(c) })));
-  const reset = h('button', { type: 'button', onclick: () => set(DEFAULT_PREFS.accent) }, 'Reset');
+  text.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') typed(); if (e.key === 'Escape') { text.value = app.prefs[key]; note.textContent = ''; } });
+  const list = h('div', { class: 'swatches', role: 'group', 'aria-label': `Suggested ${key}s` }, ...swatches.map((c) => h('button', { type: 'button', class: 'swatch', style: `background:${c}`, title: c, 'aria-label': `${what} ${c}`, onclick: () => set(c) })));
+  const reset = h('button', { type: 'button', title: `Back to ${DEFAULT_PREFS[key]}`, onclick: () => (key === 'accent' ? set(DEFAULT_PREFS.accent) : app.setPrefs({ background: DEFAULT_PREFS.background })) }, 'Reset');
+  const back = h('button', { type: 'button', title: 'The color there was when this window opened', onclick: () => { if (key === 'accent') set(first); else app.setPrefs({ background: first, theme: firstTheme }); /* It turns itself off: the window keeps the keyboard. */ reset.focus(); } }, 'Undo');
   const rgb = h('span', { class: 'hint mono' });
-  const sample = h('div', { class: 'accent-sample', 'aria-hidden': 'true' },
-    h('button', { type: 'button', class: 'primary', tabindex: '-1' }, 'Primary'),
-    h('span', { class: 'sample-check' }, h('input', { type: 'checkbox', checked: true, tabindex: '-1' }), 'Checked'),
-    h('span', { class: 'sample-tab' }, 'Active tab'),
-    h('span', { class: 'sample-focus' }, 'Focus'));
   const el = h('div', { class: 'setting-row accent-row' },
-    h('div', { class: 'field wide' }, h('span', { class: 'field-label' }, meta.label), picker, text, reset),
-    swatches, sample, h('p', { class: 'setting-desc' }, meta.description, ' ', rgb), note);
+    h('div', { class: 'field wide' }, h('span', { class: 'field-label' }, meta.label), picker, text, reset, back),
+    list, ...more, h('p', { class: 'setting-desc' }, meta.description, ' ', rgb), note);
   return {
     el, text: `${meta.label} ${meta.description} ${meta.keywords}`,
     sync: () => {
-      const v = app.prefs.accent;
+      const v = app.prefs[key];
       if (picker.value !== v) picker.value = v;
       if (document.activeElement !== text) text.value = v;
+      back.disabled = v === first && (key === 'accent' || app.prefs.theme === firstTheme);
       const [r, g, b] = [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 16));
       rgb.textContent = `RGB ${r}, ${g}, ${b}`;
     },
   };
 }
+
+/** How the accent looks where it is used. */
+const accentSample = (): HTMLElement => h('div', { class: 'accent-sample', 'aria-hidden': 'true' },
+  h('button', { type: 'button', class: 'primary', tabindex: '-1' }, 'Primary'),
+  h('span', { class: 'sample-check' }, h('input', { type: 'checkbox', checked: true, tabindex: '-1' }), 'Checked'),
+  h('span', { class: 'sample-tab' }, 'Active tab'),
+  h('span', { class: 'sample-focus' }, 'Focus'));
 
 function capabilityRow(title: string, groups: Probe['group'][]): Row {
   const table = h('table', { class: 'capabilities' }, h('tr', {}, h('td', { colspan: '3', class: 'hint' }, 'Measuring…')));

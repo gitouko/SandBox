@@ -20,11 +20,11 @@
 import type { App } from '../app.ts';
 import { COMPONENTS, PITCH_SHIFT_ID, TYPE_LABELS, type Component, type ComponentType, type Preset } from '../core/components.ts';
 import { createEffect, isEffectKind } from '../core/effects.ts';
-import { isAudioEffectKind } from '../core/audioEffects.ts';
+import { TRACK_AUDIO_FX, isAudioEffectKind } from '../core/audioEffects.ts';
 import { GENERATOR_INFO, isGeneratorKind, type GeneratorKind } from '../core/generators.ts';
 import { defaultPanState, placement } from '../core/pancrop.ts';
 import { createTransition, isTransitionKind } from '../core/transitions.ts';
-import type { TextStyle } from '../core/model.ts';
+import type { TextStyle, Track } from '../core/model.ts';
 import { Compositor, type LayerInput } from '../render/compositor.ts';
 import { rasterizeText, textKey } from '../render/text.ts';
 import { generatedUniforms } from '../engine/frame.ts';
@@ -66,6 +66,8 @@ export class Organizer {
   onOpenEvent: ((id: string, tab?: string) => void) | null = null;
   /** Opens an audio event's Audio Event FX. */
   onOpenAudioFx: ((eventId: string) => void) | null = null;
+  /** Opens a track's FX chain (0.3.4). */
+  onTrackFx: ((trackId: string) => void) | null = null;
   /** Opens a track's custom compositor (0.2.4). */
   onCompositor: ((trackId: string) => void) | null = null;
 
@@ -103,8 +105,12 @@ export class Organizer {
       this.foot,
     );
     let shown = app.prefs.showEffectDescriptions;
+    let track: string | null | undefined;
     this.desc.hidden = !shown;
     app.subscribe(() => {
+      // The track Apply to Track means follows the active one.
+      const now = this.type === 'audio-fx' ? this.audioTrack()?.id ?? null : undefined;
+      if (now !== track) { track = now; this.renderFoot(this.components().find((x) => x.id === this.chosen && this.visible().includes(x))); }
       if (app.prefs.showEffectDescriptions === shown) return;
       shown = app.prefs.showEffectDescriptions;
       this.desc.hidden = !shown;
@@ -224,7 +230,17 @@ export class Organizer {
     const label = this.app.prefs.showEffectDescriptions
       ? h('span', { class: 'org-foot-name wrap' }, h('b', {}, p.name), h('span', { class: 'hint' }, ` · ${HINTS[this.type]}`))
       : h('span', { class: 'org-foot-name', title: `${c.name}: ${p.name}` }, h('b', {}, c.name), h('span', { class: 'hint' }, ` · ${p.name}`));
-    this.foot.replaceChildren(label, apply);
+    // Audio effects go on events (each its own) or on a whole track: two buttons, so neither is ever guessed.
+    const track = c.type === 'audio-fx' && isAudioEffectKind(c.id) && TRACK_AUDIO_FX.includes(c.id) ? this.audioTrack() : undefined;
+    const toTrack = track === undefined ? null : h('button', { type: 'button', class: 'org-apply-track', disabled: !track, title: track ? `Add ${c.name}: ${p.name} to the Track FX of ${track.name || 'this audio track'}: it changes everything on the track` : 'Choose an audio track first (tap or click its header)' }, icon('fx', 12), 'Apply to Track');
+    toTrack?.addEventListener('click', (e) => { if (e.detail > 1 || !track || !isAudioEffectKind(c.id)) return; if (this.app.addTrackAudioEffect(c.id, track.id, structuredClone(p.params))) this.onTrackFx?.(track.id); });
+    this.foot.replaceChildren(label, ...(toTrack ? [toTrack] : []), apply);
+  }
+
+  /** The audio track effects go to: the active one, or the only one there is; null when there is a choice to make. */
+  private audioTrack(): Track | null {
+    const audio = this.app.project.tracks.filter((t) => t.type === 'audio');
+    return audio.find((t) => t.id === this.app.activeTrack) ?? (audio.length === 1 ? audio[0] : null);
   }
 
   private renderPresets(): void {
@@ -251,7 +267,7 @@ export class Organizer {
       tile.addEventListener('dblclick', () => this.apply(c, p));
       tile.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); this.apply(c, p); } });
       tile.addEventListener('dragstart', (e) => this.drag(e, c, i));
-      requestAnimationFrame(() => drawPreview(canvas, c, p));
+      whenSeen(canvas, () => drawPreview(canvas, c, p));
       return tile;
     }), ...users.map((u) => {
       // User presets (0.2.2): after the factory ones, marked, dragged by their stable id.
@@ -269,7 +285,7 @@ export class Organizer {
           { label: 'Delete', run: () => { if (confirm(`Delete the user preset "${u.name}"? Effects that already use its values keep them.`)) deleteUserPreset(u.id); } },
         ], tile);
       });
-      requestAnimationFrame(() => drawPreview(canvas, c, p, `${c.id}#u:${u.id}:${JSON.stringify(u.params)}`));
+      whenSeen(canvas, () => drawPreview(canvas, c, p, `${c.id}#u:${u.id}:${JSON.stringify(u.params)}`));
       return tile;
     }));
     this.desc.replaceChildren(h('div', { class: 'org-desc-name' }, c.name, h('span', { class: 'hint' }, ` · ${c.category}`)), h('div', {}, c.description));
@@ -352,6 +368,25 @@ function layerOf(key: string, src: OffscreenCanvas): LayerInput {
   return { key, version: 'v', source: () => src, srcSize: size, orientation: 0, placement: placement(defaultPanState(size, FRAME), size, FRAME, true), pre: [], effects: [], opacity: 1, mode: 'over', weight: 1 };
 }
 
+/**
+ * Draws a tile when it is first on screen (0.3.4). The browsers behind other tabs drew theirs while the
+ * editor was starting: a second graphics context and its programs, for pictures nobody was looking at.
+ */
+const waiting = new WeakMap<Element, () => void>();
+let seen: IntersectionObserver | null = null;
+function whenSeen(canvas: HTMLCanvasElement, draw: () => void): void {
+  waiting.set(canvas, draw);
+  seen ??= new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      seen!.unobserve(e.target);
+      waiting.get(e.target)?.();
+      waiting.delete(e.target);
+    }
+  });
+  seen.observe(canvas);
+}
+
 /** Renders a preset's preview with the real compositor (cached), and draws it into `canvas`. */
 function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset, cacheKey?: string): void {
   const g = canvas.getContext('2d')!;
@@ -386,7 +421,7 @@ function drawPreview(canvas: HTMLCanvasElement, c: Component, p: Preset, cacheKe
     if (previewer === undefined) {
       try { previewer = new Compositor(new OffscreenCanvas(THUMB[0], THUMB[1])); } catch { previewer = null; }
     }
-    if (!previewer) return;
+    if (!previewer || previewer.failure) return;
     const [a, b] = samplePictures();
     const scale = THUMB[0] / FRAME[0];
     let tracks;

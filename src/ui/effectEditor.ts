@@ -374,7 +374,7 @@ export class EffectEditor {
     const dpr = window.devicePixelRatio || 1;
     const w = Math.max(120, c.clientWidth || 320);
     const hh = 120;
-    const key = `${w}|${dpr}|${JSON.stringify(q)}|${this.app.project.settings.sampleRate}`;
+    const key = `${w}|${dpr}|${JSON.stringify(q)}|${this.app.project.settings.sampleRate}|${theme.ink}|${theme.s.input}`;
     if (key === this.graphKey) return;
     this.graphKey = key;
     c.width = Math.round(w * dpr);
@@ -386,11 +386,11 @@ export class EffectEditor {
     const x = (hz: number) => (Math.log10(hz / 20) / 3) * w;
     const y = (db: number) => ((top - Math.max(bottom, Math.min(top, db))) / (top - bottom)) * hh;
     g.font = '10px sans-serif';
-    g.fillStyle = g.strokeStyle = 'rgba(160, 168, 178, 0.35)';
+    g.fillStyle = g.strokeStyle = theme.veil(0.22);
     g.lineWidth = 1;
     for (const hz of [50, 100, 200, 500, 1000, 2000, 5000, 10000]) { const px = Math.round(x(hz)) + 0.5; g.beginPath(); g.moveTo(px, 0); g.lineTo(px, hh); g.stroke(); }
     for (const db of [12, 0, -12, -24, -36, -48]) { const py = Math.round(y(db)) + 0.5; g.beginPath(); g.moveTo(0, py); g.lineTo(w, py); g.stroke(); }
-    g.fillStyle = 'rgba(200, 206, 214, 0.75)';
+    g.fillStyle = theme.s.dim;
     for (const [hz, t] of [[100, '100'], [1000, '1 k'], [10000, '10 k']] as const) g.fillText(t, x(hz) + 3, hh - 3);
     for (const db of [0, -24, -48]) g.fillText(`${db}`, 2, y(db) - 2);
     g.strokeStyle = theme.ink;
@@ -531,7 +531,7 @@ export class GeneratorEditor {
     if (on) {
       this.edit('Animate generator', (src) => {
         let anim = src.anim;
-        for (const d of GENERATOR_INFO[src.generator].params) if (animatable(d)) anim = animateParam(src.params, anim, d.id, e.offset);
+        for (const d of GENERATOR_INFO[src.generator].params) if (animatable(d)) anim = animateParam(src.params, anim, d.id, e.offset, d);
         return { ...src, anim };
       }, true);
       return;

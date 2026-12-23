@@ -25,7 +25,7 @@
  * time while the timeline stays at another (as in VEGAS).
  */
 
-import { theme } from './theme.ts';
+import { onAppearance, theme, touchDensity } from './theme.ts';
 import type { App } from '../app.ts';
 import type { VideoEvent } from '../core/model.ts';
 import { animTime, eventEnd } from '../core/model.ts';
@@ -33,6 +33,7 @@ import { INTERPS, INTERP_LABELS, clampKeyShift, keyBefore, removeKeys, setInterp
 import { floorToFrame, formatTimecode, frameAt, frameStart, framesToTicks, isExactRate, longestFrame, nominalFrameTicks, parseTimecode, snapToFrame, ticksToFrames, type Ticks } from '../core/time.ts';
 import { store } from '../persist/store.ts';
 import { checkControl, h, icon, iconButton, numberControl, type NumberControl } from './dom.ts';
+import { Held, enableFingers, reach } from './fingers.ts';
 import { showMenu, type MenuItem } from './menu.ts';
 
 /** One set of keys with its own timing. */
@@ -100,9 +101,10 @@ interface Visible {
 const RULER = 18;
 const SCROLL = 8;
 const KEY_PX = 5;
-const ROW_GROUP = 22;
-const ROW_CURVE = 38;
-const ROW_SMALL = 22;
+/** Row heights: taller with touch-sized controls (0.3.4). */
+const rowGroup = () => (touchDensity() ? 32 : 22);
+const rowCurve = () => (touchDensity() ? 44 : 38);
+const rowSmall = () => (touchDensity() ? 32 : 22);
 
 interface Prefs { sync: boolean }
 let prefs: Prefs = { sync: true };
@@ -118,7 +120,8 @@ const expanded = new Set<string>();
 type Sel = Map<string, Set<Ticks>>;
 
 type Gesture =
-  | { kind: 'keys'; pointerId: number; x0: number; sel: Sel; e0: VideoEvent; delta: Ticks; moved: boolean }
+  | { kind: 'keys'; pointerId: number; x0: number; sel: Sel; e0: VideoEvent; delta: Ticks; moved: boolean; unpick?: [KeyTrack, Ticks][] }
+  | { kind: 'band'; pointerId: number; x0: number; y0: number; x1: number; y1: number; before: Sel }
   | { kind: 'scrub'; pointerId: number }
   | { kind: 'scroll'; pointerId: number; x0: number; v0: number };
 
@@ -149,11 +152,17 @@ export class KeyframeView {
   private gesture: Gesture | null = null;
   /** Timeline time of the view's own cursor while sync is off. */
   private localTime: Ticks | null = null;
+  /** For fingers: what Ctrl and a dragged box do with a mouse. */
+  private readonly held = new Held('Keyframe selection', [{ id: 'select', label: 'Select', title: 'taps add keyframes to the selection or take them out, and a drag selects all it covers' }]);
   private drawQueued = false;
   private destroyed = false;
+  private offLook: () => void = () => {};
   private resize: ResizeObserver;
   /** Asks the owner to refresh (the cursor moved without the timeline moving). */
   onCursor: (() => void) | null = null;
+
+  /** The project's frame, which angled settings are worked out in. */
+  get size(): [number, number] { return [this.app.project.settings.width, this.app.project.settings.height]; }
 
   constructor(app: App, event: () => VideoEvent | null, edit: (label: string, fn: (e: VideoEvent) => VideoEvent, final: boolean) => void, cancel: () => void) {
     this.app = app;
@@ -193,11 +202,14 @@ export class KeyframeView {
       iconButton('zoomIn', 'Zoom in', () => this.zoomBy(1 / 1.6)),
       this.syncCheck.el,
     );
+    tools.insertBefore(this.held.el, this.timeField.el);
     this.el = h('div', { class: 'keyframes' }, tools, h('div', { class: 'key-body' }, h('div', { class: 'key-left' }, h('div', { class: 'key-head' }, 'Value'), this.labels), this.canvas));
     this.labels.addEventListener('scroll', () => this.requestDraw());
     this.attach();
     this.resize = new ResizeObserver(() => this.requestDraw());
     this.resize.observe(this.canvas);
+    let dense = touchDensity();
+    this.offLook = onAppearance(() => { if (dense !== touchDensity()) { dense = touchDensity(); this.layout(); this.buildLabels(); } this.sync(); });
   }
 
   get busy(): boolean {
@@ -212,6 +224,7 @@ export class KeyframeView {
   destroy(): void {
     this.cancelGesture(true);
     this.destroyed = true;
+    this.offLook();
     this.resize.disconnect();
   }
 
@@ -234,7 +247,7 @@ export class KeyframeView {
     let y = 0;
     const walk = (rows: Row[], depth: number, parent: Visible | null) => {
       for (const row of rows) {
-        const hgt = row.children?.length && !row.curve ? ROW_GROUP : row.curve && !row.curve.discrete ? ROW_CURVE : ROW_SMALL;
+        const hgt = row.children?.length && !row.curve ? rowGroup() : row.curve && !row.curve.discrete ? rowCurve() : rowSmall();
         const v: Visible = { row, depth, y, h: hgt, tracks: this.tracksOf(row), parent };
         out.push(v);
         y += hgt;
@@ -445,7 +458,7 @@ export class KeyframeView {
     const row = this.rowAt(y);
     if (!row || !row.tracks.length) return null;
     let best: { time: Ticks; tracks: KeyTrack[] } | null = null;
-    let bestD = KEY_PX + 3;
+    let bestD = reach(KEY_PX + 3);
     for (const [time, tracks] of this.markers(row, e)) {
       const d = Math.abs(this.xOf(time - e.offset) - x);
       if (d <= bestD) { bestD = d; best = { time, tracks }; }
@@ -679,7 +692,8 @@ export class KeyframeView {
     const at = this.at(e);
     this.deleteBtn.disabled = !this.selectedCount() && !this.focusTracks().some((t) => this.keysOf(t, e).some((k) => k.time === at));
     const tc = formatTimecode(this.time() - e.start, this.app.project.settings.rate);
-    this.status.textContent = `${prefs.sync ? '' : 'Own cursor · '}${tc}${this.selectedCount() > 1 ? ` · ${this.selectedCount()} selected` : ''}`;
+    // (How many are selected is in the time field: a longer line here wrapped the tools and moved the rows under the finger.)
+    this.status.textContent = `${prefs.sync ? '' : 'Own cursor · '}${tc}`;
     this.syncCheck.set(prefs.sync);
     for (const v of this.visible) {
       const r = this.labelRows.get(v.row.id);
@@ -709,7 +723,7 @@ export class KeyframeView {
     }
     const g = this.g;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.fillStyle = '#1e2124';
+    g.fillStyle = theme.s.input;
     g.fillRect(0, 0, w, hgt);
     const ft = nominalFrameTicks(this.app.project.settings.rate);
     const pxPerFrame = (ft / this.span) * w;
@@ -720,16 +734,16 @@ export class KeyframeView {
     g.clip();
     // Frame cells when zoomed in far enough to tell frames apart.
     if (pxPerFrame >= 6) {
-      g.fillStyle = 'rgba(229,231,234,0.035)';
+      g.fillStyle = theme.veil(0.035);
       for (let f = Math.floor(this.v0 / ft); f * ft < this.v0 + this.span; f += 2) g.fillRect(this.xOf(f * ft), RULER, pxPerFrame, hgt);
     }
     const at = this.at(e);
     for (const v of this.visible) {
       const y = RULER + v.y - scrollY;
       if (y > hgt || y + v.h < RULER) continue;
-      g.fillStyle = v.depth === 0 ? '#24272b' : v.row.id === this.focusRow ? '#23282f' : '#1e2124';
+      g.fillStyle = v.depth === 0 ? theme.s.panel : v.row.id === this.focusRow ? theme.s.focusRow : theme.s.input;
       g.fillRect(0, y, w, v.h);
-      g.fillStyle = '#2c3036';
+      g.fillStyle = theme.s.rule;
       g.fillRect(0, y + v.h - 1, w, 1);
       if (v.row.curve) this.drawCurve(e, v, y);
       if (v.tracks.length && (v.row.track || !v.row.curve)) this.drawKeys(e, v, y, at);
@@ -737,16 +751,24 @@ export class KeyframeView {
     }
     g.restore();
     this.drawRuler(w);
+    if (this.gesture?.kind === 'band') {
+      const b = this.gesture;
+      g.fillStyle = theme.tint(0.12);
+      g.strokeStyle = theme.ink;
+      g.lineWidth = 1;
+      g.fillRect(Math.min(b.x0, b.x1), Math.min(b.y0, b.y1), Math.abs(b.x1 - b.x0), Math.abs(b.y1 - b.y0));
+      g.strokeRect(Math.min(b.x0, b.x1) + 0.5, Math.min(b.y0, b.y1) + 0.5, Math.abs(b.x1 - b.x0), Math.abs(b.y1 - b.y0));
+    }
     // Cursor
     const cx = this.cursorX(e);
     if (cx !== null) {
-      g.fillStyle = prefs.sync ? '#e5e7ea' : '#d9ad66';
+      g.fillStyle = prefs.sync ? theme.s.text : theme.s.warn;
       g.fillRect(Math.round(cx), RULER - 6, 1, hgt - SCROLL - RULER + 6);
     }
     // Scroll bar: the visible part of the event.
-    g.fillStyle = '#191b1e';
+    g.fillStyle = theme.s.bg;
     g.fillRect(0, hgt - SCROLL, w, SCROLL);
-    g.fillStyle = this.span < e.length ? '#4b525c' : '#2f343a';
+    g.fillStyle = this.span < e.length ? theme.s.scrollHover : theme.s.thumbOff;
     g.fillRect((this.v0 / e.length) * w, hgt - SCROLL + 2, Math.max(8, (this.span / e.length) * w), SCROLL - 4);
   }
 
@@ -754,14 +776,14 @@ export class KeyframeView {
   private drawKeys(e: VideoEvent, v: Visible, y: number, at: Ticks): void {
     const g = this.g;
     const w = this.canvas.clientWidth;
-    const mid = y + Math.min(v.h, ROW_GROUP) / 2;
+    const mid = y + Math.min(v.h, rowGroup()) / 2;
     if (v.tracks.length === 1) {
       const keys = this.keysOf(v.tracks[0], e);
       for (let i = 0; i + 1 < keys.length; i++) {
         const x0 = this.xOf(keys[i].time - e.offset);
         const x1 = this.xOf(keys[i + 1].time - e.offset);
         if (x1 < 0 || x0 > w) continue;
-        g.fillStyle = keys[i].interp === 'hold' ? 'rgba(217,173,102,0.2)' : theme.tint(0.16);
+        g.fillStyle = keys[i].interp === 'hold' ? theme.warnTint(0.2) : theme.tint(0.16);
         g.fillRect(Math.max(0, x0), mid - 2, Math.min(w, x1) - Math.max(0, x0), 4);
       }
     }
@@ -774,10 +796,10 @@ export class KeyframeView {
       g.beginPath();
       if (hold) g.rect(x - KEY_PX + 1, mid - KEY_PX + 1, 2 * KEY_PX - 2, 2 * KEY_PX - 2);
       else { g.moveTo(x, mid - KEY_PX); g.lineTo(x + KEY_PX, mid); g.lineTo(x, mid + KEY_PX); g.lineTo(x - KEY_PX, mid); g.closePath(); }
-      g.fillStyle = sel ? '#e5e7ea' : hold ? '#d9ad66' : all ? theme.ink : theme.muted;
+      g.fillStyle = sel ? theme.s.text : hold ? theme.s.warn : all ? theme.ink : theme.muted;
       g.fill();
       g.lineWidth = 1;
-      g.strokeStyle = time === at ? '#e5e7ea' : '#101214';
+      g.strokeStyle = time === at ? theme.s.text : theme.s.knobLine;
       g.stroke();
     }
   }
@@ -790,7 +812,7 @@ export class KeyframeView {
     for (const [time, tracks] of this.markers(v.parent!, e)) {
       const x = this.xOf(time - e.offset);
       if (x < -4 || x > this.canvas.clientWidth + 4) continue;
-      g.fillStyle = tracks.some((t) => this.isSelected(t, time)) ? '#e5e7ea' : theme.ink;
+      g.fillStyle = tracks.some((t) => this.isSelected(t, time)) ? theme.s.text : theme.ink;
       g.fillRect(x - 2.5, yOf(curve.at(e, time)) - 2.5, 5, 5);
     }
   }
@@ -848,7 +870,7 @@ export class KeyframeView {
     const s = curve.scale ?? 1;
     const label = (val: number) => `${(val * s).toFixed(curve.digits ?? 2)}${curve.unit ? ` ${curve.unit}` : ''}`;
     g.font = '9px ui-monospace, Consolas, monospace';
-    g.fillStyle = '#6f7782';
+    g.fillStyle = theme.s.faint;
     g.fillText(label(hi), 3, y + 11);
     g.fillText(label(lo), 3, y + v.h - 4);
   }
@@ -857,9 +879,9 @@ export class KeyframeView {
     const g = this.g;
     const rate = this.app.project.settings.rate;
     const ft = nominalFrameTicks(rate);
-    g.fillStyle = '#24272b';
+    g.fillStyle = theme.s.panel;
     g.fillRect(0, 0, w, RULER);
-    g.fillStyle = '#383d44';
+    g.fillStyle = theme.s.line;
     g.fillRect(0, RULER - 1, w, 1);
     const pxPerFrame = (ft / this.span) * w;
     const steps = [1, 2, 5, 10, 15, 30, 60, 150, 300, 600, 1800, 3600, 18000];
@@ -867,7 +889,7 @@ export class KeyframeView {
     const major = steps.map((s) => (s >= 15 ? Math.max(1, Math.round((s / 30) * fps)) : s)).find((s) => s * pxPerFrame >= 70) ?? 36000;
     const minor = major >= 5 ? major / 5 : 1;
     g.font = '10px ui-monospace, Consolas, monospace';
-    g.fillStyle = '#9aa1ab';
+    g.fillStyle = theme.s.dim;
     const f0 = Math.floor(this.v0 / ft / minor) * minor;
     for (let f = f0; ; f += minor) {
       const x = this.xOf(framesToTicks(f, rate));
@@ -918,6 +940,19 @@ export class KeyframeView {
       }
     }, { passive: false });
     c.addEventListener('contextmenu', (ev) => this.contextMenu(ev));
+    enableFingers(c, {
+      zoom: (k, [x]) => this.zoomBy(1 / k, x),
+      pan: (dx, dy) => {
+        const e = this.event();
+        if (!e) return;
+        this.v0 -= (dx / Math.max(1, c.clientWidth)) * this.span;
+        this.fitted = false;
+        this.clampView(e);
+        this.labels.scrollTop -= dy;
+        this.requestDraw();
+      },
+      cancel: () => { this.cancelGesture(false); },
+    });
     c.addEventListener('keydown', (ev) => this.key(ev));
   }
 
@@ -939,19 +974,26 @@ export class KeyframeView {
     if (hit) {
       const entries = hit.tracks.map((t) => [t, hit.time] as [KeyTrack, Ticks]);
       const isSel = hit.tracks.every((t) => this.isSelected(t, hit.time));
+      // With the Select button a selected one may be dragged too: it is only taken out when it was not.
+      const unpick = isSel && this.held.has('select') ? entries : undefined;
       if (ev.shiftKey && this.selectedCount()) {
         const times = [...this.selected.values()].flatMap((s) => [...s]);
         const lo = Math.min(...times, hit.time);
         const hi = Math.max(...times, hit.time);
         this.select(hit.row.tracks.flatMap((t) => this.keysOf(t, e).filter((k) => k.time >= lo && k.time <= hi && this.inEvent(e, k.time)).map((k) => [t, k.time] as [KeyTrack, Ticks])));
-      } else if (ev.ctrlKey || ev.metaKey) {
+      } else if (this.held.has('select', ev, 'ctrl') && !unpick) {
         if (isSel) { for (const [t, time] of entries) this.selected.get(t.id)?.delete(time); this.sync(); }
         else this.select(entries, true);
       } else if (!isSel) this.select(entries);
       if (!hit.tracks.every((t) => this.isSelected(t, hit.time)) || this.app.history.inTransaction) return;
-      this.gesture = { kind: 'keys', pointerId: ev.pointerId, x0: x, sel: new Map([...this.selected].map(([id, s]) => [id, new Set(s)])), e0: e, delta: 0, moved: false };
+      this.gesture = { kind: 'keys', pointerId: ev.pointerId, x0: x, sel: new Map([...this.selected].map(([id, s]) => [id, new Set(s)])), e0: e, delta: 0, moved: false, ...(unpick ? { unpick } : {}) };
       this.canvas.setPointerCapture(ev.pointerId);
       this.setCursor(e.start + hit.time - e.offset);
+      return;
+    }
+    if (this.held.has('select') && y >= RULER) {
+      this.gesture = { kind: 'band', pointerId: ev.pointerId, x0: x, y0: y, x1: x, y1: y, before: new Map([...this.selected].map(([id, s]) => [id, new Set(s)])) };
+      this.canvas.setPointerCapture(ev.pointerId);
       return;
     }
     if (!(ev.ctrlKey || ev.metaKey || ev.shiftKey)) { this.selected = new Map(); this.sync(); }
@@ -969,6 +1011,15 @@ export class KeyframeView {
       return;
     }
     if (gs.pointerId !== ev.pointerId || !e) return;
+    if (gs.kind === 'band') {
+      gs.x1 = x;
+      gs.y1 = y;
+      const [lo, hi] = [Math.min(gs.x0, x), Math.max(gs.x0, x)];
+      const [top, bottom] = [Math.min(gs.y0, y) - RULER + this.labels.scrollTop, Math.max(gs.y0, y) - RULER + this.labels.scrollTop];
+      this.selected = new Map([...gs.before].map(([id, s]) => [id, new Set(s)]));
+      this.select(this.visible.filter((v) => v.y + v.h > top && v.y < bottom).flatMap((v) => v.tracks.flatMap((t) => this.keysOf(t, e).filter((k) => { const kx = this.xOf(k.time - e.offset); return this.inEvent(e, k.time) && kx >= lo && kx <= hi; }).map((k) => [t, k.time] as [KeyTrack, Ticks]))), true);
+      return;
+    }
     if (gs.kind === 'scrub') { this.setCursor(e.start + Math.round(this.localAt(x))); return; }
     if (gs.kind === 'scroll') {
       this.v0 = gs.v0 + ((x - gs.x0) / Math.max(1, this.canvas.clientWidth)) * e.length;
@@ -998,6 +1049,8 @@ export class KeyframeView {
     this.gesture = null;
     if (!gs) return false;
     if (this.canvas.hasPointerCapture(gs.pointerId)) this.canvas.releasePointerCapture(gs.pointerId);
+    if (gs.kind === 'keys' && gs.unpick && !gs.moved && commit) for (const [t, time] of gs.unpick) this.selected.get(t.id)?.delete(time);
+    if (gs.kind === 'band' && !commit) this.selected = gs.before;
     if (gs.kind === 'keys' && gs.moved) {
       const sel = gs.sel;
       const delta = gs.delta;

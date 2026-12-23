@@ -171,7 +171,8 @@ test('effects the user added after the native ones stay after them; unmatched pl
   assert.equal(recoverableCount(kept.project), recoverableCount(replaced), 'the skipped record is still recoverable later');
 });
 
-test('audio records become Audio Event FX; Pitch Shift stays a record on tracks', () => {
+const VIBRATO = 'D6802BA0-A056-11D0-AEBC-00A0C9053912';
+test('audio records become Audio Event FX, and Track FX where a track can run them: Pitch Shift since 0.3.4, never Vibrato', () => {
   let p = addAsset(createProject(), asset('a', 'audio', 5, { video: undefined }));
   p = insertMedia(p, 'a', 0).project;
   const settings = (words: number[]) => { const b = new Uint8Array(16 + 4 * words.length); const dv = new DataView(b.buffer); words.forEach((w, i) => dv.setInt32(16 + 4 * i, w, true)); return btoa(String.fromCharCode(...b)); };
@@ -179,7 +180,7 @@ test('audio records become Audio Event FX; Pitch Shift stays a record on tracks'
   p = {
     ...p, tracks: p.tracks.map((t) => (t.type !== 'audio' ? t : {
       ...t,
-      native: { records: [rec('ED1B4100-93BE-11D0-AEBC-00A0C9053912', 0, [3, 0, 2, 0, 0])] },
+      native: { records: [rec('ED1B4100-93BE-11D0-AEBC-00A0C9053912', 0, [3, 0, 2, 0, 0]), rec(VIBRATO, 1, [0, 100, 5000, 0, 2, 0, 0, 1000, 0])] },
       events: t.events.map((e) => ({ ...e, native: { id: '2', records: [rec('ED1B4100-93BE-11D0-AEBC-00A0C9053912', 0, [3, 0, 2, 0, 0]), rec('00000002-0F56-11D2-9887-00A0C969725B', 1, [500, 500, 0, 500])] } })),
     })),
   };
@@ -188,8 +189,10 @@ test('audio records become Audio Event FX; Pitch Shift stays a record on tracks'
   const e = track.events[0] as AudioEvent;
   // 0.2.7: records become the corrected ExpressFX Distortion, as a new import makes them.
   assert.deepEqual(e.effects?.map((f) => f.kind), ['pitch-shift-2', 'express-distortion-2']);
-  assert.equal(track.audioEffects, undefined, 'no Pitch Shift on a track');
-  assert.ok(!track.native!.records![0].mapped);
+  assert.deepEqual(track.audioEffects?.map((f) => [f.kind, (f.params as { semitones: number }).semitones]), [['pitch-shift-2', 3]]);
+  assert.equal(track.native!.records![0].mapped, track.audioEffects![0].id);
+  assert.ok(!track.native!.records![1].mapped);
+  assert.equal(reevaluateNative(r.project).added.size, 0, 'once');
 });
 
 test('the JSON report leaves folders out unless asked', () => {

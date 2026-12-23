@@ -36,7 +36,7 @@ review.
 | `settings.md` | Settings and configurations | Reach of settings, the eight groups, accent and control size, layouts, setups and defaults, profiles, backup and restore, resets, per-address storage. |
 | `devices.md` | Devices and browsers | Measured capabilities, the support table (tested / not tested yet / cannot run), files and downloads per device, touch gestures, mobile limits, moving between devices. |
 | `troubleshooting.md` | Troubleshooting | Failed or slow start, unsupported browser, running from source, missing or undecodable media, sync, failed renders, lost graphics, storage, versions, updating safely, maintenance, privacy, reporting. |
-| `history.md` | History | One line or two per release from 0.1 to 0.3.3, linking the roadmap and status. |
+| `history.md` | History | One line or two per release from 0.1 to 0.3.4, linking the roadmap and status. |
 
 ## Coverage: features → where they are explained
 
@@ -46,9 +46,13 @@ review.
 | Media import, entries, Replace, relink, loop | media | Ctrl+I, Project Media menus, File › Locate Missing Media | Picking a file is not decoding it |
 | VEGAS import, reports, policy, Re-evaluate, recursion | vegas-projects | File › Import VEGAS Project, File › Native Compatibility Report | Measured on VEGAS 8.0, Pro 11.1 and 12.0 only; some legacy and third-party effects |
 | Editing (tracks, events, snapping, ripple, takes, markers) | timeline (Reference: shortcuts) | Timeline, Edit/Insert/Options menus | Grouping, Ignore Event Grouping |
-| Video FX, Pan/Crop, masks, motion, compositing, generators, transitions | video-effects (Reference: components) | Side pane tabs, Event FX window, track menus | Handles mouse-sized on touch (devices) |
+| Video FX, Pan/Crop, masks, motion, compositing, generators, transitions | video-effects (Reference: components) | Side pane tabs, Event FX window, track menus | What changes no picture has no keyframes (video-effects) |
 | Audio events, tracks, envelopes, Master Bus, monitoring | audio (Reference: components) | Event and track menus, Master Bus panel | Stereo only, no busses, no MP3 render |
 | Preview, Render As, formats, snapshots | preview-and-render (Reference: browser) | Preview toolbar, Ctrl+M | Format availability per browser; MP3/WMV/AVI unavailable |
+| Themes, background and accent color | settings | Ctrl+, › Appearance | Only the editor changes, never a picture |
+| Event switches, heal, gaps, attributes, sync | timeline | An event's menu, Event Properties | Heal only joins pieces that still fit |
+| Subclips | media | Project Media, Subclip and Media in an event's menu | An event of a subclip is never longer than it, but with Loop; past a shorter file it is black and silent |
+| Stretch methods, formants | audio | Stretch Method, Event Properties | Not élastique: VEGAS's stretch sounds different |
 | Settings, layouts, profiles, backup | settings | Ctrl+, | Settings are per browser and per address |
 | Browsers, devices, touch | devices (Reference: browser) | Help › Reference › This browser | Untested combinations named as such; phones not recommended for full editing |
 | Event Pitch without a keyboard | audio, devices | Timeline toolbar › Pitch, Edit › Event Pitch… | The event's own pitch, not an effect |

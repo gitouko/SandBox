@@ -20,7 +20,7 @@
 import type { Project } from '../core/model.ts';
 import { projectEnd } from '../core/model.ts';
 import { TICKS_PER_SECOND, floorToFrame, frameAt, sampleTicks, type Ticks } from '../core/time.ts';
-import { mixInto, neededAudio, newMeter, prepareRange } from '../audio/mixer.ts';
+import { mixInto, neededAudio, newMeter, prepareRange, warmSegment } from '../audio/mixer.ts';
 import { addClicks, type MetronomeOptions } from '../audio/metronome.ts';
 import { AudioOutput } from '../audio/output.ts';
 import type { PcmCache } from '../audio/pcm.ts';
@@ -28,6 +28,7 @@ import type { PitchCache } from '../audio/pitch.ts';
 import type { EventFxCache } from '../audio/eventFx.ts';
 import type { FrameProvider } from '../media/frames.ts';
 import type { MediaLibrary } from '../media/library.ts';
+import { videoLayers } from '../core/timeline.ts';
 import type { Compositor } from '../render/compositor.ts';
 import { buildFrame, type FetchMode } from './frame.ts';
 
@@ -62,7 +63,9 @@ export interface FrameStats {
 }
 
 const emptyStats = (): FrameStats => ({ requested: 0, rendered: 0, superseded: 0, failed: 0, repeated: 0, skipped: 0, seeks: 0, loops: 0, frame: -1 });
+/** How far ahead sound is mixed: this much, and more (up to the most) where making a part of it takes a device long (0.3.4). */
 const AHEAD_SECONDS = 0.4;
+const MOST_AHEAD_SECONDS = 2;
 const PREFETCH_SECONDS = 3;
 
 export interface PlayerDeps {
@@ -118,6 +121,8 @@ export class Player {
   position: Ticks = 0;
   onTime: ((t: Ticks) => void) | null = null;
   onState: ((playing: boolean) => void) | null = null;
+  /** Playback could not start (0.3.4): why, for the person. */
+  onProblem: ((message: string) => void) | null = null;
   /** Milliseconds the last presented frame took to build and draw. */
   lastRenderMs = 0;
   /** Project frames skipped since playback last started (exact frame indices). */
@@ -261,7 +266,13 @@ export class Player {
 
   private async draw(p: Project, t: Ticks, mode: FetchMode): Promise<boolean> {
     const t0 = performance.now();
-    const built = await buildFrame(p, t, this.deps.library, this.deps.frames, mode);
+    const { frames } = this.deps;
+    if (mode === 'sequential') {
+      frames.expect(new Set(videoLayers(p, t).flatMap((x) => x.layers.map((l) => l.event.id))));
+      frames.beginDraw();
+    }
+    const built = await buildFrame(p, t, this.deps.library, frames, mode);
+    if (mode === 'sequential') frames.endDraw();
     try {
       if (!built.current) return false;
       if (mode === 'exact' && this.playing) return false;
@@ -301,8 +312,9 @@ export class Player {
       await this.begin(generation);
     } catch (e) {
       // A start that failed must not leave the next one waiting for it.
-      if (generation === this.generation) this.starting = false;
-      throw e;
+      if (generation === this.generation) { this.starting = false; this.onState?.(false); }
+      if (!this.onProblem) throw e;
+      this.onProblem((e as Error).message);
     }
   }
 
@@ -322,8 +334,16 @@ export class Player {
     // Known at once, so a Stop during the preparation below returns here, not to an earlier start.
     const start = this.position;
     this.startedAt = start;
-    const out = this.audio();
-    await out.resume();
+    let out = this.audio();
+    // Asked for within the tap or key press that started it: iOS allows sound only there.
+    if (!(await out.resume())) {
+      // A context a phone call or another app took can stay taken: a new one gets the sound back.
+      if (generation !== this.generation) return;
+      this.output = null;
+      void out.close().catch(() => {});
+      out = this.audio();
+      if (!(await out.resume())) throw new Error('The browser did not let the sound start. Press Play once more; if that does not help, reload the page (your work is autosaved).');
+    }
     if (generation !== this.generation) return;
     this.startSample = Math.round(start / tps);
     const loads: Promise<unknown>[] = [];
@@ -337,8 +357,13 @@ export class Player {
     const first = floorToFrame(start, p.settings.rate);
     let firstShown = false;
     const firstDraw = this.present(p, first, 'sequential').then((ok) => { firstShown = ok; }, () => {});
-    await Promise.race([Promise.all([...loads, firstDraw]), new Promise((r) => setTimeout(r, 3000))]);
+    // The first second's Track and Master FX too, a part at a time: made when due, they held up the sound's own start.
+    const effects = Promise.all(loads).then(async () => {
+      for (let state = this.warm(p, 0, TICKS_PER_SECOND, tps); state !== 'done' && this.starting && generation === this.generation; state = this.warm(p, 0, TICKS_PER_SECOND, tps)) await new Promise((r) => setTimeout(r, state === 'waiting' ? 50 : 0));
+    });
+    await Promise.race([Promise.all([effects, firstDraw]), new Promise((r) => setTimeout(r, 3000))]);
     if (generation !== this.generation) return;
+    this.askedAt = 0;
     this.startFrame = out.earliestStartFrame();
     this.scheduledTo = 0;
     // The starting picture is already shown (when it was drawn in time): playback does not draw it twice.
@@ -418,6 +443,20 @@ export class Player {
     await this.play();
   }
 
+  /** When what is needed next was last asked for. */
+  private askedAt = 0;
+  /** The longest a part of the mix took lately, in ms. */
+  private slowest = 0;
+
+  /** Makes one part of what the Track and Master FX need for the next `ticks` from output sample `n` (`warmSegment`). */
+  private warm(p: Project, n: number, ticks: Ticks, tps: number): ReturnType<typeof warmSegment> {
+    const t0 = performance.now();
+    let state: ReturnType<typeof warmSegment> = 'done';
+    for (const [a, b] of this.ahead(n, ticks, tps)) if (state === 'done') state = warmSegment(p, this.deps.pcm, this.deps.pitch, this.deps.fx, a, b, this.deps.trackMeters?.() ?? false);
+    this.slowest = Math.max(this.slowest * 0.98, performance.now() - t0);
+    return state;
+  }
+
   private schedule(): void {
     const out = this.output;
     if (!this.playing || !out) return;
@@ -425,8 +464,14 @@ export class Player {
     const sr = out.sampleRate;
     const tps = sampleTicks(sr);
     const audible = Math.max(0, out.audibleFrame() - this.startFrame);
-    const target = audible + Math.ceil(AHEAD_SECONDS * sr);
-    for (const [a, b] of this.ahead(audible, PREFETCH_SECONDS * TICKS_PER_SECOND, tps)) {
+    const target = audible + Math.ceil(Math.min(MOST_AHEAD_SECONDS, Math.max(AHEAD_SECONDS, 0.2 + this.slowest / 500)) * sr);
+    // Sound whose moment has passed is not mixed any more: catching up on it kept a slow device behind for good.
+    this.scheduledTo = Math.max(this.scheduledTo, Math.floor(audible / BLOCK) * BLOCK);
+    // Asked for a few times a second, not on every turn: three seconds ahead, looking through every event there is the work.
+    const now = performance.now();
+    const ask = now - this.askedAt >= 200;
+    if (ask) this.askedAt = now;
+    for (const [a, b] of ask ? this.ahead(audible, PREFETCH_SECONDS * TICKS_PER_SECOND, tps) : []) {
       for (const n of neededAudio(p, this.deps.pcm, a, b)) void this.deps.pcm.load(n.assetId, n.i0, n.i1);
       const [r0, r1] = prepareRange(p, a, b);
       this.deps.pitch.prepare(p, r0, r1).catch(() => {});
@@ -480,6 +525,7 @@ export class Player {
       out.push(this.startFrame + this.scheduledTo, l, r);
       this.scheduledTo += BLOCK;
     }
+    this.warm(p, this.scheduledTo, PREFETCH_SECONDS * TICKS_PER_SECOND, tps);
   }
 
   private tick = (): void => {

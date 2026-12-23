@@ -11,7 +11,7 @@
 
 import { RIPPLE_SCOPES, type RippleScope } from '../core/ripple.ts';
 import { validSetups, type OutputSetup } from '../core/output.ts';
-import { normalizeHex } from '../ui/color.ts';
+import { normalizeHex, type ThemeName } from '../ui/color.ts';
 
 export type PreviewQuality = 'auto' | 'full' | 'half' | 'quarter';
 /** Control size: compact (desktop, mouse), touch (larger targets), or chosen from the pointer. */
@@ -83,6 +83,10 @@ export interface Prefs {
   previewSafeAreas: boolean;
   /** 0.3.0: the interface's accent color (#rrggbb). Never changes rendered pictures. */
   accent: string;
+  /** 0.3.4: the interface's colors: Dark (SandBox's own), Light, any background color, or what the device asks for. */
+  theme: ThemeName;
+  /** 0.3.4: the background the custom theme is worked out from (#rrggbb); kept while another theme is chosen. */
+  background: string;
   /** 0.3.0: control size. */
   density: Density;
   /** 0.3.0: the Welcome window opens when SandBox starts. */
@@ -96,6 +100,8 @@ export interface Prefs {
 }
 
 export const DEFAULT_ACCENT = '#769ddc';
+/** Where a custom background starts: the dark theme's own, so choosing Custom changes nothing by itself. */
+export const DEFAULT_BACKGROUND = '#191b1e';
 
 export const DEFAULT_PREFS: Prefs = {
   snapping: true, previewQuality: 'auto', lockAspect: true,
@@ -105,7 +111,7 @@ export const DEFAULT_PREFS: Prefs = {
   stretchTool: false, mediaView: 'grouped',
   masterPanel: true, masterWidth: 150, faderLink: true, meterRange: 60, monitorMono: false, monitorDim: false, dimDb: -20, audioTrackMeters: true, outputs: [], lastOutput: '', wavBits: 16,
   previewStatusBar: true, previewGrid: false, previewSafeAreas: false,
-  accent: DEFAULT_ACCENT, density: 'auto', showWelcome: true, updateNotices: true,
+  accent: DEFAULT_ACCENT, theme: 'dark', background: DEFAULT_BACKGROUND, density: 'auto', showWelcome: true, updateNotices: true,
   spaceAction: 'pause', showEffectDescriptions: true,
 };
 
@@ -119,6 +125,7 @@ const ENUMS: Partial<Record<keyof Prefs, readonly unknown[]>> = {
   meterRange: [36, 48, 60, 96],
   wavBits: [16, 24, 32],
   density: ['auto', 'compact', 'touch'],
+  theme: ['dark', 'light', 'custom', 'system'],
   spaceAction: ['pause', 'stop'],
 };
 const RANGES: Partial<Record<keyof Prefs, readonly [number, number]>> = {
@@ -132,7 +139,7 @@ export function validPref<K extends keyof Prefs>(key: K, v: unknown): Prefs[K] |
   const d = DEFAULT_PREFS[key];
   if (d === undefined || typeof v !== typeof d) return undefined;
   if (key === 'outputs') return validSetups(v) as Prefs[K];
-  if (key === 'accent') return (normalizeHex(v as string) ?? undefined) as Prefs[K] | undefined;
+  if (key === 'accent' || key === 'background') return (normalizeHex(v as string) ?? undefined) as Prefs[K] | undefined;
   if (typeof v === 'number' && !Number.isFinite(v)) return undefined;
   if (key === 'rippleScope' && !RIPPLE_VALUES.has(v as string)) return undefined;
   const choices = ENUMS[key];
@@ -219,6 +226,8 @@ export interface PrefMeta {
  * `MANAGED_ELSEWHERE` (a test checks it), so no preference is left without a place to change it.
  */
 export const PREF_META: Partial<Record<keyof Prefs, PrefMeta>> = {
+  theme: { group: 'appearance', label: 'Theme', reach: 'interface', description: 'The colors of the whole editor. Pictures, effects, renders, and the colors of tracks and events are the same in every theme.', options: [{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'custom', label: 'Custom background' }, { value: 'system', label: 'Same as this device' }], keywords: 'dark light mode custom background colour color system appearance skin' },
+  background: { group: 'appearance', label: 'Background color', reach: 'interface', description: 'Any color. Panels, fields, lines and text are worked out from it so that everything stays readable, on light, dark and vivid colors alike. Choosing one turns the Custom background theme on; the color is kept when you go back to another theme.', keywords: 'theme colour color custom rgb hex panel' },
   accent: { group: 'appearance', label: 'Accent color', reach: 'interface', description: 'The color of selections, focus, active switches and primary buttons. Pictures, effects and track colors never change with it.', keywords: 'theme colour color highlight' },
   density: { group: 'appearance', label: 'Control size', reach: 'interface', description: 'Compact suits a mouse; Touch makes buttons, fields and menus larger for fingers and pens. Automatic picks Touch when the device has no mouse.', options: [{ value: 'auto', label: 'Automatic' }, { value: 'compact', label: 'Compact' }, { value: 'touch', label: 'Touch' }], keywords: 'scale size density tablet phone finger large' },
   showWelcome: { group: 'general', label: 'Show the Welcome window at startup', reach: 'interface', description: 'Open, create or recover a project from one place when SandBox starts. Help › Welcome opens it at any time.', keywords: 'start startup launch' },

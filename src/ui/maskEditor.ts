@@ -27,6 +27,7 @@ import { refMapping, type RefMap } from '../core/pancrop.ts';
 import type { Ticks } from '../core/time.ts';
 import { store } from '../persist/store.ts';
 import { checkControl, h, icon, numberControl, type NumberControl } from './dom.ts';
+import { Held, nearest, reach } from './fingers.ts';
 
 export type Pt = [number, number];
 export type MaskTool = 'normal' | 'pen' | 'add' | 'remove' | 'tangent' | 'rect' | 'ellipse' | 'transform';
@@ -99,6 +100,12 @@ export class MaskEditor {
   readonly props: HTMLElement;
   readonly tools: HTMLElement;
   private readonly host: MaskHost;
+  /** For fingers: what Shift, Ctrl and Alt do with a mouse. */
+  readonly held = new Held('Mask editing', [
+    { id: 'more', label: 'Add points', title: 'taps add points to the selection or take them out' },
+    { id: 'split', label: 'Split', title: 'a handle turns alone, not with the one across' },
+    { id: 'even', label: 'Even', title: 'squares and circles, scaling in proportion, turns in steps of 15°' },
+    { id: 'center', label: 'Centered', title: 'shapes are drawn and scaled from their middle' }]);
   private gesture: Gesture | null = null;
   /** The selected path and anchors (view state, not saved). */
   private pathId: string | null = null;
@@ -443,13 +450,14 @@ export class MaskEditor {
       const k = Math.min(1, 480 / Math.max(src[0], src[1]));
       const w = Math.max(1, Math.round(src[0] * k));
       const hh = Math.max(1, Math.round(src[1] * k));
-      const sig = `${maskSignature(state)}@${w}x${hh}`;
+      const shade = theme.shade.split(',').map(Number);
+      const sig = `${maskSignature(state)}@${w}x${hh}@${shade}`;
       if (this.overlay?.sig !== sig) {
         const cov = maskCoverage(state, [w / k, hh / k], w, hh);
         const c = new OffscreenCanvas(w, hh);
         const ctx = c.getContext('2d')!;
         const img = ctx.createImageData(w, hh);
-        for (let i = 0; i < w * hh; i++) { img.data[i * 4] = 10; img.data[i * 4 + 1] = 11; img.data[i * 4 + 2] = 13; img.data[i * 4 + 3] = Math.round((1 - cov.data[i]) * 190); }
+        for (let i = 0; i < w * hh; i++) { img.data[i * 4] = shade[0]; img.data[i * 4 + 1] = shade[1]; img.data[i * 4 + 2] = shade[2]; img.data[i * 4 + 3] = Math.round((1 - cov.data[i]) * 190); }
         ctx.putImageData(img, 0, 0);
         this.overlay = { sig, canvas: c };
       }
@@ -463,7 +471,7 @@ export class MaskEditor {
       this.tracePath(g, p);
       g.lineWidth = faint ? 1 : selected ? 1.6 : 1.1;
       g.setLineDash(p.mode === 'disabled' ? [4, 4] : !p.closed ? [2, 3] : []);
-      g.strokeStyle = faint ? 'rgba(229, 231, 234, 0.45)' : p.mode === 'negative' ? '#e0a04f' : p.mode === 'disabled' ? '#8a929c' : '#7fd28f';
+      g.strokeStyle = faint ? theme.stageVeil(0.45) : theme.onStage(p.mode === 'negative' ? '#e0a04f' : p.mode === 'disabled' ? '#8a929c' : '#7fd28f');
       g.stroke();
       g.setLineDash([]);
       if (faint) continue;
@@ -501,16 +509,18 @@ export class MaskEditor {
     for (const [hx, hy] of [[a.ix, a.iy], [a.ox, a.oy]]) {
       if (hx === 0 && hy === 0) continue;
       const [px, py] = this.host.toView(a.x + hx, a.y + hy);
-      g.strokeStyle = strong ? 'rgba(229, 231, 234, 0.85)' : 'rgba(229, 231, 234, 0.35)';
+      g.strokeStyle = theme.stageVeil(strong ? 0.85 : 0.35);
       g.lineWidth = 1;
       g.beginPath();
       g.moveTo(x, y);
       g.lineTo(px, py);
       g.stroke();
-      g.fillStyle = strong ? theme.ink : theme.tint(0.5);
+      g.globalAlpha = strong ? 1 : 0.5;
+      g.fillStyle = theme.stage;
       g.beginPath();
       g.arc(px, py, HANDLE_PX, 0, Math.PI * 2);
       g.fill();
+      g.globalAlpha = 1;
     }
   }
 
@@ -527,11 +537,11 @@ export class MaskEditor {
   private drawTransformBox(g: CanvasRenderingContext2D, p: MaskPath): void {
     const { handles, rotate } = this.transformBox(p);
     const [c0, c1] = [handles.find((x) => x.hx < 0 && x.hy < 0)!.at, handles.find((x) => x.hx > 0 && x.hy > 0)!.at];
-    g.strokeStyle = theme.ink;
+    g.strokeStyle = theme.stage;
     g.setLineDash([3, 3]);
     g.strokeRect(c0[0], c0[1], c1[0] - c0[0], c1[1] - c0[1]);
     g.setLineDash([]);
-    g.fillStyle = '#e5e7ea';
+    g.fillStyle = theme.s.stageInk;
     for (const hd of handles) g.fillRect(hd.at[0] - 3.5, hd.at[1] - 3.5, 7, 7);
     g.beginPath();
     g.moveTo((c0[0] + c1[0]) / 2, c0[1]);
@@ -550,28 +560,34 @@ export class MaskEditor {
       const [x, y] = this.host.toView(a.x, a.y);
       if (Math.abs(p[0] - x) <= HIT_PX && Math.abs(p[1] - y) <= HIT_PX) return { path, anchor: a };
     }
+    if (reach(HIT_PX) > HIT_PX) for (const path of order) { const a = nearest(path.anchors, (q) => this.host.toView(q.x, q.y), p, reach(HIT_PX)); if (a) return { path, anchor: a }; }
     return null;
   }
 
   private hitHandle(paths: MaskPath[], p: Pt, any: boolean): { path: MaskPath; anchor: MaskAnchor; which: 'in' | 'out' } | null {
     const path = paths.find((x) => x.id === this.pathId);
     if (!path) return null;
+    let near: { path: MaskPath; anchor: MaskAnchor; which: 'in' | 'out' } | null = null;
+    let least = reach(HIT_PX);
     for (const a of path.anchors) {
       if (!any && !this.anchorIds.has(a.id)) continue;
       for (const which of ['out', 'in'] as const) {
         const [hx, hy] = which === 'in' ? [a.ix, a.iy] : [a.ox, a.oy];
         if (hx === 0 && hy === 0) continue;
         const [x, y] = this.host.toView(a.x + hx, a.y + hy);
-        if (Math.hypot(p[0] - x, p[1] - y) <= HIT_PX) return { path, anchor: a, which };
+        const d = Math.hypot(p[0] - x, p[1] - y);
+        if (d <= least) { least = d; near = { path, anchor: a, which }; }
       }
     }
-    return null;
+    // A finger between a point and one of its handles means the nearer.
+    if (near && reach(HIT_PX) > HIT_PX) { const [x, y] = this.host.toView(near.anchor.x, near.anchor.y); if (Math.hypot(p[0] - x, p[1] - y) < least) return null; }
+    return near;
   }
 
   /** The path under a point: near its outline, or inside a closed one (the selected path first). */
   private hitPath(paths: MaskPath[], p: Pt, toSource: (x: number, y: number) => Pt): MaskPath | null {
     const [sx, sy] = toSource(...p);
-    const tol = HIT_PX / this.host.zoom();
+    const tol = reach(HIT_PX) / this.host.zoom();
     const order = [...paths.filter((x) => x.id === this.pathId), ...[...paths].reverse().filter((x) => x.id !== this.pathId)];
     for (const path of order) {
       const near = nearestOnPath(path, sx, sy);
@@ -628,7 +644,7 @@ export class MaskEditor {
         const drawing = this.drawing ? paths.find((x) => x.id === this.drawing) : null;
         if (drawing && drawing.anchors.length >= 2) {
           const [fx, fy] = host.toView(drawing.anchors[0].x, drawing.anchors[0].y);
-          if (Math.hypot(p[0] - fx, p[1] - fy) <= HIT_PX) {
+          if (Math.hypot(p[0] - fx, p[1] - fy) <= reach(HIT_PX)) {
             this.pathId = drawing.id;
             this.closeDrawing();
             return 'done';
@@ -661,7 +677,7 @@ export class MaskEditor {
         const path = this.hitPath(paths, p, toSource);
         if (!path) return null;
         const near = nearestOnPath(path, s[0], s[1]);
-        if (!near || near.d > HIT_PX / host.zoom()) { this.pathId = path.id; this.update(); return 'done'; }
+        if (!near || near.d > reach(HIT_PX) / host.zoom()) { this.pathId = path.id; this.update(); return 'done'; }
         const after = path.anchors[near.segment].id;
         const id = maskId(maskIds(e.panCrop.mask));
         host.edit('Add mask anchor', (ev2) => this.withMask(ev2, (m) => (m ? insertAnchor(m, path.id, after, near.t, id) : m)), true);
@@ -683,8 +699,9 @@ export class MaskEditor {
         const path = paths.find((x) => x.id === this.pathId);
         if (path) {
           const tb = this.transformBox(path);
-          if (Math.hypot(p[0] - tb.rotate[0], p[1] - tb.rotate[1]) <= HIT_PX) { this.gesture = { kind: 'transform', pointerId: pid, pathId: path.id, mode: 'rotate', hx: 0, hy: 0, p0: s, box: tb.box, toSource }; return 'gesture'; }
-          const hd = tb.handles.find((x) => Math.abs(p[0] - x.at[0]) <= HIT_PX && Math.abs(p[1] - x.at[1]) <= HIT_PX);
+          if (Math.hypot(p[0] - tb.rotate[0], p[1] - tb.rotate[1]) <= reach(HIT_PX)) { this.gesture = { kind: 'transform', pointerId: pid, pathId: path.id, mode: 'rotate', hx: 0, hy: 0, p0: s, box: tb.box, toSource }; return 'gesture'; }
+          const small = (Math.min(tb.box[2] - tb.box[0], tb.box[3] - tb.box[1]) * host.zoom()) / 3;
+          const hd = tb.handles.find((x) => Math.abs(p[0] - x.at[0]) <= HIT_PX && Math.abs(p[1] - x.at[1]) <= HIT_PX) ?? nearest(tb.handles, (x) => x.at, p, Math.min(reach(HIT_PX), Math.max(HIT_PX, small)));
           if (hd) { this.gesture = { kind: 'transform', pointerId: pid, pathId: path.id, mode: 'scale', hx: hd.hx, hy: hd.hy, p0: s, box: tb.box, toSource }; return 'gesture'; }
         }
         const hit = this.hitPath(paths, p, toSource);
@@ -711,13 +728,13 @@ export class MaskEditor {
       default: {
         const hh = this.hitHandle(paths, p, false);
         if (hh) {
-          this.gesture = { kind: 'handle', pointerId: pid, pathId: hh.path.id, anchorId: hh.anchor.id, which: hh.which, split: ev.altKey, toSource };
+          this.gesture = { kind: 'handle', pointerId: pid, pathId: hh.path.id, anchorId: hh.anchor.id, which: hh.which, split: this.held.has('split', ev, 'alt'), toSource };
           return 'gesture';
         }
         const ha = this.hitAnchor(paths, p);
         if (ha) {
           if (ha.path.id !== this.pathId) { this.pathId = ha.path.id; this.anchorIds.clear(); }
-          if (ev.shiftKey) { if (this.anchorIds.has(ha.anchor.id)) this.anchorIds.delete(ha.anchor.id); else this.anchorIds.add(ha.anchor.id); }
+          if (this.held.has('more', ev, 'shift')) { if (this.anchorIds.has(ha.anchor.id)) this.anchorIds.delete(ha.anchor.id); else this.anchorIds.add(ha.anchor.id); }
           else if (!this.anchorIds.has(ha.anchor.id)) this.anchorIds = new Set([ha.anchor.id]);
           this.gesture = { kind: 'anchors', pointerId: pid, pathId: ha.path.id, ids: new Set(this.anchorIds), p0: s, toSource, moved: false };
           this.update();
@@ -731,7 +748,7 @@ export class MaskEditor {
           this.update();
           return 'gesture';
         }
-        if (!ev.shiftKey && (this.anchorIds.size || this.pathId)) { this.anchorIds.clear(); this.update(); }
+        if (!this.held.has('more', ev, 'shift') && (this.anchorIds.size || this.pathId)) { this.anchorIds.clear(); this.update(); }
         return null;
       }
     }
@@ -758,12 +775,12 @@ export class MaskEditor {
       case 'shape': {
         let [x0, y0] = gs.p0;
         let [x1, y1] = s;
-        if (ev.shiftKey) {
+        if (this.held.has('even', ev, 'shift')) {
           const d = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
           x1 = x0 + Math.sign(x1 - x0 || 1) * d;
           y1 = y0 + Math.sign(y1 - y0 || 1) * d;
         }
-        if (ev.ctrlKey) { x0 = 2 * gs.p0[0] - x1; y0 = 2 * gs.p0[1] - y1; }
+        if (this.held.has('center', ev, 'ctrl')) { x0 = 2 * gs.p0[0] - x1; y0 = 2 * gs.p0[1] - y1; }
         const id = gs.pathId;
         const shape = gs.shape;
         host.edit(shape === 'rect' ? 'Rectangle mask' : 'Oval mask', (e) => {
@@ -791,7 +808,7 @@ export class MaskEditor {
         return;
       }
       case 'handle': {
-        const split = gs.split || ev.altKey;
+        const split = gs.split || this.held.has('split', ev, 'alt');
         move('Mask handle', (q, f) => ({ ...q, anchors: q.anchors.map((a) => {
           if (a.id !== gs.anchorId) return a;
           const [ax, ay] = [(a.x - f.ox) / f.kx, (a.y - f.oy) / f.ky];
@@ -818,16 +835,17 @@ export class MaskEditor {
         if (gs.mode === 'move') m = [1, 0, 0, 1, s[0] - gs.p0[0], s[1] - gs.p0[1]];
         else if (gs.mode === 'rotate') {
           let deg = ((Math.atan2(s[1] - cy, s[0] - cx) - Math.atan2(gs.p0[1] - cy, gs.p0[0] - cx)) * 180) / Math.PI;
-          if (ev.shiftKey) deg = Math.round(deg / 15) * 15;
+          if (this.held.has('even', ev, 'shift')) deg = Math.round(deg / 15) * 15;
           m = affineAbout(cx, cy, 1, 1, deg);
         } else {
           // Scale about the opposite side (Ctrl: about the center); Shift keeps the proportions.
-          const ax = ev.ctrlKey || !gs.hx ? cx : gs.hx > 0 ? bx0 : bx1;
-          const ay = ev.ctrlKey || !gs.hy ? cy : gs.hy > 0 ? by0 : by1;
+          const middle = this.held.has('center', ev, 'ctrl');
+          const ax = middle || !gs.hx ? cx : gs.hx > 0 ? bx0 : bx1;
+          const ay = middle || !gs.hy ? cy : gs.hy > 0 ? by0 : by1;
           const fx = gs.hx ? (s[0] - ax) / ((gs.hx > 0 ? bx1 : bx0) - ax || 1) : 1;
           const fy = gs.hy ? (s[1] - ay) / ((gs.hy > 0 ? by1 : by0) - ay || 1) : 1;
           const u = gs.hx && gs.hy ? (Math.abs(fx) >= Math.abs(fy) ? fx : fy) : gs.hx ? fx : fy;
-          m = ev.shiftKey ? affineAbout(ax, ay, u, u, 0) : affineAbout(ax, ay, fx, fy, 0);
+          m = this.held.has('even', ev, 'shift') ? affineAbout(ax, ay, u, u, 0) : affineAbout(ax, ay, fx, fy, 0);
         }
         move(label, (q, f) => transformPath(q, inRef(f, m)));
         return;

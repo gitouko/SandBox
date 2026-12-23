@@ -14,7 +14,7 @@
  */
 
 import { theme } from './theme.ts';
-import type { App, PreviewQuality } from '../app.ts';
+import { APP_VERSION, type App, type PreviewQuality } from '../app.ts';
 import type { Project, VideoEvent } from '../core/model.ts';
 import { animTime, eventEnd, findEvent, projectEnd, sourceSize } from '../core/model.ts';
 import { updateEvent } from '../core/edit.ts';
@@ -25,6 +25,8 @@ import type { Params } from '../core/params.ts';
 import { frameAt, rateLabel } from '../core/time.ts';
 import { formatRuler } from '../core/timing.ts';
 import { h, icon, iconButton } from './dom.ts';
+import { stepButton } from './stepButton.ts';
+import { feedbackDialog } from './feedback.ts';
 
 const HANDLE = 5;
 
@@ -77,6 +79,7 @@ interface PipDrag {
 export class PreviewView {
   readonly el: HTMLElement;
   private stage: HTMLElement;
+  private readonly problem: HTMLElement;
   private overlay: HTMLCanvasElement;
   private og: CanvasRenderingContext2D;
   private timecode: HTMLElement;
@@ -105,6 +108,9 @@ export class PreviewView {
   /** Opens Project Properties. */
   onProjectProperties: (() => void) | null = null;
   private statusBar: HTMLElement;
+  /** Over a preview that fills the screen, where there may be no Esc. */
+  private fullBar: HTMLElement;
+  private fullPlay: HTMLButtonElement;
   private statusCells: Record<'project' | 'preview' | 'frame' | 'display', HTMLElement>;
   private toggles: Record<'grid' | 'safe' | 'compare' | 'full' | 'status', HTMLButtonElement>;
 
@@ -129,7 +135,11 @@ export class PreviewView {
     glCanvas.classList.add('preview-canvas');
     this.overlay = h('canvas', { class: 'preview-overlay', tabindex: '0', 'aria-label': 'Video preview. Drag the selected event to transform it.' });
     this.og = this.overlay.getContext('2d')!;
-    this.stage = h('div', { class: 'preview-stage' }, glCanvas, this.overlay);
+    this.problem = h('div', { class: 'preview-problem', role: 'alert', hidden: true });
+    this.fullPlay = h('button', { type: 'button', onclick: () => app.player.toggle() }, 'Play');
+    this.fullBar = h('div', { class: 'preview-full-bar', hidden: true, role: 'toolbar', 'aria-label': 'Full screen preview' },
+      h('button', { type: 'button', title: 'Back to the editor (Esc)', onclick: () => this.toggleFullscreen() }, 'Back to the editor'), this.fullPlay);
+    this.stage = h('div', { class: 'preview-stage' }, glCanvas, this.overlay, this.problem, this.fullBar);
     this.timecode = h('span', { class: 'timecode', 'aria-live': 'off' });
     this.stats = h('span', { class: 'preview-stats' });
     this.playBtn = iconButton('play', 'Play (Space)', () => app.player.toggle());
@@ -143,10 +153,10 @@ export class PreviewView {
     this.spaceBtn.classList.add('toggle-btn', 'space-mode');
     const transport = h('div', { class: 'transport' },
       iconButton('start', 'Go to start (Home)', () => app.seek(0)),
-      iconButton('prev', 'Previous frame (Left)', () => app.step(-1)),
+      stepButton(app, -1, 'Previous frame (Left)'),
       this.playBtn,
       this.stopBtn,
-      iconButton('next', 'Next frame (Right)', () => app.step(1)),
+      stepButton(app, 1, 'Next frame (Right)'),
       iconButton('end', 'Go to end (End)', () => app.seek(projectEnd(app.project))),
       this.loopBtn,
       this.spaceBtn,
@@ -180,6 +190,7 @@ export class PreviewView {
     window.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
       if (this.pipDrag) { e.preventDefault(); e.stopPropagation(); this.cancelPip(); return; }
+      if (this.filled) { e.preventDefault(); e.stopPropagation(); this.fill(false); return; }
       const pick = app.pickTarget;
       if (pick) { e.preventDefault(); e.stopPropagation(); this.pickDrag = null; app.pickTarget = null; pick.cancel(); app.changed(); }
     }, true);
@@ -208,10 +219,20 @@ export class PreviewView {
     this.renderStatus();
   }
 
-  private toggleFullscreen(): void {
+  /** The preview over the whole page, where the browser has no full screen of its own for it (iPhone) or refuses. */
+  private filled = false;
+
+  private fill(on: boolean): void {
+    this.filled = on;
+    this.stage.classList.toggle('filled', on);
+    this.render();
+  }
+
+  toggleFullscreen(): void {
     if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); return; }
-    if (!this.stage.requestFullscreen) { this.app.notify('This browser cannot show the preview full screen.', 'warn'); return; }
-    this.stage.requestFullscreen().catch((e: Error) => this.app.notify(`Full screen was refused: ${e.message}`, 'warn'));
+    if (this.filled) { this.fill(false); return; }
+    if (!this.stage.requestFullscreen) { this.fill(true); return; }
+    this.stage.requestFullscreen().catch(() => this.fill(true));
   }
 
   /** The status bar: what the project asks for, what the preview renders, what the screen shows, and what playback measured. */
@@ -241,16 +262,39 @@ export class PreviewView {
     this.statusCells.display.title = `Display: the preview occupies ${w}×${hh} CSS pixels (${Math.round(w * dpr)}×${Math.round(hh * dpr)} device pixels). ${rate !== null ? `Playback presented ${rate.toFixed(1)} new frames per second over the last second (measured).` : 'The update rate is measured during playback.'} Last frame ${pl.lastRenderMs.toFixed(1)} ms; ${pl.droppedFrames} frames skipped since playback started.`;
   }
 
+  /** Where this device's graphics can draw no picture at all (0.3.4): what still works, and what helps to fix it. */
+  private renderProblem(): void {
+    const { compositor } = this.app;
+    const f = compositor.failure;
+    if (this.problem.hidden === !f) return;
+    this.problem.hidden = !f;
+    if (!f) { this.problem.replaceChildren(); return; }
+    const details = h('textarea', { readonly: true, rows: '5', spellcheck: 'false', 'aria-label': 'Graphics details' });
+    details.value = [`SandBox ${APP_VERSION}`, `Browser: ${navigator.userAgent}`, ...compositor.describe()].join('\n');
+    this.problem.replaceChildren(
+      h('strong', {}, 'This device\'s graphics cannot draw the preview'),
+      h('p', {}, f.stage === 'context' ? 'The browser gave SandBox no WebGL 2 graphics. Closing other tabs, or the browser, and coming back often helps.' : 'Its graphics driver refused a program every picture needs.'),
+      h('p', {}, 'The timeline, sound, importing, saving and autosave work. Video renders and snapshots do not, until this is solved.'),
+      h('div', { class: 'button-row' },
+        f.stage === 'context' ? h('button', { type: 'button', onclick: () => location.reload() }, 'Reload') : h('button', { type: 'button', onclick: () => { this.app.retryGraphics(); } }, 'Try again'),
+        h('button', { type: 'button', onclick: () => feedbackDialog(this.app) }, 'Report a Bug…')),
+      h('details', {}, h('summary', {}, 'Details (nothing is sent anywhere)'), details));
+  }
+
   render(): void {
     const app = this.app;
     const p = app.project;
     this.layout();
+    this.renderProblem();
     this.renderStatus();
     const on = (b: HTMLButtonElement, v: boolean) => { b.classList.toggle('on', v); b.setAttribute('aria-pressed', String(v)); };
     on(this.toggles.grid, app.prefs.previewGrid);
     on(this.toggles.safe, app.prefs.previewSafeAreas);
     on(this.toggles.compare, app.compareSplit > 0);
-    on(this.toggles.full, document.fullscreenElement === this.stage);
+    const full = document.fullscreenElement === this.stage || this.filled;
+    on(this.toggles.full, full);
+    this.fullBar.hidden = !full;
+    this.fullPlay.textContent = this.app.player.active ? 'Pause' : 'Play';
     on(this.toggles.status, app.prefs.previewStatusBar);
     this.toggles.compare.disabled = !(p.outputEffects ?? []).some((f) => !f.bypass) && !app.compareSplit;
     this.timecode.textContent = formatRuler(app.time, p.settings);

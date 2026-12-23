@@ -14,9 +14,27 @@ An audio event plays a piece of a file. Its main controls are right on the timel
 
 Pitched audio is always processed before it is played, so you never hear an unshifted version slip through. On long pitched events, playback may wait a moment after a jump while the next part is prepared.
 
+## Stretching and pitching a sound
+
+When an event is stretched or its pitch is changed, SandBox has to rebuild the sound, and there is no single best way to do that. Speech, a drum loop and a pad all want something different. So every audio event has a **stretch method**, in its menu under **Stretch Method** and in Event Properties under **Time stretch and pitch**:
+
+- **Smooth** is what SandBox always used, and what an event has unless you change it. It is good for most music and full mixes.
+- **Deep** listens to longer pieces at a time. Low, sustained sounds such as basses and organs stay cleaner; drums get softer.
+- **Quick** works on very short pieces. Drums and fast speech stay sharp, but low notes can get rough.
+- **Pieces** cuts the sound into small slices and lays them out at the new speed, the old-school sampler way. You can choose from 19 slice lengths. It stutters and buzzes on purpose when you push it, which is exactly the sound of many classic YTPMVs.
+- **None** does not try to keep anything: the pitch goes with the speed, like a tape, and the event's own pitch does nothing.
+
+**Preserve formants** holds the character of a voice while its pitch changes, so a raised voice does not turn into a chipmunk, and **Formant shift** moves that character on its own. It works with Smooth, Deep and Quick. Pitch goes up to three octaves each way.
+
+Event Properties also has **Stretched length**, if you know how long the event should be rather than how fast, and says how much of the source it plays.
+
+These are SandBox's own methods. They are not élastique, which is what VEGAS uses and which is a commercial library, so a stretched event will not sound exactly as it did in VEGAS. When a project comes from VEGAS, Event Properties shows what the event had there as **Imported method** and what SandBox uses now.
+
 ## Audio Event FX
 
-Right-click an audio event › **Audio Event FX…** for its own effect chain. Effects run on the event's sound in order, before its gain and fades, and before the track's effects. Add them from the **Audio FX** tab the same way as video effects: select events, choose the effect and the preset you want, then Apply (or double-click), or drag it onto an event. The tab has 49 Audio FX in categories such as Pitch, Distortion, Ambience, EQ, Modulation, Dynamics, Restoration and Level; the [Reference](reference:components) lists them all. A few effects change the *timing* of the sound (Pitch Shift, Vibrato, Gapper/Snipper and the time stretches), so they are available on events only, never on tracks or the master.
+Right-click an audio event › **Audio Event FX…** for its own effect chain. Effects run on the event's sound in order, before its gain and fades, and before the track's effects. Add them from the **Audio FX** tab the same way as video effects: select events, choose the effect and the preset you want, then Apply (or double-click), or drag it onto an event. The tab has 49 Audio FX in categories such as Pitch, Distortion, Ambience, EQ, Modulation, Dynamics, Restoration and Level; the [Reference](reference:components) lists them all. A few effects change the *timing* of the sound (Vibrato, Gapper/Snipper and the time stretches), so they are available on events only. **Pitch Shift** works on events and on whole tracks, but not on the master.
+
+Every setting of an audio effect can have keyframes, also the ones that were left out before: switches, choices, Pitch Shift's semitones, a tempo, an EQ curve. A switch or a choice changes at its key; a number glides to the next one. Pitch and speed bend smoothly when they glide, like turning a knob on a tape machine.
 
 Splitting an event with effects never changes how it sounds: the parts of a split play as one continuous piece, reverb tails and all.
 
@@ -25,6 +43,7 @@ Splitting an event with effects never changes how it sounds: the parts of a spli
 Each audio track has a volume fader and a pan control in its header (double-click either to reset it), plus mute and solo. The track menu adds:
 
 - **Audio Track FX…**: effects on the sum of the track's events, before its volume. VEGAS's usual track effects (Track Noise Gate, Track Compressor and Track EQ) are here, along with any other Audio FX.
+- **Pitch Shift on a track:** choose it in the **Audio FX** tab and press **Apply to Track**, or drag it onto an empty part of the track. It pitches everything on the track at once, on top of what each event has. The event's own pitch, a Pitch Shift in the event's effects and a Pitch Shift on the track are three separate things, and they add up.
 - **Pan Type**: Balance at 0, -3 or -6 dB, Constant Power, or Add Channels, which decides how panning changes the left and right levels.
 - **Invert Phase** (under Switches), which flips the polarity of the track's sound.
 - **Show Track Meters** (also View › Audio Track Meters): peak meters in the headers showing what each track sends to the master.

@@ -129,6 +129,8 @@ class Fingers:
         self.page.wait_for_timeout(after)
 
     def el(self, locator, after=120):
+        # (0.3.4: the Edit menu has more commands than a tablet's height, as a finger would scroll it.)
+        locator.scroll_into_view_if_needed()
         b = locator.bounding_box()
         self.tap(b['x'] + b['width'] / 2, b['y'] + b['height'] / 2, after=after)
 
@@ -900,7 +902,7 @@ def part_i(p, base):
         page.wait_for_timeout(120)
         check(f'{tag} a WebKit tap takes an event out', names(ids, sel(page)) == ['AA', 'VA'])
         if accent:
-            colors = page.evaluate("() => [getComputedStyle(document.querySelector('.tool-btn.on')).color, getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()]")
+            colors = page.evaluate("() => [getComputedStyle(document.querySelector('.tool-btn.on')).color, getComputedStyle(document.documentElement).getPropertyValue('--accent-text').trim()]")
             from_hex = lambda s: tuple(int(s[i:i + 2], 16) for i in (1, 3, 5))
             check(f'{tag} the tool in use takes the chosen accent', colors[0].replace(' ', '') == 'rgb({},{},{})'.format(*from_hex(colors[1])), str(colors))
         page.screenshot(path=os.path.join(OUT, f'v033 I {label}.png'))
@@ -1003,7 +1005,7 @@ def part_s(p, base):
     page.mouse.move(cx, cy); page.mouse.down(); page.mouse.move(tx, ty, steps=8); page.mouse.up()
     page.wait_for_timeout(200)
     ch = page.evaluate(SEC_FX, ev)[0]['params']['chrominance']
-    check('S dragging on the wheel sets the angle and magnitude, one undo step', near(ch[0], 103.5, 1.5) and near(ch[1], 0.5, 0.02) and page.evaluate(UNDO) == u0 + 1 and page.locator('input[type=text][aria-label="Chrominance angle"]').input_value() == f'{ch[0]:.1f}', f'{ch}')
+    check('S dragging on the wheel sets the angle and magnitude, one undo step', near(ch[0], 103.5, 1.5) and near(ch[1], 0.5, 0.02) and page.evaluate(UNDO) == u0 + 1 and page.locator('.effect-editor input[type=text][aria-label="Chrominance angle"]').input_value() == f'{ch[0]:.1f}', f'{ch}')
     u1 = page.evaluate(UNDO)
     page.mouse.move(cx, cy); page.mouse.down(); page.mouse.move(cx + 50, cy, steps=5)
     mid = page.evaluate(SEC_FX, ev)[0]['params']['chrominance']
@@ -1020,15 +1022,16 @@ def part_s(p, base):
     kb = page.evaluate(SEC_FX, ev)[0]['params']['chrominance']
     check('S keys: Up and Down the magnitude, Left and Right the angle', near(kb[0], 10, 1e-6) and near(kb[1], 0.03, 1e-6), str(kb))
     # Typed values: beyond the slider's range too.
-    field = page.locator('input[type=text][aria-label="Chrominance angle"]')
+    field = page.locator('.effect-editor input[type=text][aria-label="Chrominance angle"]')
     field.fill('241'); field.press('Enter')
-    sat = page.locator('input[type=text][aria-label="Saturation"]')
+    # (0.3.4: every setting has a row in the keyframe view too; the window's own field comes first.)
+    sat = page.locator('.effect-editor input[type=text][aria-label="Saturation"]')
     sat.fill('5'); sat.press('Enter')
-    low = page.locator('input[type=text][aria-label="Luminance low"]')
+    low = page.locator('.effect-editor input[type=text][aria-label="Luminance low"]')
     low.fill('20'); low.press('Enter')
     page.wait_for_timeout(200)
     q = page.evaluate(SEC_FX, ev)[0]['params']
-    check('S typed: Angle, Saturation 5 (past its slider), Low', q['chrominance'][0] == 241 and q['saturation'] == 5 and q['lumaLow'] == 20 and page.locator('input[type=range][aria-label="Saturation"]').input_value() == '3' and sat.input_value() == '5.000', json.dumps({k: q[k] for k in ('chrominance', 'saturation', 'lumaLow')}))
+    check('S typed: Angle, Saturation 5 (past its slider), Low', q['chrominance'][0] == 241 and q['saturation'] == 5 and q['lumaLow'] == 20 and page.locator('.effect-editor input[type=range][aria-label="Saturation"]').input_value() == '3' and sat.input_value() == '5.000', json.dumps({k: q[k] for k in ('chrominance', 'saturation', 'lumaLow')}))
     page.evaluate("(id) => { const s = window.sandbox; s.app.edit('reset', (p) => ({ ...p, tracks: p.tracks.map((t) => ({ ...t, events: t.events.map((x) => (x.id === id ? { ...x, effects: [{ ...s.effects.createEffect('color-corrector-secondary-2'), id: x.effects[0].id }] } : x)) })) })); }", ev)
     page.wait_for_timeout(200)
     # The eyedroppers and Select effect range on the Video Preview.
@@ -1164,7 +1167,7 @@ def part_s(p, base):
     saved = json.loads(page.evaluate('() => window.sandbox.app.serialize()'))
     page.evaluate("async (t) => { await window.sandbox.workspace.openText(t, 'v033 secondary.sbx'); }", json.dumps(saved))
     page.wait_for_timeout(500)
-    check('S saved in format 15 and reopened with its settings', saved['version'] == 15 and page.evaluate(SEC_FX, ev) == had, str(saved['version']))
+    check('S saved in format 16 and reopened with its settings', saved['version'] == 16 and page.evaluate(SEC_FX, ev) == had, str(saved['version']))
     # 0.2.4's version: its window offers the current one.
     page.evaluate('() => { const w = window.sandbox.workspace; w.eventWindow.isOpen && w.eventWindow.close(); }')
     ids = page.evaluate(SEC_FIXTURE, 'color-corrector-secondary')

@@ -17,15 +17,6 @@ import { redact } from './redact.ts';
 
 export const ISSUES_URL = 'https://github.com/gitouko/SandBox/issues/new/choose';
 
-function gpu(): string {
-  try {
-    const gl = document.createElement('canvas').getContext('webgl2');
-    if (!gl) return 'none';
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    return String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
-  } catch { return 'unknown'; }
-}
-
 /** The diagnostics text, built from what this page knows; the person sees all of it before copying. */
 export async function diagnostics(app: App): Promise<string> {
   const p = app.project;
@@ -38,7 +29,7 @@ export async function diagnostics(app: App): Promise<string> {
     `Browser: ${ua.userAgentData?.brands?.map((b) => `${b.brand} ${b.version}`).join(', ') ?? ''} ${ua.userAgentData?.platform ?? ''}${ua.userAgentData?.mobile ? ' (mobile)' : ''}`.trim(),
     `User agent: ${navigator.userAgent}`,
     `Screen: ${screen.width}×${screen.height} at ${devicePixelRatio}x, window ${innerWidth}×${innerHeight}, touch points ${navigator.maxTouchPoints}`,
-    `GPU: ${gpu()}`,
+    ...app.compositor.describe(),
     `Needs: ${required().map((r) => `${r.id} ${r.ok ? 'yes' : 'NO'}`).join(', ')}`,
     `Formats: ${(await probe()).map((x) => `${x.label}: ${x.support}`).join('; ')}`,
     `Storage: ${storageStatus.unavailable ? `unavailable (${storageStatus.unavailable})` : 'available'}${storageStatus.lastFailure ? `; last failure ${storageStatus.lastFailure.what}: ${storageStatus.lastFailure.message}` : ''}`,

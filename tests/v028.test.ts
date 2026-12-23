@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { createProject, eventPictureTime, eventSoundPeriod, isRetimed, loopPeriod, sourceBase, sourceTime, type Asset, type AudioEvent, type Project, type TimelineEvent, type VideoEvent } from '../src/core/model.ts';
+import { createProject, eventPictureTime, eventSoundLoop, isRetimed, loopPeriod, sourceBase, sourceTime, type Asset, type AudioEvent, type Project, type TimelineEvent, type VideoEvent } from '../src/core/model.ts';
 import { addTake, splitEvents, switchTake } from '../src/core/edit.ts';
 import { chainOf } from '../src/core/timeline.ts';
 import { FORMAT_VERSION, parseProjectFile, serializeProject } from '../src/core/projectFile.ts';
@@ -107,8 +107,8 @@ test('Looping media is not repeated for a subclip: past the end of a shorter fil
   assert.equal(eventPictureTime(a, sub, Math.round(10 * S)), Math.round(10 * S), 'and the file itself where it reads within it');
   assert.equal(eventPictureTime(a, sub, -1), null);
   assert.equal(eventPictureTime(a, sub, a.video!.duration!), null, 'its picture ends at the stream\'s end');
-  assert.ok(eventSoundPeriod(a, base) > 0);
-  assert.equal(eventSoundPeriod(a, sub), 0);
+  assert.ok(eventSoundLoop(a, base)!.period > 0);
+  assert.equal(eventSoundLoop(a, sub), null);
 });
 
 test('A subclip\'s sound past the end of a shorter looping file is silent; the same event without the mark repeats the file', () => {

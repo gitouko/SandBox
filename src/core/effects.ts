@@ -23,7 +23,7 @@
  */
 
 import { newId } from './model.ts';
-import { type Channels, type ParamDef, type Params, animatable, animateParam, channelsFromGrouped, isAnimatedIn, keyAllAt, paramsAt, sanitizeParams, sanitizeValue, stopParam, writeParamsAt } from './params.ts';
+import { type Channels, type ParamDef, type Params, animatable, animateParam, channelsFromGrouped, isAnimatedIn, keyAllAt, paramsAt, sanitizeKeys, sanitizeParams, stopParam, writeParamsAt } from './params.ts';
 import type { KeyBase } from './anim.ts';
 import { AUDIO_EFFECT_INFO } from './audioEffects.ts';
 import { curvePoints, curveTable } from './curves.ts';
@@ -350,8 +350,7 @@ export function sanitizeChannels(kind: EffectKind, anim: Channels): Channels | u
   for (const d of defs) {
     const keys = anim[d.id];
     if (!keys?.length || !animatable(d)) continue;
-    const fallback = EFFECT_INFO[kind].defaults[d.id];
-    out[d.id] = keys.map((k) => ({ ...k, value: sanitizeValue(d, k.value, structuredClone(fallback)) }));
+    out[d.id] = sanitizeKeys(d, keys, EFFECT_INFO[kind].defaults[d.id]);
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -407,13 +406,13 @@ function withAnim(fx: Effect, anim: Channels | undefined): Effect {
 /** Animates every animatable parameter that is still static, each with one key at `t` holding its value. */
 export function animateEffect(fx: Effect, t: Ticks): Effect {
   let anim = fx.anim;
-  for (const d of effectInfo(fx.kind).params) if (animatable(d)) anim = animateParam(fx.params as Params, anim, d.id, t);
+  for (const d of effectInfo(fx.kind).params) if (animatable(d)) anim = animateParam(fx.params as Params, anim, d.id, t, d);
   return withAnim(fx, anim);
 }
 
 /** Animates one parameter with a key at `t` holding its current value. */
 export function animateEffectParam(fx: Effect, id: string, t: Ticks): Effect {
-  return withAnim(fx, animateParam(fx.params as Params, fx.anim, id, t));
+  return withAnim(fx, animateParam(fx.params as Params, fx.anim, id, t, effectInfo(fx.kind).params.find((d) => d.id === id)));
 }
 
 /** Stops animating one parameter, keeping its value at `t`. */

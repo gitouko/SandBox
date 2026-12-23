@@ -25,6 +25,8 @@ export class History<T> {
   get canUndo(): boolean { return this.past.length > 0 && this.base === null; }
   get canRedo(): boolean { return this.future.length > 0 && this.base === null; }
   get inTransaction(): boolean { return this.base !== null; }
+  /** The state a transaction began from; the present one outside of one. */
+  get start(): T { return this.base ?? this.present; }
   get undoLabel(): string | null { return this.past.at(-1)?.label ?? null; }
   get redoLabel(): string | null { return this.future.at(-1)?.label ?? null; }
 

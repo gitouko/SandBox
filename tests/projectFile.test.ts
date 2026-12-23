@@ -165,7 +165,8 @@ test('version 3 values are validated', () => {
   bad((d) => { v0(d).panCrop.keys[0].interp = 'bounce'; }, /interp/);
   bad((d) => { v0(d).panCrop.keys[0].span = [0.5, 0.2]; }, /span/);
   bad((d) => { v0(d).panCrop.ref = [0, 100]; }, /ref/);
-  bad((d) => { audio(d).pitch = 2401; }, /pitch/);
+  bad((d) => { audio(d).pitch = 3601; }, /pitch/);
+  bad((d) => { d.version = 15; audio(d).pitch = 2401; }, /pitch/);
   bad((d) => { v0(d).effects[0].anim.hue = []; }, /at least one keyframe/);
   bad((d) => { v0(d).effects[0].anim.hue = [{ time: 0, interp: 'linear', value: 0 }, { time: 0, interp: 'linear', value: 0 }]; }, /duplicate/);
   bad((d) => { v0(d).effects[0].anim.hue[0].value = { evil: 1 }; }, /value/);

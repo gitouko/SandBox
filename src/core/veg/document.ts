@@ -58,7 +58,19 @@ export interface VegAudioFx {
   plugin: string;
   name: string;
   bypass: boolean;
+  /** The plug-in's settings (format GUID first); the item's whole payload where it could not be read (`unread`). */
   settings: Uint8Array;
+  /** From the list of items VEGAS 5 writes instead of one chain record (0.3.4). */
+  item?: {
+    /** Where its chunk starts in the file. */
+    at: number;
+    /** The words at 0x08 and 0x10, 0 in every item seen; what they mean is not known (not taken for bypass). */
+    words: [number, number];
+    /** Bytes of the settings the item states but its chunk does not hold. */
+    missing: number;
+  };
+  /** Why the item could not be read. */
+  unread?: string;
 }
 
 export interface VegEnvelope {
@@ -124,7 +136,7 @@ export interface VegEvent {
   fadeOut: bigint;
   /** Fade-in, fade-out and their reciprocal curves, as the file numbers them. */
   curves: [number, number, number, number];
-  audio?: { channels: number; flags: number; method: number; pitch: number; structSize: number; lockToStretch?: number };
+  audio?: { channels: number; flags: number; method: number; pitch: number; structSize: number; lockToStretch?: number; /** The record's bytes after the pitch, in hex (0.3.4). */ rest?: string };
   video?: { flags: number; keepAspect: boolean; undersample: number; transitionIn?: VegEffect; transitionOut?: VegEffect; /** Records after the first of an edge, which no known project has (0.2.7). */ moreTransitions?: { exit: boolean; fx: VegEffect }[] };
   panCrop?: VegPanCrop;
   effects: VegEffect[];
@@ -155,6 +167,8 @@ export interface VegTrack {
   postEffects: VegEffect[];
   audioFx: VegAudioFx[];
   audioFxUnread: boolean;
+  /** Effects of the older item list that were left out because the file also holds a chain record for the track (0.3.4). */
+  audioFxOlder?: VegAudioFx[];
   envelopes: VegEnvelope[];
   /** Track Motion and Parent Motion records (video tracks), when present. */
   motion?: VegMotion;

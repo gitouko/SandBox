@@ -17,6 +17,7 @@ import { onStoredElsewhere, type RecoveryEntry } from '../persist/store.ts';
 import type { SettingsGroup } from '../persist/prefs.ts';
 import { TimelineBar } from './timelineBar.ts';
 import { RIPPLE_SCOPES } from '../core/ripple.ts';
+import { editItems, pasteAttributesItem, selectItems, switchItems } from './eventMenus.ts';
 import { aboutDialog, eventPropertiesDialog, exportDialog, mediaGroupPropertiesDialog, mediaPropertiesDialog, modal, pasteRepeatDialog, relinkDialog, replaceMediaDialog, settingsDialog, shortcutsDialog, timeSelectionDialog } from './dialogs.ts';
 import { ChainWindow } from './chainWindow.ts';
 import { importReportDialog, recoveryDialog } from './importReport.ts';
@@ -95,7 +96,8 @@ export class Workspace {
     this.timeline.onTrackMotion = (id, parent) => { this.trackMotion = openTrackMotion(app, id, parent); };
     this.preview.onOutputFx = () => this.chainWindow.open({ kind: 'output' });
     this.preview.onProjectProperties = () => settingsDialog(app);
-    this.preview.onExternal = () => this.external.toggle();
+    // Where there is no mouse or pen, a second window is a tab that covers this one: the preview fills the screen instead (0.3.4).
+    this.preview.onExternal = () => { if (!this.external.isOpen && !matchMedia('(any-pointer: fine)').matches) this.preview.toggleFullscreen(); else this.external.toggle(); };
     this.preview.onSnapshot = (save) => void (save ? this.saveSnapshot() : this.copySnapshot());
     this.preview.externalOpen = () => this.external.isOpen;
     // Opening keeps a selection that includes the event (effects may have just been added to all of it).
@@ -104,6 +106,7 @@ export class Workspace {
     for (const o of Object.values(this.organizers)) {
       o.onOpenEvent = openEvent;
       o.onOpenAudioFx = (id) => this.chainWindow.open({ kind: 'event', eventId: id });
+      o.onTrackFx = (id) => this.chainWindow.open({ kind: 'track', trackId: id });
       o.onCompositor = (id) => this.chainWindow.open({ kind: 'compositor', trackId: id });
     }
     this.timeline.onTransition = (id, edge) => transitionWindow(app, id, edge);
@@ -117,6 +120,7 @@ export class Workspace {
     this.timeline.onAudioFx = (id) => this.chainWindow.open({ kind: 'event', eventId: id });
     this.timeline.onMediaFx = (id) => this.chainWindow.open({ kind: 'media', assetId: id });
     this.timeline.onProperties = () => eventPropertiesDialog(app);
+    this.timeline.onShowMedia = (id) => { this.showTab('media'); this.media.reveal(id); };
 
     const menus: [string, () => (MenuItem | null)[]][] = [
       ['File', () => [
@@ -150,13 +154,17 @@ export class Workspace {
         { label: 'Copy', key: 'Ctrl+C', run: () => app.copy(), disabled: !app.selection.size },
         { label: 'Paste', key: 'Ctrl+V', run: () => app.paste(), disabled: !app.clipboard },
         { label: 'Paste Repeat…', key: 'Ctrl+B', run: () => pasteRepeatDialog(app), disabled: !app.clipboard },
+        pasteAttributesItem(app),
         { label: 'Duplicate', key: 'Ctrl+D', run: () => app.duplicate(), disabled: !app.selection.size },
         { label: 'Delete', key: 'Del', run: () => app.deleteSelection(), disabled: !app.selection.size },
         null,
         { label: 'Split', key: 'S', run: () => app.split() },
-        { label: 'Trim Start', key: 'Alt+[', run: () => app.trimToCursor('start'), disabled: !app.selection.size },
-        { label: 'Trim End', key: 'Alt+]', run: () => app.trimToCursor('end'), disabled: !app.selection.size },
+        ...editItems(app),
+        null,
+        { label: 'Switches', title: 'Mute, Lock, Loop and more, for the selected events', disabled: !app.selection.size, run: () => {}, items: switchItems(app) },
+        null,
         { label: 'Select All', key: 'Ctrl+A', run: () => app.selectAll() },
+        ...selectItems(app),
         { label: 'Edit Tool', checked: this.timeline.timelineTool === 'edit', title: 'Move, trim and change events (the Edit button in the timeline toolbar)', run: () => this.timeline.setTimelineTool('edit') },
         { label: 'Selection Tool', checked: this.timeline.timelineTool === 'select', title: 'Select events by tapping them or dragging a box, without a keyboard; nothing is moved or trimmed (the Select button in the timeline toolbar)', run: () => this.timeline.setTimelineTool('select') },
         { label: 'Clear Selection', run: () => this.timeline.clearSelection(), disabled: !app.selection.size },
@@ -182,7 +190,7 @@ export class Workspace {
       ['View', () => [
         { label: 'Event FX and Pan/Crop', run: () => { const f = app.focusEvent(); if (f) this.eventWindow.open(f.event.id); else app.notify('Select a video event first.', 'warn'); } },
         { label: 'Video Output FX', run: () => this.chainWindow.open({ kind: 'output' }) },
-        { label: 'External Video Preview', checked: this.external.isOpen, run: () => this.external.toggle() },
+        { label: 'External Video Preview', checked: this.external.isOpen, run: () => this.preview.onExternal?.() },
         { label: 'Master Bus', checked: app.prefs.masterPanel, run: () => app.setPref('masterPanel', !app.prefs.masterPanel), title: 'The Master Bus panel: master faders, meters, Master FX and monitoring (hiding it never turns the bus off)' },
         { label: 'Master Audio FX', run: () => this.chainWindow.open({ kind: 'master' }) },
         { label: 'Event Velocity Envelopes', checked: app.prefs.showVelocity, run: () => app.setPref('showVelocity', !app.prefs.showVelocity), title: 'The lines on video events that set how fast their media runs (add one from an event\'s right-click menu)' },

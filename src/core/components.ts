@@ -431,7 +431,7 @@ const BASE: readonly Component[] = [
     name: 'Event Pitch',
     category: 'Pitch',
     description: 'Transposes audio events without changing their length. Sets the events\' own pitch (the same value as Event Properties and the = and − keys), so it never stacks with them. Not an effect in the chain: for the Pitch Shift plug-in, use Pitch Shift.',
-    params: [{ id: 'cents', label: 'Pitch', type: 'number', min: -2400, max: 2400, step: 1, digits: 0, unit: 'cents' }],
+    params: [{ id: 'cents', label: 'Pitch', type: 'number', min: -3600, max: 3600, step: 1, digits: 0, unit: 'cents' }],
     presets: [
       { name: 'Up an octave', params: { cents: 1200 } },
       { name: 'Up a fifth', params: { cents: 700 } },

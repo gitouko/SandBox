@@ -11,6 +11,8 @@
 import { curveAt, curvePoints, flattenCurve, type CurvePoint } from '../core/curves.ts';
 import { HANDLE_REACH, type CurveDef, type ParamValue } from '../core/params.ts';
 import { h, numberControl, type NumberControl } from './dom.ts';
+import { enableFingers, nearest, reach } from './fingers.ts';
+import { redrawWith, theme } from './theme.ts';
 
 const W = 240;
 const H = 180;
@@ -100,9 +102,8 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
   function draw() {
     const g = canvas.getContext('2d');
     if (!g) return;
-    const css = getComputedStyle(canvas);
-    const line = css.getPropertyValue('--accent').trim() || '#4aa3ff';
-    const grid = css.getPropertyValue('--border').trim() || '#444';
+    const own = opts.color ? theme.line(opts.color) : theme.ink;
+    const grid = theme.s.gridSoft;
     g.clearRect(0, 0, W, H);
     g.strokeStyle = grid;
     g.lineWidth = 1;
@@ -118,7 +119,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
     g.setLineDash([]);
     for (const o of opts.others?.() ?? []) {
       const op = curvePoints(o.v as number[], d.stride);
-      g.strokeStyle = o.color;
+      g.strokeStyle = theme.line(o.color);
       g.globalAlpha = 0.55;
       g.lineWidth = 1;
       g.beginPath();
@@ -129,7 +130,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
       g.stroke();
       g.globalAlpha = 1;
     }
-    g.strokeStyle = opts.color ?? line;
+    g.strokeStyle = own;
     g.lineWidth = 2;
     g.beginPath();
     for (let px = PAD; px <= W - PAD; px++) {
@@ -138,12 +139,12 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
     }
     g.stroke();
     pts.forEach((p, i) => {
-      g.fillStyle = i === sel ? opts.color ?? line : '#ddd';
+      g.fillStyle = i === sel ? own : theme.s.gridPoint;
       g.fillRect(sx(p.x) - 4, sy(p.y) - 4, 8, 8);
     });
     const p = pts[sel];
     if (bezier && p) {
-      g.strokeStyle = '#bbb';
+      g.strokeStyle = theme.s.dim;
       g.lineWidth = 1;
       for (const [hx, hy] of [[p.inX, p.inY], [p.outX, p.outY]]) {
         g.beginPath(); g.moveTo(sx(p.x), sy(p.y)); g.lineTo(sx(p.x + hx), sy(p.y + hy)); g.stroke();
@@ -155,7 +156,12 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
     const r = canvas.getBoundingClientRect();
     return { px: ((ev.clientX - r.left) * W) / r.width, py: ((ev.clientY - r.top) * H) / r.height };
   };
-  const near = (px: number, py: number, x: number, y: number) => Math.abs(sx(x) - px) <= 6 && Math.abs(sy(y) - py) <= 6;
+  redrawWith(canvas, draw);
+  // A second finger takes back what the first began: nothing to zoom here, but no stray point either.
+  enableFingers(canvas, { zoom: () => {}, pan: () => {}, cancel: () => { if (drag) { drag = null; cancel(); } } });
+  const near = (px: number, py: number, x: number, y: number) => { const far = reach(6) * (W / Math.max(1, canvas.getBoundingClientRect().width)); return Math.abs(sx(x) - px) <= Math.max(6, reach(6) > 6 ? far : 6) && Math.abs(sy(y) - py) <= Math.max(6, reach(6) > 6 ? far : 6); };
+  /** The point meant at a place: the nearest of those near it. */
+  const pointAt = (px: number, py: number): number => { const q = nearest(pts.filter((c) => near(px, py, c.x, c.y)), (c) => [sx(c.x), sy(c.y)], [px, py], Infinity); return q ? pts.indexOf(q) : -1; };
   canvas.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
     const { px, py } = at(ev);
@@ -163,7 +169,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
     if (bezier && p && near(px, py, p.x + p.inX, p.y + p.inY)) drag = { what: 'in', moved: false };
     else if (bezier && p && near(px, py, p.x + p.outX, p.y + p.outY)) drag = { what: 'out', moved: false };
     else {
-      const hit = pts.findIndex((q) => near(px, py, q.x, q.y));
+      const hit = pointAt(px, py);
       if (hit >= 0) sel = hit;
       else if (pts.length < d.maxPoints) {
         const np: CurvePoint = { x: clampX(vx(px)), y: clampY(vy(py)), inX: 0, inY: 0, outX: 0, outY: 0 };
@@ -206,7 +212,7 @@ export function curveControl(d: CurveDef, set: (v: ParamValue, final: boolean) =
   canvas.addEventListener('lostpointercapture', release);
   canvas.addEventListener('dblclick', (ev) => {
     const { px, py } = at(ev as PointerEvent);
-    const hit = pts.findIndex((q) => near(px, py, q.x, q.y));
+    const hit = pointAt(px, py);
     if (hit >= 0) { sel = hit; removePoint(); }
   });
   canvas.addEventListener('keydown', (ev) => {

@@ -9,7 +9,7 @@
  */
 
 import type { Asset, TimelineEvent } from '../core/model.ts';
-import { eventLoopPeriod, sourceTime } from '../core/model.ts';
+import { clipEnds, eventLoop, sourceTime, wrapped } from '../core/model.ts';
 import { TICKS_PER_SECOND, type Ticks } from '../core/time.ts';
 import type { Peaks } from './library.ts';
 
@@ -71,20 +71,22 @@ export function waveRange(e: TimelineEvent, asset: Asset | undefined, p: Peaks, 
   let s0 = Math.min(a, b);
   let s1 = Math.max(a, b);
   if (s1 === s0) s1 = s0 + 1;
-  const period = eventLoopPeriod(asset, e);
+  const loop = eventLoop(asset, e);
   // The sound starts after the silence its encoder put first.
   const lead = asset?.audio?.lead ? Math.round((asset.audio.lead * TICKS_PER_SECOND) / asset.audio.sampleRate) : 0;
-  if (period > 0) {
-    const duration = period;
-    if (s1 - s0 >= duration) return sourcePeaks(p, lead, lead + duration);
-    const w0 = ((s0 % duration) + duration) % duration;
+  if (loop) {
+    const end = loop.from + loop.period;
+    if (s1 - s0 >= loop.period) return sourcePeaks(p, lead + loop.from, lead + end);
+    const w0 = wrapped(loop, s0);
     const w1 = w0 + (s1 - s0);
-    if (w1 <= duration) return sourcePeaks(p, lead + w0, lead + w1);
-    // Across the loop point: the end of the file, then its start.
-    const [l1, h1] = sourcePeaks(p, lead + w0, lead + duration);
-    const [l2, h2] = sourcePeaks(p, lead, lead + w1 - duration);
+    if (w1 <= end) return sourcePeaks(p, lead + w0, lead + w1);
+    // Across the loop point: the end of what repeats, then its start.
+    const [l1, h1] = sourcePeaks(p, lead + w0, lead + end);
+    const [l2, h2] = sourcePeaks(p, lead + loop.from, lead + w1 - loop.period);
     return [Math.min(l1, l2), Math.max(h1, h2)];
   }
+  const own = clipEnds(e);
+  if (own) [s0, s1] = [Math.max(s0, own[0]), Math.min(s1, own[1])];
   const end = asset?.duration ? asset.duration : Infinity;
   s0 = Math.max(0, s0 + lead);
   s1 = Math.min(end, s1 + lead);

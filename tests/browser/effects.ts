@@ -333,7 +333,8 @@ const q026: [string, Effect[], number?][] = [
   ['Color Grading: wheels and adjustments', [fx('color-grading', { lift: [0.1, 0, -0.05, 0.02], gamma: [1.2, 1, 0.8, 1.1], gain: [1.1, 0.9, 1, 1.05], offset: [0, 0.05, 0, -0.02], exposure: 0.3, contrast: 0.2, saturation: 1.3, hue: 0.05, temperature: 800, tint: 10 })], 10],
   ['Color Grading: RL wheels and levels', [fx('color-grading', { shadows: [0.4, 0, -0.5, 0], midtones: [0, 0.5, 0, 0.2], highlights: [-0.4, 0, 0.5, 0], master: [0, 0, 0, 0.05], inMin: 0.05, outMax: 0.9 })]],
   ['Color Grading: color curves', [fx('color-grading', { curveR: sCurve, curveY: sCurve })]],
-  ...(['hueHue', 'hueSat', 'hueLum', 'satSat', 'satLum', 'lumSat'] as const).map((id, i): [string, Effect[], number] => [`Color Grading: ${id}`, [fx('color-grading', { [id]: bent(i % 2 ? 0.8 : 0.3) })], 10]),
+  // (Before 0.3.4 neither side read these curves. A nearly black or white pixel's saturation is one level of light: a level there is many here.)
+  ...(['hueHue', 'hueSat', 'hueLum', 'satSat', 'satLum', 'lumSat'] as const).map((id, i): [string, Effect[], number] => [`Color Grading: ${id}`, [fx('color-grading', { [id]: bent(i % 2 ? 0.8 : 0.3) })], id === 'satLum' ? 12 : 10]),
   ['Color Grading: a look LUT', [fx('color-grading', { lut: cube(3, 9, (r, g, b) => [g, b, r]), lutStrength: 0.5 })]],
 ];
 for (const [name, effects, tol] of q026) {

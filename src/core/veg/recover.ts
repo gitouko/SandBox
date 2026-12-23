@@ -29,6 +29,7 @@ import { audioFxKind, fromRecord, mapAudioFx, mapVideoFx, type MapNote } from '.
 import { mapNativeMask } from './nativeMask.ts';
 import { COMPARED, legacyKind } from './legacyFx.ts';
 import { readingOf } from './summary.ts';
+import { UNREAD_ITEM } from './import.ts';
 import { maskList } from './read.ts';
 import { Block } from './riff.ts';
 
@@ -176,6 +177,7 @@ export function reevaluateNative(p: Project, opts: RecoveryOptions = {}): Recove
   };
   const videoKnown = (r: NativeRecord) => !!videoFxIdentity(r.layout ?? '', r.plugin).sandbox;
   const mapAudio = (r: NativeRecord): AudioEffect | null => {
+    if (r.layout === UNREAD_ITEM) return null; // its data is the item as stored, not settings
     const n = fromRecord(r);
     return n.data ? mapAudioFx(r.plugin, n.data, !!r.bypass, notes) : null;
   };
@@ -341,7 +343,7 @@ export function recoverableCount(p: Project): number {
     for (const r of records ?? []) {
       if (r.mapped) continue;
       if (r.kind === 'video-fx' && videoFxIdentity(r.layout ?? '', r.plugin).sandbox) n++;
-      else if (r.kind === 'audio-fx') { const k = audioFxKind(r.plugin); if (k && !(audioTrack && EVENT_ONLY_AUDIO_FX.includes(k))) n++; }
+      else if (r.kind === 'audio-fx' && r.layout !== UNREAD_ITEM) { const k = audioFxKind(r.plugin); if (k && !(audioTrack && EVENT_ONLY_AUDIO_FX.includes(k))) n++; }
     }
   };
   check(p.native?.records);

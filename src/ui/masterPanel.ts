@@ -25,6 +25,7 @@ import { addEnvelopePoint, ENVELOPE_INFO, removeEnvelopePoints, setEnvelopeInter
 import { INTERPS, type Interp } from '../core/anim.ts';
 import { formatRuler, parseRuler } from '../core/timing.ts';
 import { dbField, h, icon, iconButton, type NumberControl } from './dom.ts';
+import { theme } from './theme.ts';
 import { modal } from './dialogs.ts';
 
 /** The faders' scale: position 0 is −∞, (0, 1] spans −60 … +12 dB. */
@@ -251,16 +252,16 @@ export class MasterPanel {
     g.textBaseline = 'middle';
     const step = range > 60 ? 12 : 6;
     for (let db = 0; db >= -range; db -= step) {
-      g.fillStyle = '#8b929b';
+      g.fillStyle = theme.s.mid;
       g.fillText(String(db), barW + scaleW / 2 + 2, y(db));
-      g.fillStyle = '#383d44';
+      g.fillStyle = theme.s.line;
       g.fillRect(0, y(db), barW, 1);
       g.fillRect(barW + scaleW + 4, y(db), barW, 1);
     }
     for (let k = 0; k < 2; k++) {
       const x = k ? barW + scaleW + 4 : 0;
       const s = this.meters[k];
-      g.fillStyle = '#16181b';
+      g.fillStyle = theme.s.well;
       g.fillRect(x, top, barW, ch - top - 2);
       if (s.level > -range) {
         const yy = y(s.level);
@@ -273,11 +274,11 @@ export class MasterPanel {
         g.fillRect(x, yy, barW, ch - 2 - yy);
       }
       if (s.hold > -range) {
-        g.fillStyle = s.hold >= 0 ? '#ff6b6b' : '#e5e7ea';
+        g.fillStyle = s.hold >= 0 ? theme.s.over : theme.s.text;
         g.fillRect(x, y(s.hold) - 1, barW, 2);
       }
       // Lamps: red, an internal over before the safety stage; amber, the safety stage acted.
-      g.fillStyle = s.over ? '#ff4d4d' : s.limited ? '#e0a030' : '#2a2e33';
+      g.fillStyle = s.over ? '#ff4d4d' : s.limited ? theme.s.caution : theme.s.ruleSoft;
       g.fillRect(x, 0, barW, lamp);
       this.readouts[k].textContent = Number.isFinite(s.hold) && s.hold > -120 ? s.hold.toFixed(1) : '-inf';
       this.readouts[k].classList.toggle('over', s.over);

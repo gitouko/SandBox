@@ -9,6 +9,7 @@
 import type { VideoEvent } from '../core/model.ts';
 import { curveAt, curvePoints } from '../core/curves.ts';
 import { animatable, animateParam, insertParamKey, paramsAt, stopParam, writeParamsAt, type Channels, type ParamDef, type ParamKey, type Params, type ParamValue } from '../core/params.ts';
+import { companions, linkedParams } from '../core/effects025Info.ts';
 import type { KeyBase } from '../core/anim.ts';
 import type { Ticks } from '../core/time.ts';
 import { checkControl, h, numberControl, type NumberControl } from './dom.ts';
@@ -40,7 +41,7 @@ export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) =
   let current: ParamValue = reset ?? 0;
   if (d.type === 'number') {
     const k = d.scale ?? 1;
-    const field = numberControl(d.label, 0, { step: d.step * k, min: d.min * k, max: d.max * k, digits: d.digits ?? 3, unit: d.unit, title: d.help, short: d.short, ...(d.fixed ? { format: fixedDigits(d.digits ?? 3) } : {}), onInput: (v, f) => set(v / k, f), onCancel: cancel });
+    const field = numberControl(d.label, 0, { step: d.step * k, min: d.min * k, max: d.max * k, digits: d.digits ?? 3, unit: d.unit, title: d.help, short: d.short, ...(d.digitsKept ? { format: fixedDigits(d.digits ?? 3) } : {}), ...(typeof reset === 'number' ? { reset: reset * k } : {}), onInput: (v, f) => set(v / k, f), onCancel: cancel });
     // 0.3.3: a slider over the usual values where the typed range is wider (VEGAS's display range).
     const [lo, hi] = d.slider ?? [d.min, d.max];
     const slider = h('input', { type: 'range', min: String(lo), max: String(hi), step: String(d.step), 'aria-label': d.label, title: 'Double-click to reset' });
@@ -53,7 +54,7 @@ export function paramControl(d: ParamDef, set: (v: ParamValue, final: boolean) =
   if (d.type === 'vector') {
     const fields: NumberControl[] = d.components.map((c, i) => {
       const k = c.scale ?? 1;
-      return numberControl(`${d.label} ${c.label}`, 0, { step: c.step * k, min: c.min * k, max: c.max * k, digits: c.digits ?? 3, unit: c.unit, title: d.help, onInput: (v, f) => {
+      return numberControl(`${d.label} ${c.label}`, 0, { ...(Array.isArray(reset) ? { reset: Number(reset[i]) * k } : {}), step: c.step * k, min: c.min * k, max: c.max * k, digits: c.digits ?? 3, unit: c.unit, title: d.help, onInput: (v, f) => {
         const next = (current as number[]).slice();
         next[i] = v / k;
         set(next, f);
@@ -124,7 +125,8 @@ function writer(view: KeyframeView, a: ParamAccess, id: string, label: string) {
   return (v: ParamValue, final: boolean) => view.edit(label, (e) => {
     const c = a.get(e);
     if (!c) return e;
-    const r = writeParamsAt(c.params, c.anim, view.at(e), { [id]: v });
+    const at = view.at(e);
+    const r = writeParamsAt(c.params, c.anim, at, companions(a.kind, id).length ? linkedParams(a.kind, paramsAt(c.params, c.anim, at), { [id]: v }, ...view.size) : { [id]: v });
     return a.put(e, r.params, r.anim);
   }, final);
 }
@@ -199,7 +201,17 @@ export function paramRows(a: ParamAccess): Row[] {
       return row;
     }
     // Meshes and drawn curves are edited in their own controls; their rows show the keys.
-    if (d.type === 'mesh' || d.type === 'path') return row;
+    if (d.type === 'mesh' || d.type === 'path' || d.type === 'lut' || d.type === 'gradient' || d.type === 'stops') return row;
+    if (d.type === 'text') {
+      row.control = (view) => {
+        const set = writer(view, a, d.id, d.label);
+        const input = h('input', { type: 'text', class: 'key-value', maxlength: String(d.maxLength), 'aria-label': d.label });
+        // (Line breaks are typed in the text's own field.)
+        input.addEventListener('change', () => set(input.value.replaceAll('⏎', '\n'), true));
+        return { el: input, update: (e, at) => { if (document.activeElement !== input) input.value = String(valueAt(a, e, at, d.id) ?? '').replaceAll('\n', '⏎'); } };
+      };
+      return row;
+    }
     // Switches and choices change at keys: drawn as steps.
     const options = d.type === 'choice' ? d.options.map((o) => o.value) : [];
     row.curve = { at: (e, t) => { const v = valueAt(a, e, t, d.id); return d.type === 'bool' ? (v ? 1 : 0) : Math.max(0, options.indexOf(String(v))); }, discrete: true, min: 0, max: Math.max(1, options.length - 1) };
@@ -222,7 +234,9 @@ export function paramRows(a: ParamAccess): Row[] {
 export function setParamAnimated(a: ParamAccess, e: VideoEvent, id: string, on: boolean, at: Ticks): VideoEvent {
   const c = a.get(e);
   if (!c) return e;
-  if (on) return a.put(e, c.params, animateParam(c.params, c.anim, id, at));
+  // What changes with it gets keys with it: a mesh with its grid, a crop's Location with its size.
+  const ids = [id, ...companions(a.kind, id)];
+  if (on) return a.put(e, c.params, ids.reduce((anim: Channels | undefined, x) => animateParam(c.params, anim, x, at, a.defs.find((d) => d.id === x)), c.anim));
   const r = stopParam(c.params, c.anim, id, at);
   return a.put(e, r.params, r.anim);
 }

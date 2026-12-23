@@ -10,6 +10,7 @@
 
 import type { App } from '../app.ts';
 import { h } from './dom.ts';
+import { theme } from './theme.ts';
 
 const FALL_DB_PER_S = 24;
 const HOLD_S = 2;
@@ -84,7 +85,7 @@ export class TrackMeters {
       if (!w || !hh) continue;
       const y = (db: number) => 4 + (Math.min(0, Math.max(-range, db)) / -range) * (hh - 4);
       const at = [0, 1].map((ch) => `${Math.round(y(s.level[ch]) * dpr)},${Math.round(y(s.hold[ch]) * dpr)}`).join('|');
-      const shown = `${w}x${hh}@${dpr}|${range}|${at}|${s.over}`;
+      const shown = `${w}x${hh}@${dpr}|${range}|${at}|${s.over}|${theme.s.well}`;
       if (shown === s.shown) continue;
       s.shown = shown;
       const title = `Track meter: what the track sends to the Master Bus (after Track FX, volume and pan). Held peaks: left ${text(s.hold[0])}, right ${text(s.hold[1])}${s.over ? '; went over full scale' : ''}. Click to reset.`;
@@ -95,11 +96,11 @@ export class TrackMeters {
       const g = c.getContext('2d')!;
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
       const bar = Math.floor((w - 1) / 2);
-      g.fillStyle = s.over ? '#ff4d4d' : '#2a2e33';
+      g.fillStyle = s.over ? '#ff4d4d' : theme.s.ruleSoft;
       g.fillRect(0, 0, w, 3);
       for (const ch of [0, 1] as const) {
         const x = ch * (bar + 1);
-        g.fillStyle = '#16181b';
+        g.fillStyle = theme.s.well;
         g.fillRect(x, 4, bar, hh - 4);
         const top = y(s.level[ch]);
         if (top < hh) {
@@ -108,7 +109,7 @@ export class TrackMeters {
             if (top < b) { g.fillStyle = color; g.fillRect(x, top, bar, b - top); }
           }
         }
-        if (s.hold[ch] > -range) { g.fillStyle = s.hold[ch] >= 0 ? '#ff6b6b' : '#e5e7ea'; g.fillRect(x, y(s.hold[ch]) - 1, bar, 1.5); }
+        if (s.hold[ch] > -range) { g.fillStyle = s.hold[ch] >= 0 ? theme.s.over : theme.s.text; g.fillRect(x, y(s.hold[ch]) - 1, bar, 1.5); }
       }
     }
   }
