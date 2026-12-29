@@ -107,12 +107,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: ${{ inputs.operation == 'preview' && 'preview' || 'production' }}
+    # The automatic GITHUB_TOKEN needs read access only. The environment's
+    # founder-authorized token is used exclusively for release/preview Git pushes.
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Require the deployment credential
+        env:
+          RELEASE_TOKEN: ${{ secrets.SANDBOX_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "::error::SANDBOX_RELEASE_TOKEN is missing. Configure it as a secret in the selected GitHub environment (preview or production)."
+            exit 1
+          fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          token: ${{ secrets.SANDBOX_RELEASE_TOKEN }}
+          persist-credentials: true
       - name: Point the branch at the verified commit
         env:
           OP: ${{ inputs.operation }}
